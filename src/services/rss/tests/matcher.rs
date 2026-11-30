@@ -30,6 +30,7 @@ fn series(id: i64, title: &str, episodes: i32, cumulative_prior_episodes: i32) -
         custom_query_tokens: String::new(),
         restrict_to_uploader: String::new(),
         alternate_titles: String::new(),
+        only_groups: String::new(),
         cumulative_prior_episodes,
         cumulative_offset_source: String::new(),
         cumulative_offset_season: None,

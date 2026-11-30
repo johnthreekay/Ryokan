@@ -1026,7 +1026,7 @@ async fn run_auto_search_targets_with_upgrades(
                             &state.db,
                             LogCategory::AutoSearch,
                             &format!(
-                                "Skipped {} release(s) that did not name the series exactly or fit another entry better for {}",
+                                "Skipped {} release(s) that did not name the series exactly, fit another entry better, or came from a group the group filter leaves out for {}",
                                 fuzzy_only.len(),
                                 label
                             ),
@@ -1404,6 +1404,7 @@ mod upgrade_candidate_tests {
             custom_query_tokens: String::new(),
             restrict_to_uploader: String::new(),
             alternate_titles: String::new(),
+            only_groups: String::new(),
             cumulative_prior_episodes: 0,
             cumulative_offset_source: String::new(),
             cumulative_offset_season: None,

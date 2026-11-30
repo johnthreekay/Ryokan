@@ -386,6 +386,7 @@ fn distinct_config() -> Config {
         // Quality-tab fields.
         preferred_groups: "SeedGroup1, SeedGroup2".to_string(),
         blocked_groups: "SeedBlocked".to_string(),
+        strict_preferred_groups: true,
         preferred_source: "bluray".to_string(),
         preferred_resolution: "720".to_string(),
         cutoff_source: "bluray_remux".to_string(),

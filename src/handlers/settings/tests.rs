@@ -664,6 +664,7 @@ mod non_htmx_path {
             // Quality seeds.
             preferred_groups: "SeedPreferred".to_string(),
             blocked_groups: "SeedBlocked".to_string(),
+            strict_preferred_groups: false,
             preferred_source: "bluray".to_string(),
             preferred_resolution: "720".to_string(),
             cutoff_source: "dvd".to_string(),
@@ -791,6 +792,7 @@ mod non_htmx_path {
             axum::Form(QualityForm {
                 preferred_groups: "SubmitPreferred".to_string(), // seed=SeedPreferred
                 blocked_groups: "SubmitBlocked".to_string(),     // seed=SeedBlocked
+                strict_preferred_groups: Some("1".to_string()),  // seed=false → submit→true
                 preferred_source: "web".to_string(),             // seed=bluray
                 preferred_resolution: "2160".to_string(),        // seed=720
                 cutoff_source: "bluray".to_string(),             // seed=dvd
@@ -819,6 +821,7 @@ mod non_htmx_path {
             .expect("config row");
         assert_eq!(saved.preferred_groups, "SubmitPreferred");
         assert_eq!(saved.blocked_groups, "SubmitBlocked");
+        assert!(saved.strict_preferred_groups);
         assert_eq!(saved.preferred_source, "web");
         assert_eq!(saved.preferred_resolution, "2160");
         assert_eq!(saved.cutoff_source, "bluray");
@@ -1303,6 +1306,7 @@ mod non_htmx_path {
             axum::Form(QualityForm {
                 preferred_groups: String::new(),
                 blocked_groups: String::new(),
+                strict_preferred_groups: None,
                 preferred_source: "web".to_string(),
                 preferred_resolution: "1080".to_string(),
                 cutoff_source: "bluray".to_string(),
@@ -1713,6 +1717,7 @@ mod non_htmx_path {
             axum::Form(QualityForm {
                 preferred_groups: String::new(),
                 blocked_groups: String::new(),
+                strict_preferred_groups: None,
                 preferred_source: "web".to_string(),
                 preferred_resolution: "2160".to_string(),
                 cutoff_source: "bluray".to_string(),

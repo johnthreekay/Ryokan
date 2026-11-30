@@ -1404,3 +1404,72 @@ async fn client_removal_columns_exist_with_defaults() {
         .await
         .expect("second migrate is idempotent");
 }
+
+/// #330 — Before the strict switch, RSS refused every group off a
+/// non-empty Preferred Group list. The one-shot turns the switch on for
+/// an install that had one, exactly once: a user who turns it off again
+/// keeps it off across restarts.
+#[tokio::test]
+async fn strict_preferred_groups_turns_on_once_for_an_existing_list() {
+    let db = fresh_migrated_pool().await;
+    insert_default_config_row(&db).await;
+    let strict = || async {
+        sqlx::query_scalar::<_, i64>("SELECT strict_preferred_groups FROM config WHERE id = 1")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        strict().await,
+        0,
+        "a fresh install starts with the switch off"
+    );
+
+    // An install from before the switch: a list, and no record of the
+    // one-shot having run.
+    sqlx::query("UPDATE config SET preferred_groups = 'SubsPlease, Erai-raws' WHERE id = 1")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM schema_migrations WHERE id = 'strict_preferred_groups_v1'")
+        .execute(&db)
+        .await
+        .unwrap();
+    migrate(&db).await.expect("migrate");
+    assert_eq!(strict().await, 1, "an existing list keeps RSS filtering");
+
+    // Turned off by the user: the next boot leaves it off.
+    sqlx::query("UPDATE config SET strict_preferred_groups = 0 WHERE id = 1")
+        .execute(&db)
+        .await
+        .unwrap();
+    migrate(&db).await.expect("migrate");
+    assert_eq!(strict().await, 0, "the one-shot runs once");
+}
+
+#[tokio::test]
+async fn strict_preferred_groups_stays_off_without_a_list() {
+    let db = fresh_migrated_pool().await;
+    insert_default_config_row(&db).await;
+    sqlx::query("UPDATE config SET preferred_groups = '   ' WHERE id = 1")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM schema_migrations WHERE id = 'strict_preferred_groups_v1'")
+        .execute(&db)
+        .await
+        .unwrap();
+    migrate(&db).await.expect("migrate");
+    let strict: i64 = sqlx::query_scalar("SELECT strict_preferred_groups FROM config WHERE id = 1")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(strict, 0);
+    let only_groups_default: String = sqlx::query_scalar(
+        "SELECT dflt_value FROM pragma_table_info('series') WHERE name = 'only_groups'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(only_groups_default, "''");
+}

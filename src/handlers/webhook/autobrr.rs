@@ -369,16 +369,52 @@ pub async fn webhook_autobrr(
     };
     let (series, ep_nums) = matched;
 
+    // A settings read that fails is answered with a 503 (autobrr retries)
+    // rather than read as "no group filter", which would grab a group
+    // the user filtered out.
+    let cfg = match config::get_config(&state.db).await {
+        Ok(cfg) => cfg.unwrap_or_default(),
+        Err(e) => {
+            logger::error(
+                &state.db,
+                LogCategory::Grab,
+                "autobrr: could not read settings; push not handled",
+                &e.to_string(),
+            )
+            .await;
+            return err_json(StatusCode::SERVICE_UNAVAILABLE, "could not read settings");
+        }
+    };
+    // #330 — The series' group filter, as RSS applies it: its own "Only
+    // grab from groups", else the strict Preferred Group list, and the
+    // Blocked Group list. Checked before any client is asked or any
+    // .torrent fetched.
+    let group = crate::services::release_title::release_fields(&payload.torrent_name).group;
+    if let Err(refusal) =
+        crate::services::group_filter::GroupFilter::new(&cfg, &series.only_groups).check(&group)
+    {
+        let reason = refusal.reason(&group);
+        logger::info(
+            &state.db,
+            LogCategory::Grab,
+            &format!(
+                "autobrr: skipping {safe_release} for '{}': {}",
+                series.title,
+                sanitize_for_log_capped(&reason, 256)
+            ),
+            &safe_indexer,
+        )
+        .await;
+        return skipped(reason);
+    }
+
     // Hand off to the download client. Multi-client routing: the
     // matched indexer's pin, else the Nyaa client for a built-in Nyaa
     // push, else the default.
     let resolved = if as_builtin_nyaa {
-        let nyaa_pin = config::get_config(&state.db)
+        state
+            .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
             .await
-            .ok()
-            .flatten()
-            .and_then(|c| c.nyaa_download_client_id);
-        state.client_for_nyaa_with_id(nyaa_pin).await
     } else {
         state.client_for_indexer_with_id(indexer_id).await
     };

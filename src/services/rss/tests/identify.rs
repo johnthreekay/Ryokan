@@ -28,6 +28,7 @@ fn series(id: i64, anilist_id: i64, title: &str, episodes: i32, year: i32) -> se
         custom_query_tokens: String::new(),
         restrict_to_uploader: String::new(),
         alternate_titles: String::new(),
+        only_groups: String::new(),
         cumulative_prior_episodes: 0,
         cumulative_offset_source: String::new(),
         cumulative_offset_season: None,

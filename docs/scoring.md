@@ -96,6 +96,17 @@ That name is then searched for and treated as an exact match everywhere: automat
 
 Interactive search shows near matches too, since you choose the release yourself.
 
+### Only grabbing from certain groups
+
+When several groups release the same episode, Ryokan grabs the best-scoring one it sees. To take a series only from the groups you choose:
+
+- For every series, list the groups under **Preferred Groups** in **Settings → Quality & Releases** and turn on **Only grab from preferred groups**.
+- For one series, open its page, expand **Advanced search overrides**, and list the groups under **Only grab from groups**. This list is used instead of the global one, and it lets a group through even when it is on the **Blocked Groups** list.
+
+This applies to everything Ryokan grabs by itself: RSS, automatic search, upgrades, batches and autobrr. A release SeaDex recommends is skipped too if its group is not on the list. A release that names no group is skipped while a list is in force.
+
+Interactive search still lists every group. The ones automatic grabs would skip are at the bottom, marked "outside group filter" or "blocked group", and you can still grab them there.
+
 ### Sequels numbered as one long series
 
 Fansub groups often keep counting across seasons, so "Jujutsu Kaisen - 56" is season 3, episode 9. Ryokan works out how many episodes came before from AniList's list of sequels, and searches under the earlier seasons' names as well. Where AniList is missing a link, it uses [anime-relations](https://github.com/erengy/anime-relations), a community-maintained list that ships with Ryokan.

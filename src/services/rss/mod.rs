@@ -10,6 +10,7 @@ use crate::{
     AppState,
     models::log::LogCategory,
     models::{config, episode_tags, mal_entry_titles, monitoring, rss, series},
+    services::group_filter::GroupFilter,
     services::source::{self, ClassificationResult, Resolution, Source},
     services::{
         auto_search, identify, logger, media, monitoring as monitoring_service, numbering, quality,
@@ -919,8 +920,6 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .map(|row| (row.id, row.download_client_id))
             .collect();
 
-    let whitelist = quality::parse_group_list(&cfg.preferred_groups);
-    let blacklist = quality::parse_group_list(&cfg.blocked_groups);
     let all_meta = series_metas(&state.db, &tracked).await;
     let mut canonical_history =
         load_canonical_history(&state.db, nyaa_client.as_deref(), &all_meta).await;
@@ -1100,47 +1099,19 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
 
         matched += 1;
 
-        if group_matches_blacklist(&item.group, &blacklist) {
+        // #330 — The series' group filter: its own "Only grab from
+        // groups" list, else the strict Preferred Group list, and the
+        // Blocked Group list (a group the series' own list names passes
+        // it). Before the switch this gate treated any non-empty
+        // Preferred Group list as strict; the migration turned the
+        // switch on for installs that had one.
+        if let Err(refusal) = GroupFilter::new(&cfg, &found.series.only_groups).check(&item.group) {
             skipped += 1;
             let reason = format!(
-                "Blocked group: {} | {}",
-                item.group,
+                "{} | {}",
+                refusal.reason(&item.group),
                 build_match_diag(&item, Some(&found), 0)
             );
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &item_key,
-                    title: &item.title,
-                    link: &item.link,
-                    series_id: Some(found.series.id),
-                    series_title: &found.series.title,
-                    group_name: &item.group,
-                    is_batch: item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
-            continue;
-        }
-
-        if !whitelist.is_empty() && !group_matches_whitelist(&item.group, &whitelist) {
-            skipped += 1;
-            let reason = if item.group.trim().is_empty() {
-                format!(
-                    "Release group missing and whitelist is enabled | {}",
-                    build_match_diag(&item, Some(&found), 0)
-                )
-            } else {
-                format!(
-                    "Group not in whitelist: {} | {}",
-                    item.group,
-                    build_match_diag(&item, Some(&found), 0)
-                )
-            };
             let _ = rss::record_decision(
                 &state.db,
                 rss::DecisionRecord {
@@ -3185,18 +3156,6 @@ fn build_match_diag(item: &RssItem, found: Option<&MatchResult>, score: i32) -> 
         resolution_mode,
         parsed.core_title
     )
-}
-
-fn group_matches_whitelist(group: &str, whitelist: &[String]) -> bool {
-    whitelist
-        .iter()
-        .any(|wanted| wanted.eq_ignore_ascii_case(group.trim()))
-}
-
-fn group_matches_blacklist(group: &str, blacklist: &[String]) -> bool {
-    blacklist
-        .iter()
-        .any(|blocked| blocked.eq_ignore_ascii_case(group.trim()))
 }
 
 #[cfg(test)]

@@ -60,7 +60,8 @@ A torrent push from an indexer Ryokan does not know is still grabbed, through th
 
 These settings decide which release wins when several match an episode. [How releases are scored](scoring.md) explains how they combine.
 
-- **Preferred / blocked groups**: releases from preferred groups score higher. Releases from blocked groups are never grabbed.
+- **Preferred / blocked groups**: releases from preferred groups score higher, the first group on the list the most. Releases from blocked groups are never grabbed automatically. They still show in manual search, and interactive search on a series page lists them last.
+- **Only grab from preferred groups**: RSS, automatic search, upgrades, batches and autobrr take a release only when it comes from a preferred group. Interactive search on a series page still lists the others, last. A series can have its own list instead. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
 - **Preferred resolution / source**: releases below the resolution, or from the wrong source, are filtered out before scoring.
 - **Cutoff source / resolution**: once an episode has a file at or above the cutoff, Ryokan stops looking for a better one.
 - **Finished-series quality**: a second cutoff that applies once AniList marks the series as finished. A common setup is WEB while a show airs and BluRay afterwards.

@@ -233,6 +233,9 @@ struct SeriesTemplate {
     restrict_to_uploader: String,
     /// Alternate titles the user added for this series, one per line.
     alternate_titles: String,
+    /// #330 — The series' own release group filter, comma separated.
+    /// Empty means "use the global filter".
+    only_groups: String,
     /// #303 — The stored episode numbering choice (empty for automatic,
     /// `anilist`, `absolute`) and the line explaining what it reads.
     episode_numbering: String,
@@ -244,6 +247,10 @@ struct SeriesTemplate {
     /// can see what the per-series field will inherit when left blank.
     default_custom_query_tokens: String,
     default_restrict_to_uploader: String,
+    /// #330 — The global allowed groups a blank `only_groups` falls back
+    /// to (the strict Preferred Group list); empty when any group is
+    /// allowed.
+    default_only_groups: String,
     /// Whether post-processing (file move + rename + NFO) is enabled in
     /// config. Rendered into the page as a JS global so the episode-row
     /// poller knows whether to show "Importing…" between a 100%-download
@@ -459,6 +466,12 @@ pub struct SetSearchOverridesForm {
     /// Alternate titles, one per line. Empty string clears.
     #[serde(default)]
     alternate_titles: String,
+    /// #330 — Only grab from these groups, comma separated. Empty string
+    /// clears, and the series uses the global group filter. Absent leaves
+    /// the stored list as it is: a post from a page or script that does
+    /// not know the field must not open the series to every group.
+    #[serde(default)]
+    only_groups: Option<String>,
     /// #303 — Episode numbering: empty for automatic, `anilist`, or
     /// `absolute` (`numbering::NumberingSetting`). Absent leaves the
     /// stored choice as it is; an unknown value saves as automatic.

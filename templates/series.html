@@ -287,6 +287,12 @@
                     <span class="form-hint">Only show releases from this Nyaa account for this series. Blank uses the global default.</span>
                 </div>
                 <div class="form-group" style="margin:0">
+                    <label for="series-only-groups">Only grab from groups</label>
+                    <input type="text" name="only_groups" id="series-only-groups" value="{{ only_groups }}"
+                        placeholder="{% if !default_only_groups.is_empty() %}global: {{ default_only_groups }}{% else %}any group{% endif %}">
+                    <span class="form-hint">Release groups, comma separated. RSS, automatic search, upgrades, batches and autobrr take this series only from these groups, even ones on the global Blocked list. Interactive search on this page still lists the others, last. Blank uses the global setting.</span>
+                </div>
+                <div class="form-group" style="margin:0">
                     <label for="series-alternate-titles">Alternate titles</label>
                     <textarea name="alternate_titles" id="series-alternate-titles" rows="2" placeholder="One per line">{{ alternate_titles }}</textarea>
                     <span class="form-hint">Other names release groups use for this series, one per line. Automatic search and RSS only take a release that names the series exactly, so this is where a group's own name for it goes.</span>

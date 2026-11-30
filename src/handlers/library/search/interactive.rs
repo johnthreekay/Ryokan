@@ -22,9 +22,10 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags};
 use crate::services::{auto_search, logger, progress};
 
-use super::super::reconcile::resolve_series_context;
+use super::super::reconcile::{resolve_series_context, resolve_tracked_series};
 use super::auto_search::{AutoSearchQuery, display_title_for_progress};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
+use crate::services::group_filter::GroupFilter;
 
 /// Pre-computed display fields for one row in the interactive-search
 /// table. Mirrors the AL-search migration's `SearchResultRow` shape:
@@ -66,6 +67,17 @@ struct InteractiveSearchRow {
     /// row says so, and the score line already sorted it below the
     /// series' own releases.
     looks_like: Option<String>,
+    /// #330 — Set when the series' group filter refuses this release's
+    /// group: automatic grabs skip it, and the collector already sank it
+    /// below the releases they would take.
+    group_note: Option<GroupNote>,
+}
+
+/// The row tag for a release the group filter refuses, and the reason
+/// its tooltip gives.
+struct GroupNote {
+    tag: &'static str,
+    reason: String,
 }
 
 /// Which page asked for the partial. The Wanted page renders the same
@@ -110,6 +122,7 @@ fn build_interactive_search_partial(
     results: Vec<crate::services::nyaa::SearchResult>,
     grab_episode_number: Option<i32>,
     wanted: bool,
+    filter: &GroupFilter,
 ) -> InteractiveSearchTablePartial {
     let rows = results
         .into_iter()
@@ -136,6 +149,10 @@ fn build_interactive_search_partial(
                 .filter(|i| i.verdict == crate::services::auto_search::IdentityVerdict::Rival)
                 .and_then(|i| i.looks_like())
                 .map(str::to_string);
+            let group_note = filter.check(&result.group).err().map(|refusal| GroupNote {
+                tag: refusal.tag(),
+                reason: refusal.reason(&result.group),
+            });
             InteractiveSearchRow {
                 result,
                 score_class,
@@ -145,6 +162,7 @@ fn build_interactive_search_partial(
                 episode_label: String::new(),
                 unnumbered_pack,
                 looks_like,
+                group_note,
             }
         })
         .collect();
@@ -218,11 +236,12 @@ fn search_failed_response(
 fn build_episode_set_partial(
     hits: Vec<auto_search::EpisodeSetHit>,
     wanted: bool,
+    filter: &GroupFilter,
 ) -> InteractiveSearchTablePartial {
     let rows = hits
         .into_iter()
         .map(|hit| {
-            let mut row = build_interactive_search_partial(vec![hit.result], None, wanted)
+            let mut row = build_interactive_search_partial(vec![hit.result], None, wanted, filter)
                 .rows
                 .pop()
                 .expect("one result in, one row out");
@@ -260,12 +279,49 @@ fn render_interactive_partial(
     results: Vec<crate::services::nyaa::SearchResult>,
     grab_episode_number: Option<i32>,
     wanted: bool,
+    filter: &GroupFilter,
 ) -> Result<Response, (StatusCode, String)> {
-    let partial = build_interactive_search_partial(results, grab_episode_number, wanted);
+    let partial = build_interactive_search_partial(results, grab_episode_number, wanted, filter);
     let html = partial
         .render()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Html(html).into_response())
+}
+
+/// #330 — The group filter for the series an interactive request names:
+/// two short row reads (`resolve_tracked_series`), never a metadata
+/// fetch, so the cache-hit paths can afford it. A failed read is the
+/// global filter alone, or none; it only decides the row marks and order.
+async fn group_filter_for_request(state: &AppState, request_id: i64) -> GroupFilter {
+    let cfg = config::get_config(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let row = resolve_tracked_series(&state.db, request_id)
+        .await
+        .ok()
+        .flatten();
+    GroupFilter::for_series(&cfg, row.as_ref())
+}
+
+/// The per-episode and batch lists' answer: the releases the group
+/// filter refuses sunk below the rest (again, since a cached list was
+/// ordered under the filter of five minutes ago), then the partial or
+/// the JSON list.
+fn respond_with_results(
+    mut results: Vec<crate::services::nyaa::SearchResult>,
+    grab_episode_number: Option<i32>,
+    is_htmx: bool,
+    wanted: bool,
+    filter: &GroupFilter,
+) -> Result<Response, (StatusCode, String)> {
+    crate::services::group_filter::sink_refused(&mut results, filter);
+    if is_htmx {
+        render_interactive_partial(results, grab_episode_number, wanted, filter)
+    } else {
+        Ok(Json(results).into_response())
+    }
 }
 
 /// Test-only seam for the partial builder. The underlying fn + struct
@@ -279,14 +335,26 @@ pub(super) mod test_helpers {
         grab_episode_number: Option<i32>,
         wanted: bool,
     ) -> super::InteractiveSearchTablePartial {
-        super::build_interactive_search_partial(results, grab_episode_number, wanted)
+        super::build_interactive_search_partial(
+            results,
+            grab_episode_number,
+            wanted,
+            &super::GroupFilter::default(),
+        )
+    }
+
+    pub fn build_filtered_partial_for_test(
+        results: Vec<crate::services::nyaa::SearchResult>,
+        filter: &super::GroupFilter,
+    ) -> super::InteractiveSearchTablePartial {
+        super::build_interactive_search_partial(results, Some(1), false, filter)
     }
 
     pub fn build_episode_set_partial_for_test(
         hits: Vec<crate::services::auto_search::EpisodeSetHit>,
         wanted: bool,
     ) -> super::InteractiveSearchTablePartial {
-        super::build_episode_set_partial(hits, wanted)
+        super::build_episode_set_partial(hits, wanted, &super::GroupFilter::default())
     }
 
     pub fn episode_range_label(episodes: &[i32]) -> String {
@@ -362,7 +430,7 @@ pub async fn interactive_search_episodes(
     }
     let wanted = q.from.as_deref() == Some("wanted");
 
-    let (_, _, detail) = resolve_series_context(&state.db, request_id)
+    let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
 
@@ -370,6 +438,7 @@ pub async fn interactive_search_episodes(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .unwrap_or_default();
+    let filter = GroupFilter::for_series(&cfg, tracked_row.as_ref());
 
     let cfs = state.custom_formats.read().await.clone();
 
@@ -415,7 +484,7 @@ pub async fn interactive_search_episodes(
     let hits = auto_search::select_episode_set(&state.db, &detail, &cfg, results, &episodes).await;
 
     if is_htmx {
-        let html = build_episode_set_partial(hits, wanted)
+        let html = build_episode_set_partial(hits, wanted, &filter)
             .render()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         Ok(Html(html).into_response())
@@ -802,14 +871,17 @@ pub async fn interactive_search_episode(
         cache_key.clone(),
     ) {
         let cached_vec: Vec<_> = (*cached).clone();
-        return if is_htmx {
-            render_interactive_partial(cached_vec, Some(episode_number), origin.wanted())
-        } else {
-            Ok(Json(cached_vec).into_response())
-        };
+        let filter = group_filter_for_request(&state, request_id).await;
+        return respond_with_results(
+            cached_vec,
+            Some(episode_number),
+            is_htmx,
+            origin.wanted(),
+            &filter,
+        );
     }
 
-    let (_, _, detail) = resolve_series_context(&state.db, request_id)
+    let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
 
@@ -855,11 +927,14 @@ pub async fn interactive_search_episode(
         cache_key,
         results.clone(),
     );
-    if is_htmx {
-        render_interactive_partial(results, Some(episode_number), origin.wanted())
-    } else {
-        Ok(Json(results).into_response())
-    }
+    let filter = GroupFilter::for_series(&cfg, tracked_row.as_ref());
+    respond_with_results(
+        results,
+        Some(episode_number),
+        is_htmx,
+        origin.wanted(),
+        &filter,
+    )
 }
 
 /// Interactive batch search: return all scored batch candidates so the user
@@ -895,14 +970,11 @@ pub async fn interactive_search_batches(
         cache_key.clone(),
     ) {
         let cached_vec: Vec<_> = (*cached).clone();
-        return if is_htmx {
-            render_interactive_partial(cached_vec, None, origin.wanted())
-        } else {
-            Ok(Json(cached_vec).into_response())
-        };
+        let filter = group_filter_for_request(&state, request_id).await;
+        return respond_with_results(cached_vec, None, is_htmx, origin.wanted(), &filter);
     }
 
-    let (_, _, detail) = resolve_series_context(&state.db, request_id)
+    let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
 
@@ -937,9 +1009,6 @@ pub async fn interactive_search_batches(
         cache_key,
         results.clone(),
     );
-    if is_htmx {
-        render_interactive_partial(results, None, origin.wanted())
-    } else {
-        Ok(Json(results).into_response())
-    }
+    let filter = GroupFilter::for_series(&cfg, tracked_row.as_ref());
+    respond_with_results(results, None, is_htmx, origin.wanted(), &filter)
 }

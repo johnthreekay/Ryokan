@@ -725,6 +725,10 @@ pub async fn series_detail(
         .as_ref()
         .map(|s| s.alternate_titles.clone())
         .unwrap_or_default();
+    let only_groups = db_series
+        .as_ref()
+        .map(|s| s.only_groups.clone())
+        .unwrap_or_default();
     let episode_numbering = db_series
         .as_ref()
         .map(|s| {
@@ -751,6 +755,16 @@ pub async fn series_detail(
     let default_restrict_to_uploader = cfg
         .as_ref()
         .map(|c| c.default_restrict_to_uploader.clone())
+        .unwrap_or_default();
+    // #330 — What a blank "Only grab from groups" falls back to: the
+    // strict Preferred Group list, or any group.
+    let default_only_groups = cfg
+        .as_ref()
+        .map(|c| {
+            crate::services::group_filter::GroupFilter::new(c, "")
+                .allowed()
+                .join(", ")
+        })
         .unwrap_or_default();
     let post_processing_enabled = cfg
         .as_ref()
@@ -798,11 +812,13 @@ pub async fn series_detail(
         custom_query_tokens,
         restrict_to_uploader,
         alternate_titles,
+        only_groups,
         episode_numbering,
         hint,
         oob: false,
         default_custom_query_tokens,
         default_restrict_to_uploader,
+        default_only_groups,
         post_processing_enabled,
         grab_preview_mode,
     };
