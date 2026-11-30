@@ -111,6 +111,7 @@ test('general_save_persists_swaps_in_place_and_isolates_other_tabs', async ({ ap
   expect(cfg.sonarr_enabled).toBe(1);
   expect(cfg.sonarr_api_key).toBe('seed-sonarr-key-0123456789');
   expect(cfg.preferred_groups).toBe('SeedGroup1, SeedGroup2');
+  expect(cfg.strict_preferred_groups).toBe(1);
   expect(cfg.preferred_resolution).toBe('720');
   expect(cfg.cutoff_source).toBe('bluray_remux');
   expect(cfg.finished_series_quality).toBe('bd_only');
@@ -169,6 +170,8 @@ test('quality_save_persists_swaps_in_place_and_isolates_other_tabs', async ({ ap
   // preferred_resolution mutation should land.
   expect(cfg.preferred_groups).toBe('SeedGroup1, SeedGroup2');
   expect(cfg.blocked_groups).toBe('SeedBlocked');
+  // #330: the checkbox renders checked from the row and posts back on.
+  expect(cfg.strict_preferred_groups).toBe(1);
   expect(cfg.preferred_source).toBe('bluray');
   expect(cfg.cutoff_source).toBe('bluray_remux');
   expect(cfg.cutoff_resolution).toBe('1080');

@@ -72,11 +72,15 @@ Automatic search only takes a release whose name contains one of the series' tit
 
 If one is right, add that name on the series page under **Advanced search overrides → Alternate titles** and search again. See [What automatic search will and will not grab](scoring.md#what-automatic-search-will-and-will-not-grab).
 
+When the toast says releases "came from a group the group filter leaves out", the releases were there but their groups are not on your list. Check **Only grab from groups** on the series page, or **Preferred Groups** and **Only grab from preferred groups** under Settings → Quality & Releases. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
+
 ### RSS skipped a release it used to grab
 
 Since 2.3.0, RSS is stricter about releases that use a shortened title, such as "Ano Hana", or that tag a first season `S01` when the series' titles name no season. System → RSS lists such a release as "No tracked series match".
 
 Add the name the release uses under **Advanced search overrides → Alternate titles** on the series page. The next sync takes it.
+
+System → RSS lists a release skipped for its group as "Group not in the group filter" or "Blocked group". Earlier versions applied a non-empty **Preferred Groups** list to RSS this way whenever it was set. Now it applies only while **Only grab from preferred groups** is on, and the upgrade turned that on for you if you had a list.
 
 ### An adult title finds nothing
 

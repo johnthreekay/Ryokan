@@ -328,6 +328,7 @@ mod tests {
             custom_query_tokens: String::new(),
             restrict_to_uploader: String::new(),
             alternate_titles: String::new(),
+            only_groups: String::new(),
             cumulative_prior_episodes: 0,
             cumulative_offset_source: String::new(),
             cumulative_offset_season: None,

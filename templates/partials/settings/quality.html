@@ -2,15 +2,24 @@
             <h3>Group preferences</h3>
             <div class="form-row">
                 <div class="form-group">
-                    <label for="preferred_groups">Preferred Group Whitelist</label>
+                    <label for="preferred_groups">Preferred Groups</label>
                     <input type="text" name="preferred_groups" id="preferred_groups" value="{{ config.preferred_groups }}" placeholder="SubsPlease, Erai-raws, Judas">
-                    <span class="form-hint">Groups to prefer, comma separated. Blank allows any group.</span>
+                    <span class="form-hint">Groups to prefer, comma separated. The first scores highest.</span>
                 </div>
                 <div class="form-group">
-                    <label for="blocked_groups">Blocked Group Blacklist</label>
+                    <label for="blocked_groups">Blocked Groups</label>
                     <input type="text" name="blocked_groups" id="blocked_groups" value="{{ config.blocked_groups }}" placeholder="EMBER, ASW, randomgroup">
-                    <span class="form-hint">Groups never grabbed automatically, comma separated. They still show in manual search.</span>
+                    <span class="form-hint">Groups never grabbed automatically, comma separated. They still show in manual search, and interactive search on a series page lists them last.</span>
                 </div>
+            </div>
+            <div class="setting-rows">
+                <label class="setting-row">
+                    <span class="setting-row-text">
+                        <span class="setting-row-title">Only grab from preferred groups</span>
+                        <span class="setting-row-desc">RSS, automatic search, upgrades, batches and autobrr take a release only when it comes from a preferred group. Interactive search on a series page still lists the others, last. A series can list its own groups on its page.</span>
+                    </span>
+                    <input type="checkbox" name="strict_preferred_groups" value="1" {% if config.strict_preferred_groups %}checked{% endif %}>
+                </label>
             </div>
         </div>
 

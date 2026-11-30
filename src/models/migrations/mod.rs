@@ -3117,6 +3117,42 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
+    // #330: the release group filter. `strict_preferred_groups` makes the
+    // Preferred Group list a filter for every automatic grab (RSS,
+    // auto-search, upgrades, batches, autobrr); `series.only_groups` is a
+    // series' own list, used in its place for that series.
+    sqlx::query("ALTER TABLE config ADD COLUMN strict_preferred_groups INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
+    sqlx::query("ALTER TABLE series ADD COLUMN only_groups TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+    // Before the switch, RSS refused every group off a non-empty
+    // Preferred Group list. Turn the switch on once for an install that
+    // has a list, so RSS goes on filtering; the other automatic paths
+    // filter with it from now on.
+    {
+        use crate::models::group_source_map::{
+            ensure_schema_migrations_table, mark_migration_applied, migration_already_applied,
+        };
+        const ID: &str = "strict_preferred_groups_v1";
+        ensure_schema_migrations_table(db).await.ok();
+        if !migration_already_applied(db, ID).await.unwrap_or(false)
+            && let Ok(mut tx) = db.begin().await
+            && sqlx::query(
+                "UPDATE config SET strict_preferred_groups = 1 WHERE TRIM(preferred_groups) != ''",
+            )
+            .execute(&mut *tx)
+            .await
+            .is_ok()
+        {
+            let _ = mark_migration_applied(&mut tx, ID).await;
+            let _ = tx.commit().await;
+        }
+    }
+
     Ok(())
 }
 

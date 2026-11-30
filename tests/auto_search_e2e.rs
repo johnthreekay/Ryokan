@@ -2697,3 +2697,312 @@ async fn find_all_for_target_queries_a_split_part_by_its_absolute_number() {
 
     unset_nyaa_base();
 }
+
+// ─── #330: the release group filter ─────────────────────────────
+
+/// Two releases of episode 3: `[Other]` with far more seeders (it scores
+/// higher with no group preference), `[Group]` with one.
+async fn group_filter_fixture(anilist_id: i64, only_groups: &str) -> (MockServer, AppState) {
+    let server = MockServer::start().await;
+    let mut rows = String::new();
+    rows.push_str(&nyaa_row(
+        "a330a330a330a330a330a330a330a330a330a330",
+        330,
+        "[Other] Filter Show - 03 (1080p).mkv",
+        "1.0 GiB",
+        500,
+    ));
+    rows.push_str(&nyaa_row(
+        "b330b330b330b330b330b330b330b330b330b330",
+        331,
+        "[Group] Filter Show - 03 (1080p).mkv",
+        "1.0 GiB",
+        1,
+    ));
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    ryokan::test_support::seed_series(&state.db, anilist_id, "Filter Show").await;
+    sqlx::query("UPDATE series SET only_groups = ? WHERE anilist_id = ?")
+        .bind(only_groups)
+        .bind(anilist_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    (server, state)
+}
+
+#[tokio::test]
+async fn auto_search_takes_only_a_group_the_series_filter_allows() {
+    let _gate = ENV_LOCK.lock().await;
+    let (_server, state) = group_filter_fixture(3301, "Group").await;
+    let detail = detail_for(3301, "Filter Show");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let (best, diag) = ryokan::services::auto_search::find_best_for_target_with_diag(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Episode(3),
+        false,
+        false,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let best = best.expect("the allowed group's release is picked");
+    assert_eq!(best.group, "Group", "the higher-scoring [Other] is refused");
+    assert_eq!(
+        diag.outside_group_filter,
+        vec![(
+            "[Other] Filter Show - 03 (1080p).mkv".to_string(),
+            "Group not in the group filter: Other".to_string()
+        )]
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn auto_search_reports_releases_the_group_filter_refused() {
+    let _gate = ENV_LOCK.lock().await;
+    // The strict global list names neither group: nothing is grabbed,
+    // and the report says why.
+    let (_server, state) = group_filter_fixture(3302, "").await;
+    let detail = detail_for(3302, "Filter Show");
+    let cfg = Config {
+        preferred_groups: "SubsPlease".into(),
+        strict_preferred_groups: true,
+        ..default_config()
+    };
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let (best, diag) = ryokan::services::auto_search::find_best_for_target_with_diag(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Episode(3),
+        false,
+        false,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert!(best.is_none(), "got {best:?}");
+    assert_eq!(diag.outside_group_filter.len(), 2, "{diag:?}");
+    let message = diag.describe("release").expect("a report line");
+    assert!(
+        message.contains("2 release(s) came from a group the group filter leaves out"),
+        "{message}"
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn interactive_search_lists_refused_groups_below_the_rest() {
+    let _gate = ENV_LOCK.lock().await;
+    let (_server, state) = group_filter_fixture(3303, "Group").await;
+    let detail = detail_for(3303, "Filter Show");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let results = find_all_for_target(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Episode(3),
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let groups: Vec<&str> = results.iter().map(|r| r.group.as_str()).collect();
+    assert_eq!(
+        groups,
+        ["Group", "Other"],
+        "both listed, the refused one last: {results:?}"
+    );
+    assert!(
+        results[1].score > results[0].score,
+        "the order is the filter's, not the score's"
+    );
+    unset_nyaa_base();
+}
+
+/// A Nyaa page whose every query answers `rows`, plus the series row with
+/// `only_groups`.
+async fn mock_every_query(
+    rows: &str,
+    anilist_id: i64,
+    title: &str,
+    only_groups: &str,
+) -> (MockServer, AppState) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(rows)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    ryokan::test_support::seed_series(&state.db, anilist_id, title).await;
+    sqlx::query("UPDATE series SET only_groups = ? WHERE anilist_id = ?")
+        .bind(only_groups)
+        .bind(anilist_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    (server, state)
+}
+
+#[tokio::test]
+async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
+    // The BD probe runs only when no BluRay candidate was found. An
+    // unlisted group's BluRay used to count, so the probe that finds the
+    // allowed group's BluRay never ran.
+    let _gate = ENV_LOCK.lock().await;
+    let (server, state) = mock_every_query(
+        &nyaa_row(
+            "c330c330c330c330c330c330c330c330c330c330",
+            340,
+            "[Other] Probe Show - 03 (BluRay 1080p).mkv",
+            "1.0 GiB",
+            500,
+        ),
+        3310,
+        "Probe Show",
+        "Judas",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(query_param("q", "Probe Show bluray"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(nyaa_results_page(&nyaa_row(
+                "d330d330d330d330d330d330d330d330d330d330",
+                341,
+                "[Judas] Probe Show - 03 (BluRay 1080p).mkv",
+                "1.0 GiB",
+                5,
+            ))),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let detail = detail_for(3310, "Probe Show");
+    let cfg = Config {
+        finished_series_quality: "prefer_bd".into(),
+        ..default_config()
+    };
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let best = ryokan::services::auto_search::find_best_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Episode(3),
+        false,
+        false,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(
+        best.map(|b| b.group).as_deref(),
+        Some("Judas"),
+        "the probe ran and found the allowed group's BluRay"
+    );
+    unset_nyaa_base();
+}
+
+fn two_packs() -> String {
+    let mut rows = nyaa_row(
+        "e330e330e330e330e330e330e330e330e330e330",
+        350,
+        "[Other] Pack Show 01-12 (1080p) [Batch]",
+        "12.0 GiB",
+        500,
+    );
+    rows.push_str(&nyaa_row(
+        "f330f330f330f330f330f330f330f330f330f330",
+        351,
+        "[Group] Pack Show 01-12 (1080p) [Batch]",
+        "12.0 GiB",
+        1,
+    ));
+    rows
+}
+
+#[tokio::test]
+async fn the_batch_auto_grab_takes_only_an_allowed_groups_pack() {
+    let _gate = ENV_LOCK.lock().await;
+    let (_server, state) = mock_every_query(&two_packs(), 3311, "Pack Show", "Group").await;
+    let detail = detail_for(3311, "Pack Show");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let (best, diag) = ryokan::services::auto_search::find_best_batch_for_target_with_diag(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(best.map(|b| b.group).as_deref(), Some("Group"));
+    assert_eq!(
+        diag.outside_group_filter,
+        vec![(
+            "[Other] Pack Show 01-12 (1080p) [Batch]".to_string(),
+            "Group not in the group filter: Other".to_string()
+        )]
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn the_interactive_batch_list_keeps_refused_packs_last() {
+    use ryokan::services::auto_search::{BatchList, collect_scored_batches_for_target};
+    let _gate = ENV_LOCK.lock().await;
+    let (_server, state) = mock_every_query(&two_packs(), 3312, "Pack Show", "Group").await;
+    let detail = detail_for(3312, "Pack Show");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let results = collect_scored_batches_for_target(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+        BatchList::Interactive,
+    )
+    .await;
+    let groups: Vec<&str> = results.iter().map(|r| r.group.as_str()).collect();
+    assert_eq!(groups, ["Group", "Other"], "{results:?}");
+    assert!(results[1].score > results[0].score);
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn the_episode_set_lists_refused_groups_last_within_each_episode() {
+    let _gate = ENV_LOCK.lock().await;
+    let (_server, state) = group_filter_fixture(3313, "Group").await;
+    let detail = detail_for(3313, "Filter Show");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let hits = ryokan::services::auto_search::find_all_for_episodes(
+        &state.db,
+        &detail,
+        &default_config(),
+        &[3],
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let groups: Vec<&str> = hits.iter().map(|h| h.result.group.as_str()).collect();
+    assert_eq!(groups, ["Group", "Other"], "{hits:?}");
+    assert!(hits[1].result.score > hits[0].result.score);
+    unset_nyaa_base();
+}

@@ -59,6 +59,12 @@ pub struct Series {
     /// misgrab verdict), so a group's own name for the show counts as
     /// an exact match.
     pub alternate_titles: String,
+    /// #330 — The series' own release group filter ("Only grab from
+    /// groups", comma separated). Non-empty, it replaces the global
+    /// strict Preferred Group list for this series, and the groups it
+    /// names are grabbed even when globally blocked. Read through
+    /// `services::group_filter::GroupFilter`.
+    pub only_groups: String,
     /// #30 — Cumulative episode count across the shortest TV-format
     /// PREQUEL chain up to this series. Zero for first-season series
     /// and for cases where no prequel data is cached. Search accepts a
@@ -180,6 +186,7 @@ fn map_series_row(row: sqlx::sqlite::SqliteRow) -> Series {
         custom_query_tokens: row.try_get("custom_query_tokens").unwrap_or_default(),
         restrict_to_uploader: row.try_get("restrict_to_uploader").unwrap_or_default(),
         alternate_titles: row.try_get("alternate_titles").unwrap_or_default(),
+        only_groups: row.try_get("only_groups").unwrap_or_default(),
         cumulative_prior_episodes: row
             .try_get::<i32, _>("cumulative_prior_episodes")
             .unwrap_or(0),
@@ -201,7 +208,7 @@ fn map_series_row(row: sqlx::sqlite::SqliteRow) -> Series {
 /// Get all tracked series, ordered by most recently added.
 pub async fn get_all(db: &SqlitePool) -> Result<Vec<Series>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series ORDER BY added_at DESC",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series ORDER BY added_at DESC",
     )
     .fetch_all(db)
     .await?;
@@ -211,7 +218,7 @@ pub async fn get_all(db: &SqlitePool) -> Result<Vec<Series>, sqlx::Error> {
 
 pub async fn get_by_id(db: &SqlitePool, id: i64) -> Result<Option<Series>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE id = ?",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(db)
@@ -225,7 +232,7 @@ pub async fn get_by_anilist_id(
     anilist_id: i64,
 ) -> Result<Option<Series>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE anilist_id = ?",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE anilist_id = ?",
     )
     .bind(anilist_id)
     .fetch_optional(db)
@@ -248,7 +255,7 @@ pub async fn get_by_anilist_ids(
     }
     let placeholders = vec!["?"; anilist_ids.len()].join(",");
     let sql = format!(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE anilist_id IN ({placeholders})"
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE anilist_id IN ({placeholders})"
     );
     let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
     for id in anilist_ids {
@@ -279,7 +286,7 @@ pub async fn get_all_by_mal_id(db: &SqlitePool, mal_id: i64) -> Result<Vec<Serie
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id = ? ORDER BY id",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id = ? ORDER BY id",
     )
     .bind(mal_id)
     .fetch_all(db)
@@ -318,7 +325,7 @@ pub async fn get_by_mal_id_for_entry(
         return Ok(None);
     }
     let row = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id = ? AND (? <= 0 OR anilist_id < 0) ORDER BY id LIMIT 1",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id = ? AND (? <= 0 OR anilist_id < 0) ORDER BY id LIMIT 1",
     )
     .bind(mal_id)
     .bind(anilist_id)
@@ -759,7 +766,7 @@ pub async fn refresh_core_metadata(
 
 pub async fn get_unreconciled_fallbacks(db: &SqlitePool) -> Result<Vec<Series>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id IS NOT NULL AND anilist_id < 0 ORDER BY added_at DESC",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id IS NOT NULL AND anilist_id < 0 ORDER BY added_at DESC",
     )
     .fetch_all(db)
     .await?;
@@ -980,16 +987,18 @@ pub async fn update_cumulative_prior_episodes(
     Ok(())
 }
 
-/// #23 / #303 — [`update_search_overrides`] and, when the form carried
-/// one, the episode numbering choice, in one transaction: a failed
-/// second write must not leave the first saved behind a "Failed to
-/// save" pill.
+/// #23 / #303 / #330 — [`update_search_overrides`] and, when the form
+/// carried them, the series' own release group filter (`only_groups`,
+/// stored as `group_filter::normalize_group_list` writes it) and the
+/// episode numbering choice, in one transaction: a failed second write
+/// must not leave the first saved behind a "Failed to save" pill.
 pub async fn update_search_overrides_and_numbering(
     db: &SqlitePool,
     id: i64,
     custom_query_tokens: &str,
     restrict_to_uploader: &str,
     alternate_titles: &str,
+    only_groups: Option<&str>,
     numbering: Option<crate::services::numbering::NumberingSetting>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
@@ -1002,6 +1011,13 @@ pub async fn update_search_overrides_and_numbering(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    if let Some(groups) = only_groups {
+        sqlx::query("UPDATE series SET only_groups = ? WHERE id = ?")
+            .bind(crate::services::group_filter::normalize_group_list(groups))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     if let Some(setting) = numbering {
         sqlx::query("UPDATE series SET episode_numbering = ? WHERE id = ?")
             .bind(setting.as_str())

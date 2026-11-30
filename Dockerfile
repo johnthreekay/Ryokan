@@ -42,8 +42,8 @@ RUN touch src/main.rs && cargo build --release --locked
 # A new importable extension needs its demuxer added to the list.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS ffprobe
 
-ARG FFMPEG_VERSION=9.0.2
-ARG FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+ARG FFMPEG_VERSION=9.1
+ARG FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

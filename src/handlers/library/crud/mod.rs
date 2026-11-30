@@ -970,7 +970,7 @@ pub async fn set_allow_pt_upgrades(
     path = "/api/library/search-overrides",
     tag = "Library",
     summary = "Update series search overrides",
-    description = "Set or clear the per-series Nyaa uploader restriction and custom query tokens. Empty strings clear the override.",
+    description = "Set or clear the per-series Nyaa uploader restriction, custom query tokens, alternate titles and release group filter. Empty strings clear the override.",
     request_body = SetSearchOverridesForm,
     responses(
         (status = 200, description = "Search overrides updated", body = serde_json::Value),
@@ -992,6 +992,7 @@ pub async fn set_search_overrides(
         &form.custom_query_tokens,
         &form.restrict_to_uploader,
         &form.alternate_titles,
+        form.only_groups.as_deref(),
         numbering,
     )
     .await;
@@ -1018,6 +1019,15 @@ pub async fn set_search_overrides(
         );
     }
     let numbering_log = numbering.map(|n| n.as_str()).unwrap_or("unchanged");
+    // What the row holds now: the posted list as stored, or the stored
+    // one when the form left the field out.
+    let only_groups_saved = match form.only_groups.as_deref() {
+        Some(raw) => crate::services::group_filter::normalize_group_list(raw),
+        None => saved_row
+            .as_ref()
+            .map(|s| s.only_groups.clone())
+            .unwrap_or_default(),
+    };
 
     // HTMX inline-result swap — per templates/CLAUDE.md, always-200
     // so the partial replaces the status-pill slot regardless of
@@ -1038,9 +1048,10 @@ pub async fn set_search_overrides(
             LogCategory::Library,
             &format!("Search overrides updated for series {}", form.series_id),
             &format!(
-                "tokens={:?} restrict_to={:?} episode_numbering={:?}",
+                "tokens={:?} restrict_to={:?} only_groups={:?} episode_numbering={:?}",
                 form.custom_query_tokens.trim(),
                 form.restrict_to_uploader.trim(),
+                only_groups_saved,
                 numbering_log,
             ),
         )
@@ -1079,9 +1090,10 @@ pub async fn set_search_overrides(
         LogCategory::Library,
         &format!("Search overrides updated for series {}", form.series_id),
         &format!(
-            "tokens={:?} restrict_to={:?} episode_numbering={:?}",
+            "tokens={:?} restrict_to={:?} only_groups={:?} episode_numbering={:?}",
             form.custom_query_tokens.trim(),
             form.restrict_to_uploader.trim(),
+            only_groups_saved,
             numbering_log,
         ),
     )
@@ -1092,6 +1104,7 @@ pub async fn set_search_overrides(
         "custom_query_tokens": form.custom_query_tokens.trim(),
         "alternate_titles": series::normalize_alternate_titles(&form.alternate_titles),
         "restrict_to_uploader": form.restrict_to_uploader.trim(),
+        "only_groups": only_groups_saved,
         "episode_numbering": numbering_log,
     }))
     .into_response())

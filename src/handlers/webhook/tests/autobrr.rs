@@ -746,3 +746,79 @@ async fn a_nyaa_push_follows_the_built_in_nyaa_client() {
             .unwrap();
     assert_eq!(client_id, Some(2), "the client pinned for Nyaa");
 }
+
+// ── #330: the release group filter ──
+
+/// `watched_app` with the group lists and the series' own list set.
+async fn filtered_app(
+    preferred: &str,
+    strict: bool,
+    blocked: &str,
+    only_groups: &str,
+) -> (axum::Router, SqlitePool, Seen) {
+    let (app, db, seen) = watched_app(Answer::Accept).await;
+    sqlx::query(
+        "UPDATE config SET preferred_groups = ?, strict_preferred_groups = ?, blocked_groups = ? WHERE id = 1",
+    )
+    .bind(preferred)
+    .bind(strict as i64)
+    .bind(blocked)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE series SET only_groups = ?")
+        .bind(only_groups)
+        .execute(&db)
+        .await
+        .unwrap();
+    (app, db, seen)
+}
+
+fn push_from(group: &str) -> String {
+    format!(
+        r#"{{"torrent_name": "[{group}] Test Show - 04 [1080p]", "magnet_uri": "magnet:?xt=urn:btih:E12FE1C06BBA254A9DC9F519B335AA7C1367A88A", "indexer": "Nyaa"}}"#
+    )
+}
+
+#[tokio::test]
+async fn a_push_from_a_group_off_the_strict_list_is_skipped_before_the_client() {
+    let (app, db, seen) = filtered_app("SubsPlease", true, "", "").await;
+    let (status, body) = post_payload(app, &push_from("Judas")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert!(
+        body.contains("Group not in the group filter: Judas"),
+        "body: {body}"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the client was never asked"
+    );
+    assert!(grab_rows(&db).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_push_from_a_blocked_group_is_skipped() {
+    let (app, db, seen) = filtered_app("", false, "Judas", "").await;
+    let (status, body) = post_payload(app, &push_from("judas")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("Blocked group: judas"), "body: {body}");
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(grab_rows(&db).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_push_from_a_listed_group_is_grabbed() {
+    let (app, db, _) = filtered_app("SubsPlease", true, "", "").await;
+    let (status, body) = post_payload(app, &push_from("SubsPlease")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
+}
+
+#[tokio::test]
+async fn the_series_list_lifts_the_global_block_for_its_groups() {
+    let (app, db, _) = filtered_app("SubsPlease", true, "Judas", "Judas").await;
+    let (status, body) = post_payload(app, &push_from("Judas")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
+}

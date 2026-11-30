@@ -28,6 +28,7 @@ pub mod auto_search;
 pub mod backup;
 pub mod grab_commit;
 pub mod grab_sweep;
+pub mod group_filter;
 pub mod identify;
 pub mod interactive_search_cache;
 pub mod library_link;

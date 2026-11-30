@@ -110,6 +110,8 @@
 .tag-unnumbered { background: var(--yellow-bg); color: var(--yellow); }
 /* Another franchise entry fits the release better (services::identify). */
 .tag-looks-like { background: var(--orange-bg); color: var(--orange); }
+/* #330: the series' group filter turns the release away on automatic paths. */
+.tag-group-filter { background: var(--red-bg); color: var(--red); }
 /* Issue #219: AniList isAdult. Sits beside the status tag on the series page. */
 .tag-adult { background: rgba(var(--red-rgb), 0.15); color: var(--red); }
 

@@ -1208,6 +1208,43 @@ mod handler_endpoints {
         );
     }
 
+    /// #330 — A release the series' group filter refuses keeps its row
+    /// and says so: "blocked group" for the Blocked list, "outside group
+    /// filter" for a group the allowed list leaves out, with the reason
+    /// in the tooltip.
+    #[test]
+    fn interactive_partial_marks_releases_the_group_filter_refuses() {
+        use askama::Template;
+
+        let row = |title: &str, group: &str| SearchResult {
+            group: group.into(),
+            ..empty_search_result(title, "")
+        };
+        let cfg = crate::models::config::Config {
+            blocked_groups: "EMBER".into(),
+            ..Default::default()
+        };
+        let filter = crate::services::group_filter::GroupFilter::new(&cfg, "Judas");
+        let html = super::super::interactive::test_helpers::build_filtered_partial_for_test(
+            vec![
+                row("[Judas] Show - 01", "Judas"),
+                row("[SubsPlease] Show - 01", "SubsPlease"),
+                row("[EMBER] Show - 01", "EMBER"),
+            ],
+            &filter,
+        )
+        .render()
+        .expect("partial renders");
+        assert_eq!(html.matches("tag-group-filter").count(), 2, "{html}");
+        assert_eq!(html.matches(">outside group filter<").count(), 1, "{html}");
+        assert_eq!(html.matches(">blocked group<").count(), 1, "{html}");
+        assert!(
+            html.contains("title=\"Group not in the group filter: SubsPlease."),
+            "{html}"
+        );
+        assert!(html.contains("title=\"Blocked group: EMBER."), "{html}");
+    }
+
     // ─── Interactive-search partial render (issue #166) ─────────
 
     /// HTMX path on `interactive_search_episode` returns a rendered

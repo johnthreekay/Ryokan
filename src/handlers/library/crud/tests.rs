@@ -608,6 +608,7 @@ mod crud_ci {
             restrict_to_uploader: "TrustedUser".to_string(),
 
             alternate_titles: String::new(),
+            only_groups: None,
             episode_numbering: None,
         };
         let resp =
@@ -630,6 +631,61 @@ mod crud_ci {
         assert_eq!(uploader, "TrustedUser");
     }
 
+    /// #330: "Only grab from groups" saves trimmed with repeats dropped,
+    /// reaches the row the search and RSS read, survives a post that
+    /// leaves the field out, and clears on blank.
+    #[tokio::test]
+    async fn set_search_overrides_saves_the_group_filter() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 53, "Show").await;
+        let save = |only_groups: Option<&str>| super::super::SetSearchOverridesForm {
+            series_id,
+            custom_query_tokens: String::new(),
+            restrict_to_uploader: String::new(),
+            alternate_titles: String::new(),
+            only_groups: only_groups.map(str::to_string),
+            episode_numbering: None,
+        };
+        let stored = || async {
+            crate::models::series::get_by_id(&db, series_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .only_groups
+        };
+        let state = build_test_app_state(db.clone(), None);
+        let resp = set_search_overrides(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            axum::Form(save(Some(" Judas ,, MTBB, judas "))),
+        )
+        .await
+        .expect("non-HTMX call returns Ok");
+        assert_eq!(response_json(resp).await["only_groups"], "Judas, MTBB");
+        assert_eq!(stored().await, "Judas, MTBB");
+
+        // A post without the field (a tab from before the field existed,
+        // a script setting tokens only) leaves the list alone.
+        let resp = set_search_overrides(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            axum::Form(save(None)),
+        )
+        .await
+        .expect("non-HTMX call returns Ok");
+        assert_eq!(response_json(resp).await["only_groups"], "Judas, MTBB");
+        assert_eq!(stored().await, "Judas, MTBB", "absent is not blank");
+
+        set_search_overrides(
+            State(state),
+            axum_htmx::HxRequest(false),
+            axum::Form(save(Some("  "))),
+        )
+        .await
+        .expect("non-HTMX call returns Ok");
+        assert_eq!(stored().await, "", "blank clears back to the global filter");
+    }
+
     /// #303: the Episode numbering select saves with the other overrides,
     /// an unknown value saves as automatic, and a form without the field
     /// leaves the stored choice alone.
@@ -648,6 +704,7 @@ mod crud_ci {
             custom_query_tokens: String::new(),
             restrict_to_uploader: String::new(),
             alternate_titles: String::new(),
+            only_groups: None,
             episode_numbering: numbering.map(str::to_string),
         };
         let stored = || async {
@@ -737,6 +794,7 @@ mod crud_ci {
                 restrict_to_uploader: "User".to_string(),
 
                 alternate_titles: String::new(),
+                only_groups: None,
                 episode_numbering: None,
             }),
         )
@@ -753,6 +811,7 @@ mod crud_ci {
                 restrict_to_uploader: String::new(),
 
                 alternate_titles: String::new(),
+                only_groups: None,
                 episode_numbering: None,
             }),
         )
@@ -783,6 +842,7 @@ mod crud_ci {
                 restrict_to_uploader: String::new(),
 
                 alternate_titles: String::new(),
+                only_groups: None,
                 episode_numbering: None,
             }),
         )

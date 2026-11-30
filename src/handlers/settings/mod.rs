@@ -557,6 +557,10 @@ pub(crate) struct IntegrationsFormPartial {
 pub struct QualityForm {
     preferred_groups: String,
     blocked_groups: String,
+    /// #330 — "Only grab from preferred groups" checkbox; unchecked
+    /// omits the field.
+    #[serde(default)]
+    strict_preferred_groups: Option<String>,
     preferred_source: String,
     preferred_resolution: String,
     cutoff_source: String,
@@ -1306,6 +1310,12 @@ pub async fn settings_submit(
                 .map(|c| c.blocked_groups.clone())
                 .unwrap_or_default()
         },
+        // #330 — Owned by the Quality subform alone; the legacy bulk
+        // form never posts it, so every save through here keeps it.
+        strict_preferred_groups: existing_cfg
+            .as_ref()
+            .map(|c| c.strict_preferred_groups)
+            .unwrap_or(false),
         preferred_source: if form.tab.as_deref() == Some("quality") {
             validate_source(&form.preferred_source, "web")
         } else {
@@ -2259,6 +2269,7 @@ pub async fn settings_quality_submit(
     let cfg = config::Config {
         preferred_groups: form.preferred_groups.trim().to_string(),
         blocked_groups: form.blocked_groups.trim().to_string(),
+        strict_preferred_groups: form.strict_preferred_groups.is_some(),
         preferred_source: validate_source(&form.preferred_source, "web"),
         preferred_resolution: validate_resolution(&form.preferred_resolution, "1080"),
         cutoff_source: validate_cutoff_source(&form.cutoff_source, "bluray"),

@@ -113,6 +113,11 @@ path = "tests/rss_sync_blocklist_e2e.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "rss_sync_group_filter_e2e"
+path = "tests/rss_sync_group_filter_e2e.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "rss_sync_dedup_e2e"
 path = "tests/rss_sync_dedup_e2e.rs"
 required-features = ["test-support"]
