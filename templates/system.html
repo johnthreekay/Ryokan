@@ -211,7 +211,7 @@
                         <td>{% if entry.series_title.is_empty() %}—{% else %}{{ entry.series_title }}{% endif %}</td>
                         <td>
                             <div>{{ entry.title }}</div>
-                            <div class="rss-release-meta">{% if !entry.group_name.is_empty() %}[{{ entry.group_name }}]{% endif %}{% if entry.is_batch %} • batch{% endif %}</div>
+                            <div class="rss-release-meta">{% if !entry.group_name.is_empty() %}[{{ entry.group_name }}]{% endif %}{% if entry.is_batch %} batch{% endif %}</div>
                         </td>
                         <td><span class="log-badge rss-decision-badge rss-decision-{{ entry.decision }}">{{ entry.decision }}</span></td>
                         <td class="rss-reason-cell"><div class="rss-reason-text">{{ entry.reason }}</div></td>
@@ -372,7 +372,7 @@
                         <td class="review-col-release" title="{{ entry.release_title }}">
                             {{ entry.release_title }}
                             {% if !entry.release_group.is_empty() %}
-                            <span class="form-hint">· {{ entry.release_group }}</span>
+                            <span class="form-hint">{{ entry.release_group }}</span>
                             {% endif %}
                         </td>
                         <td class="review-col-confidence">

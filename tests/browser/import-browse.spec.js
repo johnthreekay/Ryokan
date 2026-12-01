@@ -35,7 +35,8 @@ test('browse_lists_folders_walks_them_and_fills_the_field', async ({ page }) => 
     await withMessage(assertHtmxLoaded(page), 'htmx loaded');
     const field = page.locator('#import-path');
     const dialog = page.locator('#import-browse-modal');
-    const shown = dialog.locator('.import-browse-path');
+    // The folder being shown is the dialog's own path field.
+    const shown = page.locator('#import-browse-path');
     const rows = dialog.locator('.import-browse-row span');
     const row = (name) => dialog.locator('.import-browse-row', { hasText: name });
 
@@ -43,21 +44,30 @@ test('browse_lists_folders_walks_them_and_fills_the_field', async ({ page }) => 
     await field.fill(root);
     await page.locator('#import-browse-btn').click();
     await expect(dialog).toBeVisible();
-    await expect(shown).toHaveText(root);
+    await expect(shown).toHaveValue(root);
     // Folders only, sorted without regard to case, no hidden one, and
     // a way up first.
     await expect(rows).toHaveText(['Up one level', quoted, 'Show A', 'show b']);
 
     // Into a folder and back out.
     await row('Show A').click();
-    await expect(shown).toHaveText(path.join(root, 'Show A'));
+    await expect(shown).toHaveValue(path.join(root, 'Show A'));
     await expect(rows).toHaveText(['Up one level', 'Season 01']);
     await row('Up one level').click();
-    await expect(shown).toHaveText(root);
+    await expect(shown).toHaveValue(root);
 
     // A name with quotes and an ampersand arrives whole.
     await row(quoted).click();
-    await expect(shown).toHaveText(path.join(root, quoted));
+    await expect(shown).toHaveValue(path.join(root, quoted));
+    await expect(rows).toHaveText(['Up one level', 'inside']);
+
+    // The path can be typed: the list follows the text, narrowing to
+    // the folders it could become, and the text is left as typed.
+    await shown.fill(path.join(root, 'sho'));
+    await expect(rows).toHaveText(['Up one level', 'Show A', 'show b']);
+    await expect(shown).toHaveValue(path.join(root, 'sho'));
+    await expect(dialog.locator('.import-browse-note')).toHaveCount(0);
+    await shown.fill(path.join(root, quoted));
     await expect(rows).toHaveText(['Up one level', 'inside']);
 
     // The dialog's footer is its own: the list scrolls above it.
@@ -88,7 +98,7 @@ test('browse_shows_the_nearest_folder_when_the_typed_one_is_not_there', async ({
     const missing = path.join(root, 'Show A', 'not', 'here');
     await field.fill(missing);
     await page.locator('#import-browse-btn').click();
-    await expect(dialog.locator('.import-browse-path')).toHaveText(path.join(root, 'Show A'));
+    await expect(page.locator('#import-browse-path')).toHaveValue(path.join(root, 'Show A'));
     await expect(dialog.locator('.import-browse-note')).toContainText(
       'is not a folder Ryokan can see',
     );
@@ -102,7 +112,7 @@ test('browse_shows_the_nearest_folder_when_the_typed_one_is_not_there', async ({
     // Nothing typed starts at the top, which has no way up.
     await field.fill('');
     await page.locator('#import-browse-btn').click();
-    await expect(dialog.locator('.import-browse-path')).toHaveText('/');
+    await expect(page.locator('#import-browse-path')).toHaveValue('/');
     await expect(dialog.locator('.import-browse-up')).toHaveCount(0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

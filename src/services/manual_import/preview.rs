@@ -692,6 +692,7 @@ mod tests {
             resolved_by_id: false,
             mapping_note: None,
             search_results: Vec::new(),
+            monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
         }
     }
 

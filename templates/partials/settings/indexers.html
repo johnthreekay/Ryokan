@@ -50,7 +50,7 @@
                         {% else if !feed.last_poll_error.is_empty() %}
                         <span class="rss-pill rss-pill-error" title="{{ feed.last_poll_error }}">✗ Error</span>
                         {% else if let Some(_) = feed.last_polled_at %}
-                        <span class="rss-pill rss-pill-ok" title="Last poll returned {{ feed.last_item_count }} item{% if feed.last_item_count == 1 %}{% else %}s{% endif %}{% if !feed.detected_protocol.is_empty() %} · {{ feed.detected_protocol }}{% endif %}">✓ {{ feed.last_item_count }} items</span>
+                        <span class="rss-pill rss-pill-ok" title="Last poll returned {{ feed.last_item_count }} item{% if feed.last_item_count == 1 %}{% else %}s{% endif %}{% if !feed.detected_protocol.is_empty() %} ({{ feed.detected_protocol }}){% endif %}">✓ {{ feed.last_item_count }} items</span>
                         {% else %}
                         <span class="rss-pill rss-pill-idle" title="Not polled yet">Idle</span>
                         {% endif %}

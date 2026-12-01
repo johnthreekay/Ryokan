@@ -1,0 +1,17 @@
+{# The import review's list: the cross-filesystem warning, which
+   depends on how files reach the media root, and every series row.
+   Included by import.html inside `#import-review`, and returned whole
+   by the bar's actions (`handlers::system::manual_import::bulk_action`),
+   each of which changes many rows at once. #}
+{% if cross_fs_warning %}
+<div class="alert alert-warn" role="status">
+    <strong>The source folder and your media root are on different filesystems.</strong>
+    Hardlinks cannot cross filesystems, so the import will <strong>copy</strong> instead, using about {{ write_size }} of extra space. Choose <strong>Move</strong> in the bar below if you want the source space freed.
+</div>
+{% endif %}
+
+<div id="import-groups">
+{% for g in groups %}
+{% include "partials/system/import_group.html" %}
+{% endfor %}
+</div>

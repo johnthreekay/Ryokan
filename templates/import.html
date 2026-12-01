@@ -9,11 +9,13 @@
    name, then the content at the library grid's left edge (`.subpage`,
    topbar.css). It keeps the `.tabbed-*` wrappers it shared with
    System, and its own route, because it has states (scanning /
-   preview / importing / report) and HTMX card swaps. #}
+   preview / importing / report) and HTMX row swaps. Every state reads
+   in the narrow column but the review, which is rows and file tables
+   and takes the page's whole width. #}
 <div class="page-toolbar">
     <h2>Library Import</h2>
 </div>
-<div class="subpage subpage-narrow tabbed-page">
+<div class="subpage{% if step != "ready" %} subpage-narrow{% endif %} tabbed-page">
 <div class="tabbed-layout">
 <div class="tabbed-content">
 
@@ -32,12 +34,53 @@
 <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}
 
+{# Folders scanned before (`models::import_folders`), each a button
+   that scans it again with the options it was last scanned with: a
+   list like the one on Sonarr's Library Import, with what a scan of
+   ours runs into in place of Sonarr's folder count. The × forgets the
+   folder and touches nothing on disk. #}
+{% if !folders.is_empty() %}
+<section class="import-folders">
+    <h3>Scanned before</h3>
+    {% if !media_free.is_empty() %}
+    <p class="form-hint import-folders-hint">Imported files are placed under <code>{{ media_root }}</code>, which has {{ media_free }} free.</p>
+    {% endif %}
+    <ul class="import-folder-list">
+        {% for f in folders %}
+        <li class="import-folder{% if !f.exists %} import-folder-missing{% endif %}">
+            <form method="post" action="/library/import" class="import-folder-scan">
+                <input type="hidden" name="path" value="{{ f.path }}">
+                {% if f.follow_symlinks %}<input type="hidden" name="follow_symlinks" value="1">{% endif %}
+                {% if f.include_hidden %}<input type="hidden" name="include_hidden" value="1">{% endif %}
+                <button type="submit" class="import-folder-main" title="Scan this folder again"{% if !f.exists || media_root.is_empty() %} disabled{% endif %}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/></svg>
+                    <span class="import-folder-text">
+                        <code class="import-folder-path">{{ f.path }}</code>
+                        <span class="import-folder-meta">{% if !f.status.is_empty() %}{{ f.status }} {% endif %}Scanned <span data-ts="{{ f.last_scanned_at }}"></span>.</span>
+                    </span>
+                </button>
+            </form>
+            <form method="post" action="/library/import-folders/{{ f.id }}/delete" class="import-inline-form">
+                <button type="submit" class="btn-icon" aria-label="Forget {{ f.path }}" title="Take this folder off the list. Nothing on disk is touched.">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+                </button>
+            </form>
+        </li>
+        {% endfor %}
+    </ul>
+</section>
+{% endif %}
+
+{# A folder not scanned before. How files reach the media root is not
+   asked here any more: it is chosen on the review, where it can be
+   changed without scanning again. #}
 <form method="post" action="/library/import" class="import-start-form settings-form">
     {# Browse opens the folder picker (the dialog after this form) on
        the folder typed so far, or the nearest one above it that
        exists. `hx-include` sends the field; the button sits in the
        form, so the form's other fields go along and are ignored. #}
-    {% call ui::field("Folder to scan", for_id = "import-path", field_hint = "Type the folder as Ryokan sees it, or press Browse to pick from the folders it can see.") %}
+    {% let scan_label %}{% if folders.is_empty() %}Folder to scan{% else %}Another folder{% endif %}{% endlet %}
+    {% call ui::field(scan_label, for_id = "import-path", field_hint = "Type the folder as Ryokan sees it, or press Browse to pick from the folders it can see.") %}
         <div class="import-path-row">
             <input type="text" id="import-path" name="path" value="{{ form.path }}" placeholder="/mnt/anime" autocomplete="off" spellcheck="false" required>
             <button type="button" class="btn btn-secondary" id="import-browse-btn"
@@ -47,13 +90,6 @@
                     hx-target="#import-browse-content"
                     hx-swap="innerHTML">Browse</button>
         </div>
-    {% endcall %}
-    {% call ui::field("How files reach the media root", for_id = "import-mode") %}
-        <select id="import-mode" name="mode">
-            <option value="hardlink"{% if form.mode == "hardlink" %} selected{% endif %}>Hardlink (recommended)</option>
-            <option value="copy"{% if form.mode == "copy" %} selected{% endif %}>Copy</option>
-            <option value="move"{% if form.mode == "move" %} selected{% endif %}>Move</option>
-        </select>
     {% endcall %}
     <div class="setting-rows">
         {% call ui::setting_row("Follow symlinks", "Scan files and folders that are symlinks too. Off skips them, since a library that links media back to the download folder would otherwise import the same files twice.") %}
@@ -69,18 +105,33 @@
 </form>
 
 {# The folder picker. Outside the form, so a click in it never submits
-   the scan. Its body and footer both come from the server
-   (`partials/system/import_browse.html`) into `#import-browse-content`,
-   which is `display: contents` so they lay out as the dialog's own. #}
+   the scan. The path at its top is a field: type or paste a folder and
+   the list follows, as in Sonarr's file browser (a row's click fills
+   it in turn; import.js). The list and the footer under it come from
+   the server (`partials/system/import_browse.html`) into
+   `#import-browse-content`, which is `display: contents` so they lay
+   out as the dialog's own body and footer. #}
 {% call ui::modal("import-browse-modal", "Choose a folder", max_width = "560px") %}
+        <div class="import-browse-pathbar">
+            <label for="import-browse-path" class="visually-hidden">Folder</label>
+            <input type="text" id="import-browse-path" name="path" placeholder="Type a folder or pick one below" autocomplete="off" spellcheck="false"
+                   hx-post="/library/import/browse"
+                   hx-trigger="input changed delay:300ms, keydown[key=='Enter']"
+                   hx-target="#import-browse-content"
+                   hx-swap="innerHTML"
+                   hx-sync="this:replace">
+        </div>
         <div id="import-browse-content" class="import-browse-content">
             <div class="modal-body"><p class="form-hint">Loading folders...</p></div>
         </div>
 {% endcall %}
 
 {% if !recent.is_empty() %}
+{# Scans whose result is still held (`AppState.import_sessions`): a
+   link back to each. Not the same list as "Scanned before", which is
+   folders to scan again. #}
 <section class="import-recent">
-    <h3>Recent scans</h3>
+    <h3>Scans still open</h3>
     <ul class="import-recent-list">
         {% for r in recent %}
         <li>
@@ -144,7 +195,7 @@
         </span>
         <span class="import-summary-line">
             {{ report_size }} across <strong>{{ report.series_created }}</strong> new series and <strong>{{ report.series_merged }}</strong> existing{% if report.series_skipped > 0 %}; {{ report.series_skipped }} series left untouched{% endif %}.
-            New series are monitored for future episodes only, so nothing is grabbed until you say so.
+            New series are monitored the way the review set them.
         </span>
     </div>
     <div class="import-summary-actions import-report-actions">
@@ -201,33 +252,27 @@
 <h3 class="import-title">Import an existing library</h3>
 {% include "partials/system/import_summary.html" %}
 
-{% if cross_fs_warning %}
-<div class="alert alert-warn" role="status">
-    <strong>The source folder and your media root are on different filesystems.</strong>
-    Hardlinks cannot cross filesystems, so the import will <strong>copy</strong> instead, using about {{ write_size }} of extra space. Discard and choose Move if you want the source space freed.
-</div>
-{% endif %}
-
 {% if !notice.is_empty() %}
 <div class="alert alert-error" role="alert">{{ notice }}</div>
 {% endif %}
 
-<div id="import-groups">
-{% for g in groups %}
-{% include "partials/system/import_group.html" %}
-{% endfor %}
+{# The list the bar's actions replace as a whole. #}
+<div id="import-review">
+{% include "partials/system/import_review.html" %}
 </div>
 
 {% if !unmatched.is_empty() %}
-<section class="import-group import-group-nomatch">
-    <header class="import-group-head">
-        <div class="import-group-title">
-            <span class="import-kind-badge import-kind-nomatch">No series name</span>
-            <h3>Files with no series hint</h3>
-            <span class="import-group-meta">{{ unmatched.len() }} file{% if unmatched.len() != 1 %}s{% endif %}</span>
-        </div>
-    </header>
-    <p class="form-hint">Neither the filename nor any folder above it names a series. Rename the file or move it into a folder named after the show, then scan again.</p>
+{# Files that belong to no row: the same box as a series row, with a
+   title line and its files always shown, since there is nothing else
+   to decide about them here. #}
+<section class="import-group import-group-nomatch import-group-loose">
+    <div class="import-row-title">
+        <h3 class="import-match-title">Files with no series hint</h3>
+        <span class="import-kind-badge import-kind-nomatch">No series name</span>
+    </div>
+    <div class="import-row-sub">
+        <span>{{ unmatched.len() }} file{% if unmatched.len() != 1 %}s{% endif %}. Neither the filename nor any folder above it names a series. Rename the file or move it into a folder named after the show, then scan again.</span>
+    </div>
     <div class="rss-table-wrap">
         <table class="rss-table import-files">
             <thead><tr><th>File</th><th>Episode</th><th>Quality</th><th>Size</th></tr></thead>

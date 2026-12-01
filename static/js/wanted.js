@@ -407,7 +407,7 @@
                 kind: 'success',
                 category: 'grab',
                 title: epNum === null ? 'Batch queued' : 'Episode ' + epNum + ' queued',
-                body: result.title + (result.group ? ' · ' + result.group : ''),
+                body: result.title + (result.group ? ' (' + result.group + ')' : ''),
             });
             setTimeout(function () {
                 closeWantedInteractive();

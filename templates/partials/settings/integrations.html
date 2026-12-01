@@ -126,7 +126,7 @@
                     {% when Some with (acct) %}
                         <span class="form-hint">
                             <span class="log-badge log-badge-error" data-ext-auth-badge="error" {% if !acct.last_sync_auth_failed %}hidden{% endif %}>Re-link required</span>
-                            <span class="log-badge log-badge-info" data-ext-auth-badge="ok" {% if acct.last_sync_auth_failed %}hidden{% endif %}>{{ acct.provider_label }} · {{ acct.username }}</span>
+                            <span class="log-badge log-badge-info" data-ext-auth-badge="ok" {% if acct.last_sync_auth_failed %}hidden{% endif %}>{{ acct.provider_label }}: {{ acct.username }}</span>
                         </span>
                     {% when None %}
                         <span class="form-hint"><span class="log-badge">Not linked</span></span>
@@ -236,7 +236,7 @@
                            `last_sync_unix_ts` is None
                            there is no span and "Never" stays. #}
                         <span class="form-hint">
-                            Auto-syncs every {{ config.external_sync_interval_minutes }} min · last sync
+                            Auto-syncs every {{ config.external_sync_interval_minutes }} min. Last sync:
                             {% match acct.last_sync_unix_ts %}
                                 {% when Some with (ts) %}
                                     <span data-ts="{{ ts }}" data-ext-last-sync>{{ acct.last_sync_label }}</span>

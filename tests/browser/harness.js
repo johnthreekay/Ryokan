@@ -82,7 +82,9 @@ class App {
    * episode, monitored}, indexer {name, api_key?}, download_client {name,
    * is_default}, custom_format {name}, group {name}, config_default,
    * config_distinct,
-   * grab {hash, name, series_id, episodes, batch}.
+   * grab {hash, name, series_id, episodes, batch},
+   * import_review (a finished Library Import preview of three series;
+   * resolves to its id for `/library/import?session=<id>`).
    * Resolves to the new row's id where there is one.
    */
   async seed(kind, fields = {}) {

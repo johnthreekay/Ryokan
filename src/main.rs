@@ -785,6 +785,17 @@ async fn main() {
             "/library/import/browse",
             post(handlers::system::manual_import::browse),
         )
+        // Take a folder off the start page's "Scanned before" list.
+        .route(
+            "/library/import-folders/{id}/delete",
+            post(handlers::system::manual_import::forget_folder),
+        )
+        // The review's bar: select all or none, the monitor choice of
+        // the selected series, how files reach the media root.
+        .route(
+            "/library/import/{session_id}/bulk",
+            post(handlers::system::manual_import::bulk_action),
+        )
         .route(
             "/library/import/{session_id}/group/{idx}",
             post(handlers::system::manual_import::group_action),

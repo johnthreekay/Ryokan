@@ -35,7 +35,7 @@
                        (the row's total sits beside the buttons). #}
                     {% for slot in row.slots %}
                     {% if loop.index0 < crate::handlers::wanted::SLOT_CHIPS_SHOWN %}
-                    <span class="tag wanted-slot"{% if !slot.quality.is_empty() %} title="On disk: {{ slot.quality }}"{% endif %}>{{ slot.label }}{% if !slot.quality.is_empty() %} · {{ slot.quality }}{% endif %}</span>
+                    <span class="tag wanted-slot"{% if !slot.quality.is_empty() %} title="On disk: {{ slot.quality }}"{% endif %}>{{ slot.label }}{% if !slot.quality.is_empty() %} ({{ slot.quality }}){% endif %}</span>
                     {% endif %}
                     {% endfor %}
                     {% if row.slots.len() > crate::handlers::wanted::SLOT_CHIPS_SHOWN %}

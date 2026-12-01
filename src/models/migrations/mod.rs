@@ -3056,6 +3056,23 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
+    // Folders Library Import has scanned (`models::import_folders`),
+    // listed on its start page so a folder is scanned again with a
+    // click. The path is the key: one row per folder.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS import_folders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            follow_symlinks INTEGER NOT NULL DEFAULT 0,
+            include_hidden INTEGER NOT NULL DEFAULT 0,
+            last_scanned_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        "#,
+    )
+    .execute(db)
+    .await?;
+
     // Issue #228 — remove finished downloads from the client. The
     // switch is per client (Sonarr's "Remove Completed"), default on.
     // `client_removed_at` is stamped when post-processing removed an

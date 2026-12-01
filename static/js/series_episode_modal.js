@@ -160,7 +160,7 @@ function grabStateCell(entry, item) {
     }
     // Still downloading: the grab's own state, with the client's numbers under it.
     let detail = label.key === 'downloading' ? pct : label.text.toLowerCase() + ' at ' + pct;
-    if (label.key === 'downloading' && item.speed > 0) detail += ' · ' + formatBytes(item.speed) + '/s';
+    if (label.key === 'downloading' && item.speed > 0) detail += ', ' + formatBytes(item.speed) + '/s';
     return { cls: dbClass, text: entry.state, title: '', detail: detail };
 }
 
@@ -312,7 +312,7 @@ function markEpisodeFailed(historyId, epNum, btn) {
                     kind: 'success',
                     category: 'auto_search',
                     title: `Episode ${epNum} re-grabbed`,
-                    body: first.release_title + (first.release_group ? ' · ' + first.release_group : ''),
+                    body: first.release_title + (first.release_group ? ' (' + first.release_group + ')' : ''),
                 });
             } else {
                 window.ryokanToast({

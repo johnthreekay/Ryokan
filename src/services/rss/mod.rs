@@ -1402,7 +1402,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .await;
         }
         let detail = format!(
-            "Processed {} items • matched {} • grabbed {} • skipped {}",
+            "Processed {} items, matched {}, grabbed {}, skipped {}",
             items_seen, matched, grabbed, skipped
         );
         logger::info(&state.db, LogCategory::Rss, "RSS sync finished", &detail).await;
@@ -1780,7 +1780,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     }
 
     let detail = format!(
-        "Processed {} items • matched {} • grabbed {} • skipped {}",
+        "Processed {} items, matched {}, grabbed {}, skipped {}",
         items_seen, matched, grabbed, skipped
     );
     logger::info(&state.db, LogCategory::Rss, "RSS sync finished", &detail).await;

@@ -78,6 +78,7 @@ fn group() -> SeriesGroup {
         resolved_by_id: false,
         mapping_note: None,
         search_results: Vec::new(),
+        monitor: ryokan::services::manual_import::DEFAULT_MONITOR.to_string(),
     }
 }
 

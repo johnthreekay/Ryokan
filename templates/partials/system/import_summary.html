@@ -2,12 +2,14 @@
    import.html and returned out-of-band by every card action, so
    skipping a series or unticking files updates the totals without
    a page reload. `oob` marks the standalone render. The file count
-   to be written lives in the confirm bar, not here. #}
+   to be written lives in the confirm bar, not here, and so does how
+   files reach the media root. Everything else that is counted is
+   here and only here. #}
 <div class="import-summary" id="import-summary"{% if oob %} hx-swap-oob="true"{% endif %}>
     <div class="import-summary-main">
         <span class="import-summary-root" title="{{ root }}"><code>{{ root }}</code></span>
         <span class="import-summary-line">
-            <strong>{{ summary.groups }}</strong> series &middot; <strong>{{ stats.files }}</strong> file{% if stats.files != 1 %}s{% endif %} ({{ total_size }}) &middot; {{ mode_label }}
+            <strong>{{ summary.groups }}</strong> series, <strong>{{ stats.files }}</strong> file{% if stats.files != 1 %}s{% endif %} ({{ total_size }})
         </span>
         <span class="import-summary-counts">
             <span class="import-count import-count-new"><strong>{{ summary.new_series }}</strong> new</span>
@@ -15,6 +17,7 @@
             <span class="import-count import-count-nomatch"><strong>{{ summary.no_match }}</strong> unmatched</span>
             {% if summary.skipped > 0 %}<span class="import-count import-count-skipped"><strong>{{ summary.skipped }}</strong> skipped</span>{% endif %}
             {% if summary.needs_attention > 0 %}<span class="import-count import-count-attention"><strong>{{ summary.needs_attention }}</strong> to check</span>{% endif %}
+            {% if summary.replace > 0 %}<span class="import-count import-count-merge"><strong>{{ summary.replace }}</strong> upgrade{% if summary.replace != 1 %}s{% endif %}</span>{% endif %}
         </span>
         {% if stats.skipped_symlinks > 0 || stats.skipped_hidden > 0 || stats.skipped_excluded > 0 || stats.errors > 0 || stats.truncated %}
         <span class="import-summary-line form-hint">

@@ -641,7 +641,7 @@ async function runCfTest() {
         const parsed = data.parsed || {};
         const rows = [];
         rows.push('<p class="form-hint" style="margin-bottom:8px">Parsed: source=<code>' + esc(parsed.source || 'Unknown') + '</code>, resolution=<code>' + esc(parsed.resolution || 'Unknown') + '</code>, group=<code>' + esc(parsed.group || '(none)') + '</code>' + (parsed.is_remux ? ', <code>remux</code>' : '') + (parsed.is_bdmv ? ', <code>BDMV</code>' : '') + '</p>');
-        rows.push('<p><strong>Total score: ' + Number(data.total_score) + '</strong> · <span class="form-hint">' + Number(data.matched.length) + ' matched, ' + Number(data.not_matched.length) + ' not matched</span></p>');
+        rows.push('<p><strong>Total score: ' + Number(data.total_score) + '</strong> <span class="form-hint">' + Number(data.matched.length) + ' matched, ' + Number(data.not_matched.length) + ' not matched</span></p>');
         if (data.matched.length > 0) {
             rows.push('<div class="settings-subheading">Matched</div>');
             rows.push('<ul style="list-style:none;padding:0;margin:0 0 12px 0">');

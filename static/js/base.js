@@ -1692,3 +1692,269 @@ window.ryokanCopy = function (text, btn) {
         evt.preventDefault();
     });
 })();
+
+// ── Themed lists for <select> ─────────────────────────────────────
+// A <select>'s opened list is drawn by the browser and takes none of
+// the theme. The select itself stays what it is: the form's control,
+// the value scripts read and set, the element a `change` listener or
+// an htmx trigger hears, and its closed look is already the field
+// recipe. Only its list is replaced. Pressing one with a mouse, or
+// opening one from the keyboard (Space, Alt+Down, Alt+Up, F4), is
+// stopped before the browser's list appears, and the app's menu
+// (`.dropdown-menu` rows, forms.css) is shown at it instead, one row
+// per option. Choosing a row sets the select and sends the `input` and
+// `change` a pick from the browser's list would, so no template or
+// page script knows the difference.
+//
+// The focus never leaves the select: the rows are not buttons, the
+// arrow keys move a mark over them, Enter or Space takes the marked
+// row, typing jumps to a row by its first letters, and Escape, Tab, a
+// click elsewhere or a resize closes the list. The menu is fixed to
+// the window and appended to <body>, so a dialog's or a table's
+// overflow cannot clip it; it opens upward where there is more room
+// above, and follows its select when something scrolls.
+//
+// Left to the browser on purpose: a touch or pen press (the platform's
+// picker is the right control there), `multiple` and `size` lists, the
+// arrow keys on a closed select (they change it with no list, which is
+// also what a screen reader follows), a page with no script, and a
+// select marked `data-native-list`.
+//
+// Bound once: this file runs again on every boosted navigation.
+(function () {
+    if (window.__ryokanSelectMenuBound) return;
+    window.__ryokanSelectMenuBound = true;
+
+    // The open list: { select, menu, rows: [{ el, option, off }], at }.
+    var open = null;
+    var lastPointer = 'mouse';
+    var typed = '';
+    var typedAt = 0;
+
+    function ours(el) {
+        return el instanceof HTMLSelectElement && !el.multiple && el.size <= 1
+            && !el.disabled && !el.hasAttribute('data-native-list');
+    }
+
+    function closeList() {
+        if (!open) return;
+        var was = open;
+        open = null;
+        was.menu.remove();
+        was.select.removeAttribute('data-list-open');
+    }
+
+    function mark(index) {
+        if (!open) return;
+        open.at = index;
+        open.rows.forEach(function (row, n) {
+            row.el.classList.toggle('is-current', n === index);
+        });
+        if (index >= 0) open.rows[index].el.scrollIntoView({ block: 'nearest' });
+    }
+
+    // The next row that can be chosen, from `from` in steps of `step`.
+    function step(from, by) {
+        if (!open) return -1;
+        for (var n = from + by; n >= 0 && n < open.rows.length; n += by) {
+            if (!open.rows[n].off) return n;
+        }
+        return -1;
+    }
+
+    function choose(index) {
+        if (!open || index < 0) return;
+        var row = open.rows[index];
+        if (row.off) return;
+        var select = open.select;
+        closeList();
+        if (row.option.selected) return;
+        row.option.selected = true;
+        select.dispatchEvent(new Event('input', { bubbles: true }));
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    function place() {
+        var select = open.select;
+        var menu = open.menu;
+        var at = select.getBoundingClientRect();
+        var gap = 4;
+        var edge = 8;
+        menu.style.minWidth = at.width + 'px';
+        menu.style.maxHeight = 'none';
+        var tall = menu.offsetHeight;
+        var below = window.innerHeight - at.bottom - gap - edge;
+        var above = at.top - gap - edge;
+        var up = tall > below && above > below;
+        var limit = Math.max(96, Math.min(up ? above : below, 420));
+        menu.style.maxHeight = limit + 'px';
+        var height = Math.min(tall, limit);
+        var left = Math.min(at.left, window.innerWidth - menu.offsetWidth - edge);
+        menu.style.left = Math.max(edge, left) + 'px';
+        menu.style.top = (up ? at.top - gap - height : at.bottom + gap) + 'px';
+    }
+
+    function openList(select) {
+        closeList();
+        var menu = document.createElement('div');
+        menu.className = 'dropdown-menu select-menu';
+        // The select's own text size and, beside a form field, its
+        // taller rows.
+        var look = getComputedStyle(select);
+        menu.style.fontSize = look.fontSize;
+        if (select.getBoundingClientRect().height >= 38) menu.classList.add('select-menu-lg');
+        var rows = [];
+        function add(option, groupOff) {
+            if (option.hidden || getComputedStyle(option).display === 'none') return;
+            var el = document.createElement('div');
+            el.className = 'dropdown-item' + (option.selected ? ' active' : '');
+            el.textContent = option.label;
+            if (option.title) el.title = option.title;
+            var off = option.disabled || groupOff;
+            if (off) el.setAttribute('aria-disabled', 'true');
+            rows.push({ el: el, option: option, off: off });
+            menu.appendChild(el);
+        }
+        Array.prototype.forEach.call(select.children, function (child) {
+            if (child.tagName === 'OPTGROUP') {
+                var caption = document.createElement('div');
+                caption.className = 'dropdown-caption';
+                caption.textContent = child.label;
+                menu.appendChild(caption);
+                Array.prototype.forEach.call(child.children, function (option) {
+                    if (option.tagName === 'OPTION') add(option, child.disabled);
+                });
+            } else if (child.tagName === 'OPTION') {
+                add(child, false);
+            }
+        });
+        if (!rows.length) return;
+        document.body.appendChild(menu);
+        select.setAttribute('data-list-open', '');
+        open = { select: select, menu: menu, rows: rows, at: -1 };
+        place();
+        var chosen = -1;
+        rows.forEach(function (row, n) { if (row.option.selected) chosen = n; });
+        mark(chosen);
+    }
+
+    function rowIndex(target) {
+        if (!open || !(target instanceof Element)) return -1;
+        var el = target.closest('.select-menu .dropdown-item');
+        if (!el) return -1;
+        for (var n = 0; n < open.rows.length; n++) {
+            if (open.rows[n].el === el) return n;
+        }
+        return -1;
+    }
+
+    document.addEventListener('pointerdown', function (ev) {
+        lastPointer = ev.pointerType || 'mouse';
+    }, true);
+
+    document.addEventListener('mousedown', function (ev) {
+        var target = ev.target instanceof Element ? ev.target : null;
+        if (open && target && open.menu.contains(target)) {
+            // A press in the list must not take the focus off the
+            // select; the row is taken on the click.
+            ev.preventDefault();
+            return;
+        }
+        var select = target ? target.closest('select') : null;
+        if (!select || !ours(select) || ev.button !== 0 || lastPointer !== 'mouse') {
+            closeList();
+            return;
+        }
+        // This is what keeps the browser's list from opening. It also
+        // stops the press from focusing the select, so that is done
+        // here, without the scroll a focus brings (the press is on the
+        // select already, and a scroll would move it from under the
+        // list).
+        ev.preventDefault();
+        select.focus({ preventScroll: true });
+        if (open && open.select === select) closeList(); else openList(select);
+    }, true);
+
+    document.addEventListener('click', function (ev) {
+        var index = rowIndex(ev.target);
+        if (index >= 0) choose(index);
+    });
+
+    document.addEventListener('mousemove', function (ev) {
+        var index = rowIndex(ev.target);
+        if (index >= 0 && index !== open.at && !open.rows[index].off) mark(index);
+    });
+
+    // In the capture phase, so an Escape that closes the list is
+    // claimed before the menus, the drawer and (on `window`) the dialog
+    // controller see it.
+    document.addEventListener('keydown', function (ev) {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        var select = ev.target instanceof HTMLSelectElement ? ev.target : null;
+        if (!open) {
+            if (!select || !ours(select) || ev.ctrlKey || ev.metaKey) return;
+            var opens = ev.key === ' ' || ev.key === 'F4'
+                || (ev.altKey && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp'));
+            if (!opens) return;
+            ev.preventDefault();
+            openList(select);
+            return;
+        }
+        if (select !== open.select) { closeList(); return; }
+        var key = ev.key;
+        if (key === 'Escape') {
+            ev.preventDefault();
+            closeList();
+        } else if (key === 'Tab') {
+            closeList();
+        } else if (key === 'Enter' || key === ' ') {
+            ev.preventDefault();
+            if (open.at >= 0) choose(open.at); else closeList();
+        } else if (key === 'ArrowDown' || key === 'ArrowUp') {
+            ev.preventDefault();
+            if (ev.altKey) { closeList(); return; }
+            var next = step(open.at, key === 'ArrowDown' ? 1 : -1);
+            if (next >= 0) mark(next);
+        } else if (key === 'Home' || key === 'PageUp') {
+            ev.preventDefault();
+            var first = step(-1, 1);
+            if (first >= 0) mark(first);
+        } else if (key === 'End' || key === 'PageDown') {
+            ev.preventDefault();
+            var last = step(open.rows.length, -1);
+            if (last >= 0) mark(last);
+        } else if (key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+            // Typing goes to a row by its first letters; one letter
+            // typed again walks the rows that start with it.
+            ev.preventDefault();
+            var now = Date.now();
+            typed = now - typedAt > 700 ? key : typed + key;
+            typedAt = now;
+            var want = typed.toLowerCase();
+            var from = typed.length === 1 ? open.at + 1 : Math.max(open.at, 0);
+            for (var n = 0; n < open.rows.length; n++) {
+                var at = (from + n) % open.rows.length;
+                var row = open.rows[at];
+                if (!row.off && row.el.textContent.trim().toLowerCase().indexOf(want) === 0) {
+                    mark(at);
+                    break;
+                }
+            }
+        }
+    }, true);
+
+    document.addEventListener('focusout', function (ev) {
+        if (open && ev.target === open.select) closeList();
+    });
+    // The page, a dialog or a table scrolled under the list: it stays
+    // at its select, and goes once the select has left the window.
+    window.addEventListener('scroll', function (ev) {
+        if (!open || (ev.target instanceof Node && open.menu.contains(ev.target))) return;
+        var at = open.select.getBoundingClientRect();
+        if (at.bottom < 0 || at.top > window.innerHeight) closeList(); else place();
+    }, true);
+    window.addEventListener('resize', closeList);
+    // A swap can take the select away, or the whole body with the list
+    // in it.
+    document.addEventListener('htmx:before:swap', closeList);
+})();

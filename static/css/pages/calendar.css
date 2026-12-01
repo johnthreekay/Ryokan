@@ -136,7 +136,10 @@
    the user's eye lands on today even mid-week. The `.calendar-day`
    gets a tinted left strip via border-left. */
 .calendar-day-today .calendar-day-label-text::before {
-    content: 'Today · ';
+    /* Set apart from the date by its color and a gap. The date has a
+       comma of its own ("Wednesday, Aug 5"). */
+    content: 'Today';
+    margin-right: 8px;
     color: var(--accent);
     font-weight: 700;
 }

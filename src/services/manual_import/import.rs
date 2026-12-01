@@ -295,6 +295,12 @@ pub async fn run_import(
     let _importing = crate::services::shutdown::hold("manual import");
     let stopped = || cancel.load(Ordering::Relaxed) || crate::services::shutdown::requested();
 
+    // What the review's monitor choices ask for once the files have
+    // landed: a watch-list pass when a created series follows the
+    // list, and the sequel check for each one set to Future Seasons.
+    let mut sync_wanted = false;
+    let mut future_seasons_roots: Vec<i64> = Vec::new();
+
     // Folders owned by a series row: a same-named folder on disk is a
     // merge target, not a collision. Grows as this run creates series.
     let mut owned_folders: HashSet<String> = series::get_all(&state.db)
@@ -448,10 +454,33 @@ pub async fn run_import(
         gr.folder_name = row.folder_name.clone();
 
         if created {
-            // Imports don't grab: the user brought what they have.
-            // "future" keeps airing shows moving without a backfill
-            // storm across a whole imported library.
-            let _ = series::update_monitor_mode(&state.db, row.id, "future").await;
+            // The monitor choice made for this series on the review
+            // (`SeriesGroup.monitor`), written the way every monitor
+            // picker writes one: a mode is pinned, and the sync choice
+            // leaves the series unpinned at `none` until the list has
+            // answered. Untouched, the choice is Future Episodes:
+            // imports don't grab, the user brought what they have, and
+            // `future` keeps airing shows moving without a backfill
+            // storm across a whole imported library. (It used to be
+            // written unpinned, so a linked list could change it at the
+            // next sync. Choosing Sync is how to ask for that now.)
+            let follows_list = group.monitor == crate::models::monitoring::SYNC_CHOICE;
+            let mode = if follows_list {
+                crate::models::monitoring::MonitorMode::None
+            } else {
+                crate::models::monitoring::MonitorMode::from_str(&group.monitor)
+            };
+            let _ = series::update_monitor_mode_with_override(
+                &state.db,
+                row.id,
+                mode.as_str(),
+                !follows_list,
+            )
+            .await;
+            sync_wanted |= follows_list;
+            if mode == crate::models::monitoring::MonitorMode::FutureSeasons {
+                future_seasons_roots.push(row.id);
+            }
             report.series_created += 1;
         } else {
             report.series_merged += 1;
@@ -803,6 +832,21 @@ pub async fn run_import(
     )
     .await;
 
+    // The follow-ups of the monitor choices, after phase 2 has cached
+    // each new series' relations. Gated like the metadata fetch: both
+    // reach the providers, which the tests must not.
+    if opts.hydrate_metadata {
+        for series_id in &future_seasons_roots {
+            crate::services::future_seasons::check_series(state, *series_id).await;
+        }
+        if sync_wanted {
+            let sync_state = state.clone();
+            tokio::spawn(async move {
+                crate::services::external_sync::sync_after_choice(&sync_state).await;
+            });
+        }
+    }
+
     let (kind, title) = if report.cancelled {
         ("warn", "Import cancelled")
     } else if report.files_failed > 0 {
@@ -940,6 +984,7 @@ mod tests {
             resolved_by_id: false,
             mapping_note: None,
             search_results: Vec::new(),
+            monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
         }
     }
 
@@ -1113,6 +1158,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_created_series_gets_the_monitor_choice_made_on_the_review() {
+        // Three series, three choices: a mode, the sync choice, and
+        // Future Seasons.
+        let f = fixture("hardlink", false).await;
+        let mut groups = Vec::new();
+        for (anilist_id, name, choice) in [
+            (201, "Alpha", "missing"),
+            (202, "Beta", crate::models::monitoring::SYNC_CHOICE),
+            (203, "Gamma", "future_seasons"),
+        ] {
+            let rel = format!("{name}/[G] {name} - 01 [WEB 1080p].mkv");
+            let mut g = group(
+                vec![candidate(&f.src, &rel, Some(1))],
+                entry(anilist_id, name),
+            );
+            g.monitor = choice.to_string();
+            groups.push(g);
+        }
+        let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, groups);
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        assert_eq!(report.series_created, 3);
+
+        let row = |anilist_id| {
+            let db = f.state.db.clone();
+            async move {
+                series::get_by_anilist_id(&db, anilist_id)
+                    .await
+                    .unwrap()
+                    .expect("series created")
+            }
+        };
+        // A mode: written and pinned.
+        let alpha = row(201).await;
+        assert_eq!(alpha.monitor_mode, "missing");
+        assert!(alpha.monitor_mode_manual_override);
+        // The sync choice: nothing monitored and not pinned, so the
+        // watch-list sync may write the list's mode.
+        let beta = row(202).await;
+        assert_eq!(beta.monitor_mode, "none");
+        assert!(!beta.monitor_mode_manual_override);
+        // Future Seasons: none of its own episodes, pinned.
+        let gamma = row(203).await;
+        assert_eq!(gamma.monitor_mode, "future_seasons");
+        assert!(gamma.monitor_mode_manual_override);
+        let monitored =
+            crate::models::monitoring::get_monitored_episode_numbers(&f.state.db, gamma.id)
+                .await
+                .unwrap();
+        assert!(monitored.is_empty(), "{monitored:?}");
+    }
+
+    #[tokio::test]
     async fn imports_new_series_by_hardlink_and_tags_episodes() {
         let f = fixture("hardlink", false).await;
         let files = vec![
@@ -1144,6 +1241,10 @@ mod tests {
             .expect("series created");
         assert_eq!(row.folder_name, "Show_ Title");
         assert_eq!(row.monitor_mode, "future", "imports don't backfill");
+        assert!(
+            row.monitor_mode_manual_override,
+            "written like any monitor choice: pinned, so a sync leaves it"
+        );
         assert_eq!(row.title, "Show: Title");
 
         let season = f.media.join("Show_ Title").join("Season 01");

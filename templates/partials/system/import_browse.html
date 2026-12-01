@@ -3,11 +3,12 @@
     templates/import.html: the dialog's body and its footer, since both
     depend on the folder being shown. Every row posts its own folder
     back to the same endpoint and replaces this whole fragment; the
-    row's `hx-vals` is JSON built in the handler. "Use this folder"
+    row's `hx-vals` is JSON built in the handler. The folder shown is
+    in `data-browse-path`, which import.js copies into the dialog's
+    path field unless that field is what asked. "Use this folder"
     carries the path in `data-use-folder`, and import.js puts it in the
     start form's field and closes the dialog. -#}
-<div class="modal-body import-browse">
-    <p class="import-browse-path" title="{{ listing.path }}"><code>{{ listing.path }}</code></p>
+<div class="modal-body import-browse" data-browse-path="{{ listing.path }}">
     {% if !listing.note.is_empty() %}
     <p class="form-hint import-browse-note" role="status">{{ listing.note }}</p>
     {% endif %}

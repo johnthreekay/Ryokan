@@ -149,7 +149,7 @@ function grabInteractiveResult(epNum, btn) {
             kind: 'success',
             category: 'grab',
             title: `Episode ${epNum} queued`,
-            body: result.title + (result.group ? ' · ' + result.group : ''),
+            body: result.title + (result.group ? ' (' + result.group + ')' : ''),
         });
         // Close the modal after a short delay
         setTimeout(() => {
@@ -259,7 +259,7 @@ function grabInteractiveBatchResult(btn) {
             kind: 'success',
             category: 'grab',
             title: 'Batch queued',
-            body: result.title + (result.group ? ' · ' + result.group : ''),
+            body: result.title + (result.group ? ' (' + result.group + ')' : ''),
         });
         setTimeout(() => {
             window.ryokanModal.close('isearch-modal');

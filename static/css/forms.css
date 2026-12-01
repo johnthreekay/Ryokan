@@ -514,6 +514,7 @@ a.btn-flat:hover { color: var(--text-bright); }
 .calendar-toggle-filter input[type="checkbox"],
 .cf-export-check input[type="checkbox"],
 .import-files input[type="checkbox"],
+.import-row-check input[type="checkbox"],
 .wanted-row-select input[type="checkbox"],
 .col-item input[type="checkbox"] {
     width: 16px;
@@ -541,6 +542,7 @@ a.btn-flat:hover { color: var(--text-bright); }
 .calendar-toggle-filter input[type="checkbox"]:checked,
 .cf-export-check input[type="checkbox"]:checked,
 .import-files input[type="checkbox"]:checked,
+.import-row-check input[type="checkbox"]:checked,
 .wanted-row-select input[type="checkbox"]:checked,
 .col-item input[type="checkbox"]:checked {
     background: var(--accent);
@@ -552,6 +554,7 @@ a.btn-flat:hover { color: var(--text-bright); }
 .calendar-toggle-filter input[type="checkbox"]:checked::after,
 .cf-export-check input[type="checkbox"]:checked::after,
 .import-files input[type="checkbox"]:checked::after,
+.import-row-check input[type="checkbox"]:checked::after,
 .wanted-row-select input[type="checkbox"]:checked::after,
 .col-item input[type="checkbox"]:checked::after {
     content: '';
@@ -563,6 +566,28 @@ a.btn-flat:hover { color: var(--text-bright); }
     border: solid var(--bg);
     border-width: 0 2px 2px 0;
     transform: translate(-50%, -58%) rotate(45deg);
+}
+
+/* Part-ticked: a "select all" box when some of what it stands for is
+   ticked and some is not. Filled like a ticked box, with a dash where
+   the tick would be. The server marks it (`data-partial`), because the
+   box's own `indeterminate` state is a property only script can set
+   and the mark has to survive a swap and a page without script. */
+.checkbox-row input[type="checkbox"][data-partial]:not(:checked) {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+
+.checkbox-row input[type="checkbox"][data-partial]:not(:checked)::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 8px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--bg);
+    transform: translate(-50%, -50%);
 }
 
 .cf-section input[type="radio"],
@@ -844,8 +869,12 @@ select::-ms-expand {
 }
 
 /* ── Dropdown ────────────────────────────────────────────────────
-   A server-rendered pick list for where a native <select> would sit
-   apart from the other controls: a 32px toolbar-field trigger (the
+   Three users of one menu (`.dropdown-menu` holding `.dropdown-item`
+   rows): this server-rendered pick list, the button menus
+   (`[data-menu]`, base.js), and the list of every native <select>
+   (`.select-menu`, further down).
+   The pick list is for where a native <select> would sit apart from
+   the other controls: a 32px toolbar-field trigger (the
    .folder-select look, chevron included) and a card-fill menu under
    it that caps at 60vh and scrolls inside itself, so a long list
    (every wanted episode of a long-running series) stays usable on a
@@ -905,6 +934,69 @@ select::-ms-expand {
 }
 
 .dropdown-menu[hidden] { display: none; }
+
+/* The dropdown on a native <details>: the <summary> is the trigger
+   and the menu shows while it is open, so it opens with no script and
+   each row can be the submit button that posts its value (Library
+   Import's Monitor and Files). The page's script only closes it on a
+   click outside or Escape. */
+details.dropdown > summary {
+    list-style: none;
+}
+
+details.dropdown > summary::-webkit-details-marker {
+    display: none;
+}
+
+/* A menu with no room under its trigger (a bar at the bottom of the
+   window) opens upward. */
+.dropdown-menu-up {
+    top: auto;
+    bottom: calc(100% + 4px);
+}
+
+/* The list of a native <select>, which base.js shows in place of the
+   browser's own (that one takes none of the theme). The same menu,
+   fixed to the window and placed by the script, above a dialog and
+   under the toasts. Its rows are not buttons, since the focus stays on
+   the select: the row under the pointer or the arrow keys carries
+   `is-current`, and a row that cannot be chosen `aria-disabled`. */
+.select-menu {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 1050;
+    max-width: min(420px, calc(100vw - 16px));
+}
+
+.select-menu .dropdown-item {
+    box-sizing: border-box;
+    padding-top: 4px;
+    padding-bottom: 4px;
+    font-size: inherit;
+    cursor: default;
+}
+
+.select-menu-lg .dropdown-item {
+    min-height: 36px;
+}
+
+.select-menu .dropdown-item:hover {
+    background: transparent;
+}
+
+.select-menu .dropdown-item.is-current {
+    background: var(--bg-elevated);
+}
+
+.select-menu .dropdown-item[aria-disabled="true"] {
+    opacity: 0.5;
+}
+
+/* The select whose list is open, marked like a dropdown trigger. */
+select[data-list-open] {
+    border-color: var(--accent);
+}
 
 /* A menu whose trigger sits at the right edge of its row opens
    leftward, so it stays inside the page. */

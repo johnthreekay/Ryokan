@@ -44,7 +44,7 @@
                 <span class="btn-label">Episode monitoring</span>
             </button>
             <div class="dropdown-menu dropdown-menu-end" hidden>
-                <div class="dropdown-caption" id="monitor-summary"><span id="monitor-count">{{ monitored_count }} monitored</span><span id="monitor-pinned"{% if !monitor_mode_manual_override || sync_provider_label.is_empty() %} hidden{% endif %} title="This mode was chosen here. The {{ sync_provider_label }} sync leaves it alone."> · pinned</span></div>
+                <div class="dropdown-caption" id="monitor-summary"><span id="monitor-count">{{ monitored_count }} monitored</span><span id="monitor-pinned"{% if !monitor_mode_manual_override || sync_provider_label.is_empty() %} hidden{% endif %} title="This mode was chosen here. The {{ sync_provider_label }} sync leaves it alone.">, pinned</span></div>
                 {# The rows are `models::monitoring::picker_choices`, the
                    list the Add New and bulk dialogs render too. The
                    sync row clears the manual pin, so the series

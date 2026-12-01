@@ -209,7 +209,7 @@
             if (ctx.size) parts.push(ctx.size);
             if (ctx.seeders != null) parts.push(`${ctx.seeders} seeders`);
             if (ctx.group) parts.push(ctx.group);
-            subtitleEl.textContent = parts.join(' · ');
+            subtitleEl.textContent = parts.join(', ');
         }
     }
 

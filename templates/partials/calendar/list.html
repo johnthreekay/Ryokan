@@ -44,7 +44,7 @@
                            `S01` reads as wrong when the title
                            already names the season. #}
                         <span class="calendar-episode-num">E{% if ep.episode < 10 %}0{% endif %}{{ ep.episode }}</span>
-                        <span class="calendar-episode-time" data-airing-at="{{ ep.airing_at }}">·</span>
+                        <span class="calendar-episode-time" data-airing-at="{{ ep.airing_at }}">&nbsp;</span>
                         {% if ep.episode == 1 %}
                         <span class="calendar-episode-badge calendar-episode-badge-premiere" title="First episode of this series">Premiere</span>
                         {% endif %}

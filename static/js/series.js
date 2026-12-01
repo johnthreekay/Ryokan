@@ -691,7 +691,7 @@ function pollDownloadProgress() {
                         // bare percentage read as "still going" for as long
                         // as the torrent sat paused in the client.
                         const paused = kind === 'paused';
-                        const text = paused ? 'Paused · ' + pct + '%' : pct + '%';
+                        const text = paused ? 'Paused at ' + pct + '%' : pct + '%';
                         qualityCell.innerHTML = `<div class="dl-progress-wrap${paused ? ' dl-progress-paused' : ''}"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:${pct}%"></div></div><span class="dl-progress-text">${text}</span></div>`;
                     }
                 } else if (showingProgress) {

@@ -65,6 +65,19 @@ fn clean(raw: &str) -> PathBuf {
     out
 }
 
+/// The last part of `wanted`, lower-cased, when it is the only part
+/// that does not exist: `/mnt/an` under an existing `/mnt`.
+fn typed_prefix(wanted: &Path, shown: &Path) -> Option<String> {
+    if wanted == shown || wanted.parent() != Some(shown) {
+        return None;
+    }
+    wanted
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_lowercase)
+        .filter(|n| !n.is_empty())
+}
+
 /// List the folders in `requested`, or in the nearest folder above it
 /// that exists. Blocking: call it from `spawn_blocking`.
 pub fn list_folders(requested: &str) -> FolderListing {
@@ -117,6 +130,22 @@ pub fn list_folders(requested: &str) -> FolderListing {
                     .cmp(&b.name.to_lowercase())
                     .then_with(|| a.name.cmp(&b.name))
             });
+            // A path being typed: everything but its last part exists,
+            // and that part is the start of a name here. Show the
+            // folders it could become, without the "not a folder" line,
+            // which would nag at every keystroke. When nothing starts
+            // with it, the whole folder is listed and the line stays.
+            if let Some(partial) = typed_prefix(&wanted, &shown) {
+                let matching: Vec<FolderEntry> = folders
+                    .iter()
+                    .filter(|f| f.name.to_lowercase().starts_with(&partial))
+                    .cloned()
+                    .collect();
+                if !matching.is_empty() {
+                    folders = matching;
+                    note.clear();
+                }
+            }
             if folders.len() > MAX_FOLDERS {
                 folders.truncate(MAX_FOLDERS);
                 truncated = true;
@@ -223,6 +252,42 @@ mod tests {
         let listing = list_folders(root.join("anime/ep.mkv").to_str().unwrap());
         assert_eq!(listing.path, root.join("anime").to_str().unwrap());
         assert!(!listing.note.is_empty());
+    }
+
+    #[test]
+    fn a_path_being_typed_narrows_the_list_to_what_it_could_become() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["Anime", "anime-old", "Shows"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let names = |typed: &str| {
+            let listing = list_folders(root.join(typed).to_str().unwrap());
+            assert_eq!(listing.path, root.to_str().unwrap(), "{typed}");
+            (
+                listing
+                    .folders
+                    .iter()
+                    .map(|f| f.name.clone())
+                    .collect::<Vec<_>>(),
+                listing.note,
+            )
+        };
+        // The start of two names, whatever its case: those two, and
+        // no "not a folder" line while it can still become one.
+        let (found, note) = names("an");
+        assert_eq!(found, ["Anime", "anime-old"]);
+        assert!(note.is_empty(), "{note}");
+        let (found, _) = names("ANIME-");
+        assert_eq!(found, ["anime-old"]);
+        // The start of nothing: the whole folder, and the line.
+        let (found, note) = names("zz");
+        assert_eq!(found, ["Anime", "anime-old", "Shows"]);
+        assert!(note.contains("is not a folder Ryokan can see"), "{note}");
+        // More than the last part missing is not a name being typed.
+        let (found, note) = names("an/deeper");
+        assert_eq!(found.len(), 3);
+        assert!(!note.is_empty());
     }
 
     #[test]

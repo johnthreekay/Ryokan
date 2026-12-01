@@ -143,6 +143,8 @@ mod router_tests {
                 get(picker_candidates),
             )
             .route("/library/import/{session_id}/discard", post(discard))
+            .route("/library/import/{session_id}/bulk", post(bulk_action))
+            .route("/library/import-folders/{id}/delete", post(forget_folder))
             .with_state(state)
     }
 
@@ -265,6 +267,7 @@ mod router_tests {
             resolved_by_id: false,
             mapping_note: None,
             search_results: Vec::new(),
+            monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
         });
         let id = s.id.clone();
         session::insert(&state.import_sessions, s);
@@ -342,9 +345,10 @@ mod router_tests {
         }))
         .await;
 
-        // The folder shown, and the button that takes it.
+        // The folder shown (import.js copies it into the dialog's path
+        // field), and the button that takes it.
         assert!(
-            html.contains(&format!("<code>{}</code>", root.display())),
+            html.contains(&format!("data-browse-path=\"{}\"", root.display())),
             "{html}"
         );
         assert!(
@@ -399,7 +403,7 @@ mod router_tests {
         }))
         .await;
         assert!(
-            html.contains(&format!("<code>{}</code>", dir.path().display())),
+            html.contains(&format!("data-browse-path=\"{}\"", dir.path().display())),
             "{html}"
         );
         assert!(html.contains("is not a folder Ryokan can see"), "{html}");
@@ -414,7 +418,7 @@ mod router_tests {
                 path: typed.to_string(),
             }))
             .await;
-            assert!(html.contains("<code>/</code>"), "{typed:?}: {html}");
+            assert!(html.contains("data-browse-path=\"/\""), "{typed:?}: {html}");
             assert!(!html.contains("Up one level"), "{typed:?}");
         }
     }
@@ -427,7 +431,7 @@ mod router_tests {
         let state_ref = state.clone();
         let app = router(state);
         let (_, body) = get_page(&app, "/library/import").await;
-        assert!(body.contains("Recent scans"), "{body}");
+        assert!(body.contains("Scans still open"), "{body}");
         assert!(
             body.contains(&format!("/library/import?session={id}")),
             "{body}"
@@ -477,10 +481,10 @@ mod router_tests {
             body.contains("value=\"/definitely/missing/dir\""),
             "echoes the typed path"
         );
-        assert!(
-            body.contains("<option value=\"copy\" selected>"),
-            "echoes the chosen mode"
-        );
+        // How files reach the media root is chosen on the review now,
+        // so the start form has no select for it. A posted `mode` is
+        // still read, for a client that sends one.
+        assert!(!body.contains("id=\"import-mode\""), "{body}");
         assert!(
             body.contains("name=\"include_hidden\" value=\"1\" checked"),
             "echoes the hidden toggle"
@@ -553,6 +557,299 @@ mod router_tests {
         assert_eq!(s.stats.skipped_non_video, 1);
         assert_eq!(s.unmatched_files.len(), 1);
         assert!(s.groups.is_empty());
+
+        // The folder is remembered, once although it was scanned
+        // twice: the start page offers it again as a button that posts
+        // the same scan, and says what a scan of it runs into.
+        let folders = crate::models::import_folders::list(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(folders.len(), 1, "{folders:?}");
+        assert_eq!(folders[0].path, src.to_str().unwrap());
+        let (_, start) = get_page(&app, "/library/import").await;
+        assert!(start.contains("Scanned before"), "{start}");
+        assert!(
+            start.contains(&format!("name=\"path\" value=\"{}\"", src.display())),
+            "{start}"
+        );
+        assert!(
+            start.contains("On the same disk as the media root, so hardlinks work."),
+            "source and media root share the temp folder's disk: {start}"
+        );
+        assert!(start.contains("Another folder"), "{start}");
+        // Not the same list as the scans whose results are still held.
+        assert!(start.contains("Scans still open"), "{start}");
+
+        // Forgetting it takes it off the list and touches nothing else.
+        let resp = post_form(
+            &app,
+            &format!("/library/import-folders/{}/delete", folders[0].id),
+            "",
+            false,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let (_, start) = get_page(&app, "/library/import").await;
+        assert!(!start.contains("Scanned before"), "{start}");
+        assert!(start.contains("Folder to scan"), "{start}");
+        assert!(src.join("Season 01/01.mkv").exists());
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_is_gone_is_listed_but_cannot_be_scanned() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        crate::models::import_folders::remember(&db, "/definitely/missing/dir", false, true)
+            .await
+            .unwrap();
+        let app = router(build_test_app_state(db, None));
+        let (_, body) = get_page(&app, "/library/import").await;
+        assert!(body.contains("import-folder-missing"), "{body}");
+        assert!(
+            body.contains("Ryokan cannot see this folder any more."),
+            "{body}"
+        );
+        assert!(
+            body.contains("title=\"Scan this folder again\" disabled"),
+            "{body}"
+        );
+        // The options it was scanned with ride along for the next scan.
+        assert!(
+            body.contains("name=\"include_hidden\" value=\"1\"")
+                && !body.contains("type=\"hidden\" name=\"follow_symlinks\""),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_review_is_rows_with_the_files_behind_a_line() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        let id = ready_session(&state);
+        let app = router(state.clone());
+        let (_, body) = get_page(&app, &format!("/library/import?session={id}")).await;
+
+        // The review takes the page's whole width; the other states
+        // read in the narrow column.
+        assert!(body.contains("class=\"subpage tabbed-page\""), "{body}");
+        // A row: its checkbox (ticked, since it has a match), and for
+        // a series the import would create, its monitor choice.
+        assert!(
+            body.contains("id=\"import-pick-0\" checked onchange"),
+            "{body}"
+        );
+        // The row's monitor choice is the app's dropdown, not a
+        // <select>: the choice in force on the element and in its
+        // trigger, and each row of the menu a button that posts it.
+        assert!(
+            body.contains(
+                "<details class=\"dropdown import-pick\" id=\"import-monitor-0\" data-value=\"future\">"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("<span class=\"dropdown-label\">Future Episodes</span>"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "<button type=\"submit\" name=\"monitor\" value=\"future\" class=\"dropdown-item active\""
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("<select"), "{body}");
+        // The files are behind the line that counts them, closed.
+        assert!(
+            body.contains("<details class=\"import-files-panel\" data-import-files=\"0\">"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<span class=\"import-files-count\">2 files"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<strong>2</strong> to import."),
+            "the line says what happens to them: {body}"
+        );
+        // The list the bar replaces, and the bar's own parts.
+        assert!(body.contains("<div id=\"import-review\">"), "{body}");
+        assert!(body.contains("<strong>1</strong> of 1 selected"), "{body}");
+        assert!(body.contains("id=\"import-bar-monitor\""), "{body}");
+        // The bar is one line of what is said nowhere else: the Import
+        // button carries the number and size of the files, and the
+        // series counts, Discard and the folder stay in the strip at
+        // the top, once.
+        assert!(
+            body.contains(">Import 2 files (2.0 KiB)</button>"),
+            "{body}"
+        );
+        assert!(!body.contains("import-bar-note"), "{body}");
+        assert!(!body.contains("Apply to selected"), "{body}");
+        assert_eq!(body.matches("/discard\"").count(), 1, "{body}");
+        assert!(
+            body.contains("<strong>1</strong> series, <strong>2</strong> files (0 B)\n"),
+            "the strip no longer repeats how files arrive: {body}"
+        );
+        assert!(
+            body.contains("id=\"import-bar-mode\" data-value=\"hardlink\""),
+            "{body}"
+        );
+        // No account is linked in a test: the sync choice is listed
+        // and cannot be picked, and its tooltip says why.
+        let sync = body
+            .split("name=\"monitor\" value=\"sync\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</button>").next())
+            .unwrap_or_default();
+        assert!(sync.contains(" disabled>Sync from AL/MAL"), "{sync}");
+        assert!(!sync.contains("title=\"\""), "{sync}");
+    }
+
+    #[tokio::test]
+    async fn the_bar_selects_sets_monitoring_and_changes_how_files_arrive() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        let id = ready_session(&state);
+        let app = router(state.clone());
+        let bulk = format!("/library/import/{id}/bulk");
+        let row = format!("/library/import/{id}/group/0");
+        let now = || session::get(&state.import_sessions, &id).unwrap();
+
+        // Select none, then all. The answer is the list again, with
+        // the summary and the bar out of band.
+        let body = body_text(post_form(&app, &bulk, "action=select_none", true).await).await;
+        assert!(now().groups[0].skipped);
+        assert!(body.contains("import-group-skipped"), "{body}");
+        assert!(body.contains("<div id=\"import-groups\">"), "{body}");
+        assert!(
+            body.contains("id=\"import-summary\" hx-swap-oob=\"true\"")
+                && body.contains("id=\"import-confirm\" hx-swap-oob=\"true\""),
+            "{body}"
+        );
+        assert!(body.contains("<strong>0</strong> of 1 selected"), "{body}");
+        assert!(body.contains("Nothing to import"), "{body}");
+        let body = body_text(post_form(&app, &bulk, "action=select_all", true).await).await;
+        assert!(!now().groups[0].skipped);
+        assert!(body.contains("<strong>1</strong> of 1 selected"), "{body}");
+
+        // A monitor choice for every selected series, remembered as
+        // the bar's own value.
+        let body =
+            body_text(post_form(&app, &bulk, "action=set_monitor&monitor=missing", true).await)
+                .await;
+        assert_eq!(now().groups[0].monitor, "missing");
+        assert_eq!(now().monitor_default, "missing");
+        assert!(
+            body.contains("id=\"import-monitor-0\" data-value=\"missing\"")
+                && body.contains("id=\"import-bar-monitor\" data-value=\"missing\""),
+            "the row's choice and the bar's: {body}"
+        );
+        // A value no picker offers is refused, in the bar, and
+        // nothing changes.
+        let body =
+            body_text(post_form(&app, &bulk, "action=set_monitor&monitor=everything", true).await)
+                .await;
+        assert!(body.contains("Unknown monitor mode."), "{body}");
+        assert_eq!(now().groups[0].monitor, "missing");
+        // One row's own choice. A series that is not ticked is left
+        // out of the bar's.
+        post_form(&app, &row, "action=set_monitor&monitor=none", true).await;
+        assert_eq!(now().groups[0].monitor, "none");
+        post_form(&app, &row, "action=skip", true).await;
+        post_form(&app, &bulk, "action=set_monitor&monitor=all", true).await;
+        assert_eq!(now().groups[0].monitor, "none");
+        assert_eq!(now().monitor_default, "all");
+        let body =
+            body_text(post_form(&app, &row, "action=set_monitor&monitor=nope", true).await).await;
+        assert!(body.contains("Unknown monitor mode."), "{body}");
+        post_form(&app, &row, "action=unskip", true).await;
+
+        // How files reach the media root, changed on the review. It
+        // used to be fixed before the scan.
+        let body = body_text(post_form(&app, &bulk, "action=set_mode&mode=move", true).await).await;
+        assert_eq!(now().mode, ImportMode::Move);
+        assert!(
+            body.contains("id=\"import-bar-mode\" data-value=\"move\""),
+            "{body}"
+        );
+        assert!(body.contains("will be moved into the media root"), "{body}");
+        let body =
+            body_text(post_form(&app, &bulk, "action=set_mode&mode=teleport", true).await).await;
+        assert!(body.contains("Unknown import mode."), "{body}");
+        assert_eq!(now().mode, ImportMode::Move);
+
+        // Without htmx every one of these is a redirect to the page.
+        let resp = post_form(&app, &bulk, "action=select_none", false).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(now().groups[0].skipped);
+    }
+
+    #[tokio::test]
+    async fn the_select_all_box_is_part_ticked_when_only_some_series_are() {
+        // Ticked for all, empty for none, and in between it carries
+        // the mark the stylesheet draws as a dash. It used to read as
+        // empty the moment one series was unticked.
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        let id = ready_session(&state);
+        session::update(&state.import_sessions, &id, |s| {
+            let mut second = s.groups[0].clone();
+            second.key = "other".into();
+            second.parsed_title = "Other".into();
+            second.candidates = vec![entry(200, "Other")];
+            s.groups.push(second);
+        });
+        let app = router(state.clone());
+        let row = format!("/library/import/{id}/group/1");
+        let bulk = format!("/library/import/{id}/bulk");
+        let all = "<input type=\"checkbox\" id=\"import-select-all\" checked onchange";
+        let some = "<input type=\"checkbox\" id=\"import-select-all\" data-partial onchange";
+        let none = "<input type=\"checkbox\" id=\"import-select-all\" onchange";
+
+        let (_, body) = get_page(&app, &format!("/library/import?session={id}")).await;
+        assert!(body.contains(all), "{body}");
+
+        // One of the two unticked: the mark, and no tick. A click on
+        // it ticks them all.
+        let body = body_text(post_form(&app, &row, "action=skip", true).await).await;
+        assert!(body.contains("<strong>1</strong> of 2 selected"), "{body}");
+        assert!(body.contains(some), "{body}");
+        assert!(
+            body.contains("name=\"action\" value=\"select_all\""),
+            "{body}"
+        );
+        let (_, body) = get_page(&app, &format!("/library/import?session={id}")).await;
+        assert!(body.contains(some), "the page draws it too: {body}");
+
+        let body = body_text(post_form(&app, &bulk, "action=select_none", true).await).await;
+        assert!(body.contains(none), "{body}");
+        let body = body_text(post_form(&app, &bulk, "action=select_all", true).await).await;
+        assert!(body.contains(all), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_cross_filesystem_warning_follows_the_mode() {
+        // Hardlinks cannot cross filesystems, so that mode warns; the
+        // warning points at the bar, and goes once another mode is
+        // chosen there.
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        let id = ready_session(&state);
+        session::update(&state.import_sessions, &id, |s| s.cross_fs = Some(true));
+        let app = router(state.clone());
+        let (_, body) = get_page(&app, &format!("/library/import?session={id}")).await;
+        assert!(body.contains("are on different filesystems"), "{body}");
+        assert!(body.contains("in the bar below"), "{body}");
+        let bulk = format!("/library/import/{id}/bulk");
+        let body = body_text(post_form(&app, &bulk, "action=set_mode&mode=copy", true).await).await;
+        assert!(!body.contains("are on different filesystems"), "{body}");
+        let body =
+            body_text(post_form(&app, &bulk, "action=set_mode&mode=hardlink", true).await).await;
+        assert!(body.contains("are on different filesystems"), "{body}");
     }
 
     #[tokio::test]
@@ -666,13 +963,31 @@ mod router_tests {
         let (_, body) = get_page(&app, &format!("/library/import?session={id}")).await;
         assert!(body.contains("import-picker"), "{body}");
         assert!(body.contains("Change match"));
+        // On a matched row the picker is the panel behind the
+        // magnifier by the title, closed until it is pressed.
         assert!(
-            body.contains("disabled aria-current=\"true\">Current<"),
+            body.contains("<details class=\"import-picker import-picker-pop\">"),
+            "{body}"
+        );
+        // A candidate is one line, and the line is the button that
+        // takes it. The one in force is marked and cannot be pressed.
+        assert!(
+            body.contains(
+                "<button type=\"button\" class=\"import-pick-row import-picker-current\" disabled aria-current=\"true\">"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("<span class=\"import-pick-state\">Current</span>"),
             "{body}"
         );
         assert!(
             body.contains("name=\"id\" value=\"101\""),
-            "alternative offered with a Use button"
+            "the alternative is offered"
+        );
+        assert!(
+            body.contains("<button type=\"submit\" class=\"import-pick-row\""),
+            "{body}"
         );
 
         // The candidates endpoint serves the same list on its own.
@@ -680,7 +995,10 @@ mod router_tests {
             get_page(&app, &format!("/library/import/{id}/group/0/candidates")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Show Alternative"), "{body}");
-        assert!(body.contains(">Use<"));
+        assert!(
+            body.contains("<span class=\"import-pick-state\">Use</span>"),
+            "{body}"
+        );
         assert!(!body.contains("tabbed-page"), "a fragment, not a page");
 
         // pick_id switches the card; an unknown id is refused inline.
@@ -925,6 +1243,7 @@ mod import_router_tests {
             resolved_by_id: false,
             mapping_note: None,
             search_results: Vec::new(),
+            monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
         });
         let id = s.id.clone();
         session::insert(&state.import_sessions, s);

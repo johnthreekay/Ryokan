@@ -35,6 +35,102 @@
     flex-shrink: 0;
 }
 
+/* Folders scanned before: one button each, which scans it again. */
+.import-folders {
+    max-width: 640px;
+    margin: 0 0 22px;
+}
+
+.import-folders h3,
+.import-start-form + .import-recent h3 {
+    margin: 0 0 6px;
+    font-size: 14px;
+}
+
+.import-folders-hint {
+    display: block;
+    margin: 0 0 10px;
+}
+
+.import-folder-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.import-folder {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
+    padding-right: 6px;
+}
+
+.import-folder-scan {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+}
+
+.import-folder-main {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    padding: 10px 12px;
+    border: 0;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--text);
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.import-folder-main:hover:not(:disabled),
+.import-folder-main:focus-visible {
+    background: var(--bg-card);
+    outline: none;
+}
+
+.import-folder-main:disabled {
+    cursor: default;
+}
+
+.import-folder-main svg {
+    flex-shrink: 0;
+    color: var(--text-dim);
+}
+
+.import-folder-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.import-folder-path {
+    font-size: 13px;
+    color: var(--accent);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.import-folder-missing .import-folder-path {
+    color: var(--text-dim);
+}
+
+.import-folder-meta {
+    font-size: 12px;
+    color: var(--text-dim);
+}
+
 /* ── Folder picker (the Browse button's dialog) ─────────────────────
    Its body and footer arrive together from the server into one
    element, which steps out of the layout so they sit in the dialog as
@@ -43,15 +139,26 @@
     display: contents;
 }
 
-.import-browse-path {
-    margin: 0 0 12px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+/* The path at the top of the picker, which can be typed in. Outside
+   the part the server replaces, so typing is never interrupted. */
+.import-browse-pathbar {
+    padding: 16px 24px 0;
 }
 
-.import-browse-path code {
+.import-browse-pathbar input[type="text"] {
+    width: 100%;
+    padding: 9px 12px;
+    background-color: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text);
+    font-family: var(--font-mono);
     font-size: 13px;
+}
+
+.import-browse-pathbar input[type="text"]:focus {
+    outline: none;
+    border-color: var(--accent);
 }
 
 .import-browse-note {
@@ -258,11 +365,15 @@
     margin-left: auto;
 }
 
-/* ── Series cards ───────────────────────────────────────────────── */
+/* ── Series rows ────────────────────────────────────────────────── */
 
+/* One series is a row: its checkbox, cover, match and (for a new
+   series) monitor choice on one line, and under it the line that
+   opens its files. It was a card with the whole file table open. The
+   colored edge still says what kind of row it is. */
 .import-group {
-    margin: 0 0 18px;
-    padding: 14px 16px 12px;
+    margin: 0 0 8px;
+    padding: 10px 14px;
     border: 1px solid var(--border);
     border-left: 4px solid var(--border-accent);
     border-radius: var(--radius);
@@ -274,40 +385,72 @@
 .import-group-nomatch { border-left-color: var(--text-dim); }
 .import-group-skipped {
     border-left-color: var(--border-accent);
-    opacity: 0.7;
+    opacity: 0.6;
 }
 
-.import-group-head {
+.import-row {
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
+    align-items: center;
     gap: 12px;
 }
 
-.import-group-title {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 6px 10px;
+/* The files that belong to no series: a row's box with its table
+   always shown. */
+.import-group-loose .rss-table-wrap {
+    margin-top: 8px;
+}
+
+.import-row-check {
+    flex-shrink: 0;
+}
+
+/* The row's box is the themed checkbox (forms.css lists it). A row
+   with no match cannot be ticked yet, and the bar's box has nothing to
+   tick when no row can be. */
+.import-row-check input[type="checkbox"]:disabled,
+.import-bar-select input[type="checkbox"]:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.import-row-main {
+    flex: 1 1 auto;
     min-width: 0;
 }
 
-.import-group-title h3 {
-    margin: 0;
-    font-size: 16px;
-    overflow-wrap: anywhere;
+.import-row-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+}
+
+.import-row-sub {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    margin-top: 4px;
+    color: var(--text-dim);
+    font-size: 13px;
+}
+
+.import-row-from {
+    margin-right: 2px;
+}
+
+.import-row-monitor {
+    flex-shrink: 0;
+}
+
+.import-row-monitor .dropdown-trigger {
+    max-width: 200px;
 }
 
 .import-season {
     font-weight: 500;
     color: var(--text-dim);
     font-size: 14px;
-}
-
-.import-group-meta {
-    color: var(--text-dim);
-    font-size: 13px;
-    white-space: nowrap;
 }
 
 .import-kind-badge {
@@ -335,33 +478,17 @@
     background: var(--blue-bg);
 }
 
-.import-group-actions {
-    flex-shrink: 0;
-}
-
 .import-action-error {
     margin: 10px 0 0;
 }
 
-/* Match block: cover + title + tags. */
-.import-match {
-    display: flex;
-    gap: 14px;
-    margin-top: 12px;
-}
-
 .import-cover {
-    width: 56px;
-    height: 80px;
+    width: 34px;
+    height: 48px;
     object-fit: cover;
     border-radius: var(--radius-sm);
     flex-shrink: 0;
     background: var(--bg-elevated);
-}
-
-.import-match-info {
-    min-width: 0;
-    flex: 1 1 auto;
 }
 
 .import-match-title {
@@ -369,6 +496,7 @@
     font-size: 15px;
     font-weight: 600;
     color: var(--text-bright);
+    overflow-wrap: anywhere;
 }
 
 .import-match-title a {
@@ -380,22 +508,32 @@
     color: var(--accent);
 }
 
-.import-match-sub {
-    margin: 2px 0 0;
-    color: var(--text-dim);
+/* The line that opens a series' files: how many there are and what
+   happens to them. A native <details>; import.js keeps one open across
+   the swaps its own controls cause. */
+.import-files-panel {
+    margin: 8px 0 0 30px;
+}
+
+.import-files-summary {
+    cursor: pointer;
     font-size: 13px;
+    color: var(--text-dim);
+    border-radius: var(--radius-sm);
 }
 
-.import-match-meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    margin-top: 8px;
+.import-files-summary:hover,
+.import-files-summary:focus-visible {
+    color: var(--text);
+    outline: none;
 }
 
-.import-match-info .form-hint {
-    margin-top: 8px;
+.import-files-count {
+    margin-right: 4px;
+}
+
+.import-files-panel[open] > .import-files-summary {
+    margin-bottom: 8px;
 }
 
 .import-tag-merge {
@@ -456,11 +594,17 @@
     border-color: var(--accent);
 }
 
-/* The picker: a native <details> whose summary is styled as the
-   card's "Change match" button; the body holds the search box and
-   the Add-modal-style result rows. */
+/* The match picker: a native <details>. On a matched row its summary
+   is the magnifier by the title and its body a panel that drops down
+   under it; on a row with no match it sits open in the row. The body
+   is a search box over one compact line per candidate. */
 .import-picker {
-    margin: 12px 0;
+    margin: 10px 0 0 30px;
+}
+
+.import-picker-pop {
+    position: relative;
+    margin: 0;
 }
 
 .import-picker-toggle {
@@ -473,21 +617,36 @@
     display: none;
 }
 
-.import-picker[open] .import-picker-toggle {
+.import-picker-pop .import-picker-toggle {
+    width: 28px;
+    height: 28px;
+}
+
+.import-picker[open] > .import-picker-toggle {
     background: var(--bg-elevated);
-    border-color: var(--border-accent);
 }
 
 .import-picker-body {
     margin-top: 10px;
-    padding: 12px;
+    padding: 10px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--bg-elevated);
+    max-width: 560px;
+}
+
+.import-picker-pop > .import-picker-body {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    z-index: 30;
+    width: min(520px, 80vw);
+    margin-top: 6px;
+    box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.6);
 }
 
 .import-picker-search {
-    margin-bottom: 10px;
+    margin-bottom: 8px;
 }
 
 /* The shared .search-bar rule themes type="text" only; the picker's
@@ -510,16 +669,97 @@
 }
 
 .import-picker-results {
-    max-height: 360px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 320px;
     overflow-y: auto;
 }
 
-.import-picker-row {
-    padding: 8px 10px;
+.import-pick-form {
+    margin: 0;
 }
 
-.import-picker-current {
-    border-color: var(--accent);
+/* A candidate: the whole line is the button that takes it. */
+.import-pick-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 5px 8px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text);
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.import-pick-row:hover:not(:disabled),
+.import-pick-row:focus-visible {
+    background: var(--bg-card);
+    outline: none;
+}
+
+.import-pick-row:disabled {
+    cursor: default;
+}
+
+.import-pick-cover {
+    width: 28px;
+    height: 40px;
+    object-fit: cover;
+    border-radius: var(--radius-sm);
+    flex-shrink: 0;
+    background: var(--bg-card);
+}
+
+.import-pick-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.import-pick-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-bright);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.import-pick-sub {
+    font-size: 12px;
+    color: var(--text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.import-pick-meta {
+    display: flex;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.import-pick-state {
+    flex-shrink: 0;
+    min-width: 46px;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: right;
+    color: var(--text-dim);
+}
+
+.import-pick-row:hover:not(:disabled) .import-pick-state {
+    color: var(--accent);
+}
+
+.import-picker-current .import-pick-state {
+    color: var(--accent);
 }
 
 .import-cover-empty {
@@ -539,7 +779,6 @@
 }
 
 .import-group-counts {
-    margin: 0 0 8px;
     font-size: 13px;
     color: var(--text-dim);
 }
@@ -639,43 +878,96 @@
 /* ── Confirm bar + report ───────────────────────────────────────── */
 
 .import-confirm {
+    /* Wider than the rows, by more than its corner radius on each
+       side: a row passing under the bar is covered whole, so its edge
+       does not run into the bar's and nothing shows in the cut of the
+       rounded corners. The bar's own padding takes the same amount, so
+       its box and buttons still sit under the rows' (the page's 24px
+       gutter has the room). */
+    --import-bar-overhang: 8px;
     position: sticky;
     bottom: 0;
     /* Above the shared table header, which is sticky at z-index 1. */
     z-index: 5;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px 18px;
-    margin: 18px 0 0;
-    padding: 12px 16px;
+    margin: 18px calc(-1 * var(--import-bar-overhang)) 0;
     border: 1px solid var(--border-accent);
     border-radius: var(--radius);
     background: var(--bg-elevated);
     box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.25);
 }
 
-.import-confirm-text {
+/* One line: the box that ticks every series, the two choices that
+   apply to them, and the Import button at the far end. It wraps on a
+   narrow page, the choices first. */
+.import-bar {
     display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-    flex: 1 1 320px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 18px;
+    padding: 10px calc(16px + var(--import-bar-overhang));
 }
 
-.import-confirm-text strong {
+.import-bar-select .checkbox-row {
+    margin: 0;
+}
+
+.import-bar-defaults {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 18px;
+    margin-left: auto;
+}
+
+.import-bar-field {
+    gap: 8px;
+}
+
+.import-bar-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+}
+
+/* The bar's pick lists stand beside its Import button, so they take
+   the button's height and the form field's text size (41px at 14px),
+   not the toolbar field's 32px the rows' use. */
+.import-bar-field .dropdown-trigger {
+    height: 41px;
+    max-width: 220px;
+    padding-left: 12px;
+    font-size: 14px;
+    line-height: 39px;
+}
+
+.import-bar-field .dropdown-item {
+    min-height: 36px;
+    font-size: 14px;
+}
+
+.import-bar-go {
+    flex-shrink: 0;
+}
+
+/* Only there when there is something to say: nothing to import, or
+   why the last confirm was refused. */
+.import-bar-note {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    padding: 8px calc(16px + var(--import-bar-overhang));
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+}
+
+.import-bar-note strong {
     color: var(--text-bright);
 }
 
 .import-confirm-error {
     font-size: 13px;
-}
-
-.import-confirm-actions {
-    display: flex;
-    gap: 8px;
-    flex-shrink: 0;
 }
 
 .import-report-actions {
@@ -711,12 +1003,33 @@
 }
 
 @media (max-width: 640px) {
+    /* Not stuck to the bottom here, so nothing passes under it and it
+       is as wide as the rows. */
     .import-confirm {
+        --import-bar-overhang: 0px;
         position: static;
         box-shadow: none;
     }
-    .import-match {
-        flex-direction: column;
+    /* A row wraps: the monitor choice drops under the title, and the
+       files line and an open search start at the row's edge. */
+    .import-row {
+        flex-wrap: wrap;
+    }
+    .import-row-monitor {
+        flex: 1 1 100%;
+    }
+    .import-row-monitor .dropdown,
+    .import-row-monitor .dropdown-trigger {
+        display: flex;
+        max-width: none;
+        width: 100%;
+    }
+    .import-files-panel,
+    .import-picker {
+        margin-left: 0;
+    }
+    .import-bar-defaults {
+        margin-left: 0;
     }
     .import-scanning {
         flex-wrap: wrap;

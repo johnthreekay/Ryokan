@@ -140,7 +140,7 @@
     }
 
     // ── Per-cell time hydration ─────────────────────────────────
-    // Server renders `·` as a placeholder for both the list view
+    // Server renders a blank placeholder for both the list view
     // (`.calendar-episode-time`) and the grid view's pills
     // (`.calendar-month-pill-time`). We hydrate both shapes to
     // the user's local-time format on first paint and after every
