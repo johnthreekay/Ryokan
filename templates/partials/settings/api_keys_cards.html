@@ -1,0 +1,112 @@
+{#- Settings → API Keys: the cards. One per key, then the "Create API
+    key" tile. Rendered into `#api-keys-list` by the Settings page, and
+    again by every action on a key (`handlers::api_keys::ui_*`), which
+    answer with this partial so the list on screen is always the
+    server's. Nothing here is built in script.
+
+    - The switch posts as it is flipped and the list comes back with
+      the card's pill and label changed. If the request fails the box
+      goes back to what the server last said (`apiKeyToggleFailed` in
+      settings.js), whether the server answered with an error
+      (`htmx:response:error`) or was never reached (`htmx:error`: htmx
+      raises one or the other, never both).
+    - The X is a form, so the delete goes through the same confirm
+      dialog as every other delete (`data-ryokan-confirm-*`, the
+      `htmx:confirm` bridge in base.js).
+    - Show and Copy fetch the key from `/api/api-keys/{id}/reveal` in
+      settings.js: the key is never in this markup.
+    - The tile opens the create dialog by attribute; the dialog
+      controller does the rest. -#}
+<div class="api-key-card-grid">
+    {% for key in api_keys %}
+    <article class="api-key-card{% if !key.enabled %} api-key-card-disabled{% endif %}"
+             data-api-key-id="{{ key.id }}">
+        <div class="api-key-card-header">
+            <div class="api-key-card-title">
+                <strong class="api-key-card-name">{{ key.name }}</strong>
+            </div>
+            <span class="api-key-status-pill {% if key.enabled %}api-key-status-pill-on{% else %}api-key-status-pill-off{% endif %}">
+                {% if key.enabled %}Enabled{% else %}Disabled{% endif %}
+            </span>
+        </div>
+        <div class="api-key-card-scopes">
+            {% for scope in key.scopes %}
+            <span class="api-key-scope-chip">{{ scope }}</span>
+            {% endfor %}
+        </div>
+        <dl class="api-key-card-meta">
+            <div class="api-key-card-meta-row">
+                <dt>Last used</dt>
+                <dd class="api-key-last-used">{{ key.last_used_display() }}</dd>
+            </div>
+            <div class="api-key-card-meta-row">
+                <dt>Created</dt>
+                <dd class="api-key-created">{{ key.created_at_display() }}</dd>
+            </div>
+        </dl>
+        <div class="api-key-reveal-row" data-api-key-id="{{ key.id }}">
+            <input type="text"
+                   class="api-key-reveal-input"
+                   data-api-key-reveal-input
+                   value="••••••••••••••••••••••••••••••••"
+                   readonly
+                   aria-label="API key (hidden, click Show to reveal)">
+            <button type="button"
+                    class="btn btn-ghost btn-sm api-key-show-btn"
+                    data-api-key-id="{{ key.id }}"
+                    title="Show key">Show</button>
+            <button type="button"
+                    class="btn btn-ghost btn-sm api-key-copy-btn"
+                    data-api-key-id="{{ key.id }}"
+                    title="Copy key">Copy</button>
+        </div>
+        <div class="api-key-card-footer">
+            <label class="api-key-switch" title="{% if key.enabled %}Disable{% else %}Enable{% endif %}">
+                {# The id lets htmx put the focus back on the switch
+                   after the list is swapped. #}
+                <input type="checkbox"
+                       class="api-key-enabled-toggle"
+                       id="api-key-enabled-{{ key.id }}"
+                       {% if key.enabled %}checked{% endif %}
+                       hx-post="/settings/api-keys/{{ key.id }}/toggle"
+                       hx-vals='js:{enabled: this.checked}'
+                       hx-trigger="change"
+                       hx-target="#api-keys-list"
+                       hx-swap="innerHTML"
+                       hx-on::response:error="apiKeyToggleFailed(this)"
+                       hx-on::error="apiKeyToggleFailed(this)">
+                <span class="api-key-switch-track">
+                    <span class="api-key-switch-thumb"></span>
+                </span>
+                <span class="api-key-switch-label">{% if key.enabled %}Enabled{% else %}Disabled{% endif %}</span>
+            </label>
+        </div>
+        {# Corner × delete — same primitive as dc-card / notif-card. #}
+        <form class="api-key-card-actions"
+              hx-post="/settings/api-keys/{{ key.id }}/delete"
+              hx-target="#api-keys-list"
+              hx-swap="innerHTML"
+              data-ryokan-confirm-title="Delete API key"
+              data-ryokan-confirm-body="Delete the &quot;{{ key.name }}&quot; API key? Any integration using it will start receiving 401 errors immediately. This cannot be undone."
+              data-ryokan-confirm-yes="Delete"
+              data-ryokan-confirm-no="Cancel"
+              data-ryokan-confirm-danger="1">
+            <button type="submit"
+                    class="btn btn-icon-danger api-key-delete-btn"
+                    title="Delete {{ key.name }}"
+                    aria-label="Delete {{ key.name }}">×</button>
+        </form>
+    </article>
+    {% endfor %}
+
+    {# "+ Create key" tile. Mirrors the notif "+ Add provider"
+       and dc "+ Add client" tiles so the page reads as one
+       family of card grids across Settings + System. #}
+    <button type="button"
+            class="api-key-card api-key-card-add"
+            id="api-keys-create-btn"
+            data-modal-open="api-keys-create-modal">
+        <div class="api-key-card-add-icon">+</div>
+        <div class="api-key-card-add-label">Create API key</div>
+    </button>
+</div>

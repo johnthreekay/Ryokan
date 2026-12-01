@@ -263,20 +263,19 @@ mod crud_ci {
 
     #[test]
     fn monitor_mode_sync_sentinel_matches_template_literal() {
-        // The dropdown in templates/series.html hardcodes
-        // <option value="sync">; the handler's branch keys off
-        // MONITOR_MODE_SYNC_SENTINEL. A rename of the constant
-        // would silently desync the two and the dropdown option
-        // would no-op. Pin the value so the rename forces a
-        // template edit.
+        // The Episode monitoring menu in templates/series.html
+        // hardcodes the mode its "Sync from" row posts; the handler's
+        // branch keys off MONITOR_MODE_SYNC_SENTINEL. A rename of the
+        // constant would silently desync the two and the row would
+        // no-op. Pin the value so the rename forces a template edit.
         assert_eq!(super::super::MONITOR_MODE_SYNC_SENTINEL, "sync");
-        // Also confirm the template still emits the literal —
-        // catches the inverse: someone renames the template
-        // option but forgets the const.
+        // Also confirm the template still posts the literal, which
+        // catches the inverse: someone renames the row's mode but
+        // forgets the const.
         let template = include_str!("../../../../templates/series.html");
         assert!(
-            template.contains(r#"<option value="sync""#),
-            "templates/series.html must keep the sync sentinel option in sync with MONITOR_MODE_SYNC_SENTINEL"
+            template.contains(r#""monitor_mode": "sync""#),
+            "templates/series.html must keep the sync row's posted mode in sync with MONITOR_MODE_SYNC_SENTINEL"
         );
     }
 
@@ -320,11 +319,29 @@ mod crud_ci {
         assert_eq!(row.monitor_mode, "all");
     }
 
+    // ─── refresh_series ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn refresh_series_answers_404_for_a_series_that_is_not_there() {
+        // The toolbar button posts the page's library id. A page left
+        // open after the series was removed elsewhere must get a clear
+        // answer, and must not reach the metadata providers: with no
+        // row there is nothing to ask them about. (The fetch itself is
+        // `metadata_sync`'s, covered by tests/metadata_sync_e2e.rs.)
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db, None);
+        let err = refresh_series(State(state), Form(RefreshSeriesForm { series_id: 4242 }))
+            .await
+            .expect_err("no such series");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        assert_eq!(err.1, "Series not found");
+    }
+
     // ─── set_episode_monitoring ──────────────────────────────
 
     #[tokio::test]
     async fn set_episode_monitoring_htmx_reports_the_series_totals() {
-        // The Yes / No pill swaps only itself, so the handler tells the
+        // The episode bookmark swaps only itself, so the handler tells the
         // page the series' new count and whether every episode is still
         // monitored through `HX-Trigger`, and the note beside the
         // Monitoring dropdown plus the Monitor-all button follow

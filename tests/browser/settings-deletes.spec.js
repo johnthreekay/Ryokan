@@ -53,22 +53,20 @@ test('indexers_delete_confirm_removes_row', async ({ app, page }) => {
   await assertDomContains(page, 'Phase1Test-IndexerSurvivor');
   await assertHtmxHandledInPlace(page, `${app.baseURL}/settings?tab=indexers`);
 
-  // The delete swapped `#indexer-section` (modal included) by
-  // outerHTML. settings.js re-binds the fresh modal's backdrop-click
-  // listener from `htmx:after:swap`, which htmx 4 dispatches on the
-  // request's source element (already detached here), so the listener
-  // has to find the swapped region through `ryokanSwapTargetId`, not
-  // `ev.target`. Open the survivor's edit modal, click the backdrop,
-  // expect it to close.
+  // The delete swapped `#indexer-section` (dialog included) by
+  // outerHTML, so the dialog on the page now is a new element. Nothing
+  // is bound to a dialog element: the controller in base.js listens on
+  // `document`, so the new one must close like the one it replaced
+  // (this used to need a re-bind from `htmx:after:swap`). Open the
+  // survivor's edit dialog, click the backdrop outside the box with a
+  // real pointer click, expect it to close.
   await page.locator(`[data-indexer-id="${survivor}"]`).first().click();
   await page.locator('#indexer-modal-body input[name="name"]').first().waitFor({ state: 'attached', timeout: 5000 });
-  await exec(page, "document.getElementById('indexer-modal').click();");
+  await page.locator('#indexer-modal').click({ position: { x: 5, y: 5 } });
   await expect
     .poll(() => exec(page, "return document.getElementById('indexer-modal').style.display;"), {
       timeout: 2000,
-      message:
-        'backdrop click did not close the re-rendered indexer modal; ' +
-        'the htmx:after:swap rebind for #indexer-section did not run',
+      message: 'a click on the backdrop did not close the re-rendered indexer dialog',
     })
     .toBe('none');
 

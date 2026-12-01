@@ -32,10 +32,6 @@
     border-bottom: 1px solid var(--border);
 }
 
-
-
-
-
 /* Filters row — search input + per-mode toggle pills sit to the
    right of the range tabs. On mobile they stack via the existing
    .calendar-toolbar @media flex-direction: column. */
@@ -86,15 +82,6 @@
    class is still referenced by tests / older snapshots if we
    ever pick it up, but new markup uses `.calendar-toggle-filter`
    for the same shape. */
-.calendar-monitored-filter {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    color: var(--text-dim);
-    font-size: 13px;
-    cursor: pointer;
-    user-select: none;
-}
 
 .calendar-list {
     display: flex;

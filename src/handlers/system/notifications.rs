@@ -441,7 +441,7 @@ pub async fn notifications_upsert(
     // HTMX path: render the section partial in place. The
     // `outerHTML` swap on `#notif-section` closes the modal (lives
     // inside the swapped fragment) and refreshes the card grid in
-    // one shot — no manual `closeNotificationModal()` call needed.
+    // one shot — no script has to close the dialog.
     // Plain form-POST path: redirect back to the tab with a toast.
     if is_htmx {
         let providers = load_provider_views(&state.db).await;

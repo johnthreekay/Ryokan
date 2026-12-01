@@ -151,8 +151,11 @@
 
 .detail-banner {
     position: relative;
-    width: 100vw;
-    margin-left: calc(-50vw + 50%);
+    /* Full-bleed across the area beside the sidebar. `--shell-inset`
+       is the sidebar's width while it is docked and 0 once it is a
+       drawer, where this is the plain viewport breakout again. */
+    width: calc(100vw - var(--shell-inset));
+    margin-left: calc(50% - (100vw - var(--shell-inset)) / 2);
     height: 260px;
     overflow: hidden;
     margin-top: -32px;
@@ -230,16 +233,6 @@
     margin-bottom: 14px;
 }
 
-.genre-tag {
-}
-
-.detail-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 16px;
-}
-
 .detail-meta-refresh {
     margin-bottom: 16px;
     margin-top: -8px;
@@ -278,10 +271,6 @@
     content: "";
 }
 
-.detail-section {
-    margin-bottom: 36px;
-}
-
 .relation-card {
     display: flex;
     gap: 12px;
@@ -299,82 +288,101 @@
     transform: translateY(-1px);
 }
 
-.folder-section {
-    margin-bottom: 28px;
-}
-
-.folder-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 14px;
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    font-size: 13px;
-}
-
-.monitoring-card {
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    font-size: 13px;
-}
-
-.monitoring-card .monitoring-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 14px;
-    background: transparent;
-    border: none;
-    border-radius: 0;
-}
-
-.monitoring-card details.monitoring-row {
-    display: block;
-}
-
-.monitoring-card details.monitoring-row[open] {
-    padding: 12px 14px 22px;
-}
-
-.monitoring-card details.monitoring-row > summary {
-    padding: 2px 0;
-}
-
-.monitoring-card .monitoring-controls {
-    flex: 1;
-    min-width: 0;
-}
-
-/* The Upgrades row: two inline checkboxes and a hint on one line, the
-   same density as the Monitoring row's select and hint above it. The
-   setting-row recipe (a card per switch) belongs in Settings; inside
-   this panel it nested a box in a box and made the row twice the
-   height of its neighbor. Wraps on narrow screens. */
-.monitoring-card .monitoring-toggles {
+/* The provider links, where the header's action row used to be. Flat
+   buttons (`.btn-flat`): plain words until one is pointed at. The row
+   is pulled left by a button's padding so the first word starts on
+   the header's text edge. */
+.detail-links {
     display: flex;
     flex-wrap: wrap;
+    gap: 4px;
+    margin: 0 0 14px -11px;
+}
+
+@media (max-width: 640px) {
+    .detail-links .btn-flat {
+        padding-left: 10px;
+        padding-right: 10px;
+    }
+}
+
+/* The series' folder, a line of its own in the header. */
+.detail-path {
+    display: flex;
     align-items: center;
-    gap: 6px 20px;
-}
-
-.monitoring-card .checkbox-row {
-    font-size: 13px;
     gap: 8px;
-}
-
-.monitoring-divider {
-    height: 1px;
-    background: var(--border);
-    margin: 0 14px;
-}
-
-.folder-label {
+    margin-bottom: 16px;
+    min-width: 0;
     color: var(--text-dim);
-    font-weight: 600;
-    white-space: nowrap;
+}
+
+.detail-path svg { flex-shrink: 0; }
+
+/* ── Series toolbar ───────────────────────────────────────────────
+   The page toolbar's buttons on this page. Delete is an ordinary
+   toolbar button until it is pointed at, when its label and icon turn
+   red over the same faint block as the others; the confirm dialog it
+   opens is where the weight goes. */
+.series-toolbar .series-toolbar-delete:hover:not(:disabled) {
+    color: var(--red);
+}
+
+/* Below this width the six labelled buttons no longer fit on one row
+   beside the sidebar: they keep their icons and tooltips and drop the
+   text. */
+@media (max-width: 1200px) {
+    .series-toolbar .btn-flat .btn-label {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+    }
+    .series-toolbar .btn-flat {
+        position: relative;
+        min-width: 40px;
+        justify-content: center;
+    }
+    /* A running job says so in words: the label comes back while the
+       button is busy ("Refreshing…"). */
+    .series-toolbar .btn-flat.is-loading .btn-label {
+        position: static;
+        width: auto;
+        height: auto;
+        clip-path: none;
+    }
+}
+
+/* ── Edit series dialog ───────────────────────────────────────── */
+.series-edit-modal {
+    width: min(560px, 100%);
+}
+
+.series-edit-body {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    max-height: min(70vh, 640px);
+    overflow-y: auto;
+}
+
+.series-edit-body .form-group,
+.series-edit-body .setting-rows {
+    margin: 0;
+}
+
+.series-edit-body .folder-path {
+    display: block;
+    flex: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.series-edit-form {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
 }
 
 .folder-path {
@@ -393,10 +401,12 @@
     font-family: var(--font-body);
 }
 
+/* The episodes table is a data grid, not a card: its corners are only
+   just rounded (Sonarr's are square). */
 .season-section {
     background: var(--bg-card);
     border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-sm);
     margin-bottom: 16px;
     overflow: hidden;
 }
@@ -472,6 +482,14 @@
     background: var(--bg-card);
 }
 
+/* A heading sits over its cells. The head row is left-aligned as a
+   rule, which put "#" and "Actions" at the left of columns whose cells
+   are centered and right-aligned; it barely showed at their default
+   widths and shows plainly once Table options hides the title and the
+   other columns spread out. */
+.episode-table thead th.ep-col-num { text-align: center; }
+.episode-table thead th.ep-col-actions { text-align: right; }
+
 .episode-table tbody tr {
     transition: background 0.1s;
     border-bottom: 1px solid var(--border);
@@ -494,11 +512,169 @@
 
 .ep-col-num { width: 48px; font-family: var(--font-mono); color: var(--text-dim); text-align: center; }
 
-.ep-col-title { }
-
 .ep-col-aired { width: 100px; font-size: 12px; color: var(--text-dim); white-space: nowrap; }
 
 .ep-col-quality { width: 140px; text-align: center; }
+
+/* Optional columns, off until turned on in Table options. */
+.ep-col-file {
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-dim);
+}
+
+.ep-col-size {
+    width: 84px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-dim);
+    white-space: nowrap;
+}
+
+/* Table options: `<html data-ep-hide>` lists the columns the browser
+   has turned off (the inline script in base.html sets it before first
+   paint). With no script the attribute is absent and the two optional
+   columns stay off. */
+html[data-ep-hide~="status"] .ep-col-status,
+html[data-ep-hide~="num"] .ep-col-num,
+html[data-ep-hide~="title"] .ep-col-title,
+html[data-ep-hide~="file"] .ep-col-file,
+html[data-ep-hide~="aired"] .ep-col-aired,
+html[data-ep-hide~="size"] .ep-col-size,
+html[data-ep-hide~="quality"] .ep-col-quality,
+html[data-ep-hide~="actions"] .ep-col-actions,
+html:not([data-ep-hide]) .ep-col-file,
+html:not([data-ep-hide]) .ep-col-size {
+    display: none;
+}
+
+/* ── Table options dialog ─────────────────────────────────────────
+   One list, one row per column: a grip at the left to drag the row
+   by, the column's name, and at the right a box that shows or hides
+   it. The rows share a single outlined panel with hairlines between
+   them (separate boxes read as separate settings, and this is one),
+   with the episodes table's corner.
+
+   The dialog stays one column at every width and grows with the
+   window, which is how Sonarr spends the room on a large screen: 44%
+   of the window, between 480px and 840px (the base `.modal` stops
+   every dialog at 600px), and up to 90% of its height before the list
+   scrolls. Only the size follows Sonarr; the row is ours (the box
+   stays at the right, as on every setting row). The phone's
+   full-screen sheet is the base rule's and is left alone, hence the
+   media query. */
+@media (min-width: 641px) {
+    .table-options-modal {
+        width: min(clamp(480px, 44vw, 840px), 100%);
+        max-width: none;
+        max-height: 90vh;
+    }
+}
+
+.table-options-body .form-hint {
+    display: block;
+    margin: 0 0 14px;
+}
+
+.col-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    overflow: hidden;
+}
+
+.col-item {
+    display: flex;
+    align-items: stretch;
+    min-height: 48px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elevated);
+    transition: background 0.12s;
+}
+
+.col-item:last-child {
+    border-bottom: none;
+}
+
+/* The grip: six dots, flat like the other icon buttons, the full
+   height of its row. `touch-action: none` keeps a finger's drag from
+   scrolling the dialog instead. */
+.col-grip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 44px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: grab;
+    touch-action: none;
+    transition: color 0.15s, background 0.15s;
+}
+
+.col-grip:hover {
+    color: var(--text-bright);
+    background: rgba(var(--text-bright-rgb), 0.08);
+}
+
+.col-grip:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+.col-grip svg { display: block; }
+
+/* Name at the left, box at the right. The whole strip is the box's
+   label, so a click anywhere on the name ticks it. */
+.col-item-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex: 1;
+    min-width: 0;
+    padding: 0 16px 0 6px;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+    text-transform: none;
+    color: var(--text);
+    cursor: pointer;
+}
+
+.col-item-name {
+    transition: color 0.15s;
+}
+
+/* A column that is turned off steps back. */
+.col-item.is-off .col-item-name {
+    color: var(--text-dim);
+}
+
+/* The row being dragged, and the whole list while a drag is on: the
+   grabbing cursor everywhere, and no text selection under it. */
+.col-item.is-dragging {
+    background: rgba(var(--accent-rgb), 0.12);
+    box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.col-item.is-dragging .col-grip {
+    color: var(--accent);
+}
+
+.col-list.is-sorting,
+.col-list.is-sorting * {
+    cursor: grabbing;
+    user-select: none;
+}
 
 .ep-status-icon { display: flex; align-items: center; justify-content: center; }
 
@@ -541,7 +717,6 @@
     .detail-cover { width: 120px; }
     .detail-title { font-size: 20px; }
     .detail-banner { height: 160px; margin-bottom: -40px; }
-    .folder-row { flex-wrap: wrap; }
     .season-header { padding: 12px 14px; }
     .episode-table { font-size: 12px; }
     .episode-table thead { display: none; }
@@ -551,7 +726,8 @@
         display: grid;
         grid-template-columns: auto auto auto 1fr auto;
         grid-template-areas:
-            "status num mon title quality"
+            "mon status num title quality"
+            ". . . file size"
             "actions actions actions actions actions";
         align-items: center;
         gap: 4px 8px;
@@ -573,6 +749,15 @@
         word-break: normal;
     }
     .ep-col-aired { display: none; }
+    .ep-col-file { grid-area: file; max-width: none; min-width: 0; }
+    .ep-col-size { grid-area: size; width: auto; text-align: right; }
+    /* The phone row is a fixed grid: it has no air date and its cells
+       sit by area name, so the air date's box and every grip would do
+       nothing here. The half of the hint about order goes too. */
+    .table-options-modal [data-col-option="aired"],
+    .table-options-order-hint,
+    .col-grip { display: none; }
+    .col-item-label { padding-left: 14px; }
     .ep-col-quality {
         grid-area: quality;
         width: auto;
@@ -597,7 +782,7 @@
         padding: 0;
         margin: 0 0 0 6px;
     }
-    .ep-mon-btn { padding: 3px 8px; min-height: 28px; font-size: 11px; }
+    .ep-mon-btn { width: 36px; height: 36px; }
 }
 
 .season-body {
@@ -637,11 +822,13 @@
     scroll-behavior: smooth;
 }
 
+/* The arrows beside the cards: flat like the other icon buttons, a
+   faint square under the pointer. */
 .relation-scroll-btn {
     flex: 0 0 28px;
     height: 28px;
     padding: 0;
-    border-radius: var(--radius);
+    border-radius: var(--radius-sm);
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-dim);
@@ -649,17 +836,19 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    transition: background 0.15s ease, color 0.15s ease;
 }
 
 .relation-scroll-btn:hover {
-    background: var(--bg-elevated);
-    border-color: var(--border-accent);
+    background: rgba(var(--text-bright-rgb), 0.08);
     color: var(--text-bright);
 }
 
-.relation-scroll-btn[hidden] {
-    display: flex;
+/* At its end of the row an arrow has nothing to scroll to: it goes
+   invisible but keeps its slot, so the cards stay where they are.
+   Not the `hidden` attribute, which base.css turns into `display:
+   none` whatever a rule here says. */
+.relation-scroll-btn.is-edge {
     visibility: hidden;
     pointer-events: none;
 }
@@ -839,10 +1028,6 @@
     cursor: default;
 }
 
-.icon-btn.is-loading .icon-btn-inner {
-    
-}
-
 .icon-btn.is-success {
     border-color: rgba(var(--green-rgb), 0.45);
     background: rgba(var(--green-rgb), 0.12);
@@ -856,23 +1041,18 @@
 }
 
 /* `is-manual-override` flags the quality-override button when the
- * episode currently carries a pinned classification. Reuses the
- * red palette from `is-error` (already in scope on this page) but
- * keeps the hover lift + accent-border behavior so the button still
- * reads as "click me to edit"; without the hover override it would
- * look disabled. The persistent red signals "an override is active
- * here" — replaces the prior 📌 emoji on the quality tag, which
- * was easy to miss in dense episode lists. */
+ * episode currently carries a pinned classification: the icon is
+ * red at rest, with no ring or fill (the icon buttons are flat), and
+ * a red tint under the pointer. The persistent red signals "an
+ * override is active here" — replaces the prior 📌 emoji on the
+ * quality tag, which was easy to miss in dense episode lists. */
 .icon-btn.is-manual-override {
-    border-color: rgba(var(--red-rgb), 0.55);
-    background: rgba(var(--red-rgb), 0.16);
     color: var(--red);
 }
 
 .icon-btn.is-manual-override:hover:not(:disabled) {
-    border-color: var(--red);
-    background: rgba(var(--red-rgb), 0.22);
-    transform: translateY(-1px);
+    background: rgba(var(--red-rgb), 0.14);
+    color: var(--red);
 }
 
 .btn.is-loading {
@@ -883,30 +1063,42 @@
     opacity: 0.8;
 }
 
+/* The episode's monitor bookmark, first in its row: a bare icon with a
+   28px hit area, filled while monitored. No border or fill of its own;
+   a ring per row would make a column of 12 circles out of one state. */
 .ep-mon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-dim);
     cursor: pointer;
-    transition: border-color 0.15s, color 0.15s, background 0.15s;
-    white-space: nowrap;
+    transition: color 0.15s, background 0.15s;
 }
 
+.ep-mon-btn svg { display: block; }
+
 .ep-mon-btn.ep-mon-yes {
-    border-color: rgba(var(--green-rgb), 0.35);
-    color: var(--green);
-    background: rgba(var(--green-rgb), 0.08);
+    color: var(--text-bright);
 }
 
 .ep-mon-btn.ep-mon-no {
-    border-color: var(--border);
-    color: var(--text-dim);
+    opacity: 0.6;
 }
 
 .ep-mon-btn:hover:not(:disabled) {
-    border-color: var(--accent);
     color: var(--accent);
+    background: rgba(var(--accent-rgb), 0.12);
+    opacity: 1;
 }
 
 .ep-mon-btn:disabled {
-    opacity: 0.6;
+    opacity: 0.4;
     cursor: default;
 }
 
@@ -979,12 +1171,15 @@
     color: var(--text-bright);
 }
 
-.ep-col-monitor { width: 60px; text-align: center; }
+.ep-col-monitor { width: 36px; text-align: center; }
 
+.episode-table th.ep-col-monitor,
+.episode-table td.ep-col-monitor { padding-right: 0; }
+
+/* Every episode monitored: the bookmark is filled (the script draws
+   it) and bright, the same as a monitored row's. No ring or fill. */
 .monitor-all-btn.is-active {
-    border-color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.15);
-    color: var(--accent);
+    color: var(--text-bright);
 }
 
 .ep-col-actions {

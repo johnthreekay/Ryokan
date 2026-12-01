@@ -497,7 +497,7 @@ The first torrent client you add becomes the default for torrents, and the first
 
 ## 8. Add a show and watch it land
 
-On the library page, click **+ Add Series**, type a title, and pick the show from the results.
+In the sidebar, open **Library → Add New**, type a title, and pick the show from the results.
 
 On the series page, each episode has two buttons. **Interactive search** lists the available releases, best first, each with a **Grab** button. **Auto search** grabs the best one for you. **Search Monitored Episodes** at the top does the same for every monitored episode.
 

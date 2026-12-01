@@ -820,3 +820,86 @@ async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() 
 
     std::fs::remove_dir_all(&media_root).ok();
 }
+
+// ── The library grid ──
+
+async fn library_page(state: &crate::AppState, sort: Option<&str>) -> String {
+    index(
+        State(state.clone()),
+        Query(LibraryIndexQuery {
+            sort: sort.map(str::to_string),
+            ..Default::default()
+        }),
+    )
+    .await
+    .0
+}
+
+/// The card lost its tag row in the redesign, the user's own score
+/// with it, while the Sort menu kept "My score": the grid could be
+/// put in an order no card explained.
+#[tokio::test]
+async fn cards_show_the_user_s_score_only_while_sorted_by_it() {
+    let db = crate::test_support::in_memory_pool().await;
+    crate::models::external_accounts::link(
+        &db,
+        crate::models::external_accounts::LinkRequest {
+            provider: crate::models::external_accounts::PROVIDER_ANILIST.to_string(),
+            provider_user_id: "1".to_string(),
+            username: "u".to_string(),
+            access_token: "tok".to_string(),
+            refresh_token: String::new(),
+            access_token_expires_at: None,
+            score_format: "POINT_10".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let rated = crate::test_support::seed_series(&db, 1, "Rated").await;
+    crate::test_support::seed_series(&db, 2, "Unrated").await;
+    sqlx::query("UPDATE series SET user_score = 8 WHERE id = ?")
+        .bind(rated)
+        .execute(&db)
+        .await
+        .unwrap();
+    let state = crate::test_support::build_test_app_state(db, None);
+
+    let by_score = library_page(&state, Some("score")).await;
+    assert!(by_score.contains("library-grid-scores"), "{by_score}");
+    assert_eq!(
+        by_score.matches("tag-user-score").count(),
+        1,
+        "the rated series shows its score, the unrated one nothing"
+    );
+    assert!(by_score.contains("You: 8"), "{by_score}");
+
+    for sort in [None, Some("title_asc")] {
+        let page = library_page(&state, sort).await;
+        assert!(!page.contains("library-grid-scores"), "{sort:?}");
+        assert!(!page.contains("tag-user-score"), "{sort:?}");
+    }
+}
+
+/// A grab ahead of the first air date has no "N of M aired" to give;
+/// the rewritten label said "0 of 0 aired episodes on disk".
+#[tokio::test]
+async fn a_download_before_anything_has_aired_is_just_downloading() {
+    let db = crate::test_support::in_memory_pool().await;
+    let id = crate::test_support::seed_series(&db, 1, "Not Out Yet").await;
+    crate::models::episode_tags::record_grab(
+        &db,
+        id,
+        1,
+        &crate::services::source::ClassificationResult::unknown(),
+        "[Group] Not Out Yet - 01",
+        "Group",
+        0,
+        false,
+    )
+    .await
+    .unwrap();
+    let state = crate::test_support::build_test_app_state(db, None);
+    let page = library_page(&state, None).await;
+    assert!(page.contains(r#"title="Downloading""#), "{page}");
+    assert!(!page.contains("0 of 0"), "{page}");
+}

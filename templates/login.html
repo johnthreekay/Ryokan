@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -16,14 +17,12 @@
             <div class="alert alert-error">{{ err }}</div>
         {% endif %}
         <form method="post" action="/login" class="auth-form">
-            <div class="form-group">
-                <label for="username">Username</label>
+            {% call ui::field("Username", for_id = "username") %}
                 <input type="text" name="username" id="username" required autofocus>
-            </div>
-            <div class="form-group">
-                <label for="password">Password</label>
+            {% endcall %}
+            {% call ui::field("Password", for_id = "password") %}
                 <input type="password" name="password" id="password" required>
-            </div>
+            {% endcall %}
             <button type="submit" class="btn btn-primary">Sign In</button>
         </form>
         <p class="auth-forgot"><a href="/forgot-password">Forgot password?</a></p>

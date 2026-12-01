@@ -19,7 +19,9 @@ fn escape_html(input: &str) -> String {
 /// `url` for an `href`, or `""` when it isn't http(s) or magnet.
 /// Release links come from indexers and feeds, and a `javascript:` (or
 /// `data:`) link rendered into an `href` runs in Ryokan's origin when
-/// clicked. `static/js/search.js` has the same rule as `safeHref`.
+/// clicked. Every release link is rendered by a template through this
+/// (the Search page's later pages were once built in script, with a
+/// copy of this rule there).
 pub fn safe_href(url: &str) -> &str {
     let trimmed = url.trim();
     let lower = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();

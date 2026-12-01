@@ -3,11 +3,11 @@
 // is a thin helper that builds the `hx-vals` payload for a declarative
 // `hx-post` on the corresponding `/api/library/...` endpoint.
 //
-// Issue #166 — `setMonitoring` was here too; it moved to declarative
-// `hx-post` + `hx-trigger="change"` on the `#monitor-mode` dropdown in
-// `templates/series.html`. The server returns `HX-Refresh: true` for
-// the HTMX branch so the page reloads after a mode change, equivalent
-// to the prior `location.reload()` call.
+// Issue #166 — `setMonitoring` was here too; the monitoring mode is now
+// the toolbar's Episode monitoring menu in `templates/series.html`, each
+// row a declarative `hx-post`. The handler answers with the
+// `ryokan-monitoring-changed` event, which `applyMonitoringState`
+// (series_episode_actions.js) applies without a reload.
 
 var overrideTargetEpisode = null;
 
@@ -89,13 +89,7 @@ function openManualOverride(epNumber, currentSource, currentResolution, isRemux,
         resSelect.value = resCandidate.toLowerCase() === 'unknown' ? '1080p' : resCandidate;
     }
     if (status) status.textContent = '';
-    if (modal) modal.style.display = 'flex';
-}
-
-function closeManualOverride(event) {
-    if (event && event.target !== event.currentTarget) return;
-    const modal = document.getElementById('override-modal');
-    if (modal) modal.style.display = 'none';
+    window.ryokanModal.open(modal);
 }
 
 // Issue #166 — applyManualOverride / clearManualOverride / reclassifyEpisode
@@ -160,3 +154,152 @@ function manualOverrideReclassifyVals() {
 // `/api/library/search-overrides` and swaps the rendered
 // `partials/series/save_status_pill.html` into
 // `#series-search-overrides-status`.
+
+// ── Edit series dialog (#series-edit-modal in templates/series.html):
+// the folder, the two upgrade switches and the search overrides. Opened
+// by the toolbar's Edit button. The switches and the form post on their
+// own (`hx-post` in the template), and closing is the dialog
+// controller's (base.js), so this only clears the status and opens it.
+function openSeriesEdit() {
+    // A "Saved" pill from the last visit says nothing about this one.
+    const status = document.getElementById('series-search-overrides-status');
+    if (status) status.replaceChildren();
+    window.ryokanModal.open('series-edit-modal');
+}
+
+// ── Table options dialog (#table-options-modal): which columns the
+// episodes table shows and in which order. The choice itself, its
+// defaults, the `<html data-ep-hide>` attribute the stylesheet reads
+// and the moving of the table's cells all belong to
+// `window.ryokanEpisodeColumns` (templates/base.html); this is only the
+// dialog. Every change is saved as it is made, so the table behind the
+// dialog follows along.
+
+// Put the dialog's rows in the saved order and tick the shown ones.
+function syncTableOptions() {
+    const list = document.getElementById('table-options-list');
+    if (!list || !window.ryokanEpisodeColumns) return;
+    const state = window.ryokanEpisodeColumns.read();
+    state.order.forEach(function (key) {
+        const item = list.querySelector('[data-col-option="' + key + '"]');
+        if (item) list.appendChild(item);
+    });
+    list.querySelectorAll('input[data-col]').forEach(function (box) {
+        box.checked = !!state.show[box.dataset.col];
+        box.closest('.col-item').classList.toggle('is-off', !box.checked);
+    });
+}
+
+// Save the order the dialog's rows are in now.
+function commitColumnOrder(list) {
+    if (!window.ryokanEpisodeColumns) return;
+    const state = window.ryokanEpisodeColumns.read();
+    state.order = Array.from(list.children).map(function (item) { return item.dataset.colOption; });
+    window.ryokanEpisodeColumns.save(state);
+}
+
+function announceColumnMove(list, item) {
+    const live = document.getElementById('table-options-live');
+    if (!live) return;
+    const items = Array.from(list.children);
+    live.textContent = item.dataset.colName + ' moved to position ' + (items.indexOf(item) + 1) + ' of ' + items.length + '.';
+}
+
+// Dragging a row by its grip. The row does not float under the
+// pointer: it steps into each slot as the pointer crosses that slot's
+// middle, so the list always shows the order a release would leave.
+// Pointer events with capture, so it works the same for a mouse, a
+// pen and a finger, and a release outside the dialog still ends it.
+//
+// The dragged row itself is never moved in the document: the other
+// rows are moved around it. Re-inserting an element releases its
+// pointer capture, and the release event then goes to whatever is
+// under the pointer, so a drag that moved its own row never ended.
+function startColumnDrag(ev) {
+    const grip = ev.target.closest('.col-grip');
+    if (!grip || ev.button !== 0) return;
+    const item = grip.closest('.col-item');
+    const list = item.parentElement;
+    const before = Array.from(list.children).indexOf(item);
+    ev.preventDefault();
+    grip.focus();
+    try { grip.setPointerCapture(ev.pointerId); } catch (_) {}
+    item.classList.add('is-dragging');
+    list.classList.add('is-sorting');
+
+    function onMove(e) {
+        const others = Array.from(list.children).filter(function (el) { return el !== item; });
+        // The slot the pointer is in: one past every other row whose
+        // middle is above it.
+        let slot = 0;
+        others.forEach(function (other) {
+            const box = other.getBoundingClientRect();
+            if (e.clientY > box.top + box.height / 2) slot += 1;
+        });
+        if (slot === Array.from(list.children).indexOf(item)) return;
+        others.forEach(function (other, i) {
+            if (i < slot) list.insertBefore(other, item);
+            else list.appendChild(other);
+        });
+    }
+    function onEnd() {
+        grip.removeEventListener('pointermove', onMove);
+        grip.removeEventListener('pointerup', onEnd);
+        grip.removeEventListener('pointercancel', onEnd);
+        item.classList.remove('is-dragging');
+        list.classList.remove('is-sorting');
+        if (Array.from(list.children).indexOf(item) !== before) {
+            commitColumnOrder(list);
+            announceColumnMove(list, item);
+        }
+    }
+    grip.addEventListener('pointermove', onMove);
+    grip.addEventListener('pointerup', onEnd);
+    grip.addEventListener('pointercancel', onEnd);
+}
+
+// The same move from the keyboard: Up and Down while a grip has focus.
+// The neighbor steps over the row, for the same reason as above: the
+// grip keeps its focus because it is not the element that moved.
+function moveColumnWithKeys(ev) {
+    const grip = ev.target.closest('.col-grip');
+    if (!grip || (ev.key !== 'ArrowUp' && ev.key !== 'ArrowDown')) return;
+    const item = grip.closest('.col-item');
+    const list = item.parentElement;
+    const up = ev.key === 'ArrowUp';
+    const other = up ? item.previousElementSibling : item.nextElementSibling;
+    ev.preventDefault();
+    if (!other) return;
+    list.insertBefore(other, up ? item.nextSibling : item);
+    commitColumnOrder(list);
+    announceColumnMove(list, item);
+}
+
+function openTableOptions() {
+    const modal = document.getElementById('table-options-modal');
+    if (!modal) return;
+    const list = document.getElementById('table-options-list');
+    // A boosted navigation brings a new list element, so the listeners
+    // are bound per element and not once per page load.
+    if (list && !list.dataset.bound) {
+        list.dataset.bound = '1';
+        list.addEventListener('pointerdown', startColumnDrag);
+        list.addEventListener('keydown', moveColumnWithKeys);
+    }
+    syncTableOptions();
+    window.ryokanModal.open(modal);
+}
+
+function setEpisodeColumn(box) {
+    if (!window.ryokanEpisodeColumns) return;
+    const state = window.ryokanEpisodeColumns.read();
+    state.show[box.dataset.col] = box.checked;
+    window.ryokanEpisodeColumns.save(state);
+    box.closest('.col-item').classList.toggle('is-off', !box.checked);
+}
+
+function resetEpisodeColumns() {
+    if (!window.ryokanEpisodeColumns) return;
+    window.ryokanEpisodeColumns.reset();
+    syncTableOptions();
+}

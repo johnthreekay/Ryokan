@@ -291,8 +291,6 @@
 
 .log-col-cat { width: 140px; color: var(--text-dim); font-size: 12px; white-space: nowrap; }
 
-.log-col-msg { }
-
 .log-message { color: var(--text); }
 
 .log-detail {
@@ -461,7 +459,6 @@
     color: var(--accent);
     margin-right: 6px;
 }
-
 
 /* ─── Credits tab (colophon) ──────────────────────────────────
  * Editorial-column treatment — prose paragraphs, not bullet lists.
@@ -684,7 +681,6 @@
 .notif-modal-test-result.ok  { color: var(--green); }
 .notif-modal-test-result.err { color: var(--red); }
 
-
 .notif-card-add {
     font: inherit;
 }
@@ -753,7 +749,6 @@
 .notif-modal-form fieldset.settings-subform > .form-hint {
     margin: -2px 0 6px;
 }
-
 
 /* ── Backup tab (issue #126) ─────────────────────────────────────── */
 .backup-options {
@@ -939,4 +934,36 @@
     .logs-actions .log-count {
         margin-right: auto;
     }
+}
+
+/* ── Needs Review table ───────────────────────────────────────────
+   The cells' padding, rule and alignment, which every cell used to
+   carry as its own inline style. */
+.review-table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.review-table th,
+.review-table td {
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+}
+
+.review-table .review-col-select {
+    width: 36px;
+    padding: 8px 4px;
+    text-align: center;
+}
+
+.review-table .review-col-confidence {
+    text-align: right;
+}
+
+.review-table .review-col-release {
+    max-width: 360px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }

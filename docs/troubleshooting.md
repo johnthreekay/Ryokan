@@ -123,7 +123,7 @@ The page updates download progress every 5 seconds. If something looks wrong, re
 
 ### I deleted an episode or series by accident
 
-If you have a recycle bin set under Settings → General, open the Library page and click the recycle bin icon in the toolbar. Each deleted episode or series folder has a **Restore** button.
+If you have a recycle bin set under Settings → General, open **Library → Recycle Bin** in the sidebar. Each deleted episode or series folder has a **Restore** button.
 
 Restoring a series folder brings back the files but not the library entry. Add the series again and Ryokan finds the files.
 

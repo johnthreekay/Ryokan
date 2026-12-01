@@ -320,7 +320,9 @@ mod e2e {
     hx-post="/api/library/episode-monitoring"
     hx-vals='{"series_id": {{ series_id }}, "episode_number": {{ episode_number }}, "monitored": {% if monitored %}false{% else %}true{% endif %}}'
     hx-target="this"
-    hx-swap="outerHTML">{% if monitored %}Yes{% else %}No{% endif %}</button>
+    hx-swap="outerHTML"
+    aria-pressed="{% if monitored %}true{% else %}false{% endif %}"
+    aria-label="Monitor episode {{ episode_number }}">bookmark</button>
 </body>
 </html>
 "#,
@@ -713,6 +715,10 @@ window.addEventListener('DOMContentLoaded', function () {
                 post(crate::handlers::downloads::api_blocklist_remove),
             )
             // The queue's poll and its Pause button.
+            .route(
+                "/downloads/queue",
+                get(crate::handlers::downloads::downloads_queue),
+            )
             .route("/api/torrents", get(crate::handlers::search::get_torrents))
             .route(
                 "/api/downloads/pause",
@@ -763,11 +769,22 @@ window.addEventListener('DOMContentLoaded', function () {
                 get(crate::handlers::settings::setup_library::setup_library_page)
                     .post(crate::handlers::settings::setup_library::setup_library_submit),
             )
-            // The library's add-series Monitor Episodes dialog posts
-            // here (`tests/browser/add-series-monitor.spec.js`).
+            // The Add New page and the Monitor Episodes dialog it
+            // shows after an add, which posts to the second route
+            // (`tests/browser/add-series-monitor.spec.js`).
+            .route(
+                "/library/add",
+                get(crate::handlers::library::shell::add_page),
+            )
             .route(
                 "/api/library/monitoring",
                 post(crate::handlers::library::crud::set_monitoring),
+            )
+            // The top bar search box's dropdown
+            // (`tests/browser/shell-search.spec.js`).
+            .route(
+                "/shell/search",
+                get(crate::handlers::library::shell::search),
             )
             .route("/search", get(crate::handlers::search::search_page))
             .route("/system", get(crate::handlers::system::system_page))
@@ -841,6 +858,25 @@ window.addEventListener('DOMContentLoaded', function () {
             .route(
                 "/api/indexers/test",
                 post(crate::handlers::settings::indexers::settings_indexers_test_stateless),
+            )
+            // Settings → API Keys: the tab's htmx actions and the
+            // reveal endpoint its Show button reads, for
+            // `tests/browser/api-keys.spec.js`.
+            .route(
+                "/settings/api-keys/create",
+                post(crate::handlers::api_keys::ui_create),
+            )
+            .route(
+                "/settings/api-keys/{id}/toggle",
+                post(crate::handlers::api_keys::ui_toggle),
+            )
+            .route(
+                "/settings/api-keys/{id}/delete",
+                post(crate::handlers::api_keys::ui_delete),
+            )
+            .route(
+                "/api/api-keys/{id}/reveal",
+                axum::routing::get(crate::handlers::api_keys::reveal),
             )
             .route(
                 "/settings/download-clients/delete",

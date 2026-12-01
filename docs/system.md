@@ -29,10 +29,6 @@ Ryokan's background tasks, such as the watch-list sync, post-processing, the upg
 
 If a feature seems stuck, check here whether its task is running and what the last run reported.
 
-## Import Library
-
-A wizard for anime you already have on disk. See [Importing an existing library](manual-import.md).
-
 ## Backup
 
 Create backups, keep them in a folder, and restore from one.

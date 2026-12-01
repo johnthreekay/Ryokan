@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
     {# Per-tab toast. Page-level alert was dropped from
        settings.html so every tab anchors its alerts inside
        `.tabbed-content` rather than spanning the breakout
@@ -153,22 +154,15 @@
        a hard refresh would land it on a URL where the IIFE could
        see `edit_id`. Letting the server own the open/closed initial
        state cuts JS out of the timing-sensitive path entirely. #}
-    <div class="modal-backdrop" id="cf-editor-modal" style="display:{% if let Some(_) = custom_format_edit %}flex{% else %}none{% endif %}" hx-ignore>
-        <div class="modal cf-editor-modal" style="max-width:780px"
-             role="dialog" aria-modal="true" aria-labelledby="cf-editor-modal-title">
-            <div class="modal-header">
-                <h3 id="cf-editor-modal-title">{% if let Some(edit) = custom_format_edit %}Edit Custom Format{% else %}Add Custom Format{% endif %}</h3>
-                <button class="btn-icon" type="button" onclick="closeCfEditorModal()" aria-label="Close">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                </button>
-            </div>
+    {%- let cf_editor_title -%}{%- if custom_format_edit.is_some() -%}Edit Custom Format{%- else -%}Add Custom Format{%- endif -%}{%- endlet %}
+    {% call ui::modal("cf-editor-modal", cf_editor_title, box_class = "cf-editor-modal", max_width = "780px", starts_open = custom_format_edit.is_some(), backdrop_attrs = "hx-ignore") %}
             {# Upsert form wraps only the body. The Save button in the
                footer uses the HTML5 `form="cf-upsert-form"` attribute to
                submit from outside the form element, which lets the
                Delete form sit in the same footer without being nested
                (invalid HTML) or colliding on submit. #}
             <form id="cf-upsert-form" method="post" action="/settings/custom-formats/upsert" class="settings-form cf-editor-form">
-                <div class="modal-body" style="padding:16px 24px">
+                <div class="modal-body modal-body-compact">
                     <p class="cf-section-desc" style="margin-top:0">A full Sonarr v4 Custom Format object. Invalid JSON is rejected on save.</p>
                     {% if let Some(edit) = custom_format_edit %}
                     <input type="hidden" name="id" value="{{ edit.row.id }}">
@@ -180,28 +174,23 @@
                     {% endif %}
                     {% endif %}
                     <div class="form-row">
-                        <div class="form-group">
-                            <label for="cf_name">Name</label>
+                        {% call ui::field("Name", for_id = "cf_name") %}
                             <input type="text" name="name" id="cf_name" required
                                 value="{% if let Some(edit) = custom_format_edit %}{{ edit.row.name }}{% endif %}">
-                        </div>
-                        <div class="form-group">
-                            <label for="cf_score">Score</label>
+                        {% endcall %}
+                        {% call ui::field("Score", for_id = "cf_score") %}
                             <input type="number" name="score" id="cf_score" required
                                 value="{% if let Some(edit) = custom_format_edit %}{{ edit.row.score }}{% else %}0{% endif %}">
-                        </div>
+                        {% endcall %}
                     </div>
-                    <div class="form-group">
-                        <label for="cf_trash_id">Trash ID <span class="form-hint">(optional)</span></label>
+                    {% call ui::field("Trash ID <span class=\"form-hint\">(optional)</span>", for_id = "cf_trash_id") %}
                         <input type="text" name="trash_id" id="cf_trash_id" placeholder="e.g. ed38b0b3..."
                             value="{% if let Some(edit) = custom_format_edit %}{% if let Some(tid) = edit.row.trash_id.as_ref() %}{{ tid }}{% endif %}{% endif %}">
-                    </div>
-                    <div class="form-group">
-                        <label for="cf_json">Sonarr v4 Custom Format JSON</label>
+                    {% endcall %}
+                    {% call ui::field("Sonarr v4 Custom Format JSON", for_id = "cf_json", field_hint = "A top-level <code>trash_description</code> field is preserved verbatim and shown above when editing.") %}
                         <textarea name="json" id="cf_json" rows="14" required spellcheck="false"
                             placeholder='{ "name": "My CF", "specifications": [ ... ] }'>{% if let Some(edit) = custom_format_edit %}{{ edit.row.json }}{% endif %}</textarea>
-                        <span class="form-hint">A top-level <code>trash_description</code> field is preserved verbatim and shown above when editing.</span>
-                    </div>
+                    {% endcall %}
                 </div>
             </form>
             {# Footer uses `margin-left: auto` on the right-side button
@@ -211,7 +200,7 @@
                stuck at the start when the Delete form was JS-hidden
                during the in-place Add reset (flex space-between with
                one child aligns to start). #}
-            <div class="modal-footer" style="padding:12px 24px;border-top:1px solid var(--border);gap:8px;display:flex;align-items:center">
+            <div class="modal-footer modal-footer-compact">
                 {# Delete lives on the left so it doesn't sit adjacent to
                    Save Changes (reduces the chance of a misclick). Only
                    rendered when editing; hidden by JS for the in-place
@@ -229,14 +218,13 @@
                 </form>
                 {% endif %}
                 <div style="display:flex;gap:8px;margin-left:auto">
-                    <button type="button" class="btn btn-secondary" onclick="closeCfEditorModal()">Cancel</button>
+                    <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
                     <button type="submit" form="cf-upsert-form" class="btn btn-primary" id="cf-upsert-submit">
                         {% if custom_format_edit.is_some() %}Save Changes{% else %}Create Custom Format{% endif %}
                     </button>
                 </div>
             </div>
-        </div>
-    </div>
+    {% endcall %}
     {% endif %}
 
     {# ── Import (#11.3) ─────────────────────────────────────────────
@@ -326,16 +314,14 @@
         {% else %}
         <form method="post" action="/settings/custom-formats/import" class="settings-form">
             <p class="cf-section-desc" style="margin-top:0">Paste a Sonarr v4 export or upload a .json file. A single object, an array, or a <code class="nowrap">{"custom_formats": [...]}</code> wrapper all work. Nothing is written until you review the preview.</p>
-            <div class="form-group">
-                <label for="cf_import_file">Upload JSON file <span class="form-hint">(optional; fills the textarea below)</span></label>
+            {% call ui::field("Upload JSON file <span class=\"form-hint\">(optional; fills the textarea below)</span>", for_id = "cf_import_file") %}
                 <input type="file" id="cf_import_file" accept="application/json,.json"
                     onchange="cfImportFilePicked(this)">
-            </div>
-            <div class="form-group">
-                <label for="cf_import_payload">Paste Sonarr v4 CF export</label>
+            {% endcall %}
+            {% call ui::field("Paste Sonarr v4 CF export", for_id = "cf_import_payload") %}
                 <textarea name="payload" id="cf_import_payload" rows="10" spellcheck="false"
                     placeholder='[{"name": "...", "specifications": [...], "score": 100}, ...]' required></textarea>
-            </div>
+            {% endcall %}
             <button type="submit" class="btn btn-primary">Preview &amp; Import</button>
         </form>
         {% endif %}

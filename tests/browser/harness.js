@@ -354,6 +354,30 @@ export async function waitForPath(page, expectedPath, timeout = 5000) {
   }
 }
 
+/**
+ * Click the app sidebar's link for `href` and wait for the URL's path
+ * to become `expectedPath`. At drawer widths (900px and below) the
+ * sidebar is closed until the top bar's menu button opens it, so that
+ * click comes first. `href` also matches an entry that adds a query
+ * to it: '/downloads' finds Queue (`/downloads?tab=queue`).
+ */
+export async function clickSidebarLink(page, href, expectedPath) {
+  const toggle = page.locator('[data-sidebar-toggle]').first();
+  if (await toggle.isVisible()) {
+    await withMessage(toggle.click(), 'open the sidebar drawer');
+    await withMessage(
+      page.locator('#app-sidebar.is-open').waitFor({ state: 'visible', timeout: 5000 }),
+      'sidebar drawer open',
+    );
+  }
+  const link = page
+    .locator(`#app-sidebar a[href="${href}"], #app-sidebar a[href^="${href}?"]`)
+    .first();
+  await withMessage(link.waitFor({ state: 'attached', timeout: 5000 }), `sidebar link ${href}`);
+  await withMessage(link.click(), `click ${href}`);
+  await waitForPath(page, expectedPath, 5000);
+}
+
 /** Wait until a JavaScript expression, evaluated in the page, is truthy. */
 export async function waitForJsTruthy(page, expr, timeout = 5000) {
   const deadline = Date.now() + timeout;

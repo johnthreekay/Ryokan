@@ -1,0 +1,28 @@
+{#- One card per search result: the phone layout of the same list
+    (pages/search.css shows the cards and hides the table below the
+    phone breakpoint). Rendered wherever rows.html is, for the same
+    results. -#}
+{% for r in results %}
+<div class="result-card {% if r.is_batch %}is-batch{% endif %} {% if r.is_trusted %}is-trusted{% endif %}" data-name="{{ r.title }}" data-size-human="{{ r.size }}" data-seeders="{{ r.seeders }}" data-info-hash="{{ r.info_hash }}" data-group="{{ r.group }}"{% if let Some(idx) = r.indexer_id %} data-indexer-id="{{ idx }}"{% endif %}>
+    <div class="result-card-header">
+        <span class="score-badge {% if r.score >= 60 %}score-high{% else if r.score >= 30 %}score-mid{% else %}score-low{% endif %}">{{ r.score }}</span>
+        <a class="result-card-title" href="{{ r.safe_link() }}" target="_blank" rel="noopener">{{ r.title }}</a>
+    </div>
+    <div class="result-card-tags">
+        {% if r.is_batch %}<span class="tag tag-batch">BATCH</span>{% endif %}
+        {% if r.is_trusted %}<span class="tag tag-trusted">TRUSTED</span>{% endif %}
+        {% if !r.group.is_empty() %}<span class="tag tag-group">{{ r.group }}</span>{% endif %}
+        {% if !r.resolution.is_empty() %}<span class="tag tag-res">{{ r.resolution }}p</span>{% endif %}
+    </div>
+    <div class="result-card-footer">
+        <span class="result-card-meta">{{ r.size }}</span>
+        <span class="result-card-meta"><span class="seed-count">{{ r.seeders }}</span> S</span>
+        <span class="result-card-meta"><span class="leech-count">{{ r.leechers }}</span> L</span>
+        {% if !r.magnet.is_empty() %}
+        <button class="btn btn-grab" data-grab-url="{{ r.magnet }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
+        {% else if !r.torrent.is_empty() %}
+        <button class="btn btn-grab" data-grab-url="{{ r.torrent }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
+        {% endif %}
+    </div>
+</div>
+{% endfor %}

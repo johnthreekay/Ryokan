@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 
 {% block title %} - Wanted{% endblock %}
 
@@ -53,8 +54,7 @@
    series page's inline handlers. The "Search for" dropdown is the
    server-rendered menu from /wanted/search-menu: batch releases, the
    whole wanted set in one search (no batches), or one episode. #}
-<div class="modal-backdrop" id="wanted-isearch-modal" style="display:none">
-    <div class="modal modal-ep" role="dialog" aria-modal="true" aria-labelledby="wanted-isearch-title">
+{% call ui::modal_shell("wanted-isearch-modal", "wanted-isearch-title", box_class = "modal-ep") %}
         <div class="modal-header">
             <div class="wanted-isearch-heading">
                 <h3 id="wanted-isearch-title">Interactive search</h3>
@@ -64,13 +64,10 @@
                     <div id="wanted-isearch-pick"></div>
                 </div>
             </div>
-            <button class="btn-icon" type="button" data-wanted-isearch-close aria-label="Close">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
+            {{ ui::close_button() }}
         </div>
         <div class="modal-body is-modal-scroll" id="wanted-isearch-body"></div>
-    </div>
-</div>
+{% endcall %}
 
 <script>
 // Same flag the series page sets: a batch grab from the modal opens

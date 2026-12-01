@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 {# Interactive file-picker modal (issue #83). Opened by
    openGrabPicker() in grab_picker.js when the user hits Grab on a
    batch release. Single-file releases bypass this and take the
@@ -12,16 +13,13 @@
    `document.getElementById`. A second include on the same page would
    produce duplicate IDs and the JS would silently target the first
    one only. #}
-<div class="modal-backdrop" id="grab-picker-modal" style="display:none">
-    <div class="modal grab-picker-modal" role="dialog" aria-modal="true" aria-labelledby="grab-picker-title">
+{% call ui::modal_shell("grab-picker-modal", "grab-picker-title", box_class = "grab-picker-modal") %}
         <div class="modal-header">
             <div class="grab-picker-header-meta">
                 <div id="grab-picker-title" class="grab-picker-title">Release</div>
                 <div id="grab-picker-subtitle" class="grab-picker-subtitle"></div>
             </div>
-            <button class="btn-icon" type="button" id="grab-picker-close" aria-label="Close">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
+            {{ ui::close_button() }}
         </div>
         <div id="grab-picker-toolbar" class="grab-picker-toolbar" style="display:none">
             <div class="grab-picker-view-toggle" role="tablist" aria-label="File view">
@@ -42,5 +40,4 @@
                 <button type="button" class="btn btn-primary" id="grab-picker-confirm">Confirm</button>
             </div>
         </div>
-    </div>
-</div>
+{% endcall %}

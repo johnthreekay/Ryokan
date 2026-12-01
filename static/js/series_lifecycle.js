@@ -7,8 +7,7 @@
 
 function addSeries() {
     const btn = document.getElementById('btn-track');
-    btn.disabled = true;
-    btn.textContent = '...';
+    setBusyButton(btn, true, 'Adding…');
 
     fetch('/api/library/add', {
         method: 'POST',
@@ -35,8 +34,10 @@ function addSeries() {
         return data;
     })
     .then(data => {
-        btn.textContent = 'Added';
-        btn.className = 'btn btn-success';
+        // Stays disabled: the page reloads into the tracked view.
+        btn.classList.remove('is-loading');
+        const label = btn.querySelector('.btn-label');
+        if (label) label.textContent = 'Added';
         if (data.hydrating) {
             window.ryokanToast({
                 kind: 'info',
@@ -50,8 +51,7 @@ function addSeries() {
         }
     })
     .catch(err => {
-        btn.textContent = 'Error';
-        btn.className = 'btn btn-danger';
+        setBusyButton(btn, false);
         window.ryokanToast({
             kind: 'error',
             category: 'library',
@@ -66,46 +66,31 @@ function removeSeries(dbId) {
     // a ryokanConfirm call because library-remove needs to render concrete
     // stakes (path, file count, size) that the generic confirm primitive
     // can't represent. See the #remove-series-modal block above.
-    const modal = document.getElementById('remove-series-modal');
     const cancelBtn = document.getElementById('remove-series-cancel');
-    const closeBtn = document.getElementById('remove-series-close');
     const confirmBtn = document.getElementById('remove-series-confirm');
     // A fresh open starts with the sync-exclusion box unticked; a tick
     // from a dialog that was cancelled must not carry over.
     const excludeBox = document.getElementById('remove-series-exclude');
     if (excludeBox) excludeBox.checked = false;
 
-    function close() {
-        modal.style.display = 'none';
-        cancelBtn.removeEventListener('click', close);
-        closeBtn.removeEventListener('click', close);
-        confirmBtn.removeEventListener('click', doRemove);
-        modal.removeEventListener('click', onBackdrop);
-        document.removeEventListener('keydown', onKey);
+    // Cancel, the X, Escape and a click outside are the dialog
+    // controller's (base.js). Assigned, not added, so opening it twice
+    // leaves one handler.
+    if (confirmBtn) {
+        confirmBtn.onclick = function () {
+            window.ryokanModal.close('remove-series-modal');
+            performRemoveSeries(dbId);
+        };
     }
-    function onBackdrop(ev) { if (ev.target === modal) close(); }
-    function onKey(ev) { if (ev.key === 'Escape') close(); }
-    function doRemove() {
-        close();
-        performRemoveSeries(dbId);
-    }
-
-    cancelBtn.addEventListener('click', close);
-    closeBtn.addEventListener('click', close);
-    confirmBtn.addEventListener('click', doRemove);
-    modal.addEventListener('click', onBackdrop);
-    document.addEventListener('keydown', onKey);
-    modal.style.display = 'flex';
+    window.ryokanModal.open('remove-series-modal');
     // Focus Cancel by default so a stray Enter keypress can't
     // surprise-trigger the destructive action.
-    setTimeout(function() { cancelBtn.focus(); }, 10);
+    setTimeout(function() { if (cancelBtn) cancelBtn.focus(); }, 10);
 }
 
 function performRemoveSeries(dbId) {
     const btn = document.getElementById('btn-track');
-    const originalText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = '...';
+    setBusyButton(btn, true, 'Deleting…');
 
     fetch('/api/library/remove', {
         method: 'POST',
@@ -183,7 +168,54 @@ function performRemoveSeries(dbId) {
             title: 'Remove failed',
             body: err && err.message ? err.message : 'unknown error',
         });
-        btn.disabled = false;
-        btn.textContent = originalText;
+        setBusyButton(btn, false);
+    });
+}
+
+// Refresh and scan (the toolbar's first button): this series' metadata
+// and air dates fetched again and its folder scanned, then a reload so
+// the page shows what came back. The toast outlives the reload (live
+// toasts are restored on a full load), so the result is read on the
+// refreshed page. A failure keeps the page as it is: there is nothing
+// new to show, and the message says why.
+function refreshAndScanSeries(btn) {
+    if (!SD.dbId || (btn && btn.disabled)) return;
+    setBusyButton(btn, true, 'Refreshing…');
+    const toast = window.ryokanToast({
+        kind: 'info',
+        category: 'library',
+        title: 'Refreshing series',
+        body: SD.titleEnglish || SD.titleRomaji || SD.titleNative || '',
+        sticky: true,
+        busy: true,
+    });
+    fetch('/api/library/refresh', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: new URLSearchParams({ series_id: SD.dbId }),
+    })
+    .then(async r => {
+        // Success is JSON, a failure is the handler's plain-text reason.
+        if (!r.ok) throw new Error((await r.text()) || 'Refresh failed');
+        return r.json().catch(() => ({}));
+    })
+    .then(data => {
+        const classified = Number(data.files_classified) || 0;
+        toast.finalize({
+            kind: 'success',
+            title: 'Series refreshed',
+            body: classified > 0
+                ? `Metadata updated. ${classified} file${classified === 1 ? ' was' : 's were'} classified.`
+                : 'Metadata updated and the folder scanned.',
+        });
+        window.location.reload();
+    })
+    .catch(err => {
+        setBusyButton(btn, false);
+        toast.finalize({
+            kind: 'error',
+            title: 'Refresh failed',
+            body: err && err.message ? err.message : 'The request did not complete.',
+        });
     });
 }

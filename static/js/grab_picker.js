@@ -41,16 +41,9 @@
 
     function $(id) { return document.getElementById(id); }
 
-    function escHtml(s) {
-        // Escapes quotes as well, for attribute values (see series_helpers.js).
-        if (s == null) return '';
-        return String(s)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
-    }
+    // The one HTML escaper is base.js's (quotes included, for attribute
+    // values). This is its name in this file.
+    const escHtml = window.ryokanEscapeHtml;
 
     function formatBytes(bytes) {
         const n = Number(bytes) || 0;
@@ -161,9 +154,10 @@
         resetSession();
     }
 
-    function closeModal() {
-        const modal = $('grab-picker-modal');
-        if (modal) modal.style.display = 'none';
+    // What closing means for the session, however the dialog was
+    // closed (the X, Escape, a click outside, or `closeModal` below):
+    // bound to the dialog's close event in `bindGrabPickerHandlers`.
+    function onPickerClosed() {
         // The last tick state goes out before the session is dropped:
         // the sweep commits it once the heartbeat lapses.
         flushSelectionSync(false);
@@ -172,13 +166,19 @@
         resetSession();
     }
 
+    // Showing and hiding is the dialog controller's (base.js). If the
+    // dialog was not open there is no close event, so tidy up here.
+    function closeModal() {
+        if (!window.ryokanModal.close($('grab-picker-modal'))) onPickerClosed();
+    }
+
     function openModal() {
         const modal = $('grab-picker-modal');
         if (!modal) {
             console.error('[grab-picker] modal element missing — wire templates/search.html');
             return false;
         }
-        modal.style.display = 'flex';
+        window.ryokanModal.open(modal);
         // Reset the confirm button shape explicitly on open. A prior
         // session's `confirmGrab` sets the button to "Sending…" +
         // disabled, and closeModal doesn't undo it; without this,
@@ -588,17 +588,12 @@
         sendSelection(!!useBeacon);
     }
 
-    // The window hooks below are reassigned on every execution of this
-    // script (each boosted visit), so the once-bound document and
-    // window listeners always reach the instance that owns `session`
+    // The window hook below is reassigned on every execution of this
+    // script (each boosted visit), so the once-bound window listener
+    // always reaches the instance that owns `session`
     // (`window.openGrabPicker` is reassigned the same way) rather
     // than the first visit's stale closure.
     window.__ryokanGrabPickerFlush = function () { flushSelectionSync(true); };
-    window.__ryokanGrabPickerEscape = function () {
-        if (!session) return false;
-        closeModal();
-        return true;
-    };
     if (!window.__ryokanGrabPickerPageHideBound) {
         window.__ryokanGrabPickerPageHideBound = true;
         window.addEventListener('pagehide', () => {
@@ -760,16 +755,14 @@
     // hx-boost re-runs this script on every nav-back, but
     // DOMContentLoaded only fires on the very first full page load —
     // after that, a listener attached to it never executes. Without
-    // the readyState check the grab-picker modal's close / confirm /
-    // view / Escape / filter handlers would fail to bind on every
-    // revisit and the modal would be unresponsive.
+    // the readyState check the grab-picker modal's confirm / view /
+    // filter handlers and its close teardown would fail to bind on
+    // every revisit and the modal would be unresponsive.
     //
     // Per-element `dataset.bound` guards prevent the per-button
-    // listeners from accumulating; `__ryokanGrabPickerKeyHandlerBound`
-    // gates the document-level keydown listener since `document`
-    // persists across body swaps.
+    // listeners from accumulating. Closing itself (the X, Escape, a
+    // click outside) is the dialog controller's (base.js).
     function bindGrabPickerHandlers() {
-        const close = $('grab-picker-close');
         const backdrop = $('grab-picker-modal');
         const confirm = $('grab-picker-confirm');
         const flatBtn = $('grab-picker-view-flat');
@@ -780,13 +773,10 @@
             el.dataset.gpBound = '1';
             el.addEventListener(ev, handler);
         }
-        bindOnce(close, 'click', closeModal);
-        if (backdrop && backdrop.dataset.gpBound !== '1') {
-            backdrop.dataset.gpBound = '1';
-            backdrop.addEventListener('click', ev => {
-                if (ev.target === backdrop) closeModal();
-            });
-        }
+        // The dialog's element is new on every visit and this script
+        // runs again with it, so the handler bound here always belongs
+        // to the instance that owns `session`.
+        bindOnce(backdrop, 'ryokan:modal-close', onPickerClosed);
         bindOnce(confirm, 'click', confirmGrab);
         bindOnce(flatBtn, 'click', () => {
             if (session) { session.view = 'flat'; renderFileList(); }
@@ -794,20 +784,6 @@
         bindOnce(treeBtn, 'click', () => {
             if (session) { session.view = 'tree'; renderFileList(); }
         });
-
-        // Escape goes through the window hook (see the selection-sync
-        // block) so the once-bound listener never reads a stale
-        // `session`; claiming the event keeps a page's own Escape
-        // handler (the Wanted page's search modal) from closing its
-        // modal in the same keypress.
-        if (!window.__ryokanGrabPickerKeyHandlerBound) {
-            window.__ryokanGrabPickerKeyHandlerBound = true;
-            document.addEventListener('keydown', ev => {
-                if (ev.key !== 'Escape' || ev.defaultPrevented) return;
-                const close = window.__ryokanGrabPickerEscape;
-                if (typeof close === 'function' && close()) ev.preventDefault();
-            });
-        }
 
         // Toolbar filter buttons. The buttons themselves are part of
         // the grab-picker modal markup so they're fresh elements on

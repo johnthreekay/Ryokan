@@ -31,15 +31,18 @@ use crate::services::logger;
 /// selected kind. Pre-this-helper the templates hardcoded the torznab
 /// hint and the JS `applyIndexerKindCopy` ran post-paint to swap it
 /// for newznab rows — visible flash on every Edit-on-newznab open.
-/// Keep these strings in lockstep with `INDEXER_KIND_COPY` in
-/// `static/js/settings.js`; the JS path still owns the live
-/// kind-flip case (user toggles the dropdown after the form is open).
+/// These are the only copy of the strings: each `<option>` of the
+/// Kind dropdown carries its kind's hint and placeholder as `data-`
+/// attributes ([`kind_options`],
+/// `partials/settings/indexers/kind_options.html`), and
+/// `applyIndexerKindCopy` in `static/js/settings.js` reads them from
+/// there when the user picks another kind. The script used to keep a
+/// second copy (`INDEXER_KIND_COPY`) in step with these by hand.
 pub const TORZNAB_API_KEY_HINT: &str = "Sent in the request URL per torznab spec; appears in Prowlarr / Jackett access logs and any reverse-proxy logs in front of them. Find this key in Prowlarr Settings \u{2192} General (or Jackett's UI).";
 pub const NEWZNAB_API_KEY_HINT: &str = "Sent in the request URL per newznab spec; the same key Sonarr/Radarr/Prowlarr use against this indexer. For Prowlarr-fronted indexers, find it in Prowlarr Settings \u{2192} General; for direct-to-indexer setups, find it on the indexer's site (e.g. NZBGeek \u{2192} Profile \u{2192} API Key).";
 
 /// Map a kind string to the matching API-key hint text. Falls back
-/// to the torznab hint for unknown values (matches the JS
-/// `INDEXER_KIND_COPY[kind] || INDEXER_KIND_COPY.torznab` shape).
+/// to the torznab hint for unknown values.
 pub fn api_key_hint_for_kind(kind: &str) -> &'static str {
     match kind {
         KIND_NEWZNAB => NEWZNAB_API_KEY_HINT,
@@ -54,6 +57,24 @@ pub fn url_placeholder_for_kind(kind: &str) -> &'static str {
         KIND_NEWZNAB => "https://nzb.indexer.example/api",
         _ => "https://prowlarr.local/{N}/api",
     }
+}
+
+/// One entry of the form's Kind dropdown, with the copy the form shows
+/// while it is picked.
+pub struct IndexerKindOption {
+    pub value: &'static str,
+    pub api_key_hint: &'static str,
+    pub url_placeholder: &'static str,
+}
+
+/// The Kind dropdown, in the order it is shown. Called from the
+/// template.
+pub fn kind_options() -> [IndexerKindOption; 2] {
+    [KIND_TORZNAB, KIND_NEWZNAB].map(|value| IndexerKindOption {
+        value,
+        api_key_hint: api_key_hint_for_kind(value),
+        url_placeholder: url_placeholder_for_kind(value),
+    })
 }
 
 /// Section partial — the entire Indexers fieldset (catalog grid +
@@ -1987,5 +2008,49 @@ mod write_only_secret_tests {
             .await
             .unwrap();
         assert_eq!(key, "ix-secret-456");
+    }
+}
+
+#[cfg(test)]
+mod kind_copy_tests {
+    //! The API key hint and URL placeholder per kind have one home,
+    //! the helpers at the top of this file. Each option of the Kind
+    //! dropdown carries its kind's pair for the script to read when
+    //! the user picks the other kind.
+    use super::*;
+    use crate::test_support::{build_test_app_state, in_memory_pool};
+
+    #[tokio::test]
+    async fn the_add_form_puts_each_kinds_copy_on_its_option() {
+        let state = build_test_app_state(in_memory_pool().await, None);
+        let resp =
+            settings_indexers_add_form(State(state), Query(AddFormQuery { template: None })).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+
+        for option in kind_options() {
+            let start = html
+                .find(&format!("<option value=\"{}\"", option.value))
+                .unwrap_or_else(|| panic!("no option for {}", option.value));
+            let tag = &html[start..html[start..].find('>').unwrap() + start];
+            assert!(
+                tag.contains(&format!(
+                    "data-url-placeholder=\"{}\"",
+                    option.url_placeholder
+                )),
+                "{tag}"
+            );
+            assert!(tag.contains("data-api-key-hint=\""), "{tag}");
+            assert_eq!(
+                tag.contains(" selected"),
+                option.value == KIND_TORZNAB,
+                "{tag}"
+            );
+        }
+        // The hint is on the option escaped, and is the handler's own.
+        assert!(html.contains("per newznab spec"));
+        assert!(html.contains("per torznab spec"));
     }
 }

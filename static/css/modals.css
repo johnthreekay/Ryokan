@@ -23,6 +23,14 @@
     overflow: hidden;
 }
 
+/* The dialog controller (base.js) moves focus onto the box when a
+   dialog opens, so the keyboard starts inside it. The box is not a
+   control: it takes the focus without drawing a ring around the whole
+   dialog. */
+.modal:focus {
+    outline: none;
+}
+
 .modal-header {
     display: flex;
     align-items: center;
@@ -54,6 +62,23 @@
 }
 .modal-footer .modal-footer-spacer {
     flex: 1;
+}
+
+/* A small dialog (a question, a short form, a result to copy) is
+   tighter than a full one: less padding in its body and footer, and
+   its buttons held at the right. These were the same inline style on
+   thirteen elements. */
+.modal-body-compact {
+    padding: 16px 24px;
+}
+
+.modal-footer-compact {
+    padding: 12px 24px;
+    gap: 8px;
+}
+
+.modal-footer-end {
+    justify-content: flex-end;
 }
 
 @media (max-width: 640px) {
@@ -93,11 +118,15 @@
     scrollbar-width: none;
 }
 
-@media (max-width: 640px) {
-    /* Stop above the bottom tab bar (the body's 56px bottom padding). */
-    .ryokan-toast-stack {
-        max-height: calc(100vh - 72px - 56px - 8px);
-        max-height: calc(100dvh - 72px - 56px - 8px);
+/* A page with its own toolbar pinned under the top bar (the library,
+   a series): the stack starts below that bar too, so a toast never
+   sits on the page's tools. On a phone the toolbar scrolls away with
+   the page and the stack keeps its place. */
+@media (min-width: 641px) {
+    body:has(.page-toolbar) .ryokan-toast-stack {
+        top: calc(var(--topbar-h) + var(--page-toolbar-h) + 16px);
+        max-height: calc(100vh - var(--topbar-h) - var(--page-toolbar-h) - 32px);
+        max-height: calc(100dvh - var(--topbar-h) - var(--page-toolbar-h) - 32px);
     }
 }
 

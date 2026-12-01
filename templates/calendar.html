@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 {# Per-page CSS now bundled in base.html — see comment there. #}
 
 {% block title %} - Calendar{% endblock %}
@@ -98,15 +99,7 @@
    page header. Sonarr-style: the URL helper is one click away
    from the calendar surface but doesn't take vertical space on
    the page when not needed. #}
-<div class="modal-backdrop" id="calendar-subscribe-modal" style="display:none"
-     role="dialog" aria-modal="true" aria-labelledby="calendar-subscribe-modal-title">
-    <div class="modal" style="max-width: 560px">
-        <div class="modal-header">
-            <h3 id="calendar-subscribe-modal-title">iCal subscription</h3>
-            <button class="btn-icon" type="button" data-modal-close="calendar-subscribe-modal" aria-label="Close">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
-        </div>
+{% call ui::modal("calendar-subscribe-modal", "iCal subscription", max_width = "560px") %}
         <div class="api-keys-form" style="padding: 4px 0 12px">
             {% if calendar_keys.is_empty() %}
             <div class="api-keys-form-row">
@@ -155,8 +148,7 @@
             </div>
             {% endif %}
         </div>
-    </div>
-</div>
+{% endcall %}
 
 {% endblock %}
 

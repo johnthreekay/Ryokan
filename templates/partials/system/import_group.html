@@ -11,12 +11,12 @@
         </div>
         <div class="import-group-actions">
             {% if g.skipped %}
-            <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML">
+            <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML">
                 <input type="hidden" name="action" value="unskip">
                 <button type="submit" class="btn btn-secondary btn-sm">Include</button>
             </form>
             {% else %}
-            <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML">
+            <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML">
                 <input type="hidden" name="action" value="skip">
                 <button type="submit" class="btn btn-secondary btn-sm">Skip</button>
             </form>
@@ -65,7 +65,7 @@
             <div class="search-bar import-picker-search">
                 <label for="import-picker-q-{{ g.idx }}" class="visually-hidden">Search for a different title</label>
                 <input type="search" id="import-picker-q-{{ g.idx }}" name="q" value="{{ g.query }}" placeholder="Search for a title&hellip;" autocomplete="off" spellcheck="false"
-                       hx-get="/system/import/{{ session_id }}/group/{{ g.idx }}/candidates"
+                       hx-get="/library/import/{{ session_id }}/group/{{ g.idx }}/candidates"
                        hx-trigger="keyup changed delay:400ms, search"
                        hx-target="#import-picker-results-{{ g.idx }}"
                        hx-swap="innerHTML"
@@ -73,7 +73,7 @@
                 <span id="import-picker-spinner-{{ g.idx }}" class="anilist-search-spinner htmx-indicator" aria-hidden="true"></span>
             </div>
             <noscript>
-                <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" class="import-research-form">
+                <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" class="import-research-form">
                     <input type="hidden" name="action" value="research">
                     <input type="text" name="query" value="{{ g.query }}" autocomplete="off">
                     <button type="submit" class="btn btn-secondary btn-sm">Search</button>
@@ -83,7 +83,7 @@
                 {% include "partials/system/import_picker_results.html" %}
             </div>
             {% if g.pick.is_some() %}
-            <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-picker-none">
+            <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-picker-none">
                 <input type="hidden" name="action" value="unpick">
                 <button type="submit" class="btn btn-ghost btn-sm">None of these</button>
             </form>
@@ -103,11 +103,11 @@
                 <tr>
                     <th class="import-col-check">
                         <span class="import-select-all">
-                            <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
+                            <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
                                 <input type="hidden" name="action" value="select_all">
                                 <button type="submit" class="btn btn-ghost btn-sm" title="Include every file">All</button>
                             </form>
-                            <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
+                            <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
                                 <input type="hidden" name="action" value="select_none">
                                 <button type="submit" class="btn btn-ghost btn-sm" title="Exclude every file">None</button>
                             </form>
@@ -125,7 +125,7 @@
                 {% for f in g.files %}
                 <tr class="import-file import-file-{{ f.status_class }}">
                     <td class="import-col-check">
-                        <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
+                        <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
                             <input type="hidden" name="action" value="toggle_file">
                             <input type="hidden" name="file" value="{{ f.idx }}">
                             <input type="checkbox" name="on" value="1"{% if f.selected %} checked{% endif %} onchange="this.form.requestSubmit()" aria-label="Include {{ f.file_name }}">

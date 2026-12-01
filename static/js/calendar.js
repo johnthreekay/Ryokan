@@ -115,24 +115,14 @@
             });
     }
 
+    // Closing is the dialog controller's (base.js).
     if (icalBtn && modal) {
         icalBtn.addEventListener('click', function () {
-            modal.style.display = 'flex';
+            window.ryokanModal.open(modal, icalBtn);
             refreshSubscribeUrl();
         });
     }
     if (keyPicker) keyPicker.addEventListener('change', refreshSubscribeUrl);
-
-    document.querySelectorAll('[data-modal-close="calendar-subscribe-modal"]').forEach(function (el) {
-        el.addEventListener('click', function () {
-            if (modal) modal.style.display = 'none';
-        });
-    });
-    if (modal) {
-        modal.addEventListener('click', function (ev) {
-            if (ev.target === modal) modal.style.display = 'none';
-        });
-    }
 
     if (copyBtn && urlInput) {
         copyBtn.addEventListener('click', function () {

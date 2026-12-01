@@ -24,7 +24,7 @@
     {% if r.is_current %}
     <button type="button" class="btn btn-primary btn-sm btn-add" disabled aria-current="true">Current</button>
     {% else %}
-    <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
+    <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
         <input type="hidden" name="action" value="pick_id">
         <input type="hidden" name="id" value="{{ r.id }}">
         <button type="submit" class="btn btn-primary btn-sm btn-add">Use</button>

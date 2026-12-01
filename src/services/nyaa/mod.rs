@@ -211,10 +211,9 @@ impl SearchResult {
     /// `upload_date` trimmed to just the date portion ("YYYY-MM-DD").
     /// Nyaa publishes timestamps as `YYYY-MM-DD HH:MM` UTC; the search
     /// page renders only the date in the cell with the full UTC
-    /// datetime on hover. Server-pre-rendering this avoids the
-    /// "full date flashes for a second" symptom under hx-boost — the
-    /// template emits the trimmed form directly + a `data-utc-rendered`
-    /// marker so the JS renderer skips it via its idempotency guard.
+    /// datetime on hover (`partials/search/rows.html`, which renders
+    /// the first page and every "Load more" page alike; no script
+    /// touches the cell).
     /// Falls back to the full string when shorter than 10 chars
     /// (defensive — a malformed cell still shows something readable).
     pub fn upload_date_short(&self) -> &str {

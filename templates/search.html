@@ -60,98 +60,17 @@
                 </tr>
             </thead>
             <tbody id="results-body">
-                {% for r in results %}
-                <tr class="{% if r.is_batch && r.is_trusted %}is-batch is-trusted{% else if r.is_batch %}is-batch{% else if r.is_trusted %}is-trusted{% endif %}" data-score="{{ r.score }}" data-name="{{ r.title }}" data-size="{{ r.size_bytes }}" data-size-human="{{ r.size }}" data-date="{{ r.upload_date }}" data-seeders="{{ r.seeders }}" data-leechers="{{ r.leechers }}" data-downloads="{{ r.downloads }}" data-info-hash="{{ r.info_hash }}" data-group="{{ r.group }}"{% if let Some(idx) = r.indexer_id %} data-indexer-id="{{ idx }}"{% endif %}>
-                    <td class="col-score">
-                        <details class="score-details" name="score-breakdown">
-                            <summary class="score-badge {% if r.score >= 60 %}score-high{% else if r.score >= 30 %}score-mid{% else %}score-low{% endif %}" title="Score breakdown">{{ r.score }}</summary>
-                            <div class="score-components">
-                                <div class="score-components-title">Base score breakdown</div>
-                                {% if r.score_breakdown.is_empty() %}
-                                <div class="form-hint">No components fired (score stayed at 0).</div>
-                                {% else %}
-                                <ul>
-                                    {% for c in r.score_breakdown %}
-                                    <li>
-                                        <span class="sc-delta {% if c.delta > 0 %}sc-delta-pos{% else %}sc-delta-neg{% endif %}">{% if c.delta > 0 %}+{% endif %}{{ c.delta }}</span>
-                                        <span class="sc-label">{{ c.label }}</span>
-                                        {% if let Some(detail) = c.detail %}<span class="sc-detail">{{ detail }}</span>{% endif %}
-                                    </li>
-                                    {% endfor %}
-                                </ul>
-                                <div class="form-hint">SeaDex formats cannot match here. Open a series page's interactive search for the full breakdown.</div>
-                                {% endif %}
-                            </div>
-                        </details>
-                    </td>
-                    <td class="col-name">
-                        <a href="{{ r.safe_link() }}" target="_blank" rel="noopener">{{ r.title }}</a>
-                        <div class="result-tags">
-                            {% if r.is_batch %}<span class="tag tag-batch">BATCH</span>{% endif %}
-                            {% if r.is_trusted %}<span class="tag tag-trusted">TRUSTED</span>{% endif %}
-                            {% if !r.group.is_empty() %}<span class="tag tag-group">{{ r.group }}</span>{% endif %}
-                            {% if !r.resolution.is_empty() %}<span class="tag tag-res">{{ r.resolution }}p</span>{% endif %}
-                        </div>
-                    </td>
-                    <td class="col-size">{{ r.size }}</td>
-                    {# Date column. Nyaa publishes "YYYY-MM-DD HH:MM" in UTC.
-                       The cell shows just the date portion (YYYY-MM-DD)
-                       via `renderUploadDates()` in search.js, with the
-                       full UTC datetime on hover via `title`. No timezone
-                       conversion — keeps the column visually uniform and
-                       keeps the data clearly UTC. Server-side default
-                       emits the raw UTC string so the cell has something
-                       visible before the script runs (no FOUC; the
-                       client-side trim is a textContent overwrite). The
-                       global `[data-ts]` "5d ago" treatment from base.js
-                       is deliberately not used here — it mixes "5d ago" /
-                       absolute date depending on age and reads as
-                       inconsistent across rows. #}
-                    <td class="col-date">{% if !r.upload_date.is_empty() %}<span data-utc="{{ r.upload_date }}" data-utc-rendered="1" title="{{ r.upload_date }} UTC">{{ r.upload_date_short() }}</span>{% else %}—{% endif %}</td>
-                    <td class="col-seed"><span class="seed-count">{{ r.seeders }}</span></td>
-                    <td class="col-leech"><span class="leech-count">{{ r.leechers }}</span></td>
-                    <td class="col-dl"><span class="dl-count">{{ r.downloads }}</span></td>
-                    <td class="col-actions">
-                        {% if !r.magnet.is_empty() %}
-                        <button class="btn btn-grab" data-grab-url="{{ r.magnet }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
-                        {% else if !r.torrent.is_empty() %}
-                        <button class="btn btn-grab" data-grab-url="{{ r.torrent }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
-                        {% endif %}
-                    </td>
-                </tr>
-                {% endfor %}
+{% include "partials/search/rows.html" %}
             </tbody>
         </table>
 
         {# #20 — Dual markup. Cards render on phone viewports via CSS
            swap; the table above stays the canonical representation
-           for desktop. loadMore() appends rows to both containers so
-           paginated results show up regardless of viewport. #}
+           for desktop. "Load more" appends the server's rows and
+           cards for the next page to both containers, so paginated
+           results show up regardless of viewport. #}
         <div class="results-cards" id="results-cards">
-            {% for r in results %}
-            <div class="result-card {% if r.is_batch %}is-batch{% endif %} {% if r.is_trusted %}is-trusted{% endif %}" data-name="{{ r.title }}" data-size-human="{{ r.size }}" data-seeders="{{ r.seeders }}" data-info-hash="{{ r.info_hash }}" data-group="{{ r.group }}"{% if let Some(idx) = r.indexer_id %} data-indexer-id="{{ idx }}"{% endif %}>
-                <div class="result-card-header">
-                    <span class="score-badge {% if r.score >= 60 %}score-high{% else if r.score >= 30 %}score-mid{% else %}score-low{% endif %}">{{ r.score }}</span>
-                    <a class="result-card-title" href="{{ r.safe_link() }}" target="_blank" rel="noopener">{{ r.title }}</a>
-                </div>
-                <div class="result-card-tags">
-                    {% if r.is_batch %}<span class="tag tag-batch">BATCH</span>{% endif %}
-                    {% if r.is_trusted %}<span class="tag tag-trusted">TRUSTED</span>{% endif %}
-                    {% if !r.group.is_empty() %}<span class="tag tag-group">{{ r.group }}</span>{% endif %}
-                    {% if !r.resolution.is_empty() %}<span class="tag tag-res">{{ r.resolution }}p</span>{% endif %}
-                </div>
-                <div class="result-card-footer">
-                    <span class="result-card-meta">{{ r.size }}</span>
-                    <span class="result-card-meta"><span class="seed-count">{{ r.seeders }}</span> S</span>
-                    <span class="result-card-meta"><span class="leech-count">{{ r.leechers }}</span> L</span>
-                    {% if !r.magnet.is_empty() %}
-                    <button class="btn btn-grab" data-grab-url="{{ r.magnet }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
-                    {% else if !r.torrent.is_empty() %}
-                    <button class="btn btn-grab" data-grab-url="{{ r.torrent }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
-                    {% endif %}
-                </div>
-            </div>
-            {% endfor %}
+{% include "partials/search/cards.html" %}
         </div>
 
         <div class="load-more-area" id="load-more-area" {% if !has_next %}style="display:none"{% endif %}>

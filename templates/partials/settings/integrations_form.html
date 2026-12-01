@@ -1,3 +1,27 @@
+{% import "ui.html" as ui %}
+{#- One provider's link dialog. Local to this file; the parameters are
+    named so that nothing in the dialog's content can mistake them for
+    the page's own values (see ui.html). -#}
+{% macro link_dialog(link_dialog_id, link_provider, link_heading, link_site, link_field, link_noun) %}
+{%- let link_value_id %}{{ link_dialog_id }}-value{% endlet -%}
+{%- let link_state_id %}{{ link_dialog_id }}-state{% endlet -%}
+{% call ui::modal(link_dialog_id, link_heading, max_width = "480px") %}
+<div class="modal-body" style="padding:18px">
+    <p class="form-hint" style="margin-top:0">Approve in the {{ link_site }} tab. The {{ link_noun }} and state fill in here on their own once the callback page loads, so there is usually nothing to paste. If your popup blocker stopped the tab from opening, copy both values from the callback page and paste them below.</p>
+    {% call ui::field(link_field, for_id = link_value_id) %}
+        <textarea id="{{ link_value_id }}" data-ext-paste-value rows="3" style="width:100%;font-family:var(--font-mono);font-size:12px"></textarea>
+    {% endcall %}
+    {% call ui::field("State", for_id = link_state_id, field_hint = "CSRF nonce. Required. Both fields appear on the callback page.") %}
+        <input id="{{ link_state_id }}" data-ext-paste-state type="text" style="width:100%;font-family:var(--font-mono);font-size:12px">
+    {% endcall %}
+    <div class="form-hint" data-ext-paste-error style="color:var(--red)" role="alert" hidden></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
+        <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
+        <button type="button" class="btn btn-primary" data-ext-paste-submit onclick="submitExternalAccountPaste('{{ link_provider }}')">Link</button>
+    </div>
+</div>
+{% endcall %}
+{% endmacro %}
 {# Per-tab subform for Settings → Integrations. Final piece of issue
    #129 completion (after General + Quality). Owns:
    Jellyfin URL+API key, Sonarr/Radarr API enable
@@ -24,4 +48,17 @@
 {%~ include "partials/settings/integrations.html" ~%}
         <button type="submit" class="btn btn-primary">Save Settings</button>
     </form>
+
+    {# The dialog a Link button opens, one per provider, while no
+       account is linked. Linking opens the provider's approval page in
+       a new tab; that page hands the token (or code) and the state back
+       to this one, which fills the two fields and submits them
+       (`startExternalAccountLink` in settings.js). The fields are here
+       for when that hand-back is blocked and the values have to be
+       pasted. After the form, not inside it: Enter in a field would
+       otherwise submit the Integrations form. #}
+    {% if external_account.is_none() %}
+    {{ link_dialog("ext-accounts-paste-anilist", "anilist", "Link AniList", "AniList", "Access token", "token") }}
+    {{ link_dialog("ext-accounts-paste-mal", "mal", "Link MyAnimeList", "MyAnimeList", "Authorization code", "code") }}
+    {% endif %}
 </div>

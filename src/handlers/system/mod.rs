@@ -694,6 +694,27 @@ pub async fn api_logs_poll(
     Json(entries)
 }
 
+/// The Logs table's rows on their own, for the live poll.
+#[derive(Template)]
+#[template(path = "partials/system/log_rows.html")]
+struct LogRowsPartial {
+    logs: Vec<log::LogEntry>,
+}
+
+/// `GET /system/logs/rows`: the entries newer than `after` that match
+/// the page's filters, as table rows, newest first. Empty when there
+/// are none. `/api/logs/poll` is the same query as JSON.
+///
+/// The Logs tab's live poll used to take that JSON and build each row
+/// in script, a second copy of the row beside the template's.
+pub async fn logs_rows(
+    State(state): State<AppState>,
+    Query(params): Query<LogPollQuery>,
+) -> Html<String> {
+    let Json(logs) = api_logs_poll(State(state), Query(params)).await;
+    Html(LogRowsPartial { logs }.render().unwrap_or_default())
+}
+
 #[utoipa::path(
     post,
     path = "/api/system/rebuild-anilist-cache",

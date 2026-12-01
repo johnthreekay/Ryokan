@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 {# `id="indexer-section"` sits on the card root, NOT on an inner
    element, so when an HTMX upsert or delete returns this same
    partial via `hx-swap="outerHTML"` the response replaces the card
@@ -195,15 +196,7 @@
            so a section-partial swap (after a successful save) leaves
            the modal at display:none with the right body for the
            next Add click. #}
-        <div class="modal-backdrop" id="indexer-modal" style="display:none"
-             role="dialog" aria-modal="true" aria-labelledby="indexer-modal-title">
-            <div class="modal" style="max-width: 720px">
-                <div class="modal-header">
-                    <h3 id="indexer-modal-title">Add indexer</h3>
-                    <button class="btn-icon" type="button" onclick="closeIndexerModal()" aria-label="Close">
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                    </button>
-                </div>
+        {% call ui::modal("indexer-modal", "Add indexer", max_width = "720px") %}
                 {# Empty on initial render — `openIndexerAddModal` /
                    `openIndexerEditModal` fetch the right body via
                    htmx.ajax on first click. Different from the DC
@@ -213,6 +206,5 @@
                    variant in the section partial would still need
                    a swap on every other click anyway. #}
                 <div id="indexer-modal-body"></div>
-            </div>
-        </div>
+        {% endcall %}
 </div>

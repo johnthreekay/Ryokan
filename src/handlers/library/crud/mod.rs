@@ -63,9 +63,9 @@ struct NumberingHintPartial {
 use super::reconcile::reconcile_all_fallback_entries;
 use super::search::{AutoSearchQuery, auto_search_series};
 use super::{
-    AddSeriesForm, BulkManualOverrideForm, ReclassifyEpisodeForm, RemoveSeriesForm,
-    SetAllowPtUpgradesForm, SetAllowUpgradesForm, SetEpisodeMonitoringForm, SetFolderForm,
-    SetManualOverrideForm, SetMonitoringForm, SetSearchOverridesForm,
+    AddSeriesForm, BulkManualOverrideForm, ReclassifyEpisodeForm, RefreshSeriesForm,
+    RemoveSeriesForm, SetAllowPtUpgradesForm, SetAllowUpgradesForm, SetEpisodeMonitoringForm,
+    SetFolderForm, SetManualOverrideForm, SetMonitoringForm, SetSearchOverridesForm,
 };
 
 #[utoipa::path(
@@ -518,6 +518,120 @@ pub async fn set_folder(
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = monitoring_service::recompute_series_monitoring(&state.db, form.series_id).await;
     Ok(Json(serde_json::json!({"ok": true})))
+}
+
+/// Refresh and scan, from the series page's toolbar (Sonarr's "Refresh &
+/// Scan"): everything the periodic tasks would do for this one series,
+/// now. Its metadata is fetched again instead of waiting for the 12-hour
+/// sweep, its upcoming air dates are stamped, and any file in its folder
+/// with no quality tag yet is classified. The page reloads afterwards,
+/// and that reload is what reads the folder itself again.
+///
+/// The work runs in its own task and the handler waits for it, so a tab
+/// closed mid-refresh does not cut the metadata write between its
+/// steps. A failed metadata fetch is the answer's error (502, the
+/// providers' own message), but the scan still runs: the two halves do
+/// not depend on each other.
+#[utoipa::path(
+    post,
+    path = "/api/library/refresh",
+    tag = "Library",
+    summary = "Refresh and scan one series",
+    description = "Fetch a tracked series' metadata and air dates again and classify any untagged file in its folder.",
+    request_body = RefreshSeriesForm,
+    responses(
+        (status = 200, description = "Refreshed", body = serde_json::Value),
+        (status = 404, description = "Series not found"),
+        (status = 502, description = "Metadata providers could not be reached"),
+    ),
+)]
+pub async fn refresh_series(
+    State(state): State<AppState>,
+    Form(form): Form<RefreshSeriesForm>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tracked = series::get_by_id(&state.db, form.series_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "Series not found".to_string()))?;
+
+    let task_state = state.clone();
+    let outcome = tokio::spawn(async move {
+        let db = &task_state.db;
+        let force_fallback = super::reconcile::force_mal_fallback_enabled(db).await;
+        let metadata = metadata_sync::refresh_series_metadata(db, &tracked, force_fallback).await;
+        match &metadata {
+            Ok(detail) => {
+                logger::info(
+                    db,
+                    LogCategory::AniList,
+                    &format!("Refreshed metadata for {}", tracked.title),
+                    &format!(
+                        "provider_id={}, mal_id={:?}, episodes={:?}",
+                        detail.id, detail.id_mal, detail.episodes
+                    ),
+                )
+                .await;
+            }
+            Err(err) => {
+                logger::warn(
+                    db,
+                    LogCategory::AniList,
+                    &format!("Failed to refresh metadata for {}", tracked.title),
+                    err,
+                )
+                .await;
+            }
+        }
+        // Air dates are AniList's alone; a series added through the MAL
+        // fallback has none to stamp, and a failure here only delays
+        // the calendar until the next `airing_refresh` tick.
+        if let Err(err) = crate::services::airing_refresh::refresh_for_series(db, tracked.id).await
+        {
+            logger::warn(
+                db,
+                LogCategory::AniList,
+                &format!("Failed to stamp airings for {}", tracked.title),
+                &err,
+            )
+            .await;
+        }
+        let report =
+            crate::services::post_processing::scan_series_for_unclassified(&task_state, tracked.id)
+                .await;
+        if report.files_scanned > 0 {
+            logger::info(
+                db,
+                LogCategory::Library,
+                &format!("Classify scan for {}", tracked.title),
+                &format!(
+                    "files_scanned={}, classified={}, needs_review={}",
+                    report.files_scanned, report.files_classified, report.files_needing_review,
+                ),
+            )
+            .await;
+        }
+        (metadata.map(|_| ()), report)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Refresh task failed: {e}"),
+        )
+    })?;
+
+    let (metadata, report) = outcome;
+    if let Err(err) = metadata {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("Metadata refresh failed: {err}"),
+        ));
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "files_scanned": report.files_scanned,
+        "files_classified": report.files_classified,
+    })))
 }
 
 /// Sentinel value the dropdown sends for "Sync from AL/MAL". Clears

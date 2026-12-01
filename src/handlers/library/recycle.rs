@@ -195,7 +195,7 @@ pub async fn page(State(state): State<AppState>, Query(q): Query<RecycleQuery>) 
     groups.sort_by(|a, b| b.date.cmp(&a.date));
 
     let template = RecycleTemplate {
-        page: "library".to_string(),
+        page: "library_recycle".to_string(),
         title_language,
         enabled,
         unwritable: recycle::check_unwritable(&bin_path).await,

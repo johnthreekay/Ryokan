@@ -70,7 +70,7 @@ function showEpisodeDetail(epNum, btn) {
         '<div class="ep-detail-row"><span class="ep-detail-label">Size</span><span class="ep-detail-value ep-detail-size-value">' + escHtml(size || '—') + '</span></div>' +
         '</div>' +
         '<div class="ep-detail-row" id="grab-history-section" style="margin-top:16px"><span class="ep-detail-label">Grab History</span><div id="grab-history-body" style="margin-top:6px;color:var(--text-dim);font-size:12px">Loading…</div></div>';
-    modal.style.display = 'flex';
+    window.ryokanModal.open(modal);
     // Now that the modal is open, sync the footer Delete File and
     // Cancel-Pending button visibilities. Both helpers gate on
     // `modal.style.display === 'flex'`, so calling them before the
@@ -447,7 +447,7 @@ async function cancelPendingEpisode() {
             let data = {};
             try { data = await r.json(); } catch (_) {}
             if (!r.ok) throw new Error(data.message || 'Cancel failed');
-            document.getElementById('ep-detail-modal').style.display = 'none';
+            window.ryokanModal.close('ep-detail-modal');
             updateEpisodeRow(epNum, 'deleted');
             refreshEpisodeRows({ force: true });
             window.ryokanToast({
@@ -468,8 +468,3 @@ async function cancelPendingEpisode() {
         });
 }
 
-function closeEpisodeDetail(e) {
-    const modal = document.getElementById('ep-detail-modal');
-    if (e && e.target !== modal) return;
-    modal.style.display = 'none';
-}

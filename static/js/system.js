@@ -50,13 +50,6 @@ if (!window.__ryokanSystemListeners) {
 // running, so `stopPolling()` had nothing to clear and each return to
 // the Logs tab added another 3 s poller (three round trips: three
 // polls every 3 s, until a full page load).
-// Initial "latest seen" log id is read from the first rendered row's
-// data-id attribute (server-side Askama writes one on every <tr>) so the
-// JS stays free of Askama templating. 0 when the logs tab isn't rendered.
-var latestId = (function () {
-    const firstRow = document.querySelector('#log-tbody tr[data-id]');
-    return firstRow ? parseInt(firstRow.dataset.id, 10) || 0 : 0;
-})();
 
 // The Live toggle's state outlives the panel: every filter change and
 // page jump swaps #logs-panel (and its checkbox) back in from the
@@ -103,27 +96,10 @@ async function clearLogs() {
     }
 }
 
-function formatTimestamp(iso) {
-    try {
-        const d = new Date(iso + 'Z');
-        const pad = n => String(n).padStart(2, '0');
-        return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-    } catch (_) {
-        return iso;
-    }
-}
-
-function escapeHtml(s) {
-    // Escapes quotes as well, for attribute values (see series_helpers.js).
-    if (s == null) return '';
-    return String(s)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
+// The live poll: every three seconds, the rows that have arrived since
+// the top one, put above it. The server renders them
+// (partials/system/log_rows.html, the file the tab itself is built
+// from), so there is no copy of a row in this script.
 function pollLogs() {
     const toggle = document.getElementById('poll-toggle');
     if (!toggle || !toggle.checked) return;
@@ -137,7 +113,7 @@ function pollLogs() {
     // poll asks for rows newer than that and matching the same
     // filters, search included.
     const firstRow = document.querySelector('#log-tbody tr[data-id]');
-    latestId = firstRow ? parseInt(firstRow.dataset.id, 10) || 0 : 0;
+    const latestId = firstRow ? parseInt(firstRow.dataset.id, 10) || 0 : 0;
 
     const level = document.getElementById('filter-level').value;
     const category = document.getElementById('filter-category').value;
@@ -147,35 +123,32 @@ function pollLogs() {
     if (category) params.set('category', category);
     if (search) params.set('search', search);
 
-    fetch('/api/logs/poll?' + params.toString())
-        .then(r => r.json())
-        .then(entries => {
-            if (!entries || !entries.length) return;
+    // One request at a time: two sent from the same top row would each
+    // bring the same new rows, and both sets would be put in.
+    if (window.__ryokanLogsPolling) return;
+    window.__ryokanLogsPolling = true;
+    fetch('/system/logs/rows?' + params.toString())
+        .then(r => (r.ok ? r.text() : ''))
+        .then(html => {
+            // Rows parse only where rows may be: a template's content.
+            const fresh = document.createElement('template');
+            fresh.innerHTML = html;
+            const rows = Array.from(fresh.content.querySelectorAll('tr[data-id]'));
             const tbody = document.getElementById('log-tbody');
+            if (!rows.length || !tbody) return;
             const empty = document.querySelector('.logs-empty');
             if (empty) empty.remove();
-
-            // Entries come newest-first; insert at top in order.
-            for (let i = entries.length - 1; i >= 0; i--) {
-                const e = entries[i];
-                if (e.id > latestId) latestId = e.id;
-                const tr = document.createElement('tr');
-                tr.className = `log-row log-level-${e.level} log-row-new`;
-                tr.dataset.id = e.id;
-                tr.innerHTML = `
-                    <td class="log-col-time" title="${escapeHtml(e.timestamp)}">${escapeHtml(e.timestamp)}</td>
-                    <td class="log-col-level"><span class="log-badge log-badge-${e.level}">${escapeHtml(e.level)}</span></td>
-                    <td class="log-col-cat">${escapeHtml(e.category_label || e.category)}</td>
-                    <td class="log-col-msg">
-                        <span class="log-message">${escapeHtml(e.message)}</span>
-                        ${e.detail ? `<span class="log-detail" title="${escapeHtml(e.detail)}">${escapeHtml(e.detail)}</span>` : ''}
-                    </td>`;
-                tbody.insertBefore(tr, tbody.firstChild);
-                // Remove new-row highlight after animation.
+            // The highlight on a row that has just arrived fades by
+            // itself; the class comes off once it has.
+            rows.forEach(tr => {
+                tr.classList.add('log-row-new');
                 setTimeout(() => tr.classList.remove('log-row-new'), 2000);
-            }
+            });
+            // They come newest first, as the table is.
+            tbody.prepend(...rows);
         })
-        .catch(() => {}); // Silently fail polling.
+        .catch(() => {}) // Silently fail polling.
+        .then(() => { window.__ryokanLogsPolling = false; });
 }
 
 function startPolling() {
@@ -510,40 +483,16 @@ async function clearRssHistory(btn) {
 // JS for the active page. Boot-order discipline for hx-boost re-execs:
 // `var` (not `let` / `const`) at module scope, one-shot guard via
 // `__ryokanSystemNotifModule` for the listeners.
-function openNotificationModal(title) {
-    var modal = document.getElementById('notif-modal');
-    if (!modal) return;
-    if (typeof title === 'string' && title.length > 0) {
-        var titleEl = document.getElementById('notif-modal-title');
-        if (titleEl) titleEl.textContent = title;
-    }
-    modal.style.display = 'flex';
-    var firstInput = modal.querySelector('input[type="text"], input[type="url"]');
-    if (firstInput) firstInput.focus();
-}
-function closeNotificationModal() {
-    var modal = document.getElementById('notif-modal');
-    if (modal) modal.style.display = 'none';
-}
-function fetchAndOpenNotifModal(url, title) {
-    var body = document.getElementById('notif-modal-body');
-    if (body) body.innerHTML = '';
-    openNotificationModal(title);
-    if (window.htmx) {
-        window.htmx.ajax('GET', url, {
-            target: '#notif-modal-body',
-            swap: 'innerHTML',
-        });
-    }
-}
 function openNotificationEditModal(id, name) {
-    fetchAndOpenNotifModal(
+    window.ryokanModal.load(
+        'notif-modal',
         '/system/notifications/' + encodeURIComponent(id) + '/edit-form',
         'Editing ' + (name || 'notification provider')
     );
 }
 function openNotificationAddModal() {
-    fetchAndOpenNotifModal(
+    window.ryokanModal.load(
+        'notif-modal',
         '/system/notifications/add-form',
         'Add notification provider'
     );
@@ -654,37 +603,6 @@ if (!window.__ryokanSystemNotifModule) {
             if (firstInput) firstInput.focus();
         }
     });
-    // Re-bind backdrop-click after every section-partial swap. The
-    // modal element is replaced when #notif-section re-renders, so
-    // a one-shot listener attached at boot would lose its target.
-    document.body.addEventListener('htmx:after:swap', function(ev) {
-        if (window.ryokanSwapTargetId(ev) === 'notif-section') {
-            bindNotificationModalDismiss();
-        }
-    });
-    // Escape key — global listener; `display !== 'none'` gate keeps
-    // it cheap when the modal isn't open.
-    document.addEventListener('keydown', function(ev) {
-        var modal = document.getElementById('notif-modal');
-        if (!modal) return;
-        if (ev.key === 'Escape' && modal.style.display !== 'none') {
-            closeNotificationModal();
-        }
-    });
-}
-// Click on the backdrop (any space outside the inner `.modal` panel)
-// closes the modal. `ev.target === modal` is the contract — clicks
-// inside `.modal` (the panel) bubble up with `ev.target` set to
-// whatever child got clicked, so they don't match. Same shape as the
-// DC backdrop dismiss.
-function bindNotificationModalDismiss() {
-    var modal = document.getElementById('notif-modal');
-    if (!modal) return;
-    if (modal.dataset.ryokanNotifDismissBound === '1') return;
-    modal.dataset.ryokanNotifDismissBound = '1';
-    modal.addEventListener('click', function (ev) {
-        if (ev.target === modal) closeNotificationModal();
-    });
 }
 // Initial pass for first-paint and boost-nav re-entries — the
 // listener above attaches once via the guard, but the pre-rendered
@@ -693,7 +611,6 @@ function bindNotificationModalDismiss() {
 // itself when the form is wired.)
 function applyNotifInitialBindings() {
     document.querySelectorAll('#notif-modal-body form').forEach(bindNotifModalForm);
-    bindNotificationModalDismiss();
 }
 window.addEventListener('DOMContentLoaded', applyNotifInitialBindings);
 applyNotifInitialBindings();

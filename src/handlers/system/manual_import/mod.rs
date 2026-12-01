@@ -1,12 +1,12 @@
 //! Manual import wizard (#122).
 //!
-//! `GET /system/import` renders the wizard: the start form when no
+//! `GET /library/import` renders the wizard: the start form when no
 //! session is in the URL, the scanning / failed states while the
 //! preview job runs, and the per-series preview once it is ready.
-//! `POST /system/import` validates the start form and kicks off
+//! `POST /library/import` validates the start form and kicks off
 //! `services::manual_import::start_preview`, then redirects to the
 //! session URL. The override controls on each preview card post to
-//! `/system/import/{session}/group/{idx}` and get the re-rendered
+//! `/library/import/{session}/group/{idx}` and get the re-rendered
 //! card back (HTMX) or a redirect to the page (plain form POST).
 //!
 //! All filesystem and AniList work lives in `services::manual_import`;
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use askama::Template;
 use axum::{
     Form,
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     response::{Html, IntoResponse, Response},
 };
 use axum_htmx::HxRequest;
@@ -194,8 +194,6 @@ struct GroupPartial {
 #[template(path = "import.html")]
 struct ImportTemplate {
     page: String,
-    /// Active sidebar entry for the shared System sidebar partial.
-    tab: &'static str,
     title_language: String,
     media_root: String,
     /// `start` / `scanning` / `ready` / `importing` / `done` / `failed`.
@@ -532,8 +530,9 @@ fn empty_form() -> StartFormView {
 fn base_template(ctx: &RenderContext) -> ImportTemplate {
     ImportTemplate {
         // Reached from System → Import Library; highlight that nav entry.
-        page: "system".to_string(),
-        tab: "import",
+        // Its own `page` value: base.html lists it under Library and
+        // marks the entry active from this.
+        page: "library_import".to_string(),
         title_language: ctx.title_pref.clone(),
         media_root: ctx.media_root.clone(),
         step: "start",
@@ -578,7 +577,19 @@ fn render(t: ImportTemplate) -> Html<String> {
 }
 
 fn session_url(id: &str) -> String {
-    format!("/system/import?session={id}")
+    format!("/library/import?session={id}")
+}
+
+/// `GET /system/import`: where the wizard lived until it moved under
+/// Library. A bookmark, or a link to a session still in a browser's
+/// history, goes on to the new address with its query (`?session=`)
+/// as it was.
+pub async fn moved(HxRequest(is_htmx): HxRequest, RawQuery(query): RawQuery) -> Response {
+    let url = match query.filter(|q| !q.is_empty()) {
+        Some(q) => format!("/library/import?{q}"),
+        None => "/library/import".to_string(),
+    };
+    htmx_aware_redirect(is_htmx, &url)
 }
 
 pub async fn page(State(state): State<AppState>, Query(q): Query<PageQuery>) -> Html<String> {
@@ -803,7 +814,7 @@ pub async fn group_action(
     // would panic on a control character); an expired one goes to
     // the page, which explains and offers a fresh start.
     if !session::is_valid_id(&session_id) {
-        return htmx_aware_redirect(is_htmx, "/system/import");
+        return htmx_aware_redirect(is_htmx, "/library/import");
     }
     if !session::exists(&state.import_sessions, &session_id) {
         return htmx_aware_redirect(is_htmx, &session_url(&session_id));
@@ -925,7 +936,7 @@ pub async fn confirm(
     Path(session_id): Path<String>,
 ) -> Response {
     if !session::is_valid_id(&session_id) {
-        return htmx_aware_redirect(is_htmx, "/system/import");
+        return htmx_aware_redirect(is_htmx, "/library/import");
     }
     let Some(session) = session::get(&state.import_sessions, &session_id) else {
         return htmx_aware_redirect(is_htmx, &session_url(&session_id));
@@ -977,7 +988,7 @@ pub async fn cancel(
     Path(session_id): Path<String>,
 ) -> Response {
     if !session::is_valid_id(&session_id) {
-        return htmx_aware_redirect(is_htmx, "/system/import");
+        return htmx_aware_redirect(is_htmx, "/library/import");
     }
     session::update(&state.import_sessions, &session_id, |s| {
         if s.status == SessionStatus::Importing {
@@ -995,7 +1006,7 @@ pub async fn discard(
     if session::is_valid_id(&session_id) {
         session::remove(&state.import_sessions, &session_id);
     }
-    htmx_aware_redirect(is_htmx, "/system/import")
+    htmx_aware_redirect(is_htmx, "/library/import")
 }
 
 #[cfg(test)]

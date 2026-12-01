@@ -1,6 +1,6 @@
 # Importing an existing library
 
-If you already have anime on disk, Ryokan can take it over without downloading anything again. **System → Import Library** scans a folder, matches each show against AniList, shows you what it would do, and then places the files in your media root.
+If you already have anime on disk, Ryokan can take it over without downloading anything again. **Library → Library Import** scans a folder, matches each show against AniList, shows you what it would do, and then places the files in your media root.
 
 ## Before you start
 
@@ -22,7 +22,7 @@ The start form asks for:
 
 Only video files are imported (`.mkv`, `.mp4`, `.avi`, `.wmv`, `.webm`, `.m4v`, `.ts`), along with `.strm` files (see the [FAQ](faq.md#can-a-strm-file-stand-in-for-an-episode)).
 
-Each show needs one AniList lookup, and AniList allows about thirty a minute, so a library with hundreds of shows takes a few minutes to scan. You can leave the page. **System → Import Library** lists recent scans, and a finished preview is kept for two hours after you last used it.
+Each show needs one AniList lookup, and AniList allows about thirty a minute, so a library with hundreds of shows takes a few minutes to scan. You can leave the page. **Library → Library Import** lists recent scans, and a finished preview is kept for two hours after you last used it.
 
 ## Reading the preview
 
@@ -85,11 +85,11 @@ Files with no series name in the file name or in any folder above them are liste
 
 ## Importing
 
-The bar at the bottom shows how many files will be written. Click **Import** and confirm. The import runs in the background and the page shows its progress. You can leave and come back through **System → Import Library**.
+The bar at the bottom shows how many files will be written. Click **Import** and confirm. The import runs in the background and the page shows its progress. You can leave and come back through **Library → Library Import**.
 
 What the import does:
 
-- **New series** are added the way **Add Series** adds them. They are set to monitor future episodes only, so importing does not start downloads for episodes you are missing. You can change that on the series page.
+- **New series** are added the way **Add New** adds them. They are set to monitor future episodes only, so importing does not start downloads for episodes you are missing. You can change that on the series page.
 - **Series already in your library** keep their monitoring and folder.
 - **Replaced files** go to the recycle bin if you have one, and are deleted otherwise.
 - Each imported episode gets a quality tag, and NFO files and artwork are written for Jellyfin.

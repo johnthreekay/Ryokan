@@ -1,257 +1,52 @@
-// Server state handoff: window.initialTitleLanguage is set inline in
-// index.html before this file loads. Fall back to empty string so
-// `getTitleByLang` below still has something to compare against.
-var initialTitleLanguage = window.initialTitleLanguage || '';
+// Library page (templates/index.html): the toolbar's Refresh all and
+// the bulk-select mode. Sorting and filtering are plain links in the
+// toolbar's menus (the handler builds them), and finding a series is
+// the top bar search box's job, so neither needs script here.
 
-// Live client-side library search. The full library is in the DOM
-// after page load, so substring-matching titles + toggling display
-// is faster than a server round-trip and avoids the page reflow. We
-// only stamp `?search=foo` into the URL via replaceState so a
-// hard reload still lands the user on the same filtered view via
-// the server-side handler (no-JS fallback). The dropdowns and sort
-// still submit-on-change because list-membership and score-sort
-// genuinely need DB work.
-//
-// 250ms debounce on `input` so a fast typist doesn't trigger a
-// full grid re-walk + replaceState per keystroke. The DOM filter is
-// cheap on a few hundred series but a power user with thousands
-// would feel the per-keystroke layout thrash from the
-// `style.display = 'none'` writes.
-var _liveSearchTimer = null;
-function liveLibrarySearch(input) {
-    if (_liveSearchTimer) clearTimeout(_liveSearchTimer);
-    _liveSearchTimer = setTimeout(() => {
-        _liveSearchTimer = null;
-        _liveLibrarySearchImmediate(input);
-    }, 250);
-}
-
-// ── Two-part sort control (key select + direction toggle) ─────────
-//
-// The header renders sort as a key ('recent' / 'title' / 'score')
-// plus a direction arrow; the server and URL keep the canonical
-// six-value ?sort= vocabulary. Both controls carry `hx-get="/"` with
-// `hx-vals="js:{...librarySortParams(...)}"` (htmx 4 reads a `js:` value
-// as an object-literal body, so the call is spread into one): this
-// recomposes the sort
-// value and returns the query (sort, list, search) htmx sends, and
-// the response's #library-page swaps in place with the URL pushed.
-// Picking a key applies that key's default direction (newest first,
-// A to Z, highest score first); the arrow flips direction within the
-// current key.
-function librarySortParams(what, el) {
-    var keySel = document.getElementById('library-sort-key');
-    var dirBtn = document.getElementById('library-sort-dir');
-    var key = keySel ? keySel.value : 'recent';
-    var sort;
-    if (what === 'key') {
-        sort = ({ recent: 'recent', title: 'title_asc', score: 'score' })[key] || 'recent';
-    } else {
-        var wasDesc = !!(dirBtn && dirBtn.dataset.desc === 'true');
-        sort = ({
-            recent: wasDesc ? 'oldest' : 'recent',
-            title: wasDesc ? 'title_asc' : 'title_desc',
-            score: wasDesc ? 'score_asc' : 'score',
-        })[key] || 'recent';
-    }
-    // A sort change re-renders the toolbar and grid, which drops any
-    // selection; leave select mode first so the floating bar goes too.
-    if (document.body.classList.contains('bulk-selecting') && typeof toggleBulkSelectMode === 'function') {
-        toggleBulkSelectMode();
-    }
-    var params = {};
-    if (sort !== 'recent') params.sort = sort;
-    var current = new URL(window.location.href);
-    var list = current.searchParams.get('list');
-    if (list) params.list = list;
-    // The search input's live value may be newer than the URL param
-    // (liveLibrarySearch debounces its replaceState by 250ms).
-    var search = document.getElementById('library-search');
-    var q = search ? search.value.trim() : '';
-    if (q) params.search = q;
-    return params;
-}
-
-function _liveLibrarySearchImmediate(input) {
-    const q = (input.value || '').trim().toLowerCase();
-    const grid = document.getElementById('library-grid');
-    if (!grid) return;
-
-    let visibleCount = 0;
-    grid.querySelectorAll('.series-card').forEach((card) => {
-        // Match against all three title fields. They're in the DOM
-        // as .title-option spans (title-switcher controls which one
-        // is visible via CSS, but all three are searchable).
-        const titles = card.querySelectorAll('.title-option');
-        let matches = q === '';
-        if (!matches) {
-            for (let i = 0; i < titles.length; i++) {
-                if (titles[i].textContent.toLowerCase().includes(q)) {
-                    matches = true;
-                    break;
-                }
-            }
-        }
-        card.style.display = matches ? '' : 'none';
-        if (matches) visibleCount++;
-    });
-
-    // URL update without navigation. Other params (list, sort) are
-    // preserved so a manual reload picks up everything.
-    const url = new URL(window.location.href);
-    if (q) url.searchParams.set('search', q);
-    else url.searchParams.delete('search');
-    window.history.replaceState(null, '', url);
-
-    // No-matches inline empty state. Built once and toggled — avoids
-    // navigation while still telling the user their query found
-    // nothing.
-    let empty = document.getElementById('library-search-empty');
-    if (visibleCount === 0 && q) {
-        if (!empty) {
-            empty = document.createElement('div');
-            empty.id = 'library-search-empty';
-            empty.className = 'empty-state';
-            const p = document.createElement('p');
-            p.textContent = 'No series match your search.';
-            empty.appendChild(p);
-            grid.parentNode.insertBefore(empty, grid.nextSibling);
-        }
-        empty.style.display = '';
-        grid.style.display = 'none';
-    } else if (empty) {
-        empty.style.display = 'none';
-        grid.style.display = '';
-    }
-}
-
-function openAddModal() {
-    document.getElementById('add-modal').style.display = 'flex';
-    document.getElementById('anilist-query').focus();
-}
-
-function closeAddModal(e) {
-    if (e && e.target !== document.getElementById('add-modal')) return;
-    document.getElementById('add-modal').style.display = 'none';
-    document.getElementById('anilist-results').innerHTML = '';
-    document.getElementById('anilist-query').value = '';
-}
-
-function getTitleByLang(entry, lang) {
-    if (lang === 'native') return entry.title_native || entry.title_romaji || entry.title_english || '';
-    if (lang === 'romaji') return entry.title_romaji || entry.title_english || entry.title_native || '';
-    return entry.title_english || entry.title_romaji || entry.title_native || '';
-}
-
-// Title-language switching for `.title-switcher` elements is handled by
-// CSS via the `html[data-title-language]` attribute that base.html sets
-// pre-paint. `getTitleByLang` above is still used by `addSeries` for the
-// monitor-mode modal title (rendered via textContent, not a switcher span).
-
-// Per-search provider override. Defaults to AniList; the user can flip
-// to MAL via the toggle in the Add Series modal. The selection is
-// remembered across modal opens within the page session, but resets on
-// a hard reload (no localStorage — explicit-each-session by design).
-// Issue #166 — AL/MAL search migrated to `hx-get` on the
-// `#anilist-query` input. The handler at `/api/anilist/search` returns
-// the rendered partial under HX-Request, JSON otherwise (preserving the
-// existing programmatic-caller contract). `currentSearchSource` lives on
-// `window` so the input's `hx-vals='js:...'` expression can read it
-// without grabbing module-scope identifiers across boost re-execute.
-window.currentSearchSource = window.currentSearchSource || 'al';
-
-function setSearchSource(btn) {
-    window.currentSearchSource = btn.dataset.source;
-    document.querySelectorAll('.search-source-toggle .btn-pill').forEach(b => {
-        b.classList.toggle('active', b === btn);
-    });
-    // Re-fire the HTMX search with the new source. `htmx.trigger` on a
-    // synthetic event name listed in the input's `hx-trigger` causes
-    // HTMX to re-issue the `hx-get` with the updated `hx-vals`.
-    var input = document.getElementById('anilist-query');
-    if (input && (input.value || '').trim() && window.htmx) {
-        window.htmx.trigger(input, 'ryokan:search');
-    }
-}
-
-var _pendingSeriesId = null;
-var _selectedMonitorMode = 'all';
-
-function addSeries(anilistId, btn) {
-    const entry = JSON.parse(btn.dataset.entry);
+// Toolbar "Refresh all": run the metadata refresh for every series now,
+// the same task System > Scheduled Tasks runs. The request stays open
+// until the sweep ends; leaving the page does not stop the sweep (the
+// handler runs it detached), so the toast's follow-up is best effort.
+function refreshAllSeries(btn) {
+    if (!btn || btn.disabled) return;
     btn.disabled = true;
-    btn.textContent = '...';
-
-    fetch('/api/library/add', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-            anilist_id: entry.id,
-            mal_id: entry.id_mal || null,
-            title: entry.title_english || entry.title_romaji || entry.title_native,
-            title_romaji: entry.title_romaji || '',
-            title_english: entry.title_english || '',
-            title_native: entry.title_native || '',
-            cover_url: entry.cover_url,
-            format: entry.format,
-            status: entry.status,
-            episodes: entry.episodes,
-            // The series folder is named once, at add time, and a
-            // template with {series.year} (or two series sharing a
-            // title) needs the year then: left out, the folder had
-            // no year for good although the search result carried it.
-            season_year: entry.season_year || null,
-        })
-    })
-    .then(async r => {
-        let data = {};
-        try { data = await r.json(); } catch (_) {}
-        if (!r.ok) throw new Error(data.message || 'Add failed');
-        return data;
-    })
-    .then(data => {
-        btn.textContent = 'Added';
-        btn.classList.add('btn-success');
-        _pendingSeriesId = data.id;
-        _selectedMonitorMode = 'all';
-        const lang = localStorage.getItem('titleLanguage') || initialTitleLanguage || 'english';
-        const title = getTitleByLang(entry, lang) || entry.title_romaji || entry.title_english || 'this series';
-        document.getElementById('monitor-series-title').textContent = title;
-        // Reset mode buttons
-        document.querySelectorAll('.monitor-option-btn').forEach(b => b.classList.remove('active'));
-        const allBtn = document.querySelector('.monitor-option-btn[data-mode="all"]');
-        if (allBtn) allBtn.classList.add('active');
-        // Close add modal and show monitoring modal
-        document.getElementById('add-modal').style.display = 'none';
-        document.getElementById('monitor-modal').style.display = 'flex';
-    })
-    .catch(() => {
-        btn.textContent = 'Error';
-        btn.classList.add('btn-error');
-        btn.disabled = false;
+    var toast = window.ryokanToast({
+        kind: 'info',
+        title: 'Refreshing all series',
+        body: 'Fetching metadata for every series in the library.',
+        sticky: true,
+        busy: true,
     });
+    fetch('/api/tasks/metadata-refresh', { method: 'POST' })
+        .then(function (r) {
+            return r.json().then(function (data) { return { ok: r.ok, data: data }; })
+                .catch(function () { return { ok: r.ok, data: null }; });
+        })
+        .then(function (res) {
+            // A 200 with `ok: false` means the sweep was skipped (one
+            // is already running) or partly failed: a warning, not a
+            // success.
+            var good = res.ok && !(res.data && res.data.ok === false);
+            toast.finalize({
+                kind: good ? 'success' : (res.ok ? 'warn' : 'error'),
+                title: good ? 'Refresh complete' : (res.ok ? 'Refresh not completed' : 'Refresh failed'),
+                body: (res.data && res.data.message) || '',
+            });
+        })
+        .catch(function () {
+            toast.finalize({ kind: 'error', title: 'Refresh failed', body: 'The request did not complete.' });
+        })
+        .then(function () {
+            // The toolbar may have been re-rendered by a sort or filter
+            // while this ran; re-enable whichever button is there now.
+            var now = document.getElementById('library-refresh-all');
+            if (now) now.disabled = false;
+            btn.disabled = false;
+        });
 }
 
-function selectMonitorMode(btn) {
-    document.querySelectorAll('.monitor-option-btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    _selectedMonitorMode = btn.dataset.mode;
-}
-
-// Issue #166 — confirmMonitoring moved to declarative hx-post on the
-// monitor-confirm-btn in templates/index.html. The button reads its
-// payload from `confirmMonitoringVals()` via `hx-vals='js:'`, and the
-// server returns `HX-Refresh: true` so htmx reloads the page on
-// success. The pre-migration fallback `if (!_pendingSeriesId)
-// location.reload()` is preserved by `hx-on::response:error="window.
-// location.reload()"` plus the 400 the handler issues on missing id.
-function confirmMonitoringVals() {
-    return {
-        series_id: _pendingSeriesId,
-        monitor_mode: _selectedMonitorMode,
-        auto_grab: true,
-    };
-}
+// The add-series flow (search, add, choose what to monitor) lives on
+// the Add New page now: templates/add.html and static/js/add_series.js.
 
 // ── Bulk select (issue #125) ────────────────────────────────────────
 //
@@ -267,6 +62,11 @@ function confirmMonitoringVals() {
 var bulkSelectMode = false;
 var bulkSelectedIds = new Set();
 var bulkPendingMode = null;
+
+// This file re-executes when the library is swapped back in, and the
+// lines above reset its state; the body, which survives the swap, may
+// still carry the mode's marker from before. Drop it so the two agree.
+document.body.classList.remove('bulk-selecting');
 
 // Enter / exit bulk-select mode. The mode flag drives:
 //   - .library-grid.selecting class (CSS shows the chip on every card,
@@ -286,11 +86,7 @@ function enterBulkSelectMode() {
     bulkSelectMode = true;
     var grid = document.getElementById('library-grid');
     if (grid) grid.classList.add('selecting');
-    // Body class lets the mobile-tabbar hide itself via CSS while
-    // the bulk action bar takes its place at the bottom of the
-    // viewport. Desktop CSS doesn't touch the regular mobile-tabbar
-    // (which is already display:none above --bp-phone) so this is a
-    // no-op for desktop; mobile uses it.
+    // Marks the mode on the body for the page's own handlers.
     document.body.classList.add('bulk-selecting');
     var toggle = document.getElementById('bulk-select-toggle');
     if (toggle) {
@@ -338,8 +134,6 @@ function toggleSeriesSelectById(seriesId) {
 function selectAllVisibleSeries() {
     if (!bulkSelectMode) return;
     document.querySelectorAll('.series-card').forEach(function (card) {
-        // Skip cards filtered out by liveLibrarySearch (display: none).
-        if (card.style.display === 'none') return;
         var id = parseInt(card.id.slice(7), 10);
         if (!id || bulkSelectedIds.has(id)) return;
         bulkSelectedIds.add(id);
@@ -458,21 +252,7 @@ function openBulkMonitorModal() {
         btn.classList.remove('active');
         btn.onclick = function () { selectBulkMonitorMode(btn); };
     });
-    if (modal) modal.style.display = 'flex';
-}
-
-function closeBulkMonitorModal(event) {
-    // Allow the close button + backdrop click + explicit programmatic
-    // close to all hit this. The backdrop click sets event.target ===
-    // event.currentTarget; the close button uses .btn-icon. Anything
-    // else (e.g. clicks bubbling up from inside the panel) is ignored.
-    if (event && event.target && event.currentTarget && event.target !== event.currentTarget) {
-        if (!event.target.closest('.btn-icon') && !event.target.classList.contains('btn-secondary')) {
-            return;
-        }
-    }
-    var modal = document.getElementById('bulk-monitor-modal');
-    if (modal) modal.style.display = 'none';
+    window.ryokanModal.open(modal);
 }
 
 function selectBulkMonitorMode(btn) {
@@ -535,8 +315,7 @@ function renderBulkOutcome(outcome, verb, action) {
     // a stuck "Applying…" button. Modal cleanup is independent of
     // toast availability.
     ['bulk-monitor-modal', 'bulk-delete-modal'].forEach(function (id) {
-        var m = document.getElementById(id);
-        if (m) m.style.display = 'none';
+        window.ryokanModal.close(id);
     });
     // Defensive: reset the bulk-monitor confirm button so a subsequent
     // openBulkMonitorModal opens with "Apply", not stale "Applying…".
@@ -622,39 +401,25 @@ if (!window.__ryokanBulkSelectInit) {
         toggleSeriesSelectById(id);
     }, true);
 
-    // "/" focuses the library search from anywhere on the page —
-    // the same muscle memory as Nyaa, GitHub, and the *arr stack.
-    // Skipped while typing in any field so a literal slash still
-    // works there, and no-ops on non-library pages (the input isn't
-    // in the DOM). Document-level for the same hx-boost-survival
-    // reason as the listeners above.
-    document.addEventListener('keydown', function (ev) {
-        if (ev.key !== '/' || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-        var el = document.activeElement;
-        if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ||
-                   el.tagName === 'SELECT' || el.isContentEditable)) return;
-        var search = document.getElementById('library-search');
-        if (!search) return;
-        ev.preventDefault();
-        search.focus();
-        search.select();
+    // A sort or filter choice swaps #library-page in place, which
+    // re-renders the toolbar and the grid and so drops any selection.
+    // Leave select mode with it, or the floating bar would count
+    // cards that are no longer marked.
+    document.addEventListener('htmx:after:swap', function (ev) {
+        if (!bulkSelectMode) return;
+        var id = typeof window.ryokanSwapTargetId === 'function' ? window.ryokanSwapTargetId(ev) : '';
+        if (id === 'library-page') exitBulkSelectMode();
     });
 
-    // Esc: exits the bulk delete modal first if open, then bulk
-    // monitor modal, then selecting mode (clears selection on the
-    // way out).
+    // Esc leaves selecting mode (clearing the selection on the way
+    // out), unless the key already had another job. A toolbar menu,
+    // the sidebar drawer and the search dropdown close on Escape and
+    // claim it (`defaultPrevented`; base.js's handlers are registered
+    // before this one), and an open dialog is the dialog controller's
+    // to close. In both cases the selection stays.
     document.addEventListener('keydown', function (ev) {
-        if (ev.key !== 'Escape') return;
-        var deleteModal = document.getElementById('bulk-delete-modal');
-        if (deleteModal && deleteModal.style.display !== 'none' && deleteModal.style.display !== '') {
-            deleteModal.style.display = 'none';
-            return;
-        }
-        var monitorModal = document.getElementById('bulk-monitor-modal');
-        if (monitorModal && monitorModal.style.display !== 'none' && monitorModal.style.display !== '') {
-            monitorModal.style.display = 'none';
-            return;
-        }
+        if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+        if (window.ryokanModal.anyOpen()) return;
         if (bulkSelectMode) {
             exitBulkSelectMode();
         }
@@ -678,17 +443,7 @@ function openBulkDeleteModal() {
     // from the watch-list sync without a word.
     var exclude = document.getElementById('bulk-delete-exclude');
     if (exclude) exclude.checked = false;
-    if (modal) modal.style.display = 'flex';
-}
-
-function closeBulkDeleteModal(event) {
-    if (event && event.target && event.currentTarget && event.target !== event.currentTarget) {
-        if (!event.target.closest('.btn-icon') && !event.target.classList.contains('btn-secondary')) {
-            return;
-        }
-    }
-    var modal = document.getElementById('bulk-delete-modal');
-    if (modal) modal.style.display = 'none';
+    window.ryokanModal.open(modal);
 }
 
 function confirmBulkDelete() {

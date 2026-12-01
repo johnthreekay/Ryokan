@@ -8,6 +8,67 @@
 use super::*;
 use crate::test_support::{build_test_app_state, in_memory_pool};
 
+// ── logs_rows ────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_live_poll_s_rows_are_the_logs_tab_s_own_rows() {
+    let db = in_memory_pool().await;
+    log::insert(
+        &db,
+        log::LogLevel::Info,
+        log::LogCategory::System,
+        "old",
+        "",
+    )
+    .await
+    .unwrap();
+    let cursor = log::latest_id(&db).await.unwrap();
+    log::insert(
+        &db,
+        log::LogLevel::Warn,
+        log::LogCategory::DownloadClient,
+        "<b>new</b>",
+        "a \"detail\"",
+    )
+    .await
+    .unwrap();
+    let newest = log::latest_id(&db).await.unwrap();
+    let state = build_test_app_state(db, None);
+
+    let query = |after| {
+        axum::extract::Query(LogPollQuery {
+            after: Some(after),
+            level: None,
+            category: None,
+            search: None,
+        })
+    };
+    let Html(rows) = logs_rows(axum::extract::State(state.clone()), query(cursor)).await;
+
+    // One row, the newer entry's, carrying what the poll's cursor and
+    // the table's styling read: the id, the level class, the label.
+    assert_eq!(rows.matches("<tr").count(), 1, "{rows}");
+    assert!(
+        rows.contains(&format!(
+            r#"<tr class="log-row log-level-warn" data-id="{newest}">"#
+        )),
+        "{rows}"
+    );
+    assert!(rows.contains("Download Client"), "{rows}");
+    assert!(!rows.contains(">old<"), "{rows}");
+    // Escaped by the template, in text and in the tooltip.
+    assert!(
+        rows.contains("&#60;b&#62;new&#60;/b&#62;") || rows.contains("&lt;b&gt;new&lt;/b&gt;"),
+        "{rows}"
+    );
+    assert!(!rows.contains("<b>new</b>"), "{rows}");
+    assert!(!rows.contains(r#"title="a "detail"""#), "{rows}");
+
+    // Nothing newer: nothing to add, and no stray markup.
+    let Html(none) = logs_rows(axum::extract::State(state), query(newest)).await;
+    assert_eq!(none.trim(), "", "{none}");
+}
+
 // ── api_logs_poll ────────────────────────────────────────────────
 
 #[tokio::test]

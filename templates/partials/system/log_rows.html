@@ -1,0 +1,17 @@
+{#- The Logs table's rows, newest first. The tab includes this for
+    the page it shows, and its live poll (`GET /system/logs/rows`,
+    `pollLogs` in system.js) is answered with the same file for the
+    rows that have arrived since, so a row has one definition. -#}
+{% for entry in logs %}
+<tr class="log-row log-level-{{ entry.level }}" data-id="{{ entry.id }}">
+    <td class="log-col-time" title="{{ entry.timestamp }}">{{ entry.timestamp }}</td>
+    <td class="log-col-level"><span class="log-badge log-badge-{{ entry.level }}">{{ entry.level }}</span></td>
+    <td class="log-col-cat">{{ entry.category_label }}</td>
+    <td class="log-col-msg">
+        <span class="log-message">{{ entry.message }}</span>
+        {% if !entry.detail.is_empty() %}
+        <span class="log-detail" title="{{ entry.detail }}">{{ entry.detail }}</span>
+        {% endif %}
+    </td>
+</tr>
+{% endfor %}

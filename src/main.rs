@@ -44,6 +44,7 @@ use services::{
         handlers::library::crud::remove_series,
         handlers::library::crud::reconcile_fallbacks,
         handlers::library::crud::set_folder,
+        handlers::library::crud::refresh_series,
         handlers::library::crud::set_monitoring,
         handlers::library::crud::set_episode_monitoring,
         handlers::library::crud::set_allow_upgrades,
@@ -196,6 +197,7 @@ use services::{
         handlers::library::AddSeriesForm,
         handlers::library::RemoveSeriesForm,
         handlers::library::SetFolderForm,
+        handlers::library::RefreshSeriesForm,
         handlers::library::SetMonitoringForm,
         handlers::library::SetEpisodeMonitoringForm,
         handlers::library::SetAllowUpgradesForm,
@@ -746,7 +748,7 @@ async fn main() {
         // #39 — Account recovery page. Linked from /login's "Forgot
         // password?" so a locked-out user can read the recipe without
         // needing to authenticate first. Dedicated template so they
-        // don't see the authed top-nav / Logout link they can't use.
+        // don't see the authed navigation / Logout link they can't use.
         .route(
             "/forgot-password",
             get(handlers::auth::forgot_password_page),
@@ -761,30 +763,40 @@ async fn main() {
             get(handlers::library::pages::needs_review_page),
         )
         .route("/library/recycle", get(handlers::library::recycle::page))
+        // Add New: the add-series search as a page under Library, and
+        // the top bar search box's dropdown (an HTML fragment).
+        .route("/library/add", get(handlers::library::shell::add_page))
+        .route("/shell/search", get(handlers::library::shell::search))
         // #122 manual import wizard. Form-POST + server render; the
         // per-group override controls swap a single card via HTMX.
         .route(
-            "/system/import",
+            "/library/import",
             get(handlers::system::manual_import::page).post(handlers::system::manual_import::start),
         )
+        // The wizard's address before it moved under Library: old
+        // bookmarks and history entries go on to the new one.
         .route(
-            "/system/import/{session_id}/group/{idx}",
+            "/system/import",
+            get(handlers::system::manual_import::moved),
+        )
+        .route(
+            "/library/import/{session_id}/group/{idx}",
             post(handlers::system::manual_import::group_action),
         )
         .route(
-            "/system/import/{session_id}/group/{idx}/candidates",
+            "/library/import/{session_id}/group/{idx}/candidates",
             get(handlers::system::manual_import::picker_candidates),
         )
         .route(
-            "/system/import/{session_id}/discard",
+            "/library/import/{session_id}/discard",
             post(handlers::system::manual_import::discard),
         )
         .route(
-            "/system/import/{session_id}/confirm",
+            "/library/import/{session_id}/confirm",
             post(handlers::system::manual_import::confirm),
         )
         .route(
-            "/system/import/{session_id}/cancel",
+            "/library/import/{session_id}/cancel",
             post(handlers::system::manual_import::cancel),
         )
         .route(
@@ -830,6 +842,10 @@ async fn main() {
         .route(
             "/api/library/folder",
             post(handlers::library::crud::set_folder),
+        )
+        .route(
+            "/api/library/refresh",
+            post(handlers::library::crud::refresh_series),
         )
         .route(
             "/api/library/monitoring",
@@ -887,6 +903,20 @@ async fn main() {
         .route(
             "/api/api-keys/{id}/delete",
             post(handlers::api_keys::delete),
+        )
+        // The Settings tab's own actions: the same handlers, answered
+        // as HTML (the cards partial) for htmx to swap in.
+        .route(
+            "/settings/api-keys/create",
+            post(handlers::api_keys::ui_create),
+        )
+        .route(
+            "/settings/api-keys/{id}/toggle",
+            post(handlers::api_keys::ui_toggle),
+        )
+        .route(
+            "/settings/api-keys/{id}/delete",
+            post(handlers::api_keys::ui_delete),
         )
         .route(
             "/api/series/{anilist_id}/auto-search",
@@ -968,8 +998,16 @@ async fn main() {
         .route("/api/grab/confirm", post(handlers::grab::grab_confirm))
         .route("/api/grab/cancel", post(handlers::grab::grab_cancel))
         .route("/api/search/page", get(handlers::search::search_page_api))
+        // The Search page's "Load more": the same search, answered
+        // with rendered rows and cards.
+        .route("/search/more", get(handlers::search::search_more))
         .route("/api/torrents", get(handlers::search::get_torrents))
         .route("/downloads", get(handlers::downloads::downloads_page))
+        // The queue's rows again, for the page's five-second poll.
+        .route(
+            "/downloads/queue",
+            get(handlers::downloads::downloads_queue),
+        )
         .route(
             "/api/downloads/pause",
             post(handlers::downloads::api_pause_torrent),
@@ -1331,6 +1369,8 @@ async fn main() {
         .route("/wanted/search-menu", get(handlers::wanted::search_menu))
         .route("/api/wanted/search", post(handlers::wanted::search))
         .route("/api/logs/poll", get(handlers::system::api_logs_poll))
+        // The same entries as table rows, for the Logs tab's live poll.
+        .route("/system/logs/rows", get(handlers::system::logs_rows))
         .route("/api/logs/clear", post(handlers::system::api_logs_clear))
         .route("/api/logs/export", get(handlers::system::api_logs_export))
         .route("/api/logs/client", post(handlers::system::api_logs_client))

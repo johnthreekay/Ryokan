@@ -1,6 +1,6 @@
 # services/manual_import/AGENTS.md
 
-Manual import for existing libraries (#122): the `/system/import` wizard's filesystem and AniList work. The handlers are `handlers::system::manual_import` (`src/handlers/AGENTS.md`).
+Manual import for existing libraries (#122): the `/library/import` wizard's filesystem and AniList work. The handlers are `handlers::system::manual_import` (`src/handlers/AGENTS.md`).
 
 Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code session with a 200K context window is given only its start. `tests/agents_md_audit.rs` enforces it.
 

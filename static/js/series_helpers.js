@@ -51,23 +51,11 @@ function seriesIdKindParam() {
 // visible flash of the english titles before they were swapped to
 // romaji.
 
-// HTML-escape via the textContent → innerHTML round-trip. Cheap, no
-// allocation hot-path concerns at the call rates this page does
-// (per-row table cells in modals, never per-keystroke). Used by every
-// `series_*.js` file that renders user-controlled strings into
-// innerHTML — release titles, group names, file paths, etc.
-function escHtml(s) {
-    // Quotes too: these strings land in attributes (`title="..."`), and
-    // the old textContent -> innerHTML round trip left `"` alone, so a
-    // release title could close the attribute and add a handler.
-    if (s == null) return '';
-    return String(s)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
+// Used by every `series_*.js` file that renders user-controlled strings
+// into innerHTML: release titles, group names, file paths. The one
+// HTML escaper is base.js's (quotes included, for attribute values);
+// this is its name on this page.
+var escHtml = window.ryokanEscapeHtml;
 
 // Per-file size renderer for grab-history rows + episode-detail "Size"
 // column. Diverges from `formatSeasonSize` in series.js (which mirrors

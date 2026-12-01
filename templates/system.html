@@ -1,15 +1,14 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 {# Per-page CSS now bundled in base.html — see comment there. #}
 
 {% block title %} - System{% endblock %}
 
 {% block content %}
-{# `.tabbed-page` is the shared sidebar-page shell defined in
-   pages/settings.css (named generically because Settings uses the
-   exact same shape). h2 sits above the sidebar with a matching
-   left edge; below 900px the layout collapses to a horizontal
-   scroll strip identical to the prior `.system-tabs` mobile
-   pattern, so mobile UX matches. #}
+{# One column inside `.content`, the same wrappers as Settings
+   (pages/settings.css). The section list is in the app sidebar: the
+   `nav_system_sub` block at the end of this file includes
+   partials/system/sidebar.html. #}
 <div class="tabbed-page">
 <div class="tabbed-page-header">
     <h2>System</h2>
@@ -23,7 +22,6 @@
 {% endif %}
 
 <div class="tabbed-layout">
-{% include "partials/system/sidebar.html" %}
 <div class="tabbed-content">
 
 {# Save / delete redirects from any tab that returns a flash message
@@ -113,19 +111,7 @@
             </tr>
         </thead>
         <tbody id="log-tbody">
-            {% for entry in logs %}
-            <tr class="log-row log-level-{{ entry.level }}" data-id="{{ entry.id }}">
-                <td class="log-col-time" title="{{ entry.timestamp }}">{{ entry.timestamp }}</td>
-                <td class="log-col-level"><span class="log-badge log-badge-{{ entry.level }}">{{ entry.level }}</span></td>
-                <td class="log-col-cat">{{ entry.category_label }}</td>
-                <td class="log-col-msg">
-                    <span class="log-message">{{ entry.message }}</span>
-                    {% if !entry.detail.is_empty() %}
-                    <span class="log-detail" title="{{ entry.detail }}">{{ entry.detail }}</span>
-                    {% endif %}
-                </td>
-            </tr>
-            {% endfor %}
+            {% include "partials/system/log_rows.html" %}
         </tbody>
     </table>
     {% if logs.is_empty() %}
@@ -335,19 +321,19 @@
             <button type="button" class="btn btn-secondary" id="review-bulk-clear">Clear selection</button>
         </div>
         <div class="review-list">
-            <table class="review-table" style="width:100%;border-collapse:collapse">
+            <table class="review-table">
                 <thead>
                     <tr>
-                        <th style="text-align:center;padding:8px 4px;border-bottom:1px solid var(--border);width:36px">
+                        <th class="review-col-select">
                             <label class="checkbox-row" style="margin:0;display:inline-flex">
                                 <input type="checkbox" id="review-select-all" aria-label="Select all" checked>
                             </label>
                         </th>
-                        <th style="text-align:left;padding:8px 12px;border-bottom:1px solid var(--border)">Series</th>
-                        <th style="text-align:left;padding:8px 12px;border-bottom:1px solid var(--border)">Episode</th>
-                        <th style="text-align:left;padding:8px 12px;border-bottom:1px solid var(--border)">Current tag</th>
-                        <th style="text-align:left;padding:8px 12px;border-bottom:1px solid var(--border)">Release</th>
-                        <th style="text-align:right;padding:8px 12px;border-bottom:1px solid var(--border)">Confidence</th>
+                        <th>Series</th>
+                        <th>Episode</th>
+                        <th>Current tag</th>
+                        <th>Release</th>
+                        <th class="review-col-confidence">Confidence</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -356,12 +342,12 @@
                         data-current-source="{{ entry.source }}" data-current-resolution="{{ entry.resolution }}"
                         data-current-is-remux="{{ entry.is_remux }}" data-current-is-bdmv="{{ entry.is_bdmv }}"
                         data-current-web-kind="{{ entry.web_kind }}">
-                        <td style="text-align:center;padding:8px 4px;border-bottom:1px solid var(--border)">
+                        <td class="review-col-select">
                             <label class="checkbox-row" style="margin:0;display:inline-flex">
                                 <input type="checkbox" class="review-row-check" aria-label="Select row" checked>
                             </label>
                         </td>
-                        <td style="padding:8px 12px;border-bottom:1px solid var(--border)">
+                        <td>
                             <a href="/series/{{ entry.series_id }}" class="review-series-link" style="display:flex;align-items:center;gap:10px;text-decoration:none;color:inherit">
                                 {% if !entry.cover_url.is_empty() %}
                                 <img src="{{ entry.cover_url }}" alt="" loading="lazy" style="width:32px;height:46px;object-fit:cover;border-radius:2px">
@@ -379,17 +365,17 @@
                                 </p>
                             </a>
                         </td>
-                        <td style="padding:8px 12px;border-bottom:1px solid var(--border)">{{ entry.episode_number }}</td>
-                        <td style="padding:8px 12px;border-bottom:1px solid var(--border)">
+                        <td>{{ entry.episode_number }}</td>
+                        <td>
                             <span class="tag tag-quality">{{ entry.quality_tag }}</span>
                         </td>
-                        <td style="padding:8px 12px;border-bottom:1px solid var(--border);max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ entry.release_title }}">
+                        <td class="review-col-release" title="{{ entry.release_title }}">
                             {{ entry.release_title }}
                             {% if !entry.release_group.is_empty() %}
                             <span class="form-hint">· {{ entry.release_group }}</span>
                             {% endif %}
                         </td>
-                        <td style="padding:8px 12px;border-bottom:1px solid var(--border);text-align:right">
+                        <td class="review-col-confidence">
                             {{ "{:.0}%"|format(entry.classification_confidence * 100.0) }}
                         </td>
                     </tr>
@@ -418,20 +404,12 @@
             </div>
             <p class="cf-section-desc">Skip AniList and use a fallback provider. For testing only.</p>
             <div class="setting-rows">
-                <label class="setting-row">
-                    <span class="setting-row-text">
-                        <span class="setting-row-title">Force MAL/Tenrai fallback for search and tracked fallback entries</span>
-                        <span class="setting-row-desc">Entries without a MAL id stay on AniList.</span>
-                    </span>
+                {% call ui::setting_row("Force MAL/Tenrai fallback for search and tracked fallback entries", "Entries without a MAL id stay on AniList.") %}
                     <input type="checkbox" name="force_mal_fallback" id="force_mal_fallback" {% if force_mal_fallback %}checked{% endif %}>
-                </label>
-                <label class="setting-row">
-                    <span class="setting-row-text">
-                        <span class="setting-row-title">Force Kitsu fallback for episode titles and air dates</span>
-                        <span class="setting-row-desc">Only affects episode titles and air dates on series pages.</span>
-                    </span>
+                {% endcall %}
+                {% call ui::setting_row("Force Kitsu fallback for episode titles and air dates", "Only affects episode titles and air dates on series pages.") %}
                     <input type="checkbox" name="force_kitsu_fallback" id="force_kitsu_fallback" {% if force_kitsu_fallback %}checked{% endif %}>
-                </label>
+                {% endcall %}
             </div>
             <div class="settings-inline-actions" style="margin-top: 16px">
                 <button type="submit" class="btn btn-primary">Save</button>
@@ -545,6 +523,10 @@
 </div>{# /.tabbed-content #}
 </div>{# /.tabbed-layout #}
 </div>{# /.tabbed-page #}
+{% endblock %}
+
+{% block nav_system_sub %}
+{% include "partials/system/sidebar.html" %}
 {% endblock %}
 
 {% block page_js %}

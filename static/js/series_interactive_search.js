@@ -62,7 +62,7 @@ function openInteractiveSearch(epNum, btn) {
     // ASCII separator: house style bans em dashes in user-facing text.
     titleEl.textContent = `Interactive Search: Episode ${epNum}`;
     body.innerHTML = '<div class="isearch-loading"><span class="isearch-loading-spinner" aria-hidden="true"></span><span>Searching indexers for episode ' + epNum + '</span></div>';
-    modal.style.display = 'flex';
+    window.ryokanModal.open(modal);
 
     // HTMX-driven swap (issue #166). `htmx.ajax` sends `HX-Request: true`,
     // so the handler returns the rendered partial; HTMX swaps it into
@@ -104,8 +104,7 @@ function grabInteractiveResult(epNum, btn) {
                 updateEpisodeRow(epNum, 'grabbed', result.group);
                 ensureDlPollRunning();
                 refreshEpisodeRows({ force: true });
-                const ismodal = document.getElementById('isearch-modal');
-                if (ismodal) ismodal.style.display = 'none';
+                window.ryokanModal.close('isearch-modal');
             },
         });
         return;
@@ -154,7 +153,7 @@ function grabInteractiveResult(epNum, btn) {
         });
         // Close the modal after a short delay
         setTimeout(() => {
-            document.getElementById('isearch-modal').style.display = 'none';
+            window.ryokanModal.close('isearch-modal');
         }, 600);
     })
     .catch(err => {
@@ -170,11 +169,6 @@ function grabInteractiveResult(epNum, btn) {
     });
 }
 
-function closeInteractiveSearch(e) {
-    const modal = document.getElementById('isearch-modal');
-    if (e && e.target !== modal) return;
-    modal.style.display = 'none';
-}
 
 // ── Interactive batch search ───────────────────────────────────────
 // Parallel flow to openInteractiveSearch but for batch releases.
@@ -188,7 +182,7 @@ function openInteractiveBatchSearch(btn) {
     const body = document.getElementById('isearch-body');
     titleEl.textContent = 'Interactive Batch Search';
     body.innerHTML = '<div class="isearch-loading"><span class="isearch-loading-spinner" aria-hidden="true"></span><span>Searching indexers for batch releases</span></div>';
-    modal.style.display = 'flex';
+    window.ryokanModal.open(modal);
 
     window.htmx.ajax('GET', `/api/series/${SD.id}/interactive-search-batch`, {
         target: '#isearch-body',
@@ -225,8 +219,7 @@ function grabInteractiveBatchResult(btn) {
             onConfirm: function () {
                 ensureDlPollRunning();
                 refreshEpisodeRows({ force: true });
-                const ismodal = document.getElementById('isearch-modal');
-                if (ismodal) ismodal.style.display = 'none';
+                window.ryokanModal.close('isearch-modal');
             },
         });
         return;
@@ -269,7 +262,7 @@ function grabInteractiveBatchResult(btn) {
             body: result.title + (result.group ? ' · ' + result.group : ''),
         });
         setTimeout(() => {
-            document.getElementById('isearch-modal').style.display = 'none';
+            window.ryokanModal.close('isearch-modal');
         }, 600);
     })
     .catch(err => {

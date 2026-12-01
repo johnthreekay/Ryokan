@@ -1,18 +1,25 @@
-/* topbar.css — auto-split from style.css. */
+/* topbar.css: the app shell. A fixed top bar, a left sidebar that is
+   docked above 900px and a drawer at and below it, and the inset the
+   page content needs to sit beside the docked sidebar. The markup is
+   in templates/base.html; the drawer's open / close handler is in
+   static/js/base.js. The widths come from `--topbar-h`,
+   `--sidebar-w` and `--shell-inset` in base.css's `:root`. */
 
-.mobile-tabbar {
-    display: none;
+body {
+    padding-left: var(--shell-inset);
 }
 
-.nav {
-    position: sticky;
+.topbar {
+    position: fixed;
     top: 0;
-    z-index: 100;
+    left: 0;
+    right: 0;
+    z-index: 1000;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    padding: 0 24px;
-    height: 56px;
+    gap: 16px;
+    height: var(--topbar-h);
+    padding: 0 24px 0 0;
     background: rgba(var(--bg-rgb), 0.92);
     backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--border);
@@ -46,223 +53,442 @@
     line-height: 1;
 }
 
-.nav-links {
-    display: flex;
-    gap: 8px;
-}
-
-.nav-links a,
-.nav-links button {
-    color: var(--text-dim);
-    text-decoration: none;
-    padding: 6px 14px;
-    border-radius: var(--radius);
-    font-size: 14px;
-    font-weight: 500;
-    transition: color 0.15s, background 0.15s;
-    white-space: nowrap;
-}
-
-/* The Logout buttons submit a POST form; drop the native button
-   chrome so they read as the links beside them. */
-.nav-links button {
-    background: none;
-    border: 0;
-    font-family: inherit;
-    line-height: inherit;
-    cursor: pointer;
-}
-
-/* The 641-900px band: too narrow for the full-size nav (7 links at
-   14px/14px-padding overflow the right edge and clip Logout off the
-   viewport entirely), too wide for the mobile tabbar takeover at
-   640px. Compress instead of clipping: drop the Latin half of the
-   brand (the kanji mark stands alone), tighten link padding + gap,
-   and step the font down a notch. Verified to fit all seven links
-   at 641px. */
-@media (max-width: 900px) and (min-width: 641px) {
-    .nav {
-        padding: 0 12px;
-    }
-    .nav-brand .brand-latin {
-        display: none;
-    }
-    .nav-links {
-        gap: 2px;
-    }
-    .nav-links a,
-    .nav-links button {
-        padding: 6px 8px;
-        font-size: 13px;
-    }
-}
-
-.nav-links a:hover,
-.nav-links button:hover { color: var(--text); background: var(--bg-elevated); }
-
-.nav-links a.active { color: var(--accent); background: rgba(var(--accent-rgb), 0.08); }
-
-.nav-logout { color: var(--text-dim) !important; }
-
-/* Mobile-only icon logout. Hidden on desktop (where the text "Logout"
-   in nav-links handles the action); revealed on mobile via the
-   media query below. The icon button takes the same .nav-links
-   slot the text version did but renders as a small square instead. */
-.nav-logout-mobile {
-    display: none;
-    align-items: center;
-    justify-content: center;
-    width: 36px;
-    height: 36px;
-    color: var(--text-dim);
-    border-radius: var(--radius);
-    transition: color 0.15s, background 0.15s;
-}
-.nav-logout-mobile:hover {
-    color: var(--text);
-    background: var(--bg-elevated);
-}
-.nav-logout-mobile svg {
+/* In the top bar the brand takes the sidebar's width, so the search
+   box starts where the page content does. */
+.topbar .nav-brand {
     flex-shrink: 0;
+    width: var(--sidebar-w);
+    padding-left: 24px;
 }
 
-/* Issue #116 — Calendar nav entry shape. Two variants:
-   - `.nav-calendar-desktop`: regular labeled link in the topbar
-     between Library and bulk-select. Always rendered; hidden on
-     mobile via the `.nav-links > *:not(...)` filter below. The
-     Wanted link reuses it.
-   - `.nav-calendar-mobile`: icon-only library-page-only entry,
-     whitelisted through the mobile filter so it shows up next to
-     the bulk-select toggle on mobile. Hidden on desktop. The Wanted
-     icon reuses it too. */
-.nav-calendar-mobile {
-    display: none;
-    align-items: center;
-    justify-content: center;
-    width: 36px;
-    height: 36px;
-    color: var(--text-dim);
-    border-radius: var(--radius);
-    transition: color 0.15s, background 0.15s;
-}
-.nav-calendar-mobile:hover {
-    color: var(--text);
-    background: var(--bg-elevated);
-}
-.nav-calendar-mobile svg {
-    flex-shrink: 0;
+/* The toolbar field recipe (32px at 13px), centered in the space
+   between the brand and the account actions. */
+.topbar-search {
+    flex: 1 1 200px;
+    min-width: 0;
+    max-width: 460px;
+    margin: 0 auto;
 }
 
-@media (max-width: 640px) {
-    /* Keep .nav-links flexed on mobile but hide every child except
-       the mobile logout and calendar icons. Primary nav lives in
-       the bottom mobile-tabbar; the topbar's right slot is reserved
-       for account actions (Logout) and the calendar shortcut. The
-       bulk-select toggle used to be whitelisted here too; it now
-       lives in the library toolbar (templates/index.html) instead
-       of the topbar. */
-    .nav-links {
-        display: flex;
-        gap: 6px;
-        align-items: center;
-    }
-    .nav-links > *:not(.nav-logout-mobile):not(.nav-calendar-mobile) {
-        display: none;
-    }
-    .nav-logout-mobile {
-        display: inline-flex;
-    }
-    .nav-calendar-mobile {
-        display: inline-flex;
-    }
-    .mobile-tabbar {
-        display: flex;
-        position: fixed;
-        left: 0;
-        right: 0;
-        bottom: 0;
-        z-index: 100;
-        background: var(--bg);
-        border-top: 1px solid var(--border);
-        /* No env(safe-area-inset-bottom) padding. Firefox/Chrome
-         * Android both return a bogus non-zero env() value while
-         * the URL bar is visible (retracts to 0 once the URL bar
-         * auto-hides on scroll), which shows up as an empty dark
-         * strip below the tabbar icons. Zero-padding keeps the
-         * tabbar flush with the viewport bottom on Android; iOS
-         * Safari handles home-indicator clearance at the layout
-         * viewport level rather than through this padding. */
-        padding-bottom: 0;
-        
-        will-change: transform;
-        transform: translateZ(0);
-    }
-    .mobile-tab {
-        
-        flex: 0 0 20%;
-        width: 20%;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 2px;
-        padding: 8px 4px 6px;
-        color: var(--text-dim);
-        text-decoration: none;
-        min-height: 56px;
-        transition: color 0.15s;
-    }
-    .mobile-tab svg {
-        flex-shrink: 0;
-    }
-    .mobile-tab-label {
-        font-size: 11px;
-        font-weight: 500;
-        letter-spacing: 0.2px;
-    }
-    .mobile-tab.active {
-        color: var(--accent);
-    }
-    .mobile-tab:hover {
-        color: var(--text-bright);
-    }
-    .mobile-tab.active:hover {
-        color: var(--accent);
-    }
-    .mobile-tab:focus-visible {
-        outline: 2px solid var(--accent);
-        outline-offset: -2px;
-        border-radius: var(--radius-sm);
-    }
-    .nav { padding: 0 16px; }
-    .nav-links { gap: 4px; }
-    .nav-links a,
-    .nav-links button { padding: 6px 10px; font-size: 13px; }
-}
-
-.nav-links-right {
-    align-items: center;
-}
-
-.nav-title-select {
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    color: var(--text);
-    border-radius: var(--radius);
-    padding: 6px 30px 6px 10px; /* right: chevron room */
+.topbar-search .settings-input {
+    width: 100%;
+    height: 32px;
+    padding: 0 10px;
     font-size: 13px;
 }
 
-.nav {
-    position: fixed;
-    top: 0;
+/* The dropdown under the search box (partials/shell/search_results.html,
+   swapped in by htmx as the user types). An empty body means nothing
+   to show, so the box itself disappears with `:empty`. One layer above
+   the drawer, so it is never under anything the shell draws. */
+.topbar-search {
+    position: relative;
+}
+
+.topbar-search-results {
+    position: absolute;
+    top: calc(100% + 8px);
     left: 0;
     right: 0;
-    z-index: 1000;
+    z-index: 1002;
+    max-height: min(70vh, 520px);
+    overflow-y: auto;
+    padding: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-accent);
+    border-radius: var(--radius-lg);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
-.nav-links {
-    margin-left: auto;
+.topbar-search-results:empty {
+    display: none;
+}
+
+.tsr-heading {
+    padding: 8px 10px 4px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+}
+
+.tsr-item {
+    display: flex;
     align-items: center;
+    gap: 10px;
+    min-height: 36px;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    color: var(--text);
+    font-size: 14px;
+    text-decoration: none;
 }
 
+.tsr-item:hover,
+.tsr-item:focus-visible {
+    background: rgba(var(--accent-rgb), 0.08);
+    color: var(--text-bright);
+    outline: none;
+}
+
+.tsr-item:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.tsr-cover {
+    flex-shrink: 0;
+    width: 34px;
+    height: 48px;
+    object-fit: cover;
+    border-radius: var(--radius-sm);
+    background: var(--bg-card);
+}
+
+.tsr-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.tsr-title,
+.tsr-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tsr-title {
+    font-weight: 500;
+    color: var(--text-bright);
+}
+
+.tsr-sub {
+    font-size: 12px;
+    color: var(--text-dim);
+}
+
+.topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+/* Logout submits a POST form; drop the native button chrome so it
+   reads as a quiet link. */
+.nav-logout {
+    padding: 6px 14px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text-dim);
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: inherit;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: color 0.15s, background 0.15s;
+}
+
+.nav-logout:hover {
+    color: var(--text);
+    background: var(--bg-elevated);
+}
+
+/* A page's own toolbar: a bar across the area beside the sidebar,
+   directly under the top bar, holding the page's title, its primary
+   action and its tools (the library page uses it; Sonarr puts a page's
+   tools in the same place). It is the first thing inside `.content`,
+   whose top padding leaves 32px under the top bar: the negative top
+   margin closes that gap, and the width and left margin are the
+   `.detail-banner` breakout, so it bleeds across the area beside the
+   sidebar. Sticky, so the tools stay reachable down a long grid. */
+.page-toolbar {
+    position: sticky;
+    top: var(--topbar-h);
+    z-index: 60;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 4px;
+    min-height: var(--page-toolbar-h);
+    width: calc(100vw - var(--shell-inset));
+    margin: -32px 0 24px calc(50% - (100vw - var(--shell-inset)) / 2);
+    padding: 8px 24px;
+    background: var(--bg-card);
+    border-bottom: 1px solid var(--border);
+}
+
+.page-toolbar h2 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-weight: 700;
+    font-size: 18px;
+    letter-spacing: -0.005em;
+    color: var(--text-bright);
+    white-space: nowrap;
+}
+
+/* A toolbar button carries an icon beside its label. The buttons are
+   the flat variant (`.btn-flat` in forms.css): words and icons at
+   rest, a faint block under the one being pointed at. */
+.page-toolbar .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+/* A menu button while its menu is narrowing or changing the page
+   (the library's Filter with a filter on). The `:hover` selector is
+   there to outrank the flat variant's hover color, which forms.css
+   sets later in the cascade at the same weight. */
+.page-toolbar [data-menu-trigger].active,
+.page-toolbar [data-menu-trigger].active:hover {
+    color: var(--accent);
+}
+
+/* The group held against the right edge: what changes the view or the
+   thing itself (the library's Sort and Filter, the series page's
+   Episode monitoring, Edit and Delete). What acts on the page's
+   content stays at the left. The gap between the two groups is the
+   only divider. */
+.page-toolbar-end {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+}
+
+/* A flat button's icon sits 11px inside an edge nobody can see, so
+   the first and last ones looked indented from the page's content.
+   Pull the outermost ones out by that much: the icons line up with
+   the content edge, and the hover block reaches into the bar's
+   padding. */
+.page-toolbar > .btn-flat:first-of-type {
+    margin-left: -11px;
+}
+
+.page-toolbar-end > :last-child {
+    margin-right: -11px;
+}
+
+/* On a phone the toolbar wraps to several rows, which is too much to
+   pin over the content, so it scrolls away with the page. */
+@media (max-width: 640px) {
+    .page-toolbar {
+        position: static;
+        padding: 10px 16px;
+    }
+    /* The phone size of `.btn-sm` adds side padding to fill out a
+       chip. A flat button has no chip, and with that padding the
+       library's four no longer fit one row; the 44px floor keeps an
+       icon-only one a full touch target (`.btn.btn-flat` to outrank
+       the series page's own 40px floor). */
+    .page-toolbar .btn.btn-flat {
+        min-width: 44px;
+        padding-left: 10px;
+        padding-right: 10px;
+        justify-content: center;
+    }
+}
+
+/* The menu button only exists for the drawer. Scoped under `.topbar`
+   so it outranks the icon-button recipe's `display` in forms.css,
+   which loads after this file. */
+.topbar .shell-menu-btn {
+    display: none;
+    flex-shrink: 0;
+}
+
+.sidebar {
+    position: fixed;
+    top: var(--topbar-h);
+    bottom: 0;
+    left: 0;
+    z-index: 990;
+    width: var(--sidebar-w);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    padding: 16px 12px 24px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    background: var(--bg);
+    border-right: 1px solid var(--border);
+}
+
+/* The drawer's own brand row and its Logout; the docked sidebar has
+   the top bar for both. Scoped under `.sidebar` so the foot, which is
+   also a `.side-group`, stays hidden. */
+.sidebar .side-drawer-head,
+.sidebar .side-drawer-foot {
+    display: none;
+}
+
+.side-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.side-group-rule {
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+}
+
+/* Section labels (ANIME, ACTIVITY): small caps-set text at the
+   sidebar's left edge. The entries under them sit one step in, and an
+   entry's own sub-pages another step, so the three levels read as a
+   tree. */
+.side-heading {
+    padding: 0 12px 4px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+}
+
+/* `<a>` and the drawer's Logout `<button>` alike. */
+.side-link {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 36px;
+    padding: 6px 12px 6px 20px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text-dim);
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.35;
+    text-align: left;
+    text-decoration: none;
+    cursor: pointer;
+    transition: color 0.15s, background 0.15s;
+}
+
+.side-link:hover {
+    color: var(--text);
+    background: var(--bg-elevated);
+}
+
+.side-link.active {
+    color: var(--accent);
+    background: rgba(var(--accent-rgb), 0.08);
+}
+
+/* Settings or System while one of its sections is open: the section
+   carries the highlight, the parent only brightens. */
+.side-link.active-parent {
+    color: var(--text-bright);
+}
+
+.side-link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+.side-sub {
+    min-height: 32px;
+    padding-left: 40px;
+    font-size: 13px;
+}
+
+.side-count {
+    margin-left: auto;
+    padding: 0 7px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-elevated);
+    color: var(--text-dim);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 18px;
+}
+
+.sidebar-scrim {
+    display: none;
+}
+
+/* At and below 900px the sidebar is a drawer. It is `visibility:
+   hidden` while closed so its links stay out of the tab order, and
+   it sits one layer above the top bar and the scrim, which share the
+   modals' layer. */
+@media (max-width: 900px) {
+    :root {
+        --shell-inset: 0px;
+    }
+    .topbar {
+        gap: 10px;
+        padding: 0 12px;
+    }
+    .topbar .nav-brand {
+        width: auto;
+        padding-left: 0;
+    }
+    .topbar .nav-logout {
+        display: none;
+    }
+    .topbar .shell-menu-btn {
+        display: inline-flex;
+    }
+    /* The box is narrow here, so the dropdown takes the width of the
+       page instead of the box's. */
+    .topbar-search-results {
+        position: fixed;
+        top: calc(var(--topbar-h) + 4px);
+        left: 8px;
+        right: 8px;
+    }
+    .sidebar {
+        top: 0;
+        z-index: 1001;
+        width: min(300px, 86vw);
+        padding-top: 10px;
+        background: var(--bg-card);
+        transform: translateX(-100%);
+        visibility: hidden;
+        transition: transform 0.2s ease, visibility 0s linear 0.2s;
+    }
+    .sidebar.is-open {
+        transform: none;
+        visibility: visible;
+        transition: transform 0.2s ease;
+    }
+    .sidebar .side-drawer-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        min-height: 36px;
+        padding: 0 2px 0 12px;
+    }
+    .sidebar .side-drawer-foot {
+        display: flex;
+        margin-top: auto;
+    }
+    .side-link {
+        min-height: 44px;
+    }
+    .side-sub {
+        min-height: 40px;
+    }
+    .sidebar-scrim.is-open {
+        display: block;
+        position: fixed;
+        inset: 0;
+        z-index: 1000;
+        background: rgba(0, 0, 0, 0.55);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .sidebar,
+    .sidebar.is-open {
+        transition: none;
+    }
+}

@@ -19,9 +19,13 @@ test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
 
   await page.goto(`/__test/episode-monitor-fixture?series_id=${seriesId}&episode_number=1`);
 
-  // Before the click the button reads "Yes": monitored = true was seeded.
+  // Before the click the bookmark is pressed: monitored = true was
+  // seeded.
   const button = page.locator('button.ep-mon-btn');
-  expect((await button.innerText()).trim(), 'fixture should render the seeded monitored=true state').toBe('Yes');
+  expect(
+    await button.getAttribute('aria-pressed'),
+    'fixture should render the seeded monitored=true state',
+  ).toBe('true');
   expect(
     await button.getAttribute('class'),
     'pre-click button should carry ep-mon-yes class',
@@ -33,8 +37,11 @@ test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
 
   await expect(async () => {
     const swapped = page.locator('button.ep-mon-btn');
-    expect((await swapped.innerText()).trim()).toBe('No');
+    // `aria-pressed="false"` and the bookmark's `<svg>` come only from
+    // the handler's partial: the fixture's own button has no icon.
+    expect(await swapped.getAttribute('aria-pressed')).toBe('false');
     expect(await swapped.getAttribute('class')).toContain('ep-mon-no');
+    expect(await swapped.locator('svg').count()).toBe(1);
   }, 'button did not swap to monitored=false within 3s').toPass({ timeout: 3000 });
 
   // The handler renders the partial from the request's `monitored`

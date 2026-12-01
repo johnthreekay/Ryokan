@@ -151,11 +151,16 @@ function syncDeleteFileButton(epNum) {
 // --- Relations carousel scroll buttons ---
 // The relations list is a horizontal-scroll flexbox. The native scrollbar is
 // styled thin and is easy to miss, so we flank the cards with chevron buttons
-// when the content actually overflows. At the scroll edges the buttons are
-// kept in layout (via visibility:hidden in CSS) so the cards don't jitter as
-// the user crosses the first or last position. For series whose relations
-// already fit in view, the `.no-scroll` class removes the buttons entirely so
-// short lists aren't padded with dead space.
+// when the content actually overflows. At the scroll edges a button is
+// kept in layout and only made invisible (`.is-edge`), so the cards don't
+// jump as the user crosses the first or last position. It used to be
+// given the `hidden` attribute with a rule to keep it in layout, but
+// base.css's `[hidden] { display: none !important }` beat that rule: the
+// button left the row, the track grew by its width, and every card jumped
+// 36px at each end (and a smooth scroll to the end stopped short, having
+// been aimed before the track changed size). For series whose relations
+// already fit in view, the `.no-scroll` class removes the buttons entirely
+// so short lists aren't padded with dead space.
 //
 // Mount via `ryokanRegisterPageInit` so the bind fires on htmx.onLoad
 // (after the body swap commits) rather than at script-load time. On a
@@ -185,17 +190,25 @@ var initRelationsCarousel = function (section) {
     if (section.dataset.ryokanRelationsBound === '1') return;
     section.dataset.ryokanRelationsBound = '1';
 
+    // Invisible and inert at its end of the row, but still taking its
+    // slot. `disabled` takes it out of the tab order too.
+    const setAtEdge = (btn, atEdge) => {
+        btn.classList.toggle('is-edge', atEdge);
+        btn.disabled = atEdge;
+    };
+
     const updateButtons = () => {
-        const scrollable = track.scrollWidth > track.clientWidth + EDGE_SLOP;
+        // Measured against the row, which does not change width, and not
+        // the track, which is two buttons narrower once they show: cards
+        // that fit the row get no arrows, whichever state it was in.
+        const scrollable = track.scrollWidth > row.clientWidth + EDGE_SLOP;
         if (!scrollable) {
             row.classList.add('no-scroll');
-            btnLeft.hidden = true;
-            btnRight.hidden = true;
             return;
         }
         row.classList.remove('no-scroll');
-        btnLeft.hidden = track.scrollLeft <= EDGE_SLOP;
-        btnRight.hidden = track.scrollLeft >= track.scrollWidth - track.clientWidth - EDGE_SLOP;
+        setAtEdge(btnLeft, track.scrollLeft <= EDGE_SLOP);
+        setAtEdge(btnRight, track.scrollLeft >= track.scrollWidth - track.clientWidth - EDGE_SLOP);
     };
 
     const scrollByViewport = direction => {
@@ -372,6 +385,19 @@ function syncEpisodeDataset(row, ep) {
     // (updateEpisodeRow's 'deleted' flip) restore the right state.
     if (typeof ep.unaired === 'boolean') {
         row.dataset.unaired = ep.unaired ? 'true' : 'false';
+    }
+    // The optional File name and Size columns (Table options) show the
+    // same two values the dialog reads from the title button.
+    if (typeof ep.size_display === 'string') {
+        const sizeCell = row.querySelector('.ep-col-size');
+        if (sizeCell) sizeCell.textContent = ep.size_display;
+    }
+    if (typeof ep.filename === 'string') {
+        const fileCell = row.querySelector('.ep-col-file');
+        if (fileCell) {
+            fileCell.textContent = ep.filename;
+            fileCell.title = ep.filename;
+        }
     }
     const titleBtn = row.querySelector('.ep-title-btn');
     if (!titleBtn) return;

@@ -137,7 +137,19 @@
         var req = supersede(menuReq);
         pick.innerHTML = '';
         body.innerHTML = loadingHtml('Loading');
-        modal.style.display = 'flex';
+        // Closing is the dialog controller's (base.js). What has to
+        // stop when it closes is bound to the element, which is new on
+        // every visit.
+        if (modal.dataset.wantedCloseBound !== '1') {
+            modal.dataset.wantedCloseBound = '1';
+            modal.addEventListener('ryokan:modal-close', function () {
+                closeDropdowns();
+                // Stop whatever is in flight; nothing may land in a closed modal.
+                supersede(menuReq);
+                supersede(searchReq);
+            });
+        }
+        window.ryokanModal.open(modal);
         var url = '/wanted/search-menu?series_id=' + encodeURIComponent(isearch.seriesId || 0)
             + '&tab=' + encodeURIComponent(activeTab());
         // The menu is server-rendered; its default item names the first
@@ -296,12 +308,7 @@
     }, true);
 
     function closeWantedInteractive() {
-        closeDropdowns();
-        // Stop whatever is in flight; nothing may land in a closed modal.
-        supersede(menuReq);
-        supersede(searchReq);
-        var modal = isearchModal();
-        if (modal) modal.style.display = 'none';
+        window.ryokanModal.close(isearchModal());
     }
 
     // Re-fetch the current tab's rows: a grabbed episode is
@@ -409,7 +416,6 @@
         if (!document.getElementById('wanted-page')) return;
         var isearchBtn = ev.target.closest('[data-wanted-isearch]');
         if (isearchBtn) { openWantedInteractive(isearchBtn); return; }
-        if (ev.target.closest('[data-wanted-isearch-close]')) { closeWantedInteractive(); return; }
         var trigger = ev.target.closest('[data-dropdown-trigger]');
         if (trigger) { toggleDropdown(trigger.closest('[data-dropdown]')); return; }
         var item = ev.target.closest('.dropdown-item[data-isearch-choice]');
@@ -450,24 +456,17 @@
         }
     });
 
-    // Escape closes the interactive search modal, unless the file
-    // picker is open on top of it: grab_picker.js closes that one and
-    // marks the event handled (`defaultPrevented`), which covers
-    // either listener order; the display check covers a picker whose
-    // listener runs after this one.
+    // Escape closes an open dropdown and claims the key, so the dialog
+    // controller (base.js), which closes the dialog on top, leaves the
+    // search dialog open for that keypress. With no dropdown open the
+    // key is the controller's: the file picker first if it is open
+    // over the search, then the search.
     document.addEventListener('keydown', function (ev) {
         if (ev.key !== 'Escape' || ev.defaultPrevented) return;
         if (document.querySelector('.dropdown-menu:not([hidden])')) {
             closeDropdowns();
             ev.preventDefault();
-            return;
         }
-        var modal = isearchModal();
-        if (!modal || modal.style.display === 'none') return;
-        var picker = document.getElementById('grab-picker-modal');
-        if (picker && picker.style.display !== 'none') return;
-        closeWantedInteractive();
-        ev.preventDefault();
     });
 
     // A tab click swaps #wanted-list only; htmx does not move

@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 {# Modal body for the Edit flow. Returned by `GET /settings/
    indexers/{id}/edit-form` and swapped into `#indexer-modal-body`
    (innerHTML) when the user clicks an existing-indexer card.
@@ -21,8 +22,8 @@
                    form — the relabel helper in static/js/settings.js
                    wires both via this attribute. #}
                 <select id="indexer-edit-kind-{{ row.id }}" name="kind" data-indexer-kind-select>
-                    <option value="torznab" {% if row.kind == "torznab" %}selected{% endif %}>torznab</option>
-                    <option value="newznab" {% if row.kind == "newznab" %}selected{% endif %}>newznab</option>
+                    {%- let indexer_selected_kind = row.kind.as_str() %}
+                    {% include "partials/settings/indexers/kind_options.html" %}
                 </select>
             </div>
         </div>
@@ -114,20 +115,12 @@
         <input type="hidden" name="enabled" value="on">
 
         <div class="setting-rows">
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Private tracker</span>
-                    <span class="setting-row-desc">Each series opts in to upgrades from private trackers on its own page.</span>
-                </span>
+            {% call ui::setting_row("Private tracker", "Each series opts in to upgrades from private trackers on its own page.") %}
                 <input type="checkbox" name="is_private_tracker" {% if row.is_private_tracker %}checked{% endif %}>
-            </label>
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Enable RSS auto-sync</span>
-                    <span class="setting-row-desc">Poll this indexer's feed on every RSS sync.</span>
-                </span>
+            {% endcall %}
+            {% call ui::setting_row("Enable RSS auto-sync", "Poll this indexer's feed on every RSS sync.") %}
                 <input type="checkbox" name="rss_enabled" {% if row.rss_enabled %}checked{% endif %}>
-            </label>
+            {% endcall %}
         </div>
 
         <div class="form-group">
@@ -156,7 +149,7 @@
                 hx-disable="this"
                 onclick="ryokanWaitForIndexerTest(this)">Test</button>
         <span style="margin-right:auto"></span>
-        <button type="button" class="btn btn-secondary" onclick="closeIndexerModal()">Cancel</button>
+        <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Save changes</button>
     </div>
 </form>

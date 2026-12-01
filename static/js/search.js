@@ -120,6 +120,11 @@ function getSearchParams() {
     });
 }
 
+// "Load more": the next page of results, already rendered. The server
+// answers with the rows for the table and the cards for the phone
+// layout, built by the same partials as the first page
+// (`handlers::search::search_more`), and this appends them. It used to
+// fetch JSON and build both in here.
 function loadMore() {
     if (!hasMore) return;
 
@@ -131,124 +136,29 @@ function loadMore() {
     const params = getSearchParams();
     params.set('p', nextPage);
 
-    fetch(`/api/search/page?${params}`)
-        .then(r => r.json())
+    fetch(`/search/more?${params}`)
+        .then(r => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.json();
+        })
         .then(data => {
-            const results = data.results || [];
             hasMore = data.has_next;
 
-            if (results.length === 0) {
+            if (data.count === 0) {
                 hasMore = false;
                 document.getElementById('load-more-area').style.display = 'none';
                 status.textContent = `All ${totalResults} results loaded`;
                 return;
             }
 
-            const tbody = document.getElementById('results-body');
+            // The table and the card list are two layouts of one list
+            // (pages/search.css shows one or the other by width), so a
+            // page goes into both.
+            document.getElementById('results-body').insertAdjacentHTML('beforeend', data.rows);
             const cards = document.getElementById('results-cards');
-            for (const r of results) {
-                let rowClass = '';
-                if (r.is_batch && r.is_trusted) rowClass = 'is-batch is-trusted';
-                else if (r.is_batch) rowClass = 'is-batch';
-                else if (r.is_trusted) rowClass = 'is-trusted';
+            if (cards) cards.insertAdjacentHTML('beforeend', data.cards);
 
-                let scoreClass = r.score >= 60 ? 'score-high' : r.score >= 30 ? 'score-mid' : 'score-low';
-                let tags = '';
-                if (r.is_batch) tags += '<span class="tag tag-batch">BATCH</span>';
-                if (r.is_trusted) tags += '<span class="tag tag-trusted">TRUSTED</span>';
-                if (r.group) tags += `<span class="tag tag-group">${escHtml(r.group)}</span>`;
-                if (r.resolution) tags += `<span class="tag tag-res">${escHtml(r.resolution)}p</span>`;
-
-                const grabUrl = r.magnet || r.torrent || '';
-                const grabBtn = grabUrl ? `<button class="btn btn-grab" data-grab-url="${escHtml(grabUrl)}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>` : '';
-
-                const scoreBreakdownHtml = renderScoreBreakdown(r);
-                // Mirror the server-rendered shape in templates/search.html:
-                // a `[data-utc]` span carrying the raw UTC string. The
-                // page-load + paginated-load passes through
-                // `renderLocalDates()` to overwrite the textContent with
-                // local time and `title` with the UTC marker. No
-                // `data-ts` — the global relative-time renderer in
-                // base.js otherwise mixes "5d ago" / absolute date.
-                const dateCell = r.upload_date
-                    ? `<span data-utc="${escHtml(r.upload_date)}">${escHtml(r.upload_date)}</span>`
-                    : '—';
-
-                // Table row (desktop).
-                const tr = document.createElement('tr');
-                if (rowClass) tr.className = rowClass;
-                // data-* attrs mirror the server-rendered rows so the
-                // client-side column sort picks up paginated rows too.
-                tr.dataset.score = r.score;
-                tr.dataset.name = r.title;
-                tr.dataset.size = r.size_bytes;
-                tr.dataset.sizeHuman = r.size;
-                tr.dataset.date = r.upload_date || '';
-                tr.dataset.seeders = r.seeders;
-                tr.dataset.leechers = r.leechers;
-                tr.dataset.downloads = r.downloads;
-                tr.dataset.infoHash = r.info_hash || '';
-                tr.dataset.group = r.group || '';
-                if (r.indexer_id != null) tr.dataset.indexerId = r.indexer_id;
-                tr.innerHTML = `
-                    <td class="col-score">
-                        <details class="score-details" name="score-breakdown">
-                            <summary class="score-badge ${scoreClass}" title="Score breakdown">${r.score}</summary>
-                            ${scoreBreakdownHtml}
-                        </details>
-                    </td>
-                    <td class="col-name">
-                        <a href="${escHtml(safeHref(r.link))}" target="_blank" rel="noopener">${escHtml(r.title)}</a>
-                        <div class="result-tags">${tags}</div>
-                    </td>
-                    <td class="col-size">${escHtml(r.size)}</td>
-                    <td class="col-date">${dateCell}</td>
-                    <td class="col-seed"><span class="seed-count">${r.seeders}</span></td>
-                    <td class="col-leech"><span class="leech-count">${r.leechers}</span></td>
-                    <td class="col-dl"><span class="dl-count">${r.downloads}</span></td>
-                    <td class="col-actions">${grabBtn}</td>
-                `;
-                tbody.appendChild(tr);
-
-                // Card (mobile). Same data, different shape. Hidden above
-                // --bp-phone via CSS; loadMore keeps both in sync so a
-                // viewport resize post-load still renders correctly.
-                if (cards) {
-                    const card = document.createElement('div');
-                    card.className = `result-card${rowClass ? ' ' + rowClass : ''}`;
-                    card.dataset.name = r.title;
-                    card.dataset.sizeHuman = r.size;
-                    card.dataset.seeders = r.seeders;
-                    card.dataset.infoHash = r.info_hash || '';
-                    card.dataset.group = r.group || '';
-                    if (r.indexer_id != null) card.dataset.indexerId = r.indexer_id;
-                    card.innerHTML = `
-                        <div class="result-card-header">
-                            <details class="score-details" name="score-breakdown">
-                                <summary class="score-badge ${scoreClass}" title="Score breakdown">${r.score}</summary>
-                                ${scoreBreakdownHtml}
-                            </details>
-                            <a class="result-card-title" href="${escHtml(safeHref(r.link))}" target="_blank" rel="noopener">${escHtml(r.title)}</a>
-                        </div>
-                        <div class="result-card-tags">${tags}</div>
-                        <div class="result-card-footer">
-                            <span class="result-card-meta">${escHtml(r.size)}</span>
-                            <span class="result-card-meta"><span class="seed-count">${r.seeders}</span> S</span>
-                            <span class="result-card-meta"><span class="leech-count">${r.leechers}</span> L</span>
-                            ${grabBtn}
-                        </div>
-                    `;
-                    cards.appendChild(card);
-                }
-            }
-
-            // Render any new `[data-utc]` cells (date-only text,
-            // full UTC datetime on hover). The page-1 render is
-            // handled by the DOMContentLoaded pass; this is the
-            // paginated-append pass.
-            renderUploadDates();
-
-            totalResults += results.length;
+            totalResults += data.count;
             nextPage++;
             document.getElementById('results-count').textContent = `${totalResults} results`;
             status.textContent = `${totalResults} results total`;
@@ -546,57 +456,6 @@ function cancelGrabbedRelease(hash, btn) {
     }
 }
 
-function escHtml(s) {
-    // Escapes quotes as well, for attribute values (see series_helpers.js).
-    if (s == null) return '';
-    return String(s)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
-// A release link for an `href`: kept only when it is http(s) or magnet.
-// Indexer results carry whatever URL the indexer sent, and a
-// `javascript:` link would run in Ryokan's origin when clicked.
-// Mirrors `services::html::safe_href` for server-rendered rows.
-function safeHref(url) {
-    const s = String(url == null ? '' : url).trim();
-    return /^(https?:\/\/|magnet:)/i.test(s) ? s : '';
-}
-
-// Build the <div class="score-components"> panel content for a result,
-// matching the server-rendered shape in templates/search.html so a row
-// appended via loadMore() behaves identically to a page-1 row. Keeping
-// the two paths in lockstep is load-bearing for the sort+expand UX.
-function renderScoreBreakdown(r) {
-    const parts = r.score_breakdown || [];
-    let inner;
-    if (parts.length === 0) {
-        inner = `<div class="form-hint">No components fired (score stayed at 0).</div>`;
-    } else {
-        const lis = parts.map(function (c) {
-            const deltaClass = c.delta > 0 ? 'sc-delta-pos' : 'sc-delta-neg';
-            const sign = c.delta > 0 ? '+' : '';
-            const detail = c.detail
-                ? `<span class="sc-detail">${escHtml(c.detail)}</span>`
-                : '';
-            return `<li>
-                <span class="sc-delta ${deltaClass}">${sign}${c.delta}</span>
-                <span class="sc-label">${escHtml(c.label)}</span>
-                ${detail}
-            </li>`;
-        }).join('');
-        inner = `<ul>${lis}</ul>
-            <div class="form-hint">CF contributions shown here are evaluated against the release's classification alone. SeaDex-based CFs need a tracked AniList series to resolve, so they never fire on the manual search page; open the series page's interactive search for the full breakdown.</div>`;
-    }
-    return `<div class="score-components">
-        <div class="score-components-title">Base score breakdown</div>
-        ${inner}
-    </div>`;
-}
-
 // The score-breakdown expander handling (close on outside click /
 // Escape, fixed positioning inside an overflow-clipping ancestor)
 // lives in base.js; it used to be duplicated here.
@@ -712,42 +571,3 @@ function renderScoreBreakdown(r) {
         bindSortHandlers();
     }
 })();
-
-// ── Date column rendering for `[data-utc]` cells ───────────────────
-//
-// Nyaa publishes upload timestamps as "YYYY-MM-DD HH:MM" UTC. The
-// search-page date column shows just the date portion (YYYY-MM-DD)
-// in the cell, with the full UTC datetime on hover via the `title`
-// attribute. No timezone conversion — keeps the column visually
-// uniform across rows (no "5d ago" / absolute date mixing) and
-// keeps the data clearly UTC for users who want to see the exact
-// upload time. Idempotent: a `data-utc-rendered` marker prevents
-// re-rendering an already-rendered cell on boost-nav / htmx swap /
-// paginated append.
-function renderUploadDates() {
-    document.querySelectorAll('[data-utc]').forEach(function (el) {
-        if (el.dataset.utcRendered === '1') return;
-        const utc = el.getAttribute('data-utc');
-        if (!utc) return;
-        // Strip the time portion: "YYYY-MM-DD HH:MM" → "YYYY-MM-DD".
-        // The first 10 chars are always the date when Nyaa's format
-        // is well-formed. Fall back to the full string if the shape
-        // doesn't match (defensive — a malformed cell still shows
-        // *something* readable).
-        const m = utc.match(/^(\d{4}-\d{2}-\d{2})/);
-        el.textContent = m ? m[1] : utc;
-        el.title = utc + ' UTC';
-        el.dataset.utcRendered = '1';
-    });
-}
-window.ryokanRenderUploadDates = renderUploadDates;
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', renderUploadDates);
-} else {
-    renderUploadDates();
-}
-// Re-render on htmx swaps so a boost-nav back to /search picks up
-// any new rows. Idempotent via the `data-utc-rendered` marker.
-if (window.htmx && typeof window.htmx.onLoad === 'function') {
-    window.htmx.onLoad(renderUploadDates);
-}

@@ -4,7 +4,7 @@ use axum::{
     extract::{Query, State},
     response::{Html, IntoResponse, Json, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::models::log::LogCategory;
@@ -277,8 +277,8 @@ pub async fn search_page_api(
         .await
         .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
 
-    // Mirror search_submit — keep the expander/scores consistent across
-    // page 1 (server-rendered) and page 2+ (JSON-appended via loadMore).
+    // Mirror search_submit, so the scores and their breakdown are the
+    // same on page 1 and on every later page.
     let cfs = state.custom_formats.read().await.clone();
     scoring::apply_cf_breakdown(
         &mut response.results,
@@ -287,6 +287,55 @@ pub async fn search_page_api(
     );
 
     Ok(Json(response))
+}
+
+/// The rows of one results page, as the Search page's table renders
+/// them.
+#[derive(Template)]
+#[template(path = "partials/search/rows.html")]
+struct SearchRowsPartial<'a> {
+    results: &'a [nyaa::SearchResult],
+}
+
+/// The same results as the phone layout's cards.
+#[derive(Template)]
+#[template(path = "partials/search/cards.html")]
+struct SearchCardsPartial<'a> {
+    results: &'a [nyaa::SearchResult],
+}
+
+/// What "Load more" on the Search page gets back: the next page of
+/// results already rendered, to append to the table and to the card
+/// list, with what the button needs to know.
+#[derive(Serialize)]
+pub struct SearchMore {
+    rows: String,
+    cards: String,
+    count: usize,
+    has_next: bool,
+}
+
+/// `GET /search/more`: the next page of results for the Search page,
+/// rendered by the same two partials as the first page. The page
+/// used to fetch [`search_page_api`]'s JSON and build each row and
+/// card in script, a second copy of the template that had drifted
+/// from it (the script's cards had a score breakdown, the template's
+/// did not). The JSON endpoint is unchanged for other callers.
+pub async fn search_more(
+    State(state): State<AppState>,
+    Query(params): Query<PageQuery>,
+) -> Result<Json<SearchMore>, (axum::http::StatusCode, String)> {
+    let Json(response) = search_page_api(State(state), Query(params)).await?;
+    Ok(Json(render_more(&response.results, response.has_next)))
+}
+
+fn render_more(results: &[nyaa::SearchResult], has_next: bool) -> SearchMore {
+    SearchMore {
+        rows: SearchRowsPartial { results }.render().unwrap_or_default(),
+        cards: SearchCardsPartial { results }.render().unwrap_or_default(),
+        count: results.len(),
+        has_next,
+    }
 }
 
 #[utoipa::path(
@@ -796,5 +845,104 @@ mod tests {
                 Ok(_) => panic!("{bad} was accepted"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    //! "Load more" answers with the next page already rendered, by the
+    //! partials the first page uses. These pin what the page's script
+    //! and stylesheet rely on in that markup.
+    use super::*;
+    use crate::services::scoring::ScoreComponent;
+
+    fn result(title: &str) -> nyaa::SearchResult {
+        nyaa::SearchResult {
+            match_provenance: None,
+            title: title.to_string(),
+            link: "https://nyaa.si/view/1".to_string(),
+            magnet: "magnet:?xt=urn:btih:abc".to_string(),
+            torrent: String::new(),
+            size: "1.4 GiB".to_string(),
+            size_bytes: 1_503_238_553,
+            seeders: 12,
+            leechers: 3,
+            downloads: 40,
+            group: "SubsPlease".to_string(),
+            resolution: "1080".to_string(),
+            quality_label: String::new(),
+            source: String::new(),
+            web_kind: String::new(),
+            is_remux: false,
+            is_bdmv: false,
+            is_batch: true,
+            is_trusted: false,
+            score: 72,
+            info_hash: "abc".to_string(),
+            score_breakdown: vec![ScoreComponent {
+                label: "Seeders".to_string(),
+                delta: 12,
+                detail: None,
+            }],
+            upload_date: "2026-11-30 12:34".to_string(),
+            indexer_id: None,
+            indexer_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_page_comes_back_as_rows_and_cards_for_the_same_results() {
+        let results = vec![
+            result("[SubsPlease] Show - 01"),
+            result("[SubsPlease] Show - 02"),
+        ];
+        let more = render_more(&results, true);
+        assert_eq!(more.count, 2);
+        assert!(more.has_next);
+        assert_eq!(more.rows.matches("<tr").count(), 2);
+        assert_eq!(more.cards.matches("class=\"result-card ").count(), 2);
+
+        // What the column sort reads off a row.
+        for attr in [
+            "data-score=\"72\"",
+            "data-size=\"1503238553\"",
+            "data-seeders=\"12\"",
+            "data-date=\"2026-11-30 12:34\"",
+        ] {
+            assert!(more.rows.contains(attr), "row lacks {attr}");
+        }
+        // The date alone in the cell, the full time on hover.
+        assert!(
+            more.rows
+                .contains("title=\"2026-11-30 12:34 UTC\">2026-11-30<")
+        );
+        // The score with its breakdown, and the batch tag.
+        assert!(more.rows.contains("score-badge score-high"));
+        assert!(more.rows.contains("sc-delta-pos"));
+        assert!(more.rows.contains("tag-batch"));
+        // A Grab button carrying the magnet, in the row and in the card.
+        let grab = "data-grab-url=\"magnet:?xt=urn:btih:abc\"";
+        assert!(more.rows.contains(grab));
+        assert!(more.cards.contains(grab));
+    }
+
+    #[test]
+    fn a_release_title_is_escaped_and_a_script_link_is_dropped() {
+        let mut bad = result("<img src=x onerror=alert(1)>");
+        bad.link = "javascript:alert(1)".to_string();
+        let more = render_more(&[bad], false);
+        assert!(!more.rows.contains("<img src=x"));
+        assert!(more.rows.contains("&#60;img") || more.rows.contains("&lt;img"));
+        assert!(!more.rows.contains("javascript:"));
+        assert!(!more.cards.contains("javascript:"));
+        assert!(!more.cards.contains("<img src=x"));
+    }
+
+    #[test]
+    fn an_empty_page_is_empty_markup() {
+        let more = render_more(&[], false);
+        assert_eq!(more.count, 0);
+        assert!(!more.rows.contains("<tr"));
+        assert!(!more.cards.contains("result-card"));
     }
 }

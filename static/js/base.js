@@ -20,8 +20,8 @@ if (!window.__ryokanFetchSessionWrapped && typeof window.fetch === 'function') {
     };
 }
 
-// The confirm / alert / prompt modals below each need one document
-// keydown listener. This file runs again on every boosted navigation
+// The alert and prompt modals below each need one document keydown
+// listener (the confirm modal has none: see there). This file runs again on every boosted navigation
 // (it sits in the swapped body), and a listener added per run stayed
 // on `document` for good, holding the previous page's modal nodes with
 // it. Each kind is bound once and dispatches to the handler the newest
@@ -48,11 +48,10 @@ function bindModalKeys(kind, handler) {
     const extrasEl = document.getElementById('ryokan-confirm-extras');
     const yesBtn = document.getElementById('ryokan-confirm-yes');
     const noBtn = document.getElementById('ryokan-confirm-no');
-    const closeBtn = document.getElementById('ryokan-confirm-close');
     // base.html always ships the modal; a page that doesn't (test
     // fixtures, an error page) must not take the rest of this file
     // down with it.
-    if (!modal || !titleEl || !bodyEl || !extrasEl || !yesBtn || !noBtn || !closeBtn) return;
+    if (!modal || !titleEl || !bodyEl || !extrasEl || !yesBtn || !noBtn) return;
 
     function collectExtras() {
         const out = {};
@@ -64,27 +63,35 @@ function bindModalKeys(kind, handler) {
         return out;
     }
 
-    function close(result) {
+    // Showing and hiding is the dialog controller's (further down this
+    // file). A button here records its answer and closes; the close
+    // event resolves the promise, with a No when nothing was recorded,
+    // which is the X, Escape or a click outside.
+    let answer = null;
+    function settle() {
         if (!current) return;
         const resolve = current.resolve;
+        const result = answer || {ok: false, extras: {}};
         current = null;
-        modal.style.display = 'none';
+        answer = null;
         resolve(result);
     }
+    function close(result) {
+        if (!current) return;
+        answer = result;
+        if (!window.ryokanModal.close(modal)) settle();
+    }
+    modal.addEventListener('ryokan:modal-close', settle);
 
     yesBtn.addEventListener('click', function () {
         close({ok: true, extras: collectExtras()});
     });
     noBtn.addEventListener('click', function () { close({ok: false, extras: {}}); });
-    closeBtn.addEventListener('click', function () { close({ok: false, extras: {}}); });
-    modal.addEventListener('click', function (ev) {
-        if (ev.target === modal) close({ok: false, extras: {}});
-    });
-    bindModalKeys('confirm', function (ev) {
-        if (!current) return;
-        if (ev.key === 'Escape') close({ok: false, extras: {}});
-        if (ev.key === 'Enter') close({ok: true, extras: collectExtras()});
-    });
+    // No key handler of its own. Enter presses the button that has the
+    // focus, which is No when the dialog opens. There used to be a
+    // document-level handler that answered Yes on any Enter: it ran
+    // before the focused button's own click, so Enter confirmed a
+    // delete with the focus sitting on No.
 
     window.ryokanConfirm = function (opts) {
         opts = opts || {};
@@ -114,7 +121,7 @@ function bindModalKeys(kind, handler) {
                 label.appendChild(document.createTextNode(' ' + (e.label || e.id)));
                 extrasEl.appendChild(label);
             }
-            modal.style.display = 'flex';
+            window.ryokanModal.open(modal);
             // Focus the No button by default so Enter doesn't surprise-confirm.
             setTimeout(function () { noBtn.focus(); }, 10);
         });
@@ -129,25 +136,25 @@ function bindModalKeys(kind, handler) {
     const titleEl = document.getElementById('ryokan-alert-title');
     const bodyEl = document.getElementById('ryokan-alert-body');
     const okBtn = document.getElementById('ryokan-alert-ok');
-    const closeBtn = document.getElementById('ryokan-alert-close');
-    if (!modal || !titleEl || !bodyEl || !okBtn || !closeBtn) return;
+    if (!modal || !titleEl || !bodyEl || !okBtn) return;
 
-    function close() {
+    // The promise resolves when the dialog closes, whichever way.
+    function settle() {
         if (!current) return;
         const resolve = current.resolve;
         current = null;
-        modal.style.display = 'none';
         resolve();
     }
+    function close() {
+        if (!current) return;
+        if (!window.ryokanModal.close(modal)) settle();
+    }
+    modal.addEventListener('ryokan:modal-close', settle);
 
     okBtn.addEventListener('click', close);
-    closeBtn.addEventListener('click', close);
-    modal.addEventListener('click', function (ev) {
-        if (ev.target === modal) close();
-    });
     bindModalKeys('alert', function (ev) {
         if (!current) return;
-        if (ev.key === 'Escape' || ev.key === 'Enter') close();
+        if (ev.key === 'Enter') close();
     });
 
     window.ryokanAlert = function (opts) {
@@ -157,7 +164,7 @@ function bindModalKeys(kind, handler) {
             titleEl.textContent = opts.title || 'Notice';
             bodyEl.textContent = opts.body || '';
             okBtn.textContent = opts.okLabel || 'OK';
-            modal.style.display = 'flex';
+            window.ryokanModal.open(modal);
             setTimeout(function () { okBtn.focus(); }, 10);
         });
     };
@@ -176,18 +183,28 @@ function bindModalKeys(kind, handler) {
     const errorEl = document.getElementById('ryokan-prompt-error');
     const okBtn = document.getElementById('ryokan-prompt-ok');
     const cancelBtn = document.getElementById('ryokan-prompt-cancel');
-    const closeBtn = document.getElementById('ryokan-prompt-close');
-    if (!modal || !titleEl || !bodyEl || !labelEl || !inputEl || !errorEl || !okBtn || !cancelBtn || !closeBtn) return;
+    if (!modal || !titleEl || !bodyEl || !labelEl || !inputEl || !errorEl || !okBtn || !cancelBtn) return;
 
-    function close(result) {
+    // As for confirm: OK records the value and closes, and the close
+    // event resolves the promise, with null when nothing was recorded
+    // (Cancel, the X, Escape, a click outside).
+    let answer = null;
+    function settle() {
         if (!current) return;
         const resolve = current.resolve;
+        const result = answer;
         current = null;
-        modal.style.display = 'none';
+        answer = null;
         errorEl.style.display = 'none';
         errorEl.textContent = '';
         resolve(result);
     }
+    function close(result) {
+        if (!current) return;
+        answer = result;
+        if (!window.ryokanModal.close(modal)) settle();
+    }
+    modal.addEventListener('ryokan:modal-close', settle);
 
     function submit() {
         if (!current) return;
@@ -205,13 +222,8 @@ function bindModalKeys(kind, handler) {
 
     okBtn.addEventListener('click', submit);
     cancelBtn.addEventListener('click', function () { close(null); });
-    closeBtn.addEventListener('click', function () { close(null); });
-    modal.addEventListener('click', function (ev) {
-        if (ev.target === modal) close(null);
-    });
     bindModalKeys('prompt', function (ev) {
         if (!current) return;
-        if (ev.key === 'Escape') close(null);
         if (ev.key === 'Enter' && ev.target === inputEl) {
             ev.preventDefault();
             submit();
@@ -243,7 +255,7 @@ function bindModalKeys(kind, handler) {
             cancelBtn.textContent = opts.cancelLabel || 'Cancel';
             errorEl.style.display = 'none';
             errorEl.textContent = '';
-            modal.style.display = 'flex';
+            window.ryokanModal.open(modal);
             setTimeout(function () { inputEl.focus(); inputEl.select(); }, 10);
         });
     };
@@ -1165,14 +1177,15 @@ window.ryokanCopy = function (text, btn) {
     }
 })();
 
-// ── Click outside a modal dismisses it ────────────────────────────
-// Every modal is a `.modal-backdrop` with the dialog box inside it, so
-// a click whose target is the backdrop itself landed outside the box.
-// Dismiss through the modal's own close control when it has one (the
-// header × or a `data-modal-close` button), so any teardown that
-// control runs (cancelling a grab preview, resetting a form) still
-// happens; hide the backdrop directly only when there is no control.
-// Backdrops that carry their own `onclick` already handle this.
+// ── Click outside a dialog dismisses it ───────────────────────────
+// Every dialog is a `.modal-backdrop` with the box inside it, so a
+// click whose target is the backdrop itself landed outside the box.
+// One built with the `ui::modal` macros closes through the controller
+// below, which also tells the page (`ryokan:modal-close`) and puts the
+// focus back. Every dialog in the app is one of those now; the rest of
+// this is kept for a backdrop written without the macro (a fixture, a
+// page from before it): press its X if it has one, so its own teardown
+// runs, and hide it only when it has none.
 // The mousedown check keeps a text selection that starts inside the
 // box and ends on the backdrop from counting as a dismiss.
 (function () {
@@ -1184,13 +1197,146 @@ window.ryokanCopy = function (text, btn) {
         var el = ev.target;
         if (!el || !el.classList || !el.classList.contains('modal-backdrop')) return;
         if (pressedOn !== el) return;
-        if (el.hasAttribute('onclick')) return;
         if (el.style.display === 'none' || el.hidden) return;
-        var close = el.querySelector('[data-modal-close], .modal-header .btn-icon[aria-label="Close"], .modal-header .btn-icon');
+        if (el.hasAttribute('data-modal')) {
+            window.ryokanModal.close(el);
+            return;
+        }
+        var close = el.querySelector('.modal-header .btn-icon[aria-label="Close"], .modal-header .btn-icon');
         if (close) {
             close.click();
         } else {
             el.style.display = 'none';
+        }
+    });
+})();
+
+// ── Dialogs: one controller for every `ui::modal` ────────────────
+// A dialog built with the `modal` macro (templates/ui.html) is a
+// `.modal-backdrop[data-modal]` and needs no script of its own to
+// open or close:
+//
+//   - `data-modal-open="<id>"` on a button opens it;
+//   - `data-modal-close` on anything inside closes it (the header's X
+//     has it; add it to a Cancel or Close button);
+//   - Escape closes the one on top, and so does a click on the
+//     backdrop (the handler above);
+//   - a script calls `ryokanModal.open(id)` / `ryokanModal.close(id)`,
+//     or `ryokanModal.load(id, url, title)` to fetch its content first;
+//     `isOpen(id)` and `anyOpen()` say what is showing.
+//
+// A page that has something to do when its dialog opens or closes
+// listens on the backdrop for `ryokan:modal-open` / `ryokan:modal-close`
+// (both bubble). Calling `preventDefault()` on the close event keeps
+// the dialog open, for one that must not be dismissed mid-save.
+//
+// Whether a dialog is open is read from its `style.display`, as it
+// always was, so older code that sets that directly keeps working
+// (a form's `hx-on` that hides its dialog after a save, say). Every
+// dialog is a `ui::modal` now; a backdrop without `data-modal` is not
+// the controller's, and is left to whatever script it has.
+(function () {
+    function resolve(target) {
+        return typeof target === 'string' ? document.getElementById(target) : target;
+    }
+    function isOpen(target) {
+        var m = resolve(target);
+        return !!m && m.style.display !== 'none' && !m.hidden;
+    }
+    function open(target, opener) {
+        var m = resolve(target);
+        if (!m) return null;
+        // Where focus goes back to. Kept on the element so it survives
+        // this file running again on a boosted navigation. A dialog
+        // that is already open keeps the one it has: by now the focus
+        // is inside it, and that is not where it should return to.
+        if (!isOpen(m)) m.__ryokanOpener = opener || document.activeElement;
+        m.style.display = 'flex';
+        var box = m.querySelector('.modal');
+        var first = m.querySelector('[autofocus]');
+        if (!first && box) {
+            if (!box.hasAttribute('tabindex')) box.setAttribute('tabindex', '-1');
+            first = box;
+        }
+        if (first) {
+            try { first.focus({ preventScroll: true }); } catch (_) {}
+        }
+        m.dispatchEvent(new CustomEvent('ryokan:modal-open', { bubbles: true }));
+        return m;
+    }
+    function close(target) {
+        var m = resolve(target);
+        if (!m || !isOpen(m)) return false;
+        var go = m.dispatchEvent(new CustomEvent('ryokan:modal-close', { bubbles: true, cancelable: true }));
+        if (!go) return false;
+        m.style.display = 'none';
+        var opener = m.__ryokanOpener;
+        m.__ryokanOpener = null;
+        // The opener may have been swapped out while the dialog was
+        // open (creating an API key re-renders the list its "Create"
+        // tile is in). Its replacement has the same id.
+        if (opener && !opener.isConnected && opener.id) opener = document.getElementById(opener.id);
+        if (opener && opener.isConnected && typeof opener.focus === 'function') {
+            try { opener.focus({ preventScroll: true }); } catch (_) {}
+        }
+        return true;
+    }
+    // Whether any dialog is showing: for a page-wide shortcut that has
+    // no business under one.
+    function anyOpen() {
+        var all = document.querySelectorAll('.modal-backdrop');
+        for (var i = 0; i < all.length; i++) if (isOpen(all[i])) return true;
+        return false;
+    }
+    // A dialog whose content is fetched each time it opens (the Settings
+    // and System editors: one dialog, an Add form or a row's Edit form).
+    // By convention the heading is `#<id>-title` and the content goes
+    // into `#<id>-body`. The body is emptied first so the last form does
+    // not show while the new one is on its way, and the dialog opens at
+    // once so the click is answered before the fetch is.
+    function load(target, url, title) {
+        var m = resolve(target);
+        if (!m) return null;
+        var heading = document.getElementById(m.id + '-title');
+        if (heading && typeof title === 'string' && title.length > 0) heading.textContent = title;
+        var body = document.getElementById(m.id + '-body');
+        if (body) body.innerHTML = '';
+        open(m);
+        if (body && window.htmx) {
+            window.htmx.ajax('GET', url, { target: '#' + m.id + '-body', swap: 'innerHTML' });
+        }
+        return m;
+    }
+    window.ryokanModal = { open: open, close: close, isOpen: isOpen, anyOpen: anyOpen, load: load };
+
+    if (window.__ryokanModalBound) return;
+    window.__ryokanModalBound = true;
+    document.addEventListener('click', function (ev) {
+        if (!ev.target || !ev.target.closest) return;
+        var opener = ev.target.closest('[data-modal-open]');
+        if (opener) {
+            window.ryokanModal.open(opener.getAttribute('data-modal-open'), opener);
+            return;
+        }
+        var closer = ev.target.closest('[data-modal-close]');
+        if (!closer) return;
+        var named = closer.getAttribute('data-modal-close');
+        var m = named ? document.getElementById(named) : closer.closest('.modal-backdrop');
+        if (m && m.hasAttribute('data-modal')) window.ryokanModal.close(m);
+    });
+    // On `window`, which hears a key after every `document` listener
+    // has: a popover or menu inside the dialog that closes on Escape
+    // claims the key first (`preventDefault`), whatever order the
+    // scripts loaded in, and the dialog stays. The dialog on top is the
+    // last open backdrop in the document, since they share a z-index;
+    // if that one is not ours, its own script has the key.
+    window.addEventListener('keydown', function (ev) {
+        if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+        var all = document.querySelectorAll('.modal-backdrop');
+        for (var i = all.length - 1; i >= 0; i--) {
+            if (!window.ryokanModal.isOpen(all[i])) continue;
+            if (all[i].hasAttribute('data-modal') && window.ryokanModal.close(all[i])) ev.preventDefault();
+            return;
         }
     });
 })();
@@ -1304,4 +1450,162 @@ window.ryokanCopy = function (text, btn) {
             if (panel) resetPanelPosition(panel);
         }
     }, true);
+})();
+
+// App sidebar as a drawer (at and below 900px; see topbar.css). The top
+// bar's menu button opens it; the scrim, the drawer's close button and
+// Escape close it. A navigation needs no handling: a boosted link swaps
+// the body, and the new body's sidebar is closed.
+//
+// The listeners sit on `document`, which outlives every swap, so they
+// are registered once (this file re-executes with each swapped body)
+// and look the elements up on every event instead of holding them.
+(function () {
+    if (window.__ryokanSidebarBound) return;
+    window.__ryokanSidebarBound = true;
+
+    function sidebarEl() {
+        return document.getElementById('app-sidebar');
+    }
+    function isOpen() {
+        const bar = sidebarEl();
+        return !!bar && bar.classList.contains('is-open');
+    }
+    function setOpen(open) {
+        const bar = sidebarEl();
+        if (!bar) return;
+        bar.classList.toggle('is-open', open);
+        const scrim = document.querySelector('.sidebar-scrim');
+        if (scrim) scrim.classList.toggle('is-open', open);
+        const toggle = document.querySelector('[data-sidebar-toggle]');
+        if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (open) {
+            // Into the drawer, so the next Tab lands on its links.
+            const first = bar.querySelector('a.side-link');
+            if (first) first.focus();
+        } else if (toggle && bar.contains(document.activeElement)) {
+            // Back to the button that opened it, not to the page top.
+            toggle.focus();
+        }
+    }
+
+    document.addEventListener('click', function (evt) {
+        const target = evt.target instanceof Element ? evt.target : null;
+        if (!target) return;
+        if (target.closest('[data-sidebar-toggle]')) {
+            setOpen(!isOpen());
+        } else if (target.closest('[data-sidebar-close]')) {
+            setOpen(false);
+        }
+    });
+    document.addEventListener('keydown', function (evt) {
+        if (evt.key !== 'Escape' || evt.defaultPrevented) return;
+        if (!isOpen()) return;
+        setOpen(false);
+        evt.preventDefault();
+    });
+
+    // "/" puts the cursor in the top bar search box from anywhere, the
+    // same muscle memory as Nyaa, GitHub and the *arr stack. Skipped
+    // while typing in a field, so a literal slash still works there.
+    document.addEventListener('keydown', function (evt) {
+        if (evt.key !== '/' || evt.ctrlKey || evt.metaKey || evt.altKey) return;
+        // Not under a dialog: the box is behind its backdrop there.
+        if (window.ryokanModal && window.ryokanModal.anyOpen()) return;
+        const el = document.activeElement;
+        if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ||
+                   el.tagName === 'SELECT' || el.isContentEditable)) return;
+        const input = document.getElementById('topbar-search-input');
+        if (!input) return;
+        evt.preventDefault();
+        input.focus();
+        input.select();
+    });
+
+    // Button menus (`[data-menu]` holding a `[data-menu-trigger]` and a
+    // `.dropdown-menu`): the library toolbar's Sort and Filter, the
+    // series toolbar's Episode monitoring. The
+    // trigger opens or closes its own menu and closes any other; a
+    // click elsewhere or Escape closes them all. Rows are links, so
+    // choosing one needs nothing from here.
+    function closeMenus(except) {
+        document.querySelectorAll('[data-menu]').forEach(function (menu) {
+            if (menu === except) return;
+            const panel = menu.querySelector('.dropdown-menu');
+            const trigger = menu.querySelector('[data-menu-trigger]');
+            if (panel) panel.hidden = true;
+            if (trigger) trigger.setAttribute('aria-expanded', 'false');
+        });
+    }
+    document.addEventListener('click', function (evt) {
+        const target = evt.target instanceof Element ? evt.target : null;
+        const trigger = target ? target.closest('[data-menu-trigger]') : null;
+        if (!trigger) {
+            // Outside every menu, or on a row that acts in place
+            // (`data-menu-close`: the series page's monitoring modes).
+            // Rows that are links navigate, which closes it anyway.
+            const inPanel = target ? target.closest('[data-menu] .dropdown-menu') : null;
+            if (!inPanel || target.closest('[data-menu-close]')) closeMenus(null);
+            return;
+        }
+        const menu = trigger.closest('[data-menu]');
+        const panel = menu ? menu.querySelector('.dropdown-menu') : null;
+        if (!panel) return;
+        closeMenus(menu);
+        panel.hidden = !panel.hidden;
+        trigger.setAttribute('aria-expanded', panel.hidden ? 'false' : 'true');
+    });
+    document.addEventListener('keydown', function (evt) {
+        if (evt.key !== 'Escape' || evt.defaultPrevented) return;
+        const open = document.querySelector('[data-menu] .dropdown-menu:not([hidden])');
+        if (!open) return;
+        const trigger = open.closest('[data-menu]').querySelector('[data-menu-trigger]');
+        closeMenus(null);
+        if (trigger) trigger.focus();
+        evt.preventDefault();
+    });
+
+    // The top bar search box's dropdown. htmx fills
+    // `#topbar-search-results` as the user types; this closes it (a
+    // click anywhere else, or Escape) and lets the arrow keys walk from
+    // the box through its rows and back. Emptying the element is what
+    // closes it: the stylesheet hides it while `:empty`.
+    function searchResults() {
+        return document.getElementById('topbar-search-results');
+    }
+    function closeSearch() {
+        const results = searchResults();
+        if (results && results.childNodes.length) results.replaceChildren();
+    }
+    document.addEventListener('click', function (evt) {
+        const target = evt.target instanceof Element ? evt.target : null;
+        if (target && target.closest('.topbar-search')) return;
+        closeSearch();
+    });
+    document.addEventListener('keydown', function (evt) {
+        const target = evt.target instanceof Element ? evt.target : null;
+        const box = target ? target.closest('.topbar-search') : null;
+        if (!box) return;
+        const results = searchResults();
+        const rows = results ? Array.from(results.querySelectorAll('.tsr-item')) : [];
+        if (evt.key === 'Escape') {
+            if (!rows.length) return;
+            closeSearch();
+            const input = box.querySelector('input');
+            if (input) input.focus();
+            evt.preventDefault();
+            return;
+        }
+        if (evt.key !== 'ArrowDown' && evt.key !== 'ArrowUp') return;
+        if (!rows.length) return;
+        const at = rows.indexOf(document.activeElement);
+        const next = evt.key === 'ArrowDown' ? at + 1 : at - 1;
+        if (next < 0) {
+            const input = box.querySelector('input');
+            if (input) input.focus();
+        } else if (next < rows.length) {
+            rows[next].focus();
+        }
+        evt.preventDefault();
+    });
 })();

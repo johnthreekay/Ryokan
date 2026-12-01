@@ -1,4 +1,4 @@
-/* Manual import wizard (/system/import, issue #122). Tables reuse the
+/* Manual import wizard (/library/import, issue #122). Tables reuse the
    shared .rss-table styling; this file covers the start form, the
    scanning state, the summary strip, and the per-series cards. */
 
@@ -169,10 +169,6 @@
     margin-left: auto;
 }
 
-.import-readonly-note {
-    margin-bottom: 18px;
-}
-
 /* ── Series cards ───────────────────────────────────────────────── */
 
 .import-group {
@@ -336,34 +332,7 @@
     font-size: 11px;
 }
 
-.import-tag-dim {
-    color: var(--text-dim);
-    background: var(--bg-elevated);
-    font-weight: 500;
-    letter-spacing: 0;
-    text-transform: none;
-}
-
 /* Override pickers: alternatives row + re-search box. */
-.import-pickers {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin: 12px 0;
-}
-
-.import-alternatives {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-}
-
-.import-pickers-label {
-    color: var(--text-dim);
-    font-size: 13px;
-    margin-right: 4px;
-}
 
 .import-inline-form {
     display: inline-flex;

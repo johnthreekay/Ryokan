@@ -1,0 +1,58 @@
+{#- One table row per search result. Included by search.html for the
+    first page and rendered again by `handlers::search::search_more`
+    for every page "Load more" fetches, so a row has one markup
+    however it arrived (script used to build the later pages' rows
+    itself, from JSON, and the two had drifted). The data attributes
+    are what the column sort reads. -#}
+{% for r in results %}
+<tr class="{% if r.is_batch && r.is_trusted %}is-batch is-trusted{% else if r.is_batch %}is-batch{% else if r.is_trusted %}is-trusted{% endif %}" data-score="{{ r.score }}" data-name="{{ r.title }}" data-size="{{ r.size_bytes }}" data-size-human="{{ r.size }}" data-date="{{ r.upload_date }}" data-seeders="{{ r.seeders }}" data-leechers="{{ r.leechers }}" data-downloads="{{ r.downloads }}" data-info-hash="{{ r.info_hash }}" data-group="{{ r.group }}"{% if let Some(idx) = r.indexer_id %} data-indexer-id="{{ idx }}"{% endif %}>
+    <td class="col-score">
+        <details class="score-details" name="score-breakdown">
+            <summary class="score-badge {% if r.score >= 60 %}score-high{% else if r.score >= 30 %}score-mid{% else %}score-low{% endif %}" title="Score breakdown">{{ r.score }}</summary>
+            <div class="score-components">
+                <div class="score-components-title">Base score breakdown</div>
+                {% if r.score_breakdown.is_empty() %}
+                <div class="form-hint">No components fired (score stayed at 0).</div>
+                {% else %}
+                <ul>
+                    {% for c in r.score_breakdown %}
+                    <li>
+                        <span class="sc-delta {% if c.delta > 0 %}sc-delta-pos{% else %}sc-delta-neg{% endif %}">{% if c.delta > 0 %}+{% endif %}{{ c.delta }}</span>
+                        <span class="sc-label">{{ c.label }}</span>
+                        {% if let Some(detail) = c.detail %}<span class="sc-detail">{{ detail }}</span>{% endif %}
+                    </li>
+                    {% endfor %}
+                </ul>
+                <div class="form-hint">SeaDex formats cannot match here. Open a series page's interactive search for the full breakdown.</div>
+                {% endif %}
+            </div>
+        </details>
+    </td>
+    <td class="col-name">
+        <a href="{{ r.safe_link() }}" target="_blank" rel="noopener">{{ r.title }}</a>
+        <div class="result-tags">
+            {% if r.is_batch %}<span class="tag tag-batch">BATCH</span>{% endif %}
+            {% if r.is_trusted %}<span class="tag tag-trusted">TRUSTED</span>{% endif %}
+            {% if !r.group.is_empty() %}<span class="tag tag-group">{{ r.group }}</span>{% endif %}
+            {% if !r.resolution.is_empty() %}<span class="tag tag-res">{{ r.resolution }}p</span>{% endif %}
+        </div>
+    </td>
+    <td class="col-size">{{ r.size }}</td>
+    {# Date column. Nyaa publishes "YYYY-MM-DD HH:MM" in UTC. The
+       cell shows the date alone, with the full UTC time on hover. No
+       timezone conversion and no "5d ago" (`data-ts`): that mixes
+       relative and absolute dates by age and reads as inconsistent
+       down a column. #}
+    <td class="col-date">{% if !r.upload_date.is_empty() %}<span title="{{ r.upload_date }} UTC">{{ r.upload_date_short() }}</span>{% else %}—{% endif %}</td>
+    <td class="col-seed"><span class="seed-count">{{ r.seeders }}</span></td>
+    <td class="col-leech"><span class="leech-count">{{ r.leechers }}</span></td>
+    <td class="col-dl"><span class="dl-count">{{ r.downloads }}</span></td>
+    <td class="col-actions">
+        {% if !r.magnet.is_empty() %}
+        <button class="btn btn-grab" data-grab-url="{{ r.magnet }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
+        {% else if !r.torrent.is_empty() %}
+        <button class="btn btn-grab" data-grab-url="{{ r.torrent }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
+        {% endif %}
+    </td>
+</tr>
+{% endfor %}

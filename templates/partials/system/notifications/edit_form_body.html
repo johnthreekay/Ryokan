@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 {# Modal body for the Edit flow. Returned by
    `GET /system/notifications/{id}/edit-form` and swapped into
    `#notif-modal-body` (innerHTML) when the user clicks a card.
@@ -37,12 +38,9 @@
             </div>
         </div>
         <div class="setting-rows">
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Enabled</span>
-                </span>
+            {% call ui::setting_row("Enabled") %}
                 <input type="checkbox" name="enabled" {% if row.enabled %}checked{% endif %}>
-            </label>
+            {% endcall %}
         </div>
 
         <div data-notif-field-group="webhook"{% if row.kind != "webhook" %} style="display:none"{% endif %}>
@@ -107,13 +105,11 @@
             <div class="setting-rows">
             {% for ev in notification_event_toggles %}
                 <div class="setting-rows">
-                    <label class="setting-row">
-                        <span class="setting-row-text">
-                            <span class="setting-row-title">{{ ev.label }}</span>
-                            <span class="setting-row-desc">{{ ev.description }}</span>
-                        </span>
+                    {%- let title_text %}{{ ev.label }}{% endlet -%}
+                    {%- let desc_text %}{{ ev.description }}{% endlet -%}
+                    {% call ui::setting_row(title_text, desc_text) %}
                         <input type="checkbox" name="event_{{ ev.kind }}" {% if ev.enabled %}checked{% endif %}>
-                    </label>
+                    {% endcall %}
                 </div>
             {% endfor %}
             </div>
@@ -124,7 +120,7 @@
                 data-test-provider="{{ row.id }}">Send test</button>
         <span class="notif-modal-test-result" id="notif-modal-test-result-{{ row.id }}"></span>
         <span style="margin-left:auto"></span>
-        <button type="button" class="btn btn-secondary" onclick="closeNotificationModal()">Cancel</button>
+        <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Save</button>
     </div>
 </form>

@@ -13,17 +13,26 @@ pub mod pages;
 pub mod reconcile;
 pub mod recycle;
 pub mod search;
+pub mod shell;
 
-/// Per-card completeness summary for the library grid's status bar.
-/// Answers exactly one question — "do I have what's aired?" — in
-/// three states, reusing the episode table's color vocabulary
-/// (green complete / red missing-and-actionable / accent in-flight).
-/// Airing status deliberately isn't encoded here: the card's
-/// RELEASING/FINISHED text chip already carries it.
+/// Per-card summary for the library grid's bar, which holds the
+/// episode count ("7 / 8") on a color that follows Sonarr's key, so
+/// the cards read the way a Sonarr user expects:
+///
+/// - `continuing`: every aired episode is here and the series is
+///   still airing (blue). Also a series with nothing aired yet.
+/// - `ended`: every episode is here and the series has finished
+///   (green).
+/// - `missing`: aired episodes are missing and the series is
+///   monitored (red).
+/// - `missing-unmonitored`: the same with monitoring off (orange).
+/// - `downloading`: at least one episode is in flight (purple).
+///
+/// The page shows no key for the colors; the bar's tooltip (`label`)
+/// spells the state out.
 #[derive(Debug, Clone, Default)]
 pub struct CardProgress {
-    /// `complete` | `missing` | `downloading` | `idle` (nothing
-    /// aired yet, or the series has no episode data at all).
+    /// One of the five states above; the bar's CSS class suffix.
     pub state: String,
     /// Distinct episodes on disk or with a completed grab tag.
     pub downloaded: i64,
@@ -33,71 +42,64 @@ pub struct CardProgress {
     pub aired: i64,
     /// Fill percentage, `downloaded / aired` clamped to 0..=100.
     pub pct: i64,
-    /// False when `monitor_mode == "none"` — the bar renders dimmed:
-    /// "I'm ignoring this" is a modifier, not a fourth color.
-    pub monitored: bool,
-    /// Pre-built tooltip text for the bar.
+    /// Tooltip text for the bar: the state in words, with the counts.
     pub label: String,
+}
+
+/// One row of the library toolbar's Sort or Filter menu: a link to the
+/// library with that choice applied and every other choice kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuLink {
+    pub label: String,
+    pub href: String,
+    /// The choice in force now.
+    pub active: bool,
+    /// Dim text at the row's right edge: the direction a sort is in, or
+    /// how many series a list holds.
+    pub hint: String,
 }
 
 #[derive(Template)]
 #[template(path = "index.html")]
 struct IndexTemplate {
     page: String,
-    /// One entry per rendered card: the series plus its completeness
-    /// summary. Tupled (rather than a wrapper struct) so the card
-    /// template's dense `s.*` field references stay untouched.
+    /// One entry per rendered card: the series plus its bar summary.
+    /// Tupled (rather than a wrapper struct) so the card template's
+    /// dense `s.*` field references stay untouched.
     cards: Vec<(series::Series, CardProgress)>,
     title_language: String,
-    /// #62 — the linked external account's `score_format`,
-    /// used by `Series::user_score_display(...)` to render per-row
-    /// "You: X" badges. Empty string when no account is linked, in
-    /// which case `user_score_display` always returns `None` and
-    /// the template renders no badge.
-    score_format: String,
-    /// #62 — AL custom-list names with member counts, across the
-    /// whole library. Powers the scope-chip row under the title.
-    /// Empty when no memberships have synced yet, in which case the
-    /// template hides the chip row's list entries (the "All" chip
-    /// alone would be noise).
-    list_counts: Vec<(String, i64)>,
-    /// Currently-active filter value from `?list=<name>`. Empty
-    /// means "no filter, show everything." The handler has already
-    /// applied the filter to `library`; this field drives which
-    /// chip renders as active.
-    custom_list_filter: String,
-    /// Currently-active library search query from `?search=<text>`.
-    /// Echoed back so the input's `value` persists across
-    /// navigations.
+    /// The Sort menu: one row per key. The active key's row links to
+    /// the opposite direction, so picking it again flips the order.
+    sort_links: Vec<MenuLink>,
+    /// The linked account's score format while the grid is sorted by
+    /// "My score", empty under any other sort. A card then shows the
+    /// score it is ordered by (`Series::user_score_display`) on a line
+    /// under its title; a grid ordered by a value no card showed read
+    /// as a random order. Under the other sorts the cards stay bare.
+    card_score_format: String,
+    /// The Filter menu's first group: All, then Sonarr's basic set.
+    filter_links: Vec<MenuLink>,
+    /// The Filter menu's second group: the synced custom lists (#62).
+    /// Empty until a list has synced, and the group is left out.
+    list_links: Vec<MenuLink>,
+    /// Text from `?search=` (the top bar box's Enter). The Filter menu
+    /// shows it with a link that drops it, since no box on this page
+    /// holds it any more.
     search_query: String,
-    /// Canonical sort value (`recent` / `oldest` / `title_asc` /
-    /// `title_desc` / `score` / `score_asc`). The handler has
-    /// already applied it to `library`; chips carry it through
-    /// their hrefs so switching scope keeps the ordering.
-    sort_value: String,
-    /// Sort UI decomposition of `sort_value`: which key the select
-    /// shows (`recent` / `title` / `score`)...
-    sort_key: String,
-    /// ...and whether the direction toggle points descending. The
-    /// key+direction pair recomposes to the canonical value in
-    /// static/js/index.js (librarySortNavigate).
-    sort_desc: bool,
-    /// Whole-library size, computed before any filter is applied —
-    /// the identity row describes the collection, not the current
-    /// view (chips carry the per-scope counts).
-    total_count: usize,
-    /// How many of those are currently airing (AL `RELEASING` /
-    /// MAL `CURRENTLY_AIRING`). Renders as "· N airing" next to the
-    /// total; hidden at zero.
-    airing_count: usize,
+    /// The library with the search dropped and everything else kept.
+    search_clear_href: String,
+    /// Active `?list=` value, for the empty state's wording.
+    custom_list_filter: String,
+    /// The active status filter's label, or empty for All.
+    filter_label: String,
+    /// A filter, list or search is narrowing the grid: the Filter
+    /// button shows it, and an empty grid offers to clear them.
+    filtered: bool,
+    /// The library with every filter dropped and the sort kept.
+    clear_href: String,
     /// Recycle bin configured (#123): switches the bulk-delete modal's
     /// "cannot be undone" copy to "moves to the recycle bin".
     recycle_enabled: bool,
-    /// Entries currently in the bin (cached a minute). The toolbar's
-    /// bin control renders only when this is non-zero, with the count as
-    /// a badge, so the control exists exactly when there is something to
-    /// get back.
-    recycle_count: u64,
 }
 
 /// Issue #219 — an adult title (AniList `isAdult`) can only be found
@@ -420,6 +422,12 @@ pub struct RemoveSeriesForm {
 pub struct SetFolderForm {
     series_id: i64,
     folder_name: String,
+}
+
+/// The series page's Refresh and scan button.
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct RefreshSeriesForm {
+    series_id: i64,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

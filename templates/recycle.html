@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 
 {% block title %} - Recycle Bin{% endblock %}
 
@@ -38,23 +39,20 @@
 </div>
 
 <form method="get" action="/library/recycle" class="recycle-filters">
-    <div class="form-group">
-        <label for="recycle-filter-series">Series</label>
+    {% call ui::field("Series", for_id = "recycle-filter-series") %}
         <select name="series" id="recycle-filter-series" onchange="this.form.requestSubmit()">
             <option value="">All series</option>
             {% for opt in series_options %}
             <option value="{{ opt.0 }}" {% if filter_series == opt.0.to_string() %}selected{% endif %}>{{ opt.1 }}</option>
             {% endfor %}
         </select>
-    </div>
-    <div class="form-group">
-        <label for="recycle-filter-from">Deleted from</label>
+    {% endcall %}
+    {% call ui::field("Deleted from", for_id = "recycle-filter-from") %}
         <input type="date" name="from" id="recycle-filter-from" value="{{ filter_from }}" onchange="this.form.requestSubmit()">
-    </div>
-    <div class="form-group">
-        <label for="recycle-filter-to">to</label>
+    {% endcall %}
+    {% call ui::field("to", for_id = "recycle-filter-to") %}
         <input type="date" name="to" id="recycle-filter-to" value="{{ filter_to }}" onchange="this.form.requestSubmit()">
-    </div>
+    {% endcall %}
     {# Filters submit themselves on change; the button only exists for
        keyboard users and no-JS. #}
     <button type="submit" class="btn btn-secondary recycle-filter-apply">Apply</button>

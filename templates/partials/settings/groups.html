@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
     {# Per-tab toast — see settings.html comment for the rationale. #}
     {% if let Some(msg) = message %}
     <div class="alert alert-success" data-ryokan-toast="success" data-ryokan-toast-title="Release Groups">{{ msg }}</div>
@@ -10,8 +11,7 @@
        scrolling under a sticky table header over the band when the
        scroll box sits inside a fieldset, and this tab holds the one
        scrolling table on Settings. #}
-    <div class="cf-section">
-        <h3>Release Group Source Map</h3>
+    {% call ui::card("Release Group Source Map") %}
         <p class="form-hint">Tells Ryokan which source a release group usually uses, for files whose names do not say (SubsPlease is WEB, VCB-Studio is BD). Your edits are kept across restarts.</p>
 
         {% if !suggestions.is_empty() %}
@@ -103,18 +103,14 @@
             </tbody>
         </table>
         </div>
-    </div>
+    {% endcall %}
 
-    <div class="cf-section">
-        <h3>Add or Update Group</h3>
+    {% call ui::card("Add or Update Group") %}
         <form method="post" action="/settings/groups" class="settings-form group-upsert-form">
-            <div class="form-group">
-                <label for="new_group_name">Group Name</label>
+            {% call ui::field("Group Name", for_id = "new_group_name", field_hint = "Submitting an existing group name updates that row instead of creating a new one.") %}
                 <input type="text" name="group_name" id="new_group_name" required placeholder="e.g. SubsPlease">
-                <span class="form-hint">Submitting an existing group name updates that row instead of creating a new one.</span>
-            </div>
-            <div class="form-group">
-                <label for="new_group_source">Source</label>
+            {% endcall %}
+            {% call ui::field("Source", for_id = "new_group_source") %}
                 <select name="source" id="new_group_source">
                     <option value="web">WEB</option>
                     <option value="bluray">BD</option>
@@ -122,16 +118,13 @@
                     <option value="hdtv">HDTV</option>
                     <option value="tv">TV</option>
                 </select>
-            </div>
-            <div class="form-group">
-                <label for="new_group_confidence">Confidence (0.0 – 1.0)</label>
+            {% endcall %}
+            {% call ui::field("Confidence (0.0 – 1.0)", for_id = "new_group_confidence", field_hint = "How strongly this mapping should weigh in classification. Defaults used by seeded groups are around 0.95.") %}
                 <input type="number" name="confidence" id="new_group_confidence" min="0" max="1" step="0.05" value="0.95" required>
-                <span class="form-hint">How strongly this mapping should weigh in classification. Defaults used by seeded groups are around 0.95.</span>
-            </div>
-            <div class="form-group">
-                <label for="new_group_notes">Notes</label>
+            {% endcall %}
+            {% call ui::field("Notes", for_id = "new_group_notes") %}
                 <input type="text" name="notes" id="new_group_notes" placeholder="optional">
-            </div>
+            {% endcall %}
             <button type="submit" class="btn btn-primary">Save Group</button>
         </form>
-    </div>
+    {% endcall %}

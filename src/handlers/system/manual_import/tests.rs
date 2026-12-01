@@ -3,6 +3,33 @@
 //! 1500 lines). Three topic modules: start-form validation, the
 //! preview routes, and the confirm / cancel / report routes.
 
+mod moved_tests {
+    use super::super::*;
+
+    // The wizard was at /system/import through 2.4.x.
+    #[tokio::test]
+    async fn the_old_address_goes_on_to_the_new_one_with_its_query() {
+        let plain = moved(HxRequest(false), RawQuery(None)).await;
+        assert_eq!(plain.status(), axum::http::StatusCode::SEE_OTHER);
+        assert_eq!(plain.headers()["location"], "/library/import");
+
+        let session = moved(HxRequest(false), RawQuery(Some("session=abc123".into()))).await;
+        assert_eq!(
+            session.headers()["location"],
+            "/library/import?session=abc123"
+        );
+
+        // A boosted link is told to navigate, not handed a 3xx whose
+        // target htmx would swap into the page it came from.
+        let boosted = moved(HxRequest(true), RawQuery(Some("session=abc123".into()))).await;
+        assert_eq!(boosted.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            boosted.headers()["HX-Redirect"],
+            "/library/import?session=abc123"
+        );
+    }
+}
+
 mod validate_tests {
     use super::super::*;
 
@@ -106,16 +133,16 @@ mod router_tests {
 
     fn router(state: AppState) -> Router {
         Router::new()
-            .route("/system/import", get(page).post(start))
+            .route("/library/import", get(page).post(start))
             .route(
-                "/system/import/{session_id}/group/{idx}",
+                "/library/import/{session_id}/group/{idx}",
                 post(group_action),
             )
             .route(
-                "/system/import/{session_id}/group/{idx}/candidates",
+                "/library/import/{session_id}/group/{idx}/candidates",
                 get(picker_candidates),
             )
-            .route("/system/import/{session_id}/discard", post(discard))
+            .route("/library/import/{session_id}/discard", post(discard))
             .with_state(state)
     }
 
@@ -248,16 +275,24 @@ mod router_tests {
     async fn start_form_renders_and_warns_without_media_root() {
         let db = in_memory_pool().await;
         let app = router(build_test_app_state(db, None));
-        let (status, body) = get_page(&app, "/system/import").await;
+        let (status, body) = get_page(&app, "/library/import").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Import an existing library"));
         assert!(body.contains("Scan folder"));
-        // Rendered inside the System shell with the sidebar entry active.
-        assert!(body.contains("tabbed-sidebar"), "{body}");
+        // A sub-page of Library in the app sidebar, with its entry active
+        // and Library itself only marked as the open section.
         assert!(
-            body.contains("href=\"/system/import\" class=\"tabbed-side-tab active\""),
+            body.contains(
+                "href=\"/library/import\" class=\"side-link side-sub active\" aria-current=\"page\""
+            ),
             "{body}"
         );
+        assert!(
+            body.contains("href=\"/\" class=\"side-link active-parent\""),
+            "{body}"
+        );
+        // No longer a System section.
+        assert!(!body.contains("/system?tab=logs"), "{body}");
         assert!(
             body.contains("No media root set"),
             "warns when media root is unset"
@@ -275,10 +310,10 @@ mod router_tests {
         let id = ready_session(&state);
         let state_ref = state.clone();
         let app = router(state);
-        let (_, body) = get_page(&app, "/system/import").await;
+        let (_, body) = get_page(&app, "/library/import").await;
         assert!(body.contains("Recent scans"), "{body}");
         assert!(
-            body.contains(&format!("/system/import?session={id}")),
+            body.contains(&format!("/library/import?session={id}")),
             "{body}"
         );
         // A ready scan is listed without a status label; only a
@@ -287,7 +322,7 @@ mod router_tests {
         session::update(&state_ref.import_sessions, &id, |s| {
             s.status = SessionStatus::Importing
         });
-        let (_, body) = get_page(&app, "/system/import").await;
+        let (_, body) = get_page(&app, "/library/import").await;
         assert!(body.contains("import-recent-meta\">Importing"), "{body}");
     }
 
@@ -295,11 +330,11 @@ mod router_tests {
     async fn unknown_or_malformed_session_shows_expired() {
         let db = in_memory_pool().await;
         let app = router(build_test_app_state(db, None));
-        let (status, body) = get_page(&app, "/system/import?session=nope").await;
+        let (status, body) = get_page(&app, "/library/import?session=nope").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("That preview has expired"));
         let fresh = session::mint_id();
-        let (_, body) = get_page(&app, &format!("/system/import?session={fresh}")).await;
+        let (_, body) = get_page(&app, &format!("/library/import?session={fresh}")).await;
         assert!(body.contains("That preview has expired"));
     }
 
@@ -314,7 +349,7 @@ mod router_tests {
 
         let resp = post_form(
             &app,
-            "/system/import",
+            "/library/import",
             "path=%2Fdefinitely%2Fmissing%2Fdir&mode=copy&include_hidden=1",
             false,
         )
@@ -357,7 +392,7 @@ mod router_tests {
             "path={}&mode=hardlink",
             urlencoding::encode(src.to_str().unwrap())
         );
-        let resp = post_form(&app, "/system/import", &form, true).await;
+        let resp = post_form(&app, "/library/import", &form, true).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let location = resp
             .headers()
@@ -366,15 +401,15 @@ mod router_tests {
             .unwrap_or("")
             .to_string();
         assert!(
-            location.starts_with("/system/import?session="),
+            location.starts_with("/library/import?session="),
             "{location}"
         );
         let session_id = location
-            .trim_start_matches("/system/import?session=")
+            .trim_start_matches("/library/import?session=")
             .to_string();
         assert!(session::is_valid_id(&session_id));
 
-        let resp = post_form(&app, "/system/import", &form, false).await;
+        let resp = post_form(&app, "/library/import", &form, false).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
 
         // The job runs in the background; poll the page until Ready.
@@ -411,7 +446,7 @@ mod router_tests {
         let state = build_test_app_state(db, None);
         let id = ready_session(&state);
         let app = router(state);
-        let (status, body) = get_page(&app, &format!("/system/import?session={id}")).await;
+        let (status, body) = get_page(&app, &format!("/library/import?session={id}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("import-group-new"), "new-series card");
         assert!(body.contains("Show Alternative"), "alternative offered");
@@ -433,7 +468,7 @@ mod router_tests {
         let state = build_test_app_state(db, None);
         let id = ready_session(&state);
         let app = router(state.clone());
-        let uri = format!("/system/import/{id}/group/0");
+        let uri = format!("/library/import/{id}/group/0");
 
         // Skip: card re-renders as skipped, files gone from the table,
         // and the summary strip + confirm bar come along out-of-band
@@ -467,7 +502,7 @@ mod router_tests {
             .unwrap()
             .to_str()
             .unwrap();
-        assert_eq!(loc, format!("/system/import?session={id}#import-group-0"));
+        assert_eq!(loc, format!("/library/import?session={id}#import-group-0"));
         assert!(!session::get(&state.import_sessions, &id).unwrap().groups[0].skipped);
 
         // Toggle a file off: row shows Excluded and counts drop.
@@ -512,7 +547,7 @@ mod router_tests {
         let app = router(state.clone());
 
         // The card embeds the picker with the current pick marked.
-        let (_, body) = get_page(&app, &format!("/system/import?session={id}")).await;
+        let (_, body) = get_page(&app, &format!("/library/import?session={id}")).await;
         assert!(body.contains("import-picker"), "{body}");
         assert!(body.contains("Change match"));
         assert!(
@@ -526,14 +561,14 @@ mod router_tests {
 
         // The candidates endpoint serves the same list on its own.
         let (status, body) =
-            get_page(&app, &format!("/system/import/{id}/group/0/candidates")).await;
+            get_page(&app, &format!("/library/import/{id}/group/0/candidates")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Show Alternative"), "{body}");
         assert!(body.contains(">Use<"));
         assert!(!body.contains("tabbed-page"), "a fragment, not a page");
 
         // pick_id switches the card; an unknown id is refused inline.
-        let uri = format!("/system/import/{id}/group/0");
+        let uri = format!("/library/import/{id}/group/0");
         let body = body_text(post_form(&app, &uri, "action=pick_id&id=101", true).await).await;
         assert!(body.contains("anilist.co/anime/101"), "{body}");
         assert_eq!(
@@ -588,7 +623,7 @@ mod router_tests {
             });
         });
         let app = router(state);
-        let (_, body) = get_page(&app, &format!("/system/import?session={id}")).await;
+        let (_, body) = get_page(&app, &format!("/library/import?session={id}")).await;
         assert!(body.contains("import-group-merge"), "{body}");
         assert!(body.contains("In your library as"));
         assert!(
@@ -614,7 +649,7 @@ mod router_tests {
         let ghost = session::mint_id();
         let resp = post_form(
             &app,
-            &format!("/system/import/{ghost}/group/0"),
+            &format!("/library/import/{ghost}/group/0"),
             "action=skip",
             true,
         )
@@ -622,7 +657,7 @@ mod router_tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().contains_key("HX-Redirect"));
 
-        let resp = post_form(&app, &format!("/system/import/{id}/discard"), "", false).await;
+        let resp = post_form(&app, &format!("/library/import/{id}/discard"), "", false).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(
             resp.headers()
@@ -630,7 +665,7 @@ mod router_tests {
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            "/system/import"
+            "/library/import"
         );
         assert!(session::get(&state.import_sessions, &id).is_none());
     }
@@ -661,10 +696,10 @@ mod import_router_tests {
 
     fn router(state: AppState) -> Router {
         Router::new()
-            .route("/system/import", get(page).post(start))
-            .route("/system/import/{session_id}/confirm", post(confirm))
-            .route("/system/import/{session_id}/cancel", post(cancel))
-            .route("/system/import/{session_id}/discard", post(discard))
+            .route("/library/import", get(page).post(start))
+            .route("/library/import/{session_id}/confirm", post(confirm))
+            .route("/library/import/{session_id}/cancel", post(cancel))
+            .route("/library/import/{session_id}/discard", post(discard))
             .with_state(state)
     }
 
@@ -811,20 +846,20 @@ mod import_router_tests {
         let app = router(state.clone());
 
         // Ready page carries the confirm bar.
-        let body = get_page(&app, &format!("/system/import?session={id}")).await;
+        let body = get_page(&app, &format!("/library/import?session={id}")).await;
         assert!(body.contains("Import 2 files"), "{body}");
         assert!(body.contains("data-ryokan-confirm-title"));
 
-        let resp = post_empty(&app, &format!("/system/import/{id}/confirm"), true).await;
+        let resp = post_empty(&app, &format!("/library/import/{id}/confirm"), true).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get("HX-Redirect").unwrap().to_str().unwrap(),
-            format!("/system/import?session={id}")
+            format!("/library/import?session={id}")
         );
 
         let mut body = String::new();
         for _ in 0..1500 {
-            body = get_page(&app, &format!("/system/import?session={id}")).await;
+            body = get_page(&app, &format!("/library/import?session={id}")).await;
             if !body.contains("import-importing") {
                 break;
             }
@@ -842,7 +877,7 @@ mod import_router_tests {
 
         // A second confirm on the finished session is refused (not
         // Ready) and just routes back to the page.
-        let resp = post_empty(&app, &format!("/system/import/{id}/confirm"), false).await;
+        let resp = post_empty(&app, &format!("/library/import/{id}/confirm"), false).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         unsafe {
             std::env::remove_var("RYOKAN_ANILIST_API_BASE");
@@ -863,9 +898,9 @@ mod import_router_tests {
         let id = session_with_files(&state, &tmp.path().join("src"), false);
         let app = router(state.clone());
 
-        let body = get_page(&app, &format!("/system/import?session={id}")).await;
+        let body = get_page(&app, &format!("/library/import?session={id}")).await;
         assert!(body.contains("Nothing to import"), "{body}");
-        let resp = post_empty(&app, &format!("/system/import/{id}/confirm"), true).await;
+        let resp = post_empty(&app, &format!("/library/import/{id}/confirm"), true).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get("HX-Redirect").is_none());
         let body = body_text(resp).await;
@@ -886,7 +921,7 @@ mod import_router_tests {
         let state = build_test_app_state(db, None);
         let id = session_with_files(&state, &tmp.path().join("src"), true);
         let app = router(state.clone());
-        let resp = post_empty(&app, &format!("/system/import/{id}/confirm"), true).await;
+        let resp = post_empty(&app, &format!("/library/import/{id}/confirm"), true).await;
         let body = body_text(resp).await;
         assert!(
             body.contains("Set a media root under Settings before importing"),
@@ -904,9 +939,9 @@ mod import_router_tests {
         // A percent-encoded newline decodes to a control character;
         // interpolated into a redirect it would panic the handler.
         for uri in [
-            "/system/import/%0A/confirm",
-            "/system/import/%0A/cancel",
-            "/system/import/%0A/discard",
+            "/library/import/%0A/confirm",
+            "/library/import/%0A/cancel",
+            "/library/import/%0A/discard",
         ] {
             let resp = post_empty(&app, uri, false).await;
             assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{uri}");
@@ -916,7 +951,7 @@ mod import_router_tests {
                     .unwrap()
                     .to_str()
                     .unwrap(),
-                "/system/import",
+                "/library/import",
                 "{uri}"
             );
         }
@@ -936,7 +971,7 @@ mod import_router_tests {
         // "already running"; the HTMX reply is the confirm bar itself
         // (the form targets it), carrying the reason.
         let guard = manual_import::import::IMPORT_LOCK.lock().await;
-        let resp = post_empty(&app, &format!("/system/import/{id}/confirm"), true).await;
+        let resp = post_empty(&app, &format!("/library/import/{id}/confirm"), true).await;
         drop(guard);
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get("HX-Redirect").is_none());
@@ -954,7 +989,7 @@ mod import_router_tests {
         let id = session_with_files(&state, &tmp.path().join("src"), true);
         let app = router(state.clone());
 
-        let resp = post_empty(&app, &format!("/system/import/{id}/cancel"), false).await;
+        let resp = post_empty(&app, &format!("/library/import/{id}/cancel"), false).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert!(
             !session::get(&state.import_sessions, &id)
@@ -967,13 +1002,13 @@ mod import_router_tests {
         session::update(&state.import_sessions, &id, |s| {
             s.status = SessionStatus::Importing
         });
-        let body = get_page(&app, &format!("/system/import?session={id}")).await;
+        let body = get_page(&app, &format!("/library/import?session={id}")).await;
         assert!(body.contains("import-importing"), "{body}");
         assert!(
             body.contains(&format!("data-import-progress=\"{id}-import\"")),
             "{body}"
         );
-        let resp = post_empty(&app, &format!("/system/import/{id}/cancel"), true).await;
+        let resp = post_empty(&app, &format!("/library/import/{id}/cancel"), true).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(
             session::get(&state.import_sessions, &id)
@@ -1011,7 +1046,7 @@ mod import_router_tests {
             s.status = SessionStatus::Done(Box::new(report));
         });
         let app = router(state);
-        let body = get_page(&app, &format!("/system/import?session={id}")).await;
+        let body = get_page(&app, &format!("/library/import?session={id}")).await;
         assert!(body.contains("Import finished with errors"), "{body}");
         assert!(body.contains("2.0 KiB"), "{body}");
         assert!(body.contains("/series/7"), "links by the library id");

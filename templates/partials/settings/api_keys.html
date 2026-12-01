@@ -1,12 +1,15 @@
+{% import "ui.html" as ui %}
 {# Settings → API Keys (issue #114). Card-grid pattern matching
    `partials/system/notifications/list.html` and
    `partials/settings/download_clients/list.html` so the visual
    primitives carry over: name + status pill in the header, meta
    rows below, corner × delete, "+ Add" tile at the end. CRUD
-   goes through JSON endpoints (`/api/api-keys/*`) since the
-   create flow needs to display the plaintext exactly once
-   without a round-trip page reload. JS lives in
-   `static/js/settings.js` under the api-keys section. #}
+   is htmx against `/settings/api-keys/*`, whose answers are HTML
+   (`handlers::api_keys::ui_*`); the JSON API at `/api/api-keys/*`
+   is still there for other callers, and Show / Copy use its reveal
+   endpoint. `static/js/settings.js` keeps only what needs a script:
+   Show, Copy, the admin scope's shadowing, and resetting the dialog
+   when it opens. #}
 <div class="api-keys-tab" id="api-keys-tab">
     {# Per-tab toast — see settings.html comment for the rationale. #}
     {% if let Some(msg) = message %}
@@ -23,117 +26,36 @@
         </div>
     </div>
 
-    {# Server-rendered list. JS re-renders this region after CRUD
-       operations using the same row markup so server and client
-       paths stay in sync. #}
+    {# The list. Every action on a key answers with the cards partial
+       again, swapped in here, so there is one copy of a card's markup
+       and it is the server's. #}
     <div id="api-keys-list" class="api-keys-list">
-        <div class="api-key-card-grid">
-            {% for key in api_keys %}
-            <article class="api-key-card{% if !key.enabled %} api-key-card-disabled{% endif %}"
-                     data-api-key-id="{{ key.id }}">
-                <div class="api-key-card-header">
-                    <div class="api-key-card-title">
-                        <strong class="api-key-card-name">{{ key.name }}</strong>
-                    </div>
-                    <span class="api-key-status-pill {% if key.enabled %}api-key-status-pill-on{% else %}api-key-status-pill-off{% endif %}">
-                        {% if key.enabled %}Enabled{% else %}Disabled{% endif %}
-                    </span>
-                </div>
-                <div class="api-key-card-scopes">
-                    {% for scope in key.scopes %}
-                    <span class="api-key-scope-chip">{{ scope }}</span>
-                    {% endfor %}
-                </div>
-                <dl class="api-key-card-meta">
-                    <div class="api-key-card-meta-row">
-                        <dt>Last used</dt>
-                        <dd class="api-key-last-used">{{ key.last_used_display() }}</dd>
-                    </div>
-                    <div class="api-key-card-meta-row">
-                        <dt>Created</dt>
-                        <dd class="api-key-created">{{ key.created_at_display() }}</dd>
-                    </div>
-                </dl>
-                <div class="api-key-reveal-row" data-api-key-id="{{ key.id }}">
-                    <input type="text"
-                           class="api-key-reveal-input"
-                           data-api-key-reveal-input
-                           value="••••••••••••••••••••••••••••••••"
-                           readonly
-                           aria-label="API key (hidden, click Show to reveal)">
-                    <button type="button"
-                            class="btn btn-ghost btn-sm api-key-show-btn"
-                            data-api-key-id="{{ key.id }}"
-                            data-api-key-name="{{ key.name }}"
-                            title="Show key">Show</button>
-                    <button type="button"
-                            class="btn btn-ghost btn-sm api-key-copy-btn"
-                            data-api-key-id="{{ key.id }}"
-                            data-api-key-name="{{ key.name }}"
-                            title="Copy key">Copy</button>
-                </div>
-                <div class="api-key-card-footer">
-                    <label class="api-key-switch" title="{% if key.enabled %}Disable{% else %}Enable{% endif %}">
-                        <input type="checkbox"
-                               class="api-key-enabled-toggle"
-                               data-api-key-id="{{ key.id }}"
-                               {% if key.enabled %}checked{% endif %}>
-                        <span class="api-key-switch-track">
-                            <span class="api-key-switch-thumb"></span>
-                        </span>
-                        <span class="api-key-switch-label">{% if key.enabled %}Enabled{% else %}Disabled{% endif %}</span>
-                    </label>
-                </div>
-                {# Corner × delete — same primitive as dc-card / notif-card. #}
-                <div class="api-key-card-actions">
-                    <button type="button"
-                            class="btn btn-icon-danger api-key-delete-btn"
-                            data-api-key-id="{{ key.id }}"
-                            data-api-key-name="{{ key.name }}"
-                            title="Delete {{ key.name }}"
-                            aria-label="Delete {{ key.name }}">×</button>
-                </div>
-            </article>
-            {% endfor %}
-
-            {# "+ Create key" tile. Mirrors the notif "+ Add provider"
-               and dc "+ Add client" tiles so the page reads as one
-               family of card grids across Settings + System. #}
-            <button type="button"
-                    class="api-key-card api-key-card-add"
-                    id="api-keys-create-btn">
-                <div class="api-key-card-add-icon">+</div>
-                <div class="api-key-card-add-label">Create API key</div>
-            </button>
-        </div>
+{% include "partials/settings/api_keys_cards.html" %}
     </div>
 </div>
 
-{# Create-key modal. Hidden by default; opened by JS on "+ Create"
-   tile click. After successful POST, the modal swaps to the
-   plaintext-reveal view. JS handles the state transitions. #}
-<div class="modal-backdrop" id="api-keys-create-modal" style="display:none"
-     role="dialog" aria-modal="true" aria-labelledby="api-keys-create-modal-title">
-    <div class="modal" style="max-width: 560px">
-        <div class="modal-header">
-            <h3 id="api-keys-create-modal-title">Create API key</h3>
-            <button class="btn-icon" type="button" data-modal-close="api-keys-create-modal" aria-label="Close">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
-        </div>
+{# Create-key dialog. The "Create API key" tile opens it by attribute
+   (`data-modal-open`). A successful create fills the result step
+   below with the new key, and the stylesheet shows that step in place
+   of the form. #}
+{% call ui::modal("api-keys-create-modal", "Create API key", max_width = "560px") %}
 
         {# State 1: form for name + scopes #}
         <div id="api-keys-create-form-step">
-            {# `hx-boost="false"` opts this form out of the body-wide
-               boost (templates/CLAUDE.md "Boot order" + "htmx:confirm
-               bridge"). Without it, htmx's body-level submit listener
-               fires first and boost-navigates to the form's
-               destination (current URL + form fields as query string,
-               which falls through to `tab=integrations` because no
-               explicit `tab=` param is sent) BEFORE the per-form
-               `submitCreateForm` listener can preventDefault. The
-               opt-out lets the JS-handled fetch path own the submit. #}
-            <form id="api-keys-create-form" class="api-keys-form" hx-boost="false">
+            {# The form posts through htmx. The answer goes into the
+               result step below; with it come, out of band, the list
+               with the new key's card and this form's error line (a
+               validation error comes back as a 200 with only the error
+               line filled, so the form and what was typed stay put).
+               The scope boxes are sent as one comma-separated `scopes`
+               field, the shape the JSON API takes too. #}
+            <form id="api-keys-create-form" class="api-keys-form"
+                  hx-post="/settings/api-keys/create"
+                  hx-vals='js:{...apiKeyCreateVals()}'
+                  hx-target="#api-keys-create-result-step"
+                  hx-swap="innerHTML"
+                  hx-disable="#api-keys-create-submit"
+                  hx-on::after:swap="var p = document.getElementById('api-keys-plaintext'); if (p) p.select();">
                 <div class="api-keys-form-row">
                     <label for="api-keys-create-name" class="api-keys-form-label">Name</label>
                     <input type="text"
@@ -214,7 +136,7 @@
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
                     <span class="api-keys-form-error-text"></span>
                 </div>
-                <div class="modal-footer" style="padding:12px 24px;border-top:1px solid var(--border);gap:8px;display:flex;justify-content:flex-end">
+                <div class="modal-footer modal-footer-compact modal-footer-end">
                     <button type="button" class="btn btn-ghost" data-modal-close="api-keys-create-modal">
                         Cancel
                     </button>
@@ -225,37 +147,12 @@
             </form>
         </div>
 
-        {# State 2: post-create plaintext display. JS swaps from
-           step 1 after a successful create. The key is also visible
-           on its card via the per-row Show button, so this view is
-           a convenience for "copy the key now while you're already
-           in the create flow" rather than a one-shot reveal. #}
-        <div id="api-keys-create-result-step" hidden>
-            <div class="api-keys-reveal">
-                <p class="api-keys-form-hint" style="margin: 0 0 12px">Key created. Copy it now, or reveal it later with Show on its card.</p>
-                <div class="api-keys-reveal-key-row">
-                    <input type="text"
-                           id="api-keys-plaintext"
-                           class="api-keys-reveal-key"
-                           readonly
-                           aria-label="Generated API key">
-                    <button type="button"
-                            class="btn btn-secondary api-keys-reveal-copy-btn"
-                            id="api-keys-copy-btn">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                        <span>Copy</span>
-                    </button>
-                </div>
-                <p class="api-keys-reveal-copy-confirm" id="api-keys-copy-confirm" hidden>
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
-                    Copied to clipboard.
-                </p>
-            </div>
-            <div class="modal-footer" style="padding:12px 24px;border-top:1px solid var(--border);gap:8px;display:flex;justify-content:flex-end">
-                <button type="button" class="btn btn-primary" id="api-keys-saved-btn">
-                    Done
-                </button>
-            </div>
-        </div>
-    </div>
-</div>
+        {# State 2: the key that was just created, to copy while the
+           dialog is still open. Empty until a create succeeds
+           (`partials/settings/api_keys_created.html` is swapped in);
+           pages/settings.css shows this step and hides the form while
+           it holds a key, and settings.js empties it when the dialog
+           opens again. The key is also on its card afterwards, behind
+           Show. #}
+        <div id="api-keys-create-result-step"></div>
+{% endcall %}

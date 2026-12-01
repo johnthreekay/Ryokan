@@ -39,9 +39,9 @@ pub struct LibraryIndexQuery {
     #[serde(default)]
     pub list: Option<String>,
     /// `?search=<text>` library search. Case-insensitive substring
-    /// match against `title_english` / `title_romaji` /
-    /// `title_native`; composes with `list` (set both → series must
-    /// satisfy both predicates).
+    /// match against the series' titles (`shell::title_matches`: the
+    /// three languages and the stored `title`); composes with `list`
+    /// (set both → series must satisfy both predicates).
     #[serde(default)]
     pub search: Option<String>,
     /// #62 — `?sort=<key>` ordering. Currently supports
@@ -52,6 +52,38 @@ pub struct LibraryIndexQuery {
     /// `recent`.
     #[serde(default)]
     pub sort: Option<String>,
+    /// `?filter=<name>`: the Filter menu's status choices, Sonarr's
+    /// basic set (`monitored`, `unmonitored`, `continuing`, `ended`,
+    /// `missing`). Anything else is All. Composes with `list` and
+    /// `search`.
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+/// The library's address with these choices applied. Defaults are left
+/// out, so the plain library is `/`.
+fn library_href(sort: &str, list: &str, filter: &str, search: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (key, value, default) in [
+        ("sort", sort, "recent"),
+        ("list", list, ""),
+        ("filter", filter, ""),
+        ("search", search, ""),
+    ] {
+        if !value.is_empty() && value != default {
+            parts.push(format!("{key}={}", urlencoding::encode(value)));
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/?{}", parts.join("&"))
+    }
+}
+
+/// AniList's and MAL's words for a series that will air no more.
+fn series_has_ended(status: &str) -> bool {
+    matches!(status, "FINISHED" | "FINISHED_AIRING" | "CANCELLED")
 }
 
 pub async fn index(
@@ -86,15 +118,6 @@ pub async fn index(
         .map(|a| a.score_format)
         .unwrap_or_default();
 
-    // Whole-library counts for the identity row, captured BEFORE any
-    // filter mutates `library` — "31 series · 2 airing" describes the
-    // collection; the chips carry the per-scope counts.
-    let total_count = library.len();
-    let airing_count = library
-        .iter()
-        .filter(|s| matches!(s.status.as_str(), "RELEASING" | "CURRENTLY_AIRING"))
-        .count();
-
     // #62 — populate the scope-chip row + apply the active
     // filter. Names+counts are alphabetized; empty result means no
     // memberships synced yet (template hides the list chips).
@@ -128,11 +151,7 @@ pub async fn index(
     let search_query = q.search.unwrap_or_default();
     if !search_query.trim().is_empty() {
         let needle = search_query.trim().to_lowercase();
-        library.retain(|s| {
-            s.title_english.to_lowercase().contains(&needle)
-                || s.title_romaji.to_lowercase().contains(&needle)
-                || s.title_native.to_lowercase().contains(&needle)
-        });
+        library.retain(|s| super::shell::title_matches(s, &needle));
     }
 
     // #62 — sort-by-user-score. SQL already returned series
@@ -216,10 +235,8 @@ pub async fn index(
         _ => "recent".to_string(),
     };
 
-    // Decompose the canonical sort value into the key+direction pair
-    // the two-part sort control renders. Recomposition happens in
-    // static/js/index.js (librarySortNavigate); the canonical values
-    // in the URL and handler are unchanged.
+    // The canonical sort value as the key and direction the Sort menu
+    // shows: which row is active, and which way it is ordered now.
     let (sort_key, sort_desc) = match sort_value.as_str() {
         "oldest" => ("recent", false),
         "title_asc" => ("title", false),
@@ -257,7 +274,7 @@ pub async fn index(
             completed_by_series.entry(sid).or_default().insert(ep);
         }
     }
-    let cards: Vec<(series::Series, super::CardProgress)> = library
+    let mut cards: Vec<(series::Series, super::CardProgress)> = library
         .into_iter()
         .map(|s| {
             let total = i64::from(s.episodes.unwrap_or(0));
@@ -302,29 +319,45 @@ pub async fn index(
             // zero on-disk episodes — an invisible "in flight" state
             // defeats the point of the bar.
             let pct = if downloading { pct.max(6) } else { pct };
-            let (card_state, label) = if downloading {
-                if aired > 0 {
-                    (
-                        "downloading",
-                        format!(
-                            "Downloading; {} of {} aired episodes on disk",
-                            downloaded, aired
-                        ),
-                    )
-                } else {
-                    ("downloading", "Downloading".to_string())
-                }
-            } else if aired == 0 {
-                ("idle", "Nothing aired yet".to_string())
-            } else if downloaded >= aired {
+            // Sonarr's key: in flight beats everything, then missing
+            // (split by whether the series is monitored), then complete
+            // (split by whether it is still airing). A series with
+            // nothing aired yet has nothing missing, so it is complete.
+            let monitored = s.monitor_mode != "none";
+            let ended = series_has_ended(&s.status);
+            let (card_state, label) = if downloading && aired == 0 {
+                // A grab ahead of the first air date: no count to give.
+                ("downloading", "Downloading".to_string())
+            } else if downloading {
                 (
-                    "complete",
-                    format!("All {} aired episodes downloaded", aired),
+                    "downloading",
+                    format!("Downloading: {downloaded} of {aired} aired episodes on disk"),
                 )
-            } else {
+            } else if downloaded < aired && monitored {
                 (
                     "missing",
-                    format!("{} of {} aired episodes downloaded", downloaded, aired),
+                    format!(
+                        "Missing episodes, monitored: {downloaded} of {aired} aired episodes downloaded"
+                    ),
+                )
+            } else if downloaded < aired {
+                (
+                    "missing-unmonitored",
+                    format!(
+                        "Missing episodes, not monitored: {downloaded} of {aired} aired episodes downloaded"
+                    ),
+                )
+            } else if ended {
+                (
+                    "ended",
+                    format!("Ended: all {aired} episodes downloaded"),
+                )
+            } else if aired == 0 {
+                ("continuing", "Continuing: nothing has aired yet".to_string())
+            } else {
+                (
+                    "continuing",
+                    format!("Continuing: all {aired} aired episodes downloaded"),
                 )
             };
             let progress = super::CardProgress {
@@ -332,44 +365,146 @@ pub async fn index(
                 downloaded,
                 aired,
                 pct,
-                monitored: s.monitor_mode != "none",
                 label,
             };
             (s, progress)
         })
         .collect();
 
+    // The Filter menu's status choice, applied here because it reads
+    // the card's own summary (what is missing) as well as the series.
+    let status_filter = match q.filter.as_deref().unwrap_or("") {
+        v @ ("monitored" | "unmonitored" | "continuing" | "ended" | "missing") => v,
+        _ => "",
+    };
+    cards.retain(|(s, prog)| match status_filter {
+        "monitored" => s.monitor_mode != "none",
+        "unmonitored" => s.monitor_mode == "none",
+        "continuing" => !series_has_ended(&s.status),
+        "ended" => series_has_ended(&s.status),
+        "missing" => prog.state.starts_with("missing"),
+        _ => true,
+    });
+
+    // Sort menu. A key's row applies that key's default direction
+    // (newest first, A to Z, highest score first); the active key's
+    // row links to the other direction instead, and says which way
+    // the grid is ordered now.
+    let search_text = search_query.trim();
+    let sort_row = |label: &str, key: &str, default: &str, flipped: &str, now: (&str, &str)| {
+        let active = sort_key == key;
+        let target = if active && sort_value == default {
+            flipped
+        } else {
+            default
+        };
+        super::MenuLink {
+            label: label.to_string(),
+            href: library_href(target, &custom_list_filter, status_filter, search_text),
+            active,
+            hint: if !active {
+                String::new()
+            } else if sort_desc {
+                now.0.to_string()
+            } else {
+                now.1.to_string()
+            },
+        }
+    };
+    let mut sort_links = vec![
+        sort_row(
+            "Recently added",
+            "recent",
+            "recent",
+            "oldest",
+            ("Newest first", "Oldest first"),
+        ),
+        sort_row(
+            "Title",
+            "title",
+            "title_asc",
+            "title_desc",
+            ("Z to A", "A to Z"),
+        ),
+    ];
+    if !score_format.is_empty() {
+        sort_links.push(sort_row(
+            "My score",
+            "score",
+            "score",
+            "score_asc",
+            ("Highest first", "Lowest first"),
+        ));
+    }
+
+    // Filter menu: the status choices, then the synced lists.
+    let filter_choices = [
+        ("All", ""),
+        ("Monitored only", "monitored"),
+        ("Unmonitored only", "unmonitored"),
+        ("Continuing only", "continuing"),
+        ("Ended only", "ended"),
+        ("Missing episodes", "missing"),
+    ];
+    let filter_links: Vec<super::MenuLink> = filter_choices
+        .iter()
+        .map(|(label, value)| super::MenuLink {
+            label: (*label).to_string(),
+            href: library_href(&sort_value, &custom_list_filter, value, search_text),
+            active: status_filter == *value,
+            hint: String::new(),
+        })
+        .collect();
+    let filter_label = filter_choices
+        .iter()
+        .find(|(_, value)| !value.is_empty() && *value == status_filter)
+        .map(|(label, _)| (*label).to_string())
+        .unwrap_or_default();
+    let mut list_links: Vec<super::MenuLink> = Vec::new();
+    if !list_counts.is_empty() {
+        list_links.push(super::MenuLink {
+            label: "Any list".to_string(),
+            href: library_href(&sort_value, "", status_filter, search_text),
+            active: custom_list_filter.is_empty(),
+            hint: String::new(),
+        });
+        for (name, count) in &list_counts {
+            list_links.push(super::MenuLink {
+                label: name.clone(),
+                href: library_href(&sort_value, name, status_filter, search_text),
+                active: *name == custom_list_filter,
+                hint: count.to_string(),
+            });
+        }
+    }
+    let filtered =
+        !status_filter.is_empty() || !custom_list_filter.is_empty() || !search_text.is_empty();
+
     let recycle_enabled = cfg
         .as_ref()
         .map(|c| !c.recycle_bin_path.trim().is_empty())
         .unwrap_or(false);
-    let recycle_count = if recycle_enabled {
-        crate::services::recycle::cached_entry_count(
-            cfg.as_ref()
-                .map(|c| c.recycle_bin_path.as_str())
-                .unwrap_or(""),
-        )
-        .await
-    } else {
-        0
-    };
     let template = IndexTemplate {
         page: "library".to_string(),
         cards,
         title_language: cfg
             .map(|c| c.title_language)
             .unwrap_or_else(|| "english".to_string()),
-        recycle_enabled,
-        recycle_count,
-        score_format,
-        list_counts,
+        card_score_format: if sort_key == "score" {
+            score_format
+        } else {
+            String::new()
+        },
+        sort_links,
+        filter_links,
+        list_links,
+        search_clear_href: library_href(&sort_value, &custom_list_filter, status_filter, ""),
+        clear_href: library_href(&sort_value, "", "", ""),
+        search_query: search_text.to_string(),
         custom_list_filter,
-        search_query,
-        sort_value,
-        sort_key: sort_key.to_string(),
-        sort_desc,
-        total_count,
-        airing_count,
+        filter_label,
+        filtered,
+        recycle_enabled,
     };
     Html(template.render().unwrap_or_default())
 }

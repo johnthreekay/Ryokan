@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 {# Card grid + add tile + shared edit/add modal. Same pattern +
    class names as templates/partials/settings/download_clients/list.html:
    each card body click fetches the edit form into the modal body via
@@ -126,18 +127,9 @@
        (Add or Edit). Initial render is the Add form so a section-
        partial swap (after a successful save) leaves the modal at
        display:none with the right body for the next Add click. #}
-    <div class="modal-backdrop" id="notif-modal" style="display:none"
-         role="dialog" aria-modal="true" aria-labelledby="notif-modal-title">
-        <div class="modal" style="max-width: 720px">
-            <div class="modal-header">
-                <h3 id="notif-modal-title">Add notification provider</h3>
-                <button class="btn-icon" type="button" onclick="closeNotificationModal()" aria-label="Close">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                </button>
-            </div>
+    {% call ui::modal("notif-modal", "Add notification provider", max_width = "720px") %}
             <div id="notif-modal-body">
 {%~ include "partials/system/notifications/add_form_body.html" ~%}
             </div>
-        </div>
-    </div>
+    {% endcall %}
 </div>

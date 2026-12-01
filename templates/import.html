@@ -1,19 +1,18 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 
 {% block title %} - Import Library{% endblock %}
 
 {% block content %}
-{# Same shell as templates/system.html so the wizard reads as the
-   System sidebar's "Import Library" tab: the sidebar stays put and
-   the entry renders active. The wizard keeps its own route because
-   it has states (scanning / preview / importing / report) and HTMX
-   card swaps that the ?tab= page doesn't. #}
+{# The import wizard, a sub-page of Library in the app sidebar
+   (`page` is `library_import`). It keeps the `.tabbed-*` wrappers it
+   shared with System, and its own route, because it has states
+   (scanning / preview / importing / report) and HTMX card swaps. #}
 <div class="tabbed-page">
 <div class="tabbed-page-header">
-    <h2>System</h2>
+    <h2>Library Import</h2>
 </div>
 <div class="tabbed-layout">
-{% include "partials/system/sidebar.html" %}
 <div class="tabbed-content">
 
 {% if step == "start" %}
@@ -31,34 +30,24 @@
 <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}
 
-<form method="post" action="/system/import" class="import-start-form settings-form">
-    <div class="form-group">
-        <label for="import-path">Folder to scan</label>
+<form method="post" action="/library/import" class="import-start-form settings-form">
+    {% call ui::field("Folder to scan", for_id = "import-path") %}
         <input type="text" id="import-path" name="path" value="{{ form.path }}" placeholder="/mnt/anime" autocomplete="off" spellcheck="false" required>
-    </div>
-    <div class="form-group">
-        <label for="import-mode">How files reach the media root</label>
+    {% endcall %}
+    {% call ui::field("How files reach the media root", for_id = "import-mode") %}
         <select id="import-mode" name="mode">
             <option value="hardlink"{% if form.mode == "hardlink" %} selected{% endif %}>Hardlink (recommended)</option>
             <option value="copy"{% if form.mode == "copy" %} selected{% endif %}>Copy</option>
             <option value="move"{% if form.mode == "move" %} selected{% endif %}>Move</option>
         </select>
-    </div>
+    {% endcall %}
     <div class="setting-rows">
-        <label class="setting-row">
-            <span class="setting-row-text">
-                <span class="setting-row-title">Follow symlinks</span>
-                <span class="setting-row-desc">Scan files and folders that are symlinks too. Off skips them, since a library that links media back to the download folder would otherwise import the same files twice.</span>
-            </span>
+        {% call ui::setting_row("Follow symlinks", "Scan files and folders that are symlinks too. Off skips them, since a library that links media back to the download folder would otherwise import the same files twice.") %}
             <input type="checkbox" name="follow_symlinks" value="1"{% if form.follow_symlinks %} checked{% endif %}>
-        </label>
-        <label class="setting-row">
-            <span class="setting-row-text">
-                <span class="setting-row-title">Include hidden files and folders</span>
-                <span class="setting-row-desc">Scan names that start with a dot. Off skips them.</span>
-            </span>
+        {% endcall %}
+        {% call ui::setting_row("Include hidden files and folders", "Scan names that start with a dot. Off skips them.") %}
             <input type="checkbox" name="include_hidden" value="1"{% if form.include_hidden %} checked{% endif %}>
-        </label>
+        {% endcall %}
     </div>
     <div class="import-start-actions">
         <button type="submit" class="btn btn-primary"{% if media_root.is_empty() %} disabled{% endif %}>Scan folder</button>
@@ -71,7 +60,7 @@
     <ul class="import-recent-list">
         {% for r in recent %}
         <li>
-            <a href="/system/import?session={{ r.id }}" class="import-recent-link">
+            <a href="/library/import?session={{ r.id }}" class="import-recent-link">
                 <code class="import-recent-root" title="{{ r.root }}">{{ r.root }}</code>
                 {% if r.status != "Ready to review" %}<span class="import-recent-meta">{{ r.status }}</span>{% endif %}
             </a>
@@ -92,8 +81,8 @@
         <p class="form-hint">Matching each series against AniList and MAL. Large libraries take a few minutes. This page updates itself when the preview is ready.</p>
     </div>
     <div class="import-scanning-actions">
-        <a href="/system/import?session={{ session_id }}" class="btn btn-secondary btn-sm">Refresh</a>
-        <form method="post" action="/system/import/{{ session_id }}/discard">
+        <a href="/library/import?session={{ session_id }}" class="btn btn-secondary btn-sm">Refresh</a>
+        <form method="post" action="/library/import/{{ session_id }}/discard">
             <button type="submit" class="btn btn-secondary btn-sm">Cancel</button>
         </form>
     </div>
@@ -108,8 +97,8 @@
         <p class="form-hint">Files are being {{ mode_past }} into the media library. Cancel stops after the current file and keeps what was already imported. This page updates itself when the import is done.</p>
     </div>
     <div class="import-scanning-actions">
-        <a href="/system/import?session={{ session_id }}" class="btn btn-secondary btn-sm">Refresh</a>
-        <form method="post" action="/system/import/{{ session_id }}/cancel">
+        <a href="/library/import?session={{ session_id }}" class="btn btn-secondary btn-sm">Refresh</a>
+        <form method="post" action="/library/import/{{ session_id }}/cancel">
             <button type="submit" class="btn btn-danger btn-sm">Cancel import</button>
         </form>
     </div>
@@ -136,7 +125,7 @@
     </div>
     <div class="import-summary-actions import-report-actions">
         <a href="/" class="btn btn-primary">Back to Library</a>
-        <form method="post" action="/system/import/{{ session_id }}/discard">
+        <form method="post" action="/library/import/{{ session_id }}/discard">
             <button type="submit" class="btn btn-secondary">Import another folder</button>
         </form>
     </div>
@@ -182,7 +171,7 @@
 <div class="alert alert-error" role="alert">
     <strong>The scan of <code>{{ root }}</code> failed.</strong> {{ failed_message }}
 </div>
-<a href="/system/import" class="btn btn-primary">Start over</a>
+<a href="/library/import" class="btn btn-primary">Start over</a>
 
 {% else %}
 <h3 class="import-title">Import an existing library</h3>
