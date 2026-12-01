@@ -9,9 +9,11 @@
 // only (`/api/library/bulk/refresh`: what Refresh and scan does on a
 // series page, for each of them in turn).
 //
-// Either request stays open until the work ends, which can be many
-// minutes; leaving the page does not stop it (both handlers run it
-// detached). Two things follow from how long it runs. A full page load
+// Refresh selected is a background job followed on a progress toast
+// (`refreshSelectedSeries`). The Refresh all request stays open until
+// the sweep ends, which can be many minutes; leaving the page does not
+// stop it (the handler runs it detached). Two things follow from how
+// long it runs. A full page load
 // in the middle (F5, Add New's Confirm) would bring the busy toast back
 // with nothing left to finish it, so on the way out the toast is
 // turned into a plain note and the request dropped, as `forceRunTask`
@@ -22,15 +24,16 @@
 function refreshAllSeries(btn) {
     if (!btn || btn.disabled || window.__ryokanRefreshAllRunning) return;
     var ids = bulkSelectMode ? Array.from(bulkSelectedIds) : [];
-    var selected = ids.length > 0;
+    if (ids.length > 0) {
+        refreshSelectedSeries(ids);
+        return;
+    }
     window.__ryokanRefreshAllRunning = true;
     syncRefreshAllButton();
     var toast = window.ryokanToast({
         kind: 'info',
-        title: selected ? 'Refreshing ' + ids.length + ' series' : 'Refreshing all series',
-        body: selected
-            ? 'Fetching metadata for the selected series.'
-            : 'Fetching metadata for every series in the library.',
+        title: 'Refreshing all series',
+        body: 'Fetching metadata for every series in the library.',
         sticky: true,
         busy: true,
     });
@@ -41,32 +44,18 @@ function refreshAllSeries(btn) {
         toast.finalize({
             kind: 'info',
             title: 'Refresh still running',
-            body: selected
-                ? 'It carries on in the background. System shows the result under Logs.'
-                : 'It carries on in the background. System shows the result under Scheduled Tasks.',
+            body: 'It carries on in the background. System shows the result under Scheduled Tasks.',
         });
         controller.abort();
     };
     window.addEventListener('beforeunload', onLeaving, { once: true });
     window.addEventListener('pagehide', onLeaving, { once: true });
-    var request = selected
-        ? fetch('/api/library/bulk/refresh', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ series_ids: ids }),
-            signal: controller.signal,
-        })
-        : fetch('/api/tasks/metadata-refresh', { method: 'POST', signal: controller.signal });
-    request
+    fetch('/api/tasks/metadata-refresh', { method: 'POST', signal: controller.signal })
         .then(function (r) {
             return r.json().then(function (data) { return { ok: r.ok, data: data }; })
                 .catch(function () { return { ok: r.ok, data: null }; });
         })
         .then(function (res) {
-            if (selected) {
-                finishRefreshSelected(toast, res);
-                return;
-            }
             // A 200 with `ok: false` means the sweep was skipped (one
             // is already running) or partly failed: a warning, not a
             // success.
@@ -89,34 +78,54 @@ function refreshAllSeries(btn) {
         });
 }
 
-// Refresh selected has answered: say how it went, and leave selected
-// only the series that failed, so they can be seen and tried again.
-// With none failed the mode ends and the grid is drawn again, since a
-// refresh can change a title, a poster or what has aired.
-function finishRefreshSelected(toast, res) {
-    var outcome = (res.ok && res.data) || { succeeded: [], failed: [] };
-    var ok = (outcome.succeeded || []).length;
-    var failed = outcome.failed || [];
-    if (!res.ok) {
-        toast.finalize({ kind: 'error', title: 'Refresh failed', body: 'The request did not complete.' });
-        return;
-    }
-    if (!failed.length) {
-        toast.finalize({ kind: 'success', title: 'Refresh complete', body: ok + ' series refreshed.' });
-        exitBulkSelectMode();
-        refreshLibraryGrid();
-        return;
-    }
-    var failedIds = new Set(failed.map(function (f) { return f.series_id; }));
-    Array.from(bulkSelectedIds).forEach(function (id) {
-        if (!failedIds.has(id)) toggleSeriesSelectById(id);
+// Refresh selected: the server runs it as a background job
+// (`POST /api/library/bulk/refresh`, answered at once) and reports on
+// a progress id, which the shared progress toast follows: a line per
+// series, then how it went. It used to be one request held open for
+// the whole list, which a reverse proxy cut off on a long selection;
+// the page then said the refresh had failed while it carried on.
+// When every series was refreshed the mode ends and the grid is drawn
+// again, since a refresh can change a title, a poster or what has
+// aired. With a failure the selection is left as it is, to try again.
+function refreshSelectedSeries(ids) {
+    window.__ryokanRefreshAllRunning = true;
+    syncRefreshAllButton();
+    var finished = function () {
+        window.__ryokanRefreshAllRunning = false;
+        syncRefreshAllButton();
+    };
+    var pid = window.ryokanNewProgressId();
+    var toast = window.ryokanProgressToast({
+        progressId: pid,
+        title: 'Refreshing ' + ids.length + ' series',
+        category: 'library',
+        onTerminal: function (ev) {
+            finished();
+            if (ev && ev.kind === 'success' && document.getElementById('library-page')) {
+                exitBulkSelectMode();
+                refreshLibraryGrid();
+            }
+        },
     });
-    toast.finalize({
-        kind: ok ? 'warn' : 'error',
-        title: ok ? 'Refresh not completed' : 'Refresh failed',
-        body: ok + ' refreshed, ' + failed.length + ' failed: ' + (failed[0].reason || 'unknown error')
-            + '. The ones that failed are still selected.',
-    });
+    var notStarted = function (message) {
+        finished();
+        toast.finalize({ kind: 'error', title: 'Refresh not started', body: message });
+    };
+    fetch('/api/library/bulk/refresh?progress_id=' + encodeURIComponent(pid), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ series_ids: ids }),
+    })
+        .then(function (r) {
+            return r.json().catch(function () { return null; })
+                .then(function (data) { return { ok: r.ok, data: data }; });
+        })
+        .then(function (res) {
+            // Started: the toast follows the job from here.
+            if (res.ok) return;
+            notStarted((res.data && res.data.message) || 'The server refused the request.');
+        })
+        .catch(function () { notStarted('The request did not reach the server.'); });
 }
 
 // The Refresh all button as it should be now: disabled while a refresh

@@ -178,30 +178,56 @@ pub struct BulkRefreshRequest {
     pub series_ids: Vec<i64>,
 }
 
-/// `POST /api/library/bulk/refresh` — Refresh and scan for a list of
-/// series: the library toolbar's "Refresh selected". Each series gets
-/// what the series page's Refresh and scan does (`crud::
-/// refresh_one_series`: metadata and air dates fetched again, the
-/// classify scan started), one after another, since the providers pace
-/// requests anyway. A series that fails is in `failed` with the
-/// provider's message, and the rest still run.
+#[derive(Debug, Default, Deserialize)]
+pub struct BulkRefreshQuery {
+    /// The id the page follows the job with on `/api/progress/{id}`.
+    #[serde(default)]
+    pub progress_id: Option<String>,
+}
+
+/// One Refresh selected at a time: a second one while the first runs
+/// is answered 409, as a second wanted search is
+/// (`handlers::wanted::WANTED_SEARCH_LOCK`). The guard moves into the
+/// detached task, so it is held until the last series is done.
+pub static BULK_REFRESH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// `POST /api/library/bulk/refresh?progress_id=<id>`: Refresh and scan
+/// for a list of series, the library toolbar's "Refresh selected".
+/// Each series gets what the series page's Refresh and scan does
+/// (`crud::refresh_one_series`: metadata and air dates fetched again,
+/// the classify scan started), one after another, since the providers
+/// pace requests anyway.
 ///
-/// The work runs in its own task that the handler waits for, so
-/// leaving the page does not stop it part-way through the list.
+/// A background job. The answer is 202 at once, and the work runs in a
+/// detached task that reports on the progress id: a line per series,
+/// then one terminal line with how many were refreshed and, if any
+/// failed, the first reason. It used to run inside the request, which
+/// for a long selection is many minutes: a reverse proxy cut the
+/// request off, the page said the refresh had failed, and it carried
+/// on unseen. The same line goes to the log.
 #[utoipa::path(
     post,
     path = "/api/library/bulk/refresh",
     tag = "Library",
     summary = "Refresh and scan a list of series",
+    description = "Starts a background refresh of the listed series, one after another. Pass ?progress_id= to follow it on /api/progress/{id}. 409 while another is running.",
     request_body = BulkRefreshRequest,
     responses(
-        (status = 200, description = "Outcome envelope; check `failed` for per-series errors", body = BulkOutcome),
+        (status = 202, description = "Started", body = serde_json::Value),
+        (status = 400, description = "No series listed", body = serde_json::Value),
+        (status = 409, description = "A refresh of selected series is already running", body = serde_json::Value),
     ),
 )]
 pub async fn bulk_refresh(
     State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<BulkRefreshQuery>,
     Json(req): Json<BulkRefreshRequest>,
-) -> Json<BulkOutcome> {
+) -> axum::response::Response {
+    use crate::services::progress;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
     let mut seen = std::collections::HashSet::new();
     let series_ids: Vec<i64> = req
         .series_ids
@@ -210,63 +236,109 @@ pub async fn bulk_refresh(
         .filter(|id| seen.insert(*id))
         .collect();
     if series_ids.is_empty() {
-        return Json(BulkOutcome {
-            succeeded: vec![],
-            failed: vec![],
-        });
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "message": "No series to refresh."})),
+        )
+            .into_response();
     }
+    let Ok(guard) = BULK_REFRESH_LOCK.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "message": "A refresh of selected series is already running. Wait for it to finish."
+            })),
+        )
+            .into_response();
+    };
+    let handle = match progress::sanitize_progress_id(q.progress_id.as_deref()) {
+        Some(id) => Some(state.progress.register(id).await),
+        None => None,
+    };
 
+    let queued = series_ids.len();
     let task_state = state.clone();
-    let task_ids = series_ids.clone();
-    let outcome = tokio::spawn(async move {
-        let mut succeeded = Vec::with_capacity(task_ids.len());
-        let mut failed = Vec::new();
-        for series_id in task_ids {
-            let result = match series::get_by_id(&task_state.db, series_id).await {
-                Ok(Some(tracked)) => super::crud::refresh_one_series(&task_state, tracked)
-                    .await
-                    .map_err(|(_, message)| message),
-                Ok(None) => Err("Series not found".to_string()),
-                Err(e) => Err(format!("lookup: {e}")),
-            };
-            match result {
-                Ok(()) => succeeded.push(series_id),
-                Err(reason) => failed.push(BulkFailure {
-                    series_id,
-                    reason,
-                    removed: false,
-                }),
+    tokio::spawn(async move {
+        let _guard = guard;
+        let state = task_state;
+        let total = series_ids.len();
+        let loop_state = state.clone();
+        let loop_handle = handle.clone();
+        // The loop runs in its own task so a panic inside one refresh
+        // still ends with a terminal event: a toast with no end would
+        // spin for good.
+        let loop_task = tokio::spawn(async move {
+            let state = loop_state;
+            let mut refreshed = 0usize;
+            let mut failures: Vec<(i64, String)> = Vec::new();
+            for (i, series_id) in series_ids.into_iter().enumerate() {
+                let result = match series::get_by_id(&state.db, series_id).await {
+                    Ok(Some(tracked)) => {
+                        if let Some(h) = &loop_handle {
+                            h.emit(
+                                "refresh",
+                                "info",
+                                format!("Refreshing {}", tracked.title),
+                                Some(format!("{} of {total}", i + 1)),
+                                false,
+                            )
+                            .await;
+                        }
+                        super::crud::refresh_one_series(&state, tracked)
+                            .await
+                            .map_err(|(_, message)| message)
+                    }
+                    Ok(None) => Err("Series not found".to_string()),
+                    Err(e) => Err(format!("lookup: {e}")),
+                };
+                match result {
+                    Ok(()) => refreshed += 1,
+                    Err(reason) => failures.push((series_id, reason)),
+                }
             }
+            (refreshed, failures)
+        });
+        let (summary, detail, kind) = match loop_task.await {
+            Ok((refreshed, failures)) if failures.is_empty() => (
+                format!("{refreshed} series refreshed"),
+                String::new(),
+                "success",
+            ),
+            Ok((refreshed, failures)) => {
+                let failed_ids: Vec<i64> = failures.iter().map(|(id, _)| *id).collect();
+                (
+                    format!("{refreshed} refreshed, {} failed", failures.len()),
+                    format!(
+                        "First failure: {}. failed_ids={failed_ids:?}",
+                        failures[0].1
+                    ),
+                    if refreshed > 0 { "warn" } else { "error" },
+                )
+            }
+            Err(join_error) => (
+                format!("Refresh of selected series stopped early: {join_error}"),
+                String::new(),
+                "error",
+            ),
+        };
+        let title = format!("Refresh selected: {summary}");
+        if kind == "error" {
+            logger::error(&state.db, LogCategory::Library, &title, &detail).await;
+        } else {
+            logger::info(&state.db, LogCategory::Library, &title, &detail).await;
         }
-        BulkOutcome { succeeded, failed }
-    })
-    .await
-    .unwrap_or_else(|e| BulkOutcome {
-        succeeded: vec![],
-        failed: series_ids
-            .iter()
-            .map(|id| BulkFailure {
-                series_id: *id,
-                reason: format!("Refresh task failed: {e}"),
-                removed: false,
-            })
-            .collect(),
+        if let Some(h) = &handle {
+            let body = (!detail.is_empty()).then_some(detail);
+            h.emit("done", kind, summary, body, true).await;
+        }
     });
 
-    let failed_ids: Vec<i64> = outcome.failed.iter().map(|f| f.series_id).collect();
-    logger::info(
-        &state.db,
-        LogCategory::Library,
-        &format!(
-            "Bulk refresh: {} succeeded, {} failed",
-            outcome.succeeded.len(),
-            outcome.failed.len()
-        ),
-        &format!("action=refresh failed_ids={failed_ids:?}"),
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({"ok": true, "queued": queued})),
     )
-    .await;
-
-    Json(outcome)
+        .into_response()
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -465,14 +537,33 @@ async fn delete_one_series_files(
     .await
     .map_err(DeleteFailure::kept)?;
 
-    let tagged: Vec<i32> = crate::models::episode_tags::get_for_series(&state.db, series_id)
-        .await
-        .map(|tags| tags.into_keys().collect())
-        .unwrap_or_default();
-    if let Err(e) =
-        crate::models::episode_tags::clear_tags_for_removal(&state.db, series_id, &tagged).await
-    {
-        return Err(DeleteFailure::kept(format!("clear episode tags: {e}")));
+    // The tags go only when the folder did (recycled, removed, or
+    // already missing). A folder that was kept (another series shares
+    // it, the path guard refused it, the delete failed) still holds
+    // the files, and their tags are what says so.
+    if matches!(report.folder_status, "recycled" | "removed" | "missing") {
+        let tagged: Vec<i32> = crate::models::episode_tags::get_for_series(&state.db, series_id)
+            .await
+            .map(|tags| tags.into_keys().collect())
+            .map_err(|e| DeleteFailure::kept(format!("read episode tags: {e}")))?;
+        // The grab history is marked removed and the unpinned tags go.
+        if let Err(e) =
+            crate::models::episode_tags::clear_tags_for_removal(&state.db, series_id, &tagged).await
+        {
+            return Err(DeleteFailure::kept(format!("clear episode tags: {e}")));
+        }
+        // That helper is for a download that went away, so it leaves a
+        // pinned row's state alone: the file may still be on disk. Here
+        // the file is gone, and a pinned episode left `completed` kept
+        // reading as on disk. `clear_episode_tag` is what deleting one
+        // episode's file uses, and it resets the pinned row too.
+        for episode in tagged {
+            if let Err(e) =
+                crate::models::episode_tags::clear_episode_tag(&state.db, series_id, episode).await
+            {
+                return Err(DeleteFailure::kept(format!("clear episode tags: {e}")));
+            }
+        }
     }
     if report.is_clean() {
         Ok(())
@@ -797,6 +888,29 @@ mod tests {
         )
         .await
         .unwrap();
+        // A second episode whose quality is pinned. A download going
+        // away leaves such a row alone; a file going away must not, or
+        // the episode keeps reading as on disk.
+        crate::models::episode_tags::record_grab(
+            &pool,
+            series_id,
+            2,
+            &crate::services::source::ClassificationResult::unknown(),
+            "[Group] Show - 02",
+            "Group",
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE episode_quality_tags SET manual_override = 1, state = 'completed' \
+             WHERE series_id = ? AND episode_number = 2",
+        )
+        .bind(series_id)
+        .execute(&pool)
+        .await
+        .unwrap();
         save_media_root(&pool, media_root.to_str().unwrap()).await;
         let state = crate::test_support::build_test_app_state(pool.clone(), None);
 
@@ -838,13 +952,20 @@ mod tests {
             vec!["failed".to_string(), "removed".to_string()],
             "the imported grab is marked removed and the blocklist row is kept"
         );
-        let tags: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ?")
-                .bind(series_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(tags, 0, "the episode reads as missing again");
+        let rows: Vec<(i32, i64, String)> = sqlx::query_as(
+            "SELECT episode_number, COALESCE(manual_override, 0), COALESCE(state, '') \
+             FROM episode_quality_tags WHERE series_id = ?",
+        )
+        .bind(series_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![(2, 1, String::new())],
+            "the unpinned tag is gone, and the pinned one keeps its pin and loses its \
+             `completed`, so both episodes read as missing again"
+        );
         let exclusions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM external_sync_exclusions")
             .fetch_one(&pool)
             .await
@@ -852,32 +973,60 @@ mod tests {
         assert_eq!(exclusions, 0);
     }
 
-    /// Refresh selected: a series that is not there is a failure with
-    /// a reason, never a silent success, and an empty list is nothing.
-    /// (The fetch itself is `metadata_sync`'s, covered by
-    /// tests/metadata_sync_e2e.rs.)
+    /// Refresh selected is a background job: the answer comes at once,
+    /// and the outcome is the terminal event on the progress id. A
+    /// series that is not there is a failure with a reason, never a
+    /// silent success; an empty list is refused; and a second one
+    /// while the first runs is turned away. (The fetch itself is
+    /// `metadata_sync`'s, covered by tests/metadata_sync_e2e.rs.)
     #[tokio::test]
-    async fn bulk_refresh_reports_a_missing_series_and_takes_an_empty_list() {
+    async fn bulk_refresh_runs_in_the_background_and_reports_on_its_progress_id() {
+        use axum::extract::Query;
+        use axum::http::StatusCode;
         let pool = in_memory_pool().await;
         let state = crate::test_support::build_test_app_state(pool.clone(), None);
-        let Json(outcome) = bulk_refresh(
-            axum::extract::State(state.clone()),
-            Json(BulkRefreshRequest {
-                series_ids: vec![4242, 4242],
-            }),
-        )
-        .await;
-        assert!(outcome.succeeded.is_empty());
-        assert_eq!(outcome.failed.len(), 1, "a repeated id is handled once");
-        assert_eq!(outcome.failed[0].series_id, 4242);
-        assert_eq!(outcome.failed[0].reason, "Series not found");
+        let call = |ids: Vec<i64>, progress_id: Option<&str>| {
+            bulk_refresh(
+                axum::extract::State(state.clone()),
+                Query(BulkRefreshQuery {
+                    progress_id: progress_id.map(str::to_string),
+                }),
+                Json(BulkRefreshRequest { series_ids: ids }),
+            )
+        };
 
-        let Json(none) = bulk_refresh(
-            axum::extract::State(state),
-            Json(BulkRefreshRequest { series_ids: vec![] }),
-        )
-        .await;
-        assert!(none.succeeded.is_empty() && none.failed.is_empty());
+        assert_eq!(call(vec![], None).await.status(), StatusCode::BAD_REQUEST);
+        {
+            let _held = BULK_REFRESH_LOCK.lock().await;
+            assert_eq!(call(vec![4242], None).await.status(), StatusCode::CONFLICT);
+        }
+
+        let resp = call(vec![4242, 4242], Some("bulkrefreshtest01")).await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let mut terminal = None;
+        for _ in 0..500 {
+            if let Some(poll) = state.progress.poll("bulkrefreshtest01", 0).await
+                && let Some(ev) = poll.events.iter().find(|e| e.terminal)
+            {
+                terminal = Some((ev.kind.clone(), ev.title.clone(), ev.body.clone()));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (kind, title, body) = terminal.expect("the job ends with a terminal event");
+        assert_eq!(kind, "error");
+        assert_eq!(
+            title, "0 refreshed, 1 failed",
+            "a repeated id is handled once"
+        );
+        assert!(
+            body.as_deref()
+                .unwrap_or_default()
+                .contains("Series not found"),
+            "{body:?}"
+        );
+        // The job is over: the next one is taken.
+        let _free = BULK_REFRESH_LOCK.lock().await;
     }
 
     /// Neither box ticked asks for nothing.

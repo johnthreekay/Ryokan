@@ -1010,7 +1010,15 @@ async fn apply_group_action(
         })
         .unwrap_or_else(|| Err("Preview session not found".to_string()))
     };
-    match form.action.as_str() {
+    // A row with no match has no monitor choice of its own yet: the
+    // bar's "set every ticked series" passed it by. When it gets its
+    // first match it takes what the bar shows, so the bar never names
+    // a mode the row beside it was not given.
+    let first_match = matches!(form.action.as_str(), "pick" | "pick_id")
+        && session::get(&state.import_sessions, session_id)
+            .and_then(|s| s.groups.get(idx).map(|g| g.pick.is_none()))
+            .unwrap_or(false);
+    let result = match form.action.as_str() {
         "skip" => set_group(&|g| g.skipped = true),
         "unskip" => set_group(&|g| g.skipped = false),
         "pick" => {
@@ -1044,7 +1052,18 @@ async fn apply_group_action(
             set_group(&|g| g.monitor = choice.to_string())
         }
         other => Err(format!("Unknown action {other}")),
+    };
+    if first_match && result.is_ok() {
+        let _ = session::update(&state.import_sessions, session_id, |s| {
+            let default = s.monitor_default.clone();
+            if let Some(g) = s.groups.get_mut(idx)
+                && g.pick.is_some()
+            {
+                g.monitor = default;
+            }
+        });
     }
+    result
 }
 
 /// A monitor picker's value, checked against the picker's own list so

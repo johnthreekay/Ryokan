@@ -52,7 +52,7 @@
                    linked it is listed but disabled, and its tooltip
                    says why. #}
                 {% for c in monitor_choices %}
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == c.value %} active{% endif %}" data-monitor-mode="{{ c.value }}" data-menu-close title="{% if c.disabled_reason.is_empty() %}{{ c.desc }}{% else %}{{ c.disabled_reason }}{% endif %}"{% if !c.disabled_reason.is_empty() %} disabled{% endif %} hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "{{ c.value }}"}' hx-swap="none">{{ c.label }}</button>
+                <button type="button" class="dropdown-item{% if monitor_mode_select_value == c.value %} active{% endif %}" data-monitor-mode="{{ c.value }}" data-menu-close title="{% if c.disabled_reason.is_empty() %}{{ c.desc }}{% else %}{{ c.disabled_reason }}{% endif %}"{% if !c.disabled_reason.is_empty() %} disabled{% endif %} hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "{{ c.value }}"}' hx-swap="none">{{ c.label }}{% if monitor_mode_select_value == "sync" && monitor_mode == c.value %}<span class="dropdown-item-hint" data-in-force>in force</span>{% endif %}</button>
                 {% endfor %}
             </div>
         </div>

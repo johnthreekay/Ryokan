@@ -1809,3 +1809,48 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
     }
     eprintln!("D1 integration verified");
 }
+
+/// A monitor choice the add cannot apply is refused before the series
+/// is written: a misspelled mode used to be read as Future Episodes and
+/// pinned, and Sync with no account linked left a new series at `none`
+/// with nothing said.
+#[tokio::test]
+async fn add_refuses_a_monitor_choice_it_cannot_apply_and_writes_nothing() {
+    let db = test_support::in_memory_pool().await;
+    let state = test_support::build_test_app_state(db.clone(), None);
+    for (choice, message) in [
+        ("All", "Unknown monitor mode."),
+        (
+            "sync",
+            "Link an AniList or MyAnimeList account before choosing Sync.",
+        ),
+    ] {
+        let form: AddSeriesForm = serde_json::from_value(serde_json::json!({
+            "anilist_id": 4242,
+            "mal_id": null,
+            "title": "Show",
+            "title_romaji": "Show",
+            "title_english": "Show",
+            "title_native": "",
+            "cover_url": "",
+            "format": "TV",
+            "status": "FINISHED",
+            "episodes": 12,
+            "season_year": 2020,
+            "monitor_mode": choice,
+        }))
+        .unwrap();
+        let (status, text) = add_series(axum::extract::State(state.clone()), axum::Json(form))
+            .await
+            .expect_err("refused");
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{choice}");
+        assert_eq!(text, message);
+        assert!(
+            series::get_by_anilist_id(&db, 4242)
+                .await
+                .unwrap()
+                .is_none(),
+            "{choice}: nothing was added"
+        );
+    }
+}

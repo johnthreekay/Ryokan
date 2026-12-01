@@ -169,11 +169,14 @@ function confirmAddSeries() {
         _pendingEntry = null;
         setMonitorConfirmBusy(false);
         window.ryokanModal.close('monitor-modal');
+        // `warning`: the series is in, and something about it is not
+        // as asked (its monitor mode could not be saved).
+        const warning = data && data.warning ? String(data.warning) : '';
         const toast = {
-            kind: 'success',
+            kind: warning ? 'warn' : 'success',
             category: 'library',
             title: 'Added to library',
-            body: shownTitle,
+            body: warning ? shownTitle + '. ' + warning : shownTitle,
         };
         if (data && data.id) {
             toast.actions = [{

@@ -1609,6 +1609,14 @@ pub async fn get_all_for_series(
 /// after the per-torrent qBit delete pass during series removal so the
 /// table doesn't accumulate stale rows pointing at hashes qBit no longer
 /// knows about.
+pub async fn delete_all_for_series(db: &SqlitePool, series_id: i64) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM grabbed_torrents WHERE series_id = ?")
+        .bind(series_id)
+        .execute(db)
+        .await?;
+    Ok(result.rows_affected())
+}
+
 /// A series' downloads are gone but the series stays (its files were
 /// deleted from the library page): the grabs that were live are marked
 /// `removed`, like a download the user deleted in the client. Unlike
@@ -1626,14 +1634,6 @@ pub async fn mark_live_removed_for_series(
     .bind(series_id)
     .execute(db)
     .await?;
-    Ok(result.rows_affected())
-}
-
-pub async fn delete_all_for_series(db: &SqlitePool, series_id: i64) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM grabbed_torrents WHERE series_id = ?")
-        .bind(series_id)
-        .execute(db)
-        .await?;
     Ok(result.rows_affected())
 }
 

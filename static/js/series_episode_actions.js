@@ -70,6 +70,25 @@ function nameMonitorMode(menu) {
 
 // True when the menu's "Sync from" row can be picked: an account is
 // linked. With none the row is there but disabled.
+// While the Sync row is the chosen one, the row of the mode the series
+// has at this moment says "in force": following a list does not say
+// which episodes are monitored now, and a series the list does not
+// hold keeps the mode it had. The server draws the same mark
+// (templates/series.html).
+function showModeInForce(mode, chosen) {
+    const menu = document.getElementById('monitor-mode');
+    if (!menu) return;
+    menu.querySelectorAll('[data-in-force]').forEach(function (el) { el.remove(); });
+    if (chosen !== 'sync' || !mode) return;
+    const row = menu.querySelector('[data-monitor-mode="' + mode + '"]');
+    if (!row) return;
+    const hint = document.createElement('span');
+    hint.className = 'dropdown-item-hint';
+    hint.setAttribute('data-in-force', '');
+    hint.textContent = 'in force';
+    row.appendChild(hint);
+}
+
 function monitorModeCanSync() {
     return !!document.querySelector('#monitor-mode [data-monitor-mode="sync"]:not([disabled])');
 }
@@ -98,7 +117,9 @@ function applyMonitoringState(detail) {
         // A cleared override means "follow the linked list": the menu
         // shows Sync, not the mode the list last derived. With no
         // account linked there is no list, and the mode is shown.
-        setMonitorModeValue(detail.monitor_mode_manual_override || !canSync ? detail.monitor_mode : 'sync');
+        const chosen = detail.monitor_mode_manual_override || !canSync ? detail.monitor_mode : 'sync';
+        setMonitorModeValue(chosen);
+        showModeInForce(detail.monitor_mode, chosen);
     }
 }
 

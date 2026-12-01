@@ -58,18 +58,36 @@ test('select_brings_out_select_all_and_refresh_follows_the_selection', async ({ 
 test('refresh_selected_sends_only_the_selected_series', async ({ app, page }) => {
   const { go } = await openLibrary(app, page);
   // Answered here: the real refresh asks the metadata providers, which
-  // a test must not reach.
+  // a test must not reach. It is a background job: the request is
+  // answered at once, and the page follows the job on a progress id
+  // it made up, so that stream is answered here too, with the one
+  // line a finished job ends on.
   let sent = null;
-  await page.route('**/api/library/bulk/refresh', async (route) => {
+  let progressId = null;
+  const done = { stage: 'done', kind: 'success', title: '1 series refreshed', body: null, terminal: true };
+  await page.route('**/api/library/bulk/refresh?*', async (route) => {
     sent = route.request().postDataJSON();
-    await route.fulfill({ json: { succeeded: sent.series_ids, failed: [] } });
+    progressId = new URL(route.request().url()).searchParams.get('progress_id');
+    await route.fulfill({ status: 202, json: { ok: true, queued: sent.series_ids.length } });
+  });
+  await page.route('**/api/progress/**', async (route) => {
+    if (route.request().url().includes('/stream')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/event-stream',
+        body: `event: progress\ndata: ${JSON.stringify(done)}\n\n`,
+      });
+    } else {
+      await route.fulfill({ json: { events: [done], next_cursor: 1, terminal: true } });
+    }
   });
   await page.locator('#bulk-select-toggle').click();
   await page.locator(`#series-${go}`).click();
   await page.locator('#library-refresh-all').click();
   await expect.poll(() => sent, { timeout: 5000 }).not.toBeNull();
   expect(sent).toEqual({ series_ids: [go] });
-  await expect(page.locator('.ryokan-toast', { hasText: 'Refresh complete' })).toBeVisible();
+  expect(progressId).toBeTruthy();
+  await expect(page.locator('.ryokan-toast', { hasText: '1 series refreshed' })).toBeVisible();
   // A clean run ends the mode.
   await expect(page.locator('#bulk-select-all')).toBeHidden();
   await expect(page.locator('#library-refresh-label')).toHaveText('Refresh all');

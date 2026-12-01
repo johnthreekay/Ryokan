@@ -39,6 +39,13 @@ impl MonitorMode {
         }
     }
 
+    /// True when the mode monitors episodes of the entry itself: every
+    /// mode but `None` and `FutureSeasons`, which watches the sequels.
+    /// What the Sonarr / Radarr shims report as "monitored".
+    pub fn monitors_own_episodes(self) -> bool {
+        !matches!(self, MonitorMode::None | MonitorMode::FutureSeasons)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             MonitorMode::All => "All Episodes",
@@ -90,7 +97,7 @@ pub fn picker_choices(sync_provider: Option<&str>) -> Vec<MonitorChoice> {
         MonitorChoice {
             value: SYNC_CHOICE,
             label: format!("Sync from {}", sync_provider.unwrap_or("AL/MAL")),
-            desc: "Follow your list. Watching and Planning monitor every episode. Paused, Dropped and Completed monitor none.",
+            desc: "Follow your list. Shows you are watching or plan to watch are monitored. Paused, dropped and completed ones are not.",
             disabled_reason: if sync_provider.is_some() {
                 ""
             } else {

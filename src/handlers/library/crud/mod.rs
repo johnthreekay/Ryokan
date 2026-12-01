@@ -86,6 +86,35 @@ pub async fn add_series(
     State(state): State<AppState>,
     Json(form): Json<AddSeriesForm>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    // The monitor choice is checked before anything is written. A
+    // misspelled mode used to be read as Future Episodes and pinned,
+    // and "sync" with no account linked (the pickers disable that row,
+    // but the account can be unlinked after the page was drawn) left a
+    // new series at `none` for good with nothing said.
+    if let Some(choice) = form
+        .monitor_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        if !monitoring::picker_choices(None)
+            .iter()
+            .any(|c| c.value == choice)
+        {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                "Unknown monitor mode.".to_string(),
+            ));
+        }
+        if choice == MONITOR_MODE_SYNC_SENTINEL
+            && !crate::services::external_sync::has_linked_account(&state.db).await
+        {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                "Link an AniList or MyAnimeList account before choosing Sync.".to_string(),
+            ));
+        }
+    }
     let added = library_add::upsert_row(
         &state,
         series::SeriesCore {
@@ -146,13 +175,17 @@ pub async fn add_series(
         library_add::start_hydration(&state, &tracked);
     }
 
+    // The row exists by now, so a mode that could not be saved is a
+    // warning on an add that happened, not a failed add: answered as
+    // an error it read "Series not added" over a series that was.
+    let mut warning: Option<String> = None;
     let monitor = match chosen {
         Some(Ok(outcome)) => Some(outcome.summary),
-        Some(Err((status, message))) => {
-            return Err((
-                status,
-                format!("The series was added, but its monitor mode could not be saved: {message}"),
-            ));
+        Some(Err((_, message))) => {
+            warning = Some(format!("Its monitor mode could not be saved: {message}"));
+            monitoring_service::recompute_series_monitoring(&state.db, id)
+                .await
+                .ok()
         }
         None => monitoring_service::recompute_series_monitoring(&state.db, id)
             .await
@@ -163,6 +196,7 @@ pub async fn add_series(
         "ok": true,
         "id": id,
         "created": added.created,
+        "warning": warning,
         "monitor_mode": monitor.as_ref().map(|m| m.mode.as_str()).unwrap_or("future"),
         "monitored_count": monitor.as_ref().map(|m| m.monitored_count).unwrap_or(0),
         "total_count": monitor.as_ref().map(|m| m.total_count).unwrap_or(0),

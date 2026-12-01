@@ -110,6 +110,11 @@ test('the_list_is_worked_from_the_keyboard', async ({ page, app }) => {
   // The arrows move the mark and stop at either end.
   await page.keyboard.press('ArrowDown');
   await expect(current(page)).toHaveText(names[1]);
+  // The focus stays on the select, so the row the keys land on is
+  // spoken through a live region, and the list says what it is.
+  await expect(menu(page)).toHaveAttribute('role', 'listbox');
+  await expect(current(page)).toHaveAttribute('role', 'option');
+  await expect(page.locator('#select-menu-live')).toHaveText(`${names[1]}, 2 of ${names.length}`);
   await page.keyboard.press('End');
   await expect(current(page)).toHaveText(names[names.length - 1]);
   await page.keyboard.press('ArrowDown');

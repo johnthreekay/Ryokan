@@ -464,9 +464,19 @@ pub async fn run_import(
             // storm across a whole imported library. (It used to be
             // written unpinned, so a linked list could change it at the
             // next sync. Choosing Sync is how to ask for that now.)
-            let follows_list = group.monitor == crate::models::monitoring::SYNC_CHOICE;
+            // The sync choice needs a list to follow. With no account
+            // linked (it was unlinked after the review was drawn) the
+            // series would sit at `none` for good, so it gets the
+            // default instead.
+            let asked_sync = group.monitor == crate::models::monitoring::SYNC_CHOICE;
+            let follows_list =
+                asked_sync && crate::services::external_sync::has_linked_account(&state.db).await;
             let mode = if follows_list {
                 crate::models::monitoring::MonitorMode::None
+            } else if asked_sync {
+                crate::models::monitoring::MonitorMode::from_str(
+                    crate::services::manual_import::DEFAULT_MONITOR,
+                )
             } else {
                 crate::models::monitoring::MonitorMode::from_str(&group.monitor)
             };
@@ -1160,8 +1170,23 @@ mod tests {
     #[tokio::test]
     async fn a_created_series_gets_the_monitor_choice_made_on_the_review() {
         // Three series, three choices: a mode, the sync choice, and
-        // Future Seasons.
+        // Future Seasons. An account is linked, which the sync choice
+        // needs.
         let f = fixture("hardlink", false).await;
+        crate::models::external_accounts::link(
+            &f.state.db,
+            crate::models::external_accounts::LinkRequest {
+                provider: crate::models::external_accounts::PROVIDER_ANILIST.to_string(),
+                provider_user_id: "1".to_string(),
+                username: "u".to_string(),
+                access_token: "tok".to_string(),
+                refresh_token: String::new(),
+                access_token_expires_at: None,
+                score_format: "POINT_10".to_string(),
+            },
+        )
+        .await
+        .unwrap();
         let mut groups = Vec::new();
         for (anilist_id, name, choice) in [
             (201, "Alpha", "missing"),
@@ -1207,6 +1232,25 @@ mod tests {
                 .await
                 .unwrap();
         assert!(monitored.is_empty(), "{monitored:?}");
+    }
+
+    #[tokio::test]
+    async fn the_sync_choice_with_no_account_linked_is_the_default() {
+        // The review offered Sync while an account was linked, and it
+        // was unlinked before the import ran. Left at `none` unpinned
+        // the series would wait for a list that is not there.
+        let f = fixture("hardlink", false).await;
+        let rel = "Solo/[G] Solo - 01 [WEB 1080p].mkv";
+        let mut g = group(vec![candidate(&f.src, rel, Some(1))], entry(301, "Solo"));
+        g.monitor = crate::models::monitoring::SYNC_CHOICE.to_string();
+        let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, vec![g]);
+        run_import(f.state.clone(), id, OPTS).await.unwrap();
+        let row = series::get_by_anilist_id(&f.state.db, 301)
+            .await
+            .unwrap()
+            .expect("series created");
+        assert_eq!(row.monitor_mode, "future");
+        assert!(row.monitor_mode_manual_override);
     }
 
     #[tokio::test]

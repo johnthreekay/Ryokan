@@ -1706,8 +1706,9 @@ window.ryokanCopy = function (text, btn) {
 // `change` a pick from the browser's list would, so no template or
 // page script knows the difference.
 //
-// The focus never leaves the select: the rows are not buttons, the
-// arrow keys move a mark over them, Enter or Space takes the marked
+// The focus never leaves the select: the rows are not buttons (they
+// carry listbox roles, and a live region speaks the one the keys land
+// on), the arrow keys move a mark over them, Enter or Space takes the marked
 // row, typing jumps to a row by its first letters, and Escape, Tab, a
 // click elsewhere or a resize closes the list. The menu is fixed to
 // the window and appended to <body>, so a dialog's or a table's
@@ -1744,13 +1745,37 @@ window.ryokanCopy = function (text, btn) {
         was.select.removeAttribute('data-list-open');
     }
 
-    function mark(index) {
+    // What a screen reader hears. The rows are never focused (the
+    // focus stays on the select), so a row the keys land on is spoken
+    // through a live region; without it the list opened and moved in
+    // silence, and Enter took a row nobody had heard.
+    function say(text) {
+        var live = document.getElementById('select-menu-live');
+        if (!live) {
+            live = document.createElement('div');
+            live.id = 'select-menu-live';
+            live.className = 'visually-hidden';
+            live.setAttribute('aria-live', 'polite');
+            document.body.appendChild(live);
+        }
+        live.textContent = text;
+    }
+
+    // `speak` is set by the keyboard paths: a row under the pointer is
+    // not read out.
+    function mark(index, speak) {
         if (!open) return;
         open.at = index;
         open.rows.forEach(function (row, n) {
             row.el.classList.toggle('is-current', n === index);
         });
-        if (index >= 0) open.rows[index].el.scrollIntoView({ block: 'nearest' });
+        if (index < 0) return;
+        var row = open.rows[index];
+        row.el.scrollIntoView({ block: 'nearest' });
+        if (speak) {
+            say(row.el.textContent.trim() + ', ' + (index + 1) + ' of ' + open.rows.length
+                + (row.off ? ', unavailable' : ''));
+        }
     }
 
     // The next row that can be chosen, from `from` in steps of `step`.
@@ -1794,10 +1819,11 @@ window.ryokanCopy = function (text, btn) {
         menu.style.top = (up ? at.top - gap - height : at.bottom + gap) + 'px';
     }
 
-    function openList(select) {
+    function openList(select, byKey) {
         closeList();
         var menu = document.createElement('div');
         menu.className = 'dropdown-menu select-menu';
+        menu.setAttribute('role', 'listbox');
         // The select's own text size and, beside a form field, its
         // taller rows.
         var look = getComputedStyle(select);
@@ -1809,6 +1835,8 @@ window.ryokanCopy = function (text, btn) {
             var el = document.createElement('div');
             el.className = 'dropdown-item' + (option.selected ? ' active' : '');
             el.textContent = option.label;
+            el.setAttribute('role', 'option');
+            el.setAttribute('aria-selected', option.selected ? 'true' : 'false');
             if (option.title) el.title = option.title;
             var off = option.disabled || groupOff;
             if (off) el.setAttribute('aria-disabled', 'true');
@@ -1835,7 +1863,7 @@ window.ryokanCopy = function (text, btn) {
         place();
         var chosen = -1;
         rows.forEach(function (row, n) { if (row.option.selected) chosen = n; });
-        mark(chosen);
+        mark(chosen, !!byKey);
     }
 
     function rowIndex(target) {
@@ -1897,7 +1925,7 @@ window.ryokanCopy = function (text, btn) {
                 || (ev.altKey && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp'));
             if (!opens) return;
             ev.preventDefault();
-            openList(select);
+            openList(select, true);
             return;
         }
         if (select !== open.select) { closeList(); return; }
@@ -1914,15 +1942,15 @@ window.ryokanCopy = function (text, btn) {
             ev.preventDefault();
             if (ev.altKey) { closeList(); return; }
             var next = step(open.at, key === 'ArrowDown' ? 1 : -1);
-            if (next >= 0) mark(next);
+            if (next >= 0) mark(next, true);
         } else if (key === 'Home' || key === 'PageUp') {
             ev.preventDefault();
             var first = step(-1, 1);
-            if (first >= 0) mark(first);
+            if (first >= 0) mark(first, true);
         } else if (key === 'End' || key === 'PageDown') {
             ev.preventDefault();
             var last = step(open.rows.length, -1);
-            if (last >= 0) mark(last);
+            if (last >= 0) mark(last, true);
         } else if (key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
             // Typing goes to a row by its first letters; one letter
             // typed again walks the rows that start with it.
@@ -1936,7 +1964,7 @@ window.ryokanCopy = function (text, btn) {
                 var at = (from + n) % open.rows.length;
                 var row = open.rows[at];
                 if (!row.off && row.el.textContent.trim().toLowerCase().indexOf(want) === 0) {
-                    mark(at);
+                    mark(at, true);
                     break;
                 }
             }
