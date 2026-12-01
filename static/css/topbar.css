@@ -20,7 +20,10 @@ body {
     gap: 16px;
     height: var(--topbar-h);
     padding: 0 24px 0 0;
-    background: rgba(var(--bg-rgb), 0.92);
+    /* The shell's own fill, the one the sidebar and the page toolbar
+       have, so the three read as one frame around the page. (It was
+       the page's color.) */
+    background: rgba(var(--bg-card-rgb), 0.92);
     backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--border);
 }
@@ -189,26 +192,13 @@ body {
     flex-shrink: 0;
 }
 
-/* Logout submits a POST form; drop the native button chrome so it
-   reads as a quiet link. */
+/* Logout is an icon button (the `.btn-icon` recipe in forms.css gives
+   it its size, its flat look and the block under the pointer). It
+   submits the hidden POST form through its `form` attribute, and it
+   is in the top bar at every width: the drawer has no Logout of its
+   own. */
 .nav-logout {
-    padding: 6px 14px;
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: none;
-    color: var(--text-dim);
-    font-family: inherit;
-    font-size: 14px;
-    font-weight: 500;
-    line-height: inherit;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: color 0.15s, background 0.15s;
-}
-
-.nav-logout:hover {
-    color: var(--text);
-    background: var(--bg-elevated);
+    flex-shrink: 0;
 }
 
 /* A page's own toolbar: a bar across the area beside the sidebar,
@@ -245,6 +235,20 @@ body {
     white-space: nowrap;
 }
 
+/* A sub-page of Library (Add New, Library Import, Recycle Bin) is the
+   page toolbar with the page's name in it, then `.subpage`. Its
+   content starts at the library grid's left edge, not in the centered
+   column the other pages read in, so moving between Library and its
+   sub-pages does not shift the page sideways. `.subpage-narrow` keeps
+   a form or a table to the reading width that column had. */
+.content:has(> .subpage) {
+    max-width: none;
+}
+
+.subpage-narrow {
+    max-width: 1052px;
+}
+
 /* A toolbar button carries an icon beside its label. The buttons are
    the flat variant (`.btn-flat` in forms.css): words and icons at
    rest, a faint block under the one being pointed at. */
@@ -261,6 +265,12 @@ body {
 .page-toolbar [data-menu-trigger].active,
 .page-toolbar [data-menu-trigger].active:hover {
     color: var(--accent);
+}
+
+/* A toolbar button that destroys something (Recycle Bin's Empty)
+   turns red under the pointer, as the series page's Delete does. */
+.page-toolbar .toolbar-danger:hover:not(:disabled) {
+    color: var(--red);
 }
 
 /* The group held against the right edge: what changes the view or the
@@ -329,15 +339,13 @@ body {
     padding: 16px 12px 24px;
     overflow-y: auto;
     scrollbar-width: thin;
-    background: var(--bg);
+    background: var(--bg-card);
     border-right: 1px solid var(--border);
 }
 
-/* The drawer's own brand row and its Logout; the docked sidebar has
-   the top bar for both. Scoped under `.sidebar` so the foot, which is
-   also a `.side-group`, stays hidden. */
-.sidebar .side-drawer-head,
-.sidebar .side-drawer-foot {
+/* The drawer's own brand row; the docked sidebar has the top bar for
+   it. */
+.sidebar .side-drawer-head {
     display: none;
 }
 
@@ -365,12 +373,13 @@ body {
     color: var(--text-dim);
 }
 
-/* `<a>` and the drawer's Logout `<button>` alike. */
 .side-link {
+    position: relative;
+    isolation: isolate;
     display: flex;
     align-items: center;
     gap: 8px;
-    min-height: 36px;
+    min-height: 44px;
     padding: 6px 12px 6px 20px;
     border: 0;
     border-radius: var(--radius-sm);
@@ -383,34 +392,73 @@ body {
     text-align: left;
     text-decoration: none;
     cursor: pointer;
-    transition: color 0.15s, background 0.15s;
+    transition: color 0.15s;
+}
+
+/* The block behind an entry (hover, selected, the focus ring) is this
+   element, not the link's own background. The row keeps its height,
+   which is the spacing of the list and the size of what can be
+   clicked or tapped, while the block is 10px shorter: filling the
+   whole row made the selection look heavily padded. `isolation` on
+   the link keeps the block under its label and over the sidebar. */
+.side-link::before {
+    content: "";
+    position: absolute;
+    inset: 5px 0;
+    z-index: -1;
+    border-radius: var(--radius-sm);
+    transition: background 0.15s;
 }
 
 .side-link:hover {
     color: var(--text);
+}
+
+.side-link:hover::before {
     background: var(--bg-elevated);
 }
 
-.side-link.active {
+/* The open page, and its parent entry while one of its sub-pages is
+   open (Library on Add New, Settings or System on one of their
+   sections): both are marked, so the section a sub-page belongs to
+   reads as selected too. */
+.side-link.active,
+.side-link.active-parent {
     color: var(--accent);
+}
+
+.side-link.active::before,
+.side-link.active-parent::before {
     background: rgba(var(--accent-rgb), 0.08);
 }
 
-/* Settings or System while one of its sections is open: the section
-   carries the highlight, the parent only brightens. */
-.side-link.active-parent {
-    color: var(--text-bright);
+.side-link:focus-visible {
+    outline: none;
 }
 
-.side-link:focus-visible {
+.side-link:focus-visible::before {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
 }
 
+/* A sub-page's entry. Its block (the hover and selected fill) is
+   indented as well as its label, starting where the parent's label
+   starts, so a selected sub-page and its selected parent read as two
+   levels and not as two equal rows. The label stays 40px in: 20px of
+   margin, 20px of padding. */
 .side-sub {
     min-height: 32px;
-    padding-left: 40px;
+    margin-left: 20px;
+    padding-left: 20px;
     font-size: 13px;
+}
+
+/* Sub-pages sit closer together than the main entries, so a section's
+   pages read as one group under it. The row is shorter, and its block
+   takes nearly all of it (28px). The phone drawer keeps the taller
+   row for a finger (the rule in the 900px block below). */
+.side-sub::before {
+    inset: 2px 0;
 }
 
 .side-count {
@@ -443,9 +491,6 @@ body {
     .topbar .nav-brand {
         width: auto;
         padding-left: 0;
-    }
-    .topbar .nav-logout {
-        display: none;
     }
     .topbar .shell-menu-btn {
         display: inline-flex;
@@ -480,15 +525,14 @@ body {
         min-height: 36px;
         padding: 0 2px 0 12px;
     }
-    .sidebar .side-drawer-foot {
-        display: flex;
-        margin-top: auto;
-    }
     .side-link {
         min-height: 44px;
     }
     .side-sub {
         min-height: 40px;
+    }
+    .side-sub::before {
+        inset: 5px 0;
     }
     .sidebar-scrim.is-open {
         display: block;

@@ -20,6 +20,95 @@
     margin-top: 18px;
 }
 
+/* The folder field with its Browse button beside it. */
+.import-path-row {
+    display: flex;
+    gap: 8px;
+}
+
+.import-path-row input[type="text"] {
+    flex: 1;
+    min-width: 0;
+}
+
+.import-path-row .btn {
+    flex-shrink: 0;
+}
+
+/* ── Folder picker (the Browse button's dialog) ─────────────────────
+   Its body and footer arrive together from the server into one
+   element, which steps out of the layout so they sit in the dialog as
+   its own body and footer (the body scrolls, the footer stays). */
+.import-browse-content {
+    display: contents;
+}
+
+.import-browse-path {
+    margin: 0 0 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.import-browse-path code {
+    font-size: 13px;
+}
+
+.import-browse-note {
+    display: block;
+    margin: 0 0 12px;
+}
+
+.import-browse-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+/* A folder: the dropdown rows' look (a bare row, a faint block under
+   the pointer or the keyboard focus). */
+.import-browse-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 36px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text);
+    font-family: inherit;
+    font-size: 14px;
+    text-align: left;
+    cursor: pointer;
+}
+
+.import-browse-row:hover,
+.import-browse-row:focus-visible {
+    background: var(--bg-elevated);
+    outline: none;
+}
+
+.import-browse-row svg {
+    flex-shrink: 0;
+    color: var(--text-dim);
+}
+
+.import-browse-row span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.import-browse-up {
+    color: var(--text-dim);
+}
+
 .import-recent {
     max-width: 640px;
     margin-top: 28px;

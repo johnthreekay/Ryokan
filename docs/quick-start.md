@@ -497,7 +497,7 @@ The first torrent client you add becomes the default for torrents, and the first
 
 ## 8. Add a show and watch it land
 
-Click **Library** in the sidebar, then **Add New** under it. Type a title and click **Add** beside the show. Choose which episodes to monitor and click **Confirm**. Ryokan takes you back to the library.
+Click **Library** in the sidebar, then **Add New** under it. Type a title and click the poster of the show you want. A window asks which episodes to monitor. Pick one and click **Add** there. The show is now marked **In library** and you stay on the page, so you can add another. Nothing is added if you close the window instead. The choices are explained under [What is monitored](wanted.md#what-is-monitored).
 
 Click the show's poster to open its page. At the right of each episode row, the list icon (**Interactive search**) lists the available releases, best first, each with a **Grab** button. The magnifying glass (**Auto search**) grabs the best one for you. **Search monitored episodes** in the toolbar at the top does the same for every monitored episode.
 

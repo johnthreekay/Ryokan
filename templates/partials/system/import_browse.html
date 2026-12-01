@@ -1,0 +1,46 @@
+{#- The folder picker's content (`handlers::system::manual_import::browse`),
+    swapped into `#import-browse-content` in the dialog on
+    templates/import.html: the dialog's body and its footer, since both
+    depend on the folder being shown. Every row posts its own folder
+    back to the same endpoint and replaces this whole fragment; the
+    row's `hx-vals` is JSON built in the handler. "Use this folder"
+    carries the path in `data-use-folder`, and import.js puts it in the
+    start form's field and closes the dialog. -#}
+<div class="modal-body import-browse">
+    <p class="import-browse-path" title="{{ listing.path }}"><code>{{ listing.path }}</code></p>
+    {% if !listing.note.is_empty() %}
+    <p class="form-hint import-browse-note" role="status">{{ listing.note }}</p>
+    {% endif %}
+    <ul class="import-browse-list">
+        {% if let Some(vals) = parent_vals %}
+        <li>
+            <button type="button" class="import-browse-row import-browse-up"
+                    hx-post="/library/import/browse" hx-vals='{{ vals }}'
+                    hx-target="#import-browse-content" hx-swap="innerHTML">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+                <span>Up one level</span>
+            </button>
+        </li>
+        {% endif %}
+        {% for row in rows %}
+        <li>
+            <button type="button" class="import-browse-row"
+                    hx-post="/library/import/browse" hx-vals='{{ row.vals }}'
+                    hx-target="#import-browse-content" hx-swap="innerHTML">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/></svg>
+                <span>{{ row.name }}</span>
+            </button>
+        </li>
+        {% endfor %}
+    </ul>
+    {% if rows.is_empty() && listing.note.is_empty() %}
+    <p class="form-hint">This folder has no folders inside it.</p>
+    {% endif %}
+    {% if listing.truncated %}
+    <p class="form-hint">Only the first {{ max_folders }} folders are listed.</p>
+    {% endif %}
+</div>
+<div class="modal-footer">
+    <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
+    <button type="button" class="btn btn-primary" data-use-folder="{{ listing.path }}">Use this folder</button>
+</div>

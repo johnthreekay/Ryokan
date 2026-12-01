@@ -35,7 +35,8 @@
     <h2 class="visually-hidden">Library</h2>
     <button type="button" class="btn btn-flat btn-sm" id="library-refresh-all" onclick="refreshAllSeries(this)" title="Refresh metadata for every series">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
-        <span>Refresh all</span>
+        {# "Refresh selected" while series are selected (index.js). #}
+        <span id="library-refresh-label">Refresh all</span>
     </button>
     {# Bulk-select toggle (issue #125): a mode, not an action.
        index.js owns the mode; this button gets .active + the "Cancel"
@@ -46,6 +47,13 @@
             <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
         </svg>
         <span class="bulk-select-toggle-label">Select</span>
+    </button>
+    {# Shown only while selecting (index.js unhides it beside the
+       button that started the mode). Its label turns to "Unselect all"
+       once every card is ticked. #}
+    <button type="button" id="bulk-select-all" class="btn btn-flat btn-sm" onclick="toggleSelectAllVisible()" hidden>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 6 7 17 2 12"/><polyline points="22 10 13.5 18.5 12 17"/></svg>
+        <span id="bulk-select-all-label">Select all</span>
     </button>
     <div class="page-toolbar-end">
         <div class="dropdown" data-menu>
@@ -176,9 +184,13 @@
 </div>{# /#library-page #}
 
 {# Bulk action toolbar (issue #125). Mounted as soon as the user
-   enters bulk-select mode (see toggleBulkSelectMode in index.js).
+   enters bulk-select mode (see toggleBulkSelectMode in index.js): how
+   many are selected, what to do with them, and Done. Choosing what is
+   selected is the page toolbar's job (Select, and Select all beside
+   it), so this bar holds actions only and stays on one line.
    Two layouts share the same markup:
-   - Desktop: pill at the bottom of the viewport (default styling).
+   - Desktop: a bar at the bottom of the content area, as wide as its
+     own content.
    - Mobile: a full-width row of tab-shaped slots (icon-on-top,
      label-below) along the bottom of the viewport, driven by the
      @media block in index.css.
@@ -192,11 +204,6 @@
             </span>
             <span class="bulk-action-count-text"><span id="bulk-action-count-num">0</span> selected</span>
         </span>
-        <button type="button" class="bulk-action-btn bulk-action-btn-ghost" onclick="toggleSelectAllVisible()" id="bulk-action-select-all-btn">
-            <svg class="bulk-action-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
-            <span class="bulk-action-label">Select all</span>
-        </button>
-        <span class="bulk-action-divider" aria-hidden="true"></span>
         <button type="button" class="bulk-action-btn bulk-action-btn-secondary" onclick="openBulkMonitorModal()" id="bulk-action-monitor-btn" disabled>
             <svg class="bulk-action-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
             <span class="bulk-action-label">Set monitor mode</span>
@@ -213,63 +220,43 @@
     </div>
 </div>
 
-{# Bulk delete confirmation modal: the series page's remove modal
-   for many series at once. Files always go the way the recycle-bin
-   setting says (moved to the bin, or deleted), exactly like a single
-   remove; the copy states which. #}
+{# Bulk delete dialog: three switches and two buttons. Remove the
+   series from Ryokan, delete their files, or both; and, when they are
+   being removed, keep them off the watch-list sync (Sonarr's "Add list
+   exclusion"). index.js keeps the third switch and the Delete button
+   in step with the first two, and puts the count in the heading. Files
+   go the way the recycle-bin setting says, and the Delete files row
+   says which. #}
 {%- let bulk_delete_attrs -%}data-recycle-enabled="{% if recycle_enabled %}true{% else %}false{% endif %}"{%- endlet %}
-{% call ui::modal_shell("bulk-delete-modal", "bulk-delete-title", box_class = "remove-series-modal", backdrop_attrs = bulk_delete_attrs) %}
-        <div class="modal-header remove-series-header">
-            <div class="remove-series-heading">
-                <div class="remove-series-icon" aria-hidden="true">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
-                        <line x1="12" y1="9" x2="12" y2="13"/>
-                        <line x1="12" y1="17" x2="12.01" y2="17"/>
-                    </svg>
-                </div>
-                <div class="remove-series-heading-text">
-                    <h3 id="bulk-delete-title">Remove from library</h3>
-                    <p class="remove-series-subtitle"><span id="bulk-delete-count">0</span> series selected</p>
-                </div>
+{%- let bulk_delete_files_desc -%}{% if recycle_enabled %}Folders go to the recycle bin. Downloads leave the client.{% else %}Folders are deleted for good. Downloads leave the client.{% endif %}{%- endlet %}
+{% call ui::modal("bulk-delete-modal", "Delete series", max_width = "440px", backdrop_attrs = bulk_delete_attrs) %}
+        <div class="modal-body modal-body-compact">
+            <div class="setting-rows">
+                {% call ui::setting_row("Remove from Ryokan", "The series leave your library.") %}
+                    <input type="checkbox" id="bulk-delete-remove" checked onchange="syncBulkDeleteChoices()">
+                {% endcall %}
+                {% call ui::setting_row("Delete files", bulk_delete_files_desc) %}
+                    <input type="checkbox" id="bulk-delete-files" onchange="syncBulkDeleteChoices()">
+                {% endcall %}
+                {% call ui::setting_row("Add list exclusion", "Your watch-list sync and Future Seasons will not add them back.") %}
+                    <input type="checkbox" id="bulk-delete-exclude">
+                {% endcall %}
             </div>
-            {{ ui::close_button() }}
         </div>
-        <div class="modal-body remove-series-body">
-            <ul class="remove-series-consequences">
-                <li>Each series folder and its episode files {% if recycle_enabled %}will move to the recycle bin{% else %}will be deleted from disk{% endif %}.</li>
-                <li>Every torrent for these series will be removed from <strong>the download client</strong>.</li>
-                <li>Imported episodes will be gone from your <strong>media server</strong>.</li>
-            </ul>
-            {% if recycle_enabled %}
-            <p class="remove-series-final-warning">Files can be restored from the <a href="/library/recycle">Recycle Bin</a> page until they are purged. The library entries themselves are removed.</p>
-            {% else %}
-            <p class="remove-series-final-warning">This cannot be undone.</p>
-            {% endif %}
-            <label class="checkbox-row remove-series-exclude">
-                <input type="checkbox" id="bulk-delete-exclude">
-                <span>Keep them off my watch-list sync. Only matters with a linked AniList or MyAnimeList account. Undo on Settings → Connections.</span>
-            </label>
-        </div>
-        <div class="modal-footer remove-series-footer">
+        <div class="modal-footer modal-footer-compact modal-footer-end">
             <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
-            <button type="button" id="bulk-delete-confirm-btn" class="btn btn-danger" onclick="confirmBulkDelete()">Remove from library</button>
+            <button type="button" id="bulk-delete-confirm-btn" class="btn btn-danger" onclick="confirmBulkDelete()">Remove</button>
         </div>
 {% endcall %}
 
-{# Bulk monitor mode picker. Reuses the .modal primitives. Distinct
-   from the per-series #monitor-modal because the bulk flow needs to
-   collect a single mode choice for many series rather than one. #}
+{# Bulk monitor mode picker: the same rows as the Add New dialog's
+   (`partials/library/monitor_options.html`), with nothing chosen
+   until one is clicked. #}
 {% call ui::modal("bulk-monitor-modal", "Set monitor mode", max_width = "520px") %}
         <div class="modal-body">
             <p class="form-hint" style="margin: 0 0 16px;">Apply the same monitor mode to <span id="bulk-monitor-count">0</span> selected series.</p>
-            <div class="monitor-options" id="bulk-monitor-options">
-                <button type="button" class="monitor-option-btn" data-mode="all">All episodes</button>
-                <button type="button" class="monitor-option-btn" data-mode="future">Future only</button>
-                <button type="button" class="monitor-option-btn" data-mode="missing">Missing</button>
-                <button type="button" class="monitor-option-btn" data-mode="existing">Existing</button>
-                <button type="button" class="monitor-option-btn" data-mode="none">None</button>
-                <button type="button" class="monitor-option-btn" data-mode="sync">Sync from AL/MAL</button>
+            <div class="monitor-option-list" id="bulk-monitor-options">
+                {% include "partials/library/monitor_options.html" %}
             </div>
         </div>
         <div class="modal-footer">

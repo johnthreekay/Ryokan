@@ -66,3 +66,23 @@ if (!window.__importPickerFocusBound) {
         if (input) { try { input.focus(); input.select(); } catch (_) {} }
     }, true);
 }
+
+// The folder picker (the start form's Browse button). The dialog and
+// its rows are htmx's; this is the one step with no request behind it:
+// "Use this folder" puts the folder shown into the form's field and
+// closes the dialog. One listener on `document`, registered once (this
+// file runs again with each visit), finding the field at click time.
+if (!window.__ryokanImportBrowseBound) {
+    window.__ryokanImportBrowseBound = true;
+    document.addEventListener('click', function (ev) {
+        var target = ev.target instanceof Element ? ev.target.closest('[data-use-folder]') : null;
+        if (!target) return;
+        var field = document.getElementById('import-path');
+        if (field) {
+            field.value = target.getAttribute('data-use-folder') || '';
+            field.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        window.ryokanModal.close('import-browse-modal');
+        if (field) field.focus();
+    });
+}

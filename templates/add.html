@@ -8,82 +8,79 @@
    `page` is `library_add`). It is the old Add Series dialog's search as
    a page, so a search has a URL: `/library/add?q=toaru` runs it as the
    page opens (add_series.js), which is how the top bar's "Search for
-   ..." row hands over. Picking a result adds the series and asks which
-   episodes to monitor in the one dialog below; confirming goes to the
-   library, where the new card is. #}
-<div class="page-header">
+   ..." row hands over. The results are posters in the library's grid
+   (`partials/library/anilist_search_results.html`). Clicking one opens
+   the dialog below, which asks which episodes to monitor. Nothing is
+   added until its Add button is pressed, so Cancel, the X, Escape or a
+   click outside leave the library as it was. After an add the page
+   stays, the result reads "In library", and a toast links to the new
+   series, so several can be added in a row.
+
+   Layout: the sub-page shape (`.page-toolbar` with the page's name,
+   then `.subpage`; topbar.css), which starts at the library grid's
+   left edge. #}
+<div class="page-toolbar">
     <h2>Add New</h2>
 </div>
 
-<div class="add-page">
+<div class="subpage add-page">
     {# Search-as-you-type (issue #166): the input fires `hx-get` with a
-       400ms debounce, and `ryokan:search` lets the source toggle and
-       the page-open search re-issue it. `hx-vals='js:'` sends the
-       source and the browser's title language so the server renders
-       titles the way the rest of the page shows them. #}
-    <div class="search-bar anilist-search-bar">
-        <label for="anilist-query" class="visually-hidden">Search AniList or MAL</label>
-        <input type="text" id="anilist-query" name="q"
-            placeholder="Search AniList / MAL..."
-            value="{{ query }}"
-            autocomplete="off"
-            hx-get="/api/anilist/search"
-            hx-trigger="keyup changed delay:400ms, ryokan:search"
-            hx-target="#anilist-results"
-            hx-swap="innerHTML"
-            hx-vals='js:{source: window.currentSearchSource || "al", lang: localStorage.getItem("titleLanguage") || ""}'
-            hx-sync="this:replace"
-            hx-indicator="#anilist-search-indicator">
-        <span id="anilist-search-indicator" class="anilist-search-spinner htmx-indicator" aria-hidden="true"></span>
+       400ms debounce, and `ryokan:search` lets the source toggle, the
+       page-open search and a finished add re-issue it. `hx-vals='js:'`
+       sends the source and the browser's title language so the server
+       renders titles the way the rest of the page shows them.
+
+       The request goes to the search endpoint, so htmx has no page
+       URL to push. `hx-on::config:request` has add_series.js write the
+       page's own address instead, each time a search goes out:
+       `/library/add?q=<text>`, with `&source=mal` when MyAnimeList is
+       asked. It replaces the entry and does not add one, so Back still
+       leaves the page, and a refresh repeats the search. #}
+    <div class="add-search">
+        <div class="search-bar anilist-search-bar">
+            <label for="anilist-query" class="visually-hidden">Search AniList or MAL</label>
+            <input type="text" id="anilist-query" name="q"
+                placeholder="Search AniList / MAL..."
+                value="{{ query }}"
+                autocomplete="off"
+                hx-get="/api/anilist/search"
+                hx-trigger="keyup changed delay:400ms, ryokan:search"
+                hx-target="#anilist-results"
+                hx-swap="innerHTML"
+                hx-vals='js:{source: window.currentSearchSource || "al", lang: localStorage.getItem("titleLanguage") || ""}'
+                hx-sync="this:replace"
+                hx-on::config:request="syncAddSearchUrl()"
+                hx-indicator="#anilist-search-indicator">
+            <span id="anilist-search-indicator" class="anilist-search-spinner htmx-indicator" aria-hidden="true"></span>
+        </div>
+        {# Which provider the search asks. Two small buttons in the look
+           the page's other buttons have: the one in force is filled like
+           Add, the other outlined like In library. The group's label is
+           for screen readers only (the visible "Source:" was dropped),
+           and `aria-pressed` says which is on. The page arrives drawn
+           for the source in its address (`?source=mal`); add_series.js
+           keeps the choice for the session, redraws the pair
+           (`showSearchSource`) and keeps the address in step. #}
+        <div class="search-source-toggle" role="group" aria-label="Search source">
+            <button type="button" class="btn btn-sm {% if source_mal %}btn-secondary{% else %}btn-primary{% endif %}" data-source="al" aria-pressed="{% if source_mal %}false{% else %}true{% endif %}" onclick="setSearchSource(this)">AniList</button>
+            <button type="button" class="btn btn-sm {% if source_mal %}btn-primary{% else %}btn-secondary{% endif %}" data-source="mal" aria-pressed="{% if source_mal %}true{% else %}false{% endif %}" onclick="setSearchSource(this)">MAL</button>
+        </div>
     </div>
-    <div class="search-source-toggle" role="group" aria-label="Search source">
-        <span class="search-source-label">Source:</span>
-        <button type="button" class="btn btn-pill active" data-source="al" onclick="setSearchSource(this)">AniList</button>
-        <button type="button" class="btn btn-pill" data-source="mal" onclick="setSearchSource(this)">MAL</button>
-    </div>
-    <div id="anilist-results" class="anilist-results"></div>
+    <div id="anilist-results" class="add-results"></div>
 </div>
 
-<!-- Monitoring selection dialog shown after adding a series -->
-{% call ui::modal_shell("monitor-modal", "monitor-modal-title", box_class = "modal-sm") %}
-        <div class="modal-header">
-            <h3 id="monitor-modal-title">Monitor Episodes</h3>
-        </div>
+{# The monitor picker. `/api/library/add` takes the choice with the
+   series (`monitor_mode`), so the add and its mode are one request. #}
+{% call ui::modal("monitor-modal", "Monitor Episodes", box_class = "modal-sm") %}
         <div class="modal-body">
             <p class="monitor-modal-intro">Choose which episodes to monitor for <strong id="monitor-series-title"></strong>.</p>
-            <div class="monitor-option-list">
-                <button class="monitor-option-btn active" data-mode="all" onclick="selectMonitorMode(this)">
-                    <span class="monitor-option-label">All Episodes</span>
-                    <span class="monitor-option-desc">Monitor every episode</span>
-                </button>
-                <button class="monitor-option-btn" data-mode="future" onclick="selectMonitorMode(this)">
-                    <span class="monitor-option-label">Future Episodes</span>
-                    <span class="monitor-option-desc">Only episodes that haven't aired yet</span>
-                </button>
-                <button class="monitor-option-btn" data-mode="missing" onclick="selectMonitorMode(this)">
-                    <span class="monitor-option-label">Missing Episodes</span>
-                    <span class="monitor-option-desc">Episodes not yet on disk</span>
-                </button>
-                <button class="monitor-option-btn" data-mode="none" onclick="selectMonitorMode(this)">
-                    <span class="monitor-option-label">None</span>
-                    <span class="monitor-option-desc">Don't monitor any episodes</span>
-                </button>
+            <div class="monitor-option-list" id="monitor-options">
+                {% include "partials/library/monitor_options.html" %}
             </div>
-            <div class="monitor-modal-actions">
-                {# `hx-vals='js:'` reads the selection add_series.js holds.
-                   On success the page goes to the library, where the new
-                   card is: the endpoint answers htmx with a
-                   `ryokan-monitoring-changed` event for the series page's
-                   in-place update, not with a navigation. With no series
-                   pending the helper sends a payload the server 400s on,
-                   and the error handler goes to the library to recover. #}
-                <button class="btn btn-primary" id="monitor-confirm-btn"
-                    hx-post="/api/library/monitoring"
-                    hx-vals='js:{...confirmMonitoringVals()}'
-                    hx-swap="none"
-                    hx-on::after:request="if (event.detail.ctx.response && event.detail.ctx.response.status < 400) window.location.assign('/')"
-                    hx-on::response:error="window.location.assign('/')">Confirm</button>
-            </div>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
+            <button type="button" class="btn btn-primary" id="monitor-confirm-btn" onclick="confirmAddSeries()">Add</button>
         </div>
 {% endcall %}
 {% endblock %}

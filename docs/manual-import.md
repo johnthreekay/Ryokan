@@ -12,7 +12,7 @@ If you already have anime on disk, Ryokan can take it over without downloading a
 
 The start form asks for:
 
-- **Folder to scan**: a full path. Subfolders are included, up to eight levels deep.
+- **Folder to scan**: a full path. Subfolders are included, up to eight levels deep. **Browse** lists the folders Ryokan can see, so you can pick one instead of typing it. In Docker these are the folders inside the container, which is why a path from the host may not be there.
 - **How files reach the media root**:
     - **Hardlink** (recommended): the original stays where it is and no extra space is used. This only works when both folders are on the same filesystem. If they are not, the preview warns you and the files are copied.
     - **Copy**: uses twice the space.

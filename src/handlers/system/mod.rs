@@ -771,6 +771,7 @@ pub async fn api_rebuild_cached_metadata(
     }
 
     let db = state.db.clone();
+    let sweep_state = state.clone();
     let outer = tokio::spawn(async move {
         let middle_db = db.clone();
         let middle = tokio::spawn(async move {
@@ -783,7 +784,12 @@ pub async fn api_rebuild_cached_metadata(
 
             let rebuild_db = middle_db.clone();
             let inner = tokio::spawn(async move {
-                metadata_sync::rebuild_cached_metadata_for_all(&rebuild_db).await
+                let result = metadata_sync::rebuild_cached_metadata_for_all(&rebuild_db).await;
+                if result.is_ok() {
+                    // As after the scheduled sweep (`main.rs`).
+                    crate::services::future_seasons::check_all(&sweep_state).await;
+                }
+                result
             });
             inner.await // Result<Result<(usize, usize, usize), String>, JoinError>
         });
@@ -1282,6 +1288,8 @@ pub async fn api_force_metadata_refresh(
         let detail = format!("refreshed={}, failed={}", refreshed, failed);
         let _ =
             scheduled_tasks::mark_finished(&state.db, "metadata_refresh", status, &detail).await;
+        // As after the scheduled sweep (`main.rs`).
+        crate::services::future_seasons::check_all(&state).await;
         Ok(Json(serde_json::json!({
             "ok": failed == 0,
             "message": format!("Metadata refresh complete. Refreshed: {}. Failed: {}.", refreshed, failed),

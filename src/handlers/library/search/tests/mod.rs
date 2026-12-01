@@ -1549,12 +1549,30 @@ mod handler_endpoints {
             "{html}"
         );
         assert_eq!(html.matches("In library").count(), 2, "{html}");
+        // The poster is the one control: it adds a result that is not
+        // in the library, and is a link for one that is. No card has a
+        // button under it.
         assert_eq!(
             html.matches("addSeries(").count(),
             1,
             "only the series that is not in the library can be added: {html}"
         );
         assert!(html.contains("addSeries(555, this)"), "{html}");
+        assert!(
+            html.contains(r#"aria-label="Add Not Tracked""#),
+            "a poster has no text, so it is labelled: {html}"
+        );
+        assert!(
+            html.contains(r#"aria-label="Open Tracked in your library""#),
+            "{html}"
+        );
+        assert!(!html.contains("add-result-action"), "{html}");
+        assert_eq!(
+            html.matches(r#"class="add-result-status add-result-in-library""#)
+                .count(),
+            2,
+            "the strip is what marks a result as in the library: {html}"
+        );
     }
 
     #[test]
@@ -1602,36 +1620,53 @@ mod handler_endpoints {
         );
         let html = partial.render().expect("partial renders");
 
-        // AL row: external link to anilist.co with the AL id, format
-        // underscore replaced, episodes count rendered, status class
-        // lowercased.
+        // AL card: external link to anilist.co with the AL id, and the
+        // series page's tag boxes for format (underscore as a space),
+        // episode count and year, in that order. The airing status is
+        // in the strip under the poster.
         assert!(
             html.contains(r#"href="https://anilist.co/anime/21""#),
-            "AL row must link to anilist.co with the entry id\n{html}"
+            "AL card must link to anilist.co with the entry id\n{html}"
         );
         assert!(
-            html.contains("TV SHORT"),
-            "format underscore must render as space\n{html}"
+            html.contains(concat!(
+                r#"<span class="tag tag-res">TV SHORT</span>"#,
+                r#"<span class="tag tag-res">220 eps</span>"#,
+                r#"<span class="tag tag-res">2002</span>"#,
+            )),
+            "the boxes are format, episodes, year\n{html}"
         );
-        assert!(html.contains("220 eps"), "episodes badge missing\n{html}");
         assert!(
-            html.contains("tag-status-finished"),
-            "status class must lowercase the AL enum\n{html}"
+            html.contains(r#"<div class="add-result-status">Finished</div>"#),
+            "the status strip names the airing status\n{html}"
+        );
+        // The results are the library's grid.
+        assert!(
+            html.contains(r#"class="library-grid add-results-grid""#),
+            "{html}"
         );
 
-        // MAL row: external link uses myanimelist.net + id_mal, episode
-        // fallback "?", source label is "MAL". Empty `format` falls back
-        // to "TBA" per the JS contract this replaced.
+        // MAL card: external link uses myanimelist.net + id_mal. What
+        // the provider does not know (no year, no format, no episode
+        // count) gets no box, not one reading "?" or "TBA", and the
+        // status falls back to the raw enum.
         assert!(
             html.contains(r#"href="https://myanimelist.net/anime/9876""#),
-            "MAL row must link to MAL with id_mal\n{html}"
+            "MAL card must link to MAL with id_mal\n{html}"
         );
+        assert_eq!(
+            html.matches(r#"class="add-result-tags""#).count(),
+            1,
+            "an entry with nothing known has no row of boxes\n{html}"
+        );
+        assert_eq!(html.matches("tag tag-res").count(), 3, "{html}");
+        assert!(!html.contains("TBA") && !html.contains(">?<"), "{html}");
         assert!(
-            html.contains("TBA"),
-            "empty format must fall back to TBA\n{html}"
+            html.contains(r#"<div class="add-result-status">RELEASING</div>"#),
+            "{html}"
         );
 
-        // The AL row's `data-entry` attribute must round-trip the JSON
+        // The AL card's `data-entry` attribute must round-trip the JSON
         // `addSeries` reads. Askama auto-escapes `"` to `&quot;`, so
         // strip-then-parse to confirm the embedded payload is intact.
         let needle = r#"data-entry=""#;

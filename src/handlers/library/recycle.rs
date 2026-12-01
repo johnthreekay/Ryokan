@@ -556,6 +556,14 @@ mod tests {
         assert!(html.contains("S01E07"));
         assert!(html.contains("recycle-empty-btn"));
         assert!(!html.contains("Recycle bin is off"));
+        // The sub-page shape: the name and the Empty button are in the
+        // page toolbar, and the sidebar is the way back to the library.
+        assert!(
+            html.contains("<div class=\"page-toolbar\">\n    <h2>Recycle Bin</h2>"),
+            "{html}"
+        );
+        assert!(html.contains("class=\"subpage subpage-narrow\""), "{html}");
+        assert!(!html.contains("Back to Library"), "{html}");
 
         // Series filter that matches nothing hides the row but keeps the page.
         let html = page(

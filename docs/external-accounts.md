@@ -28,11 +28,28 @@ Tick the lists you want synced: Watching, Plan to Watch, Paused, Dropped, Comple
 
 **Sync now** runs a check immediately.
 
+### What the sync monitors
+
+A synced series is monitored according to its status on your list:
+
+| Status on your list | Monitoring |
+|---|---|
+| Watching, Plan to Watch | All Episodes |
+| Paused, Dropped, Completed | None |
+
+With **Skip already-watched episodes** on, a series you are Watching is set to Existing Episodes instead, so its earlier episodes are not downloaded.
+
+A mode you pick yourself under **Episode monitoring** is kept, and the sync leaves that series alone. The menu shows **pinned** beside the episode count when that is the case. To have the series follow your list again, pick **Sync from AniList** (or **MyAnimeList**) in the same menu. Ryokan then reads your list straight away.
+
+You can pick the same thing when you add a series. If the series is not on your list, nothing is monitored until it is.
+
 ## Keeping a removed series off the sync
 
 Removing a series from Ryokan does not remove it from your AniList or MyAnimeList list, so the next sync adds it back.
 
 To prevent that, tick **Keep it off my … sync** when you remove the series. It goes on the **Sync exclusions** list under Settings → Connections, and syncs skip it until you press **Allow again** there.
+
+The same list keeps out a sequel that [Future Seasons](wanted.md#future-seasons) added and you removed.
 
 ## One account at a time
 

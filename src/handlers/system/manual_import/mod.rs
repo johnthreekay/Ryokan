@@ -591,6 +591,66 @@ pub async fn moved(HxRequest(is_htmx): HxRequest, RawQuery(query): RawQuery) -> 
     htmx_aware_redirect(is_htmx, &url)
 }
 
+/// The folder picker's content: one folder's sub-folders, with a way
+/// up and a button that takes the folder shown.
+#[derive(Template)]
+#[template(path = "partials/system/import_browse.html")]
+struct BrowsePartial {
+    listing: manual_import::browse::FolderListing,
+    /// `hx-vals` for the "up" row, pre-serialized like `rows`.
+    parent_vals: Option<String>,
+    rows: Vec<BrowseRow>,
+    max_folders: usize,
+}
+
+struct BrowseRow {
+    name: String,
+    /// The row's `hx-vals`: `{"path": "<its folder>"}` as JSON, built
+    /// here so a quote or a backslash in a folder name is escaped as
+    /// JSON before the template escapes it as HTML.
+    vals: String,
+}
+
+#[derive(Deserialize, Default)]
+pub struct BrowseForm {
+    #[serde(default)]
+    path: String,
+}
+
+fn browse_vals(path: &str) -> String {
+    serde_json::json!({ "path": path }).to_string()
+}
+
+/// `POST /library/import/browse`: the Browse button beside "Folder to
+/// scan", and every row inside the picker it opens. Answers with the
+/// folders in `path` (or in the nearest folder above it that exists,
+/// with a line saying so), always 200: a folder that cannot be read is
+/// a note in the dialog, not an error htmx would decline to swap in.
+/// A POST so a path is never in a URL. The Browse button sits inside
+/// the start form, so the form's other fields ride along and are
+/// ignored.
+pub async fn browse(Form(form): Form<BrowseForm>) -> Html<String> {
+    let requested = form.path;
+    let listing =
+        tokio::task::spawn_blocking(move || manual_import::browse::list_folders(&requested))
+            .await
+            .unwrap_or_else(|_| manual_import::browse::list_folders(""));
+    let partial = BrowsePartial {
+        parent_vals: listing.parent.as_deref().map(browse_vals),
+        rows: listing
+            .folders
+            .iter()
+            .map(|f| BrowseRow {
+                name: f.name.clone(),
+                vals: browse_vals(&f.path),
+            })
+            .collect(),
+        max_folders: manual_import::browse::MAX_FOLDERS,
+        listing,
+    };
+    Html(partial.render().unwrap_or_default())
+}
+
 pub async fn page(State(state): State<AppState>, Query(q): Query<PageQuery>) -> Html<String> {
     render_session_page(&state, q.session.trim(), String::new()).await
 }

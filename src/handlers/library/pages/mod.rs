@@ -553,6 +553,7 @@ pub async fn index(
         filtered,
         recycle_enabled,
         recycle_count,
+        monitor_choices: super::monitor_picker_choices(&state.db).await,
         sort_value,
         status_filter: status_filter.to_string(),
     };
@@ -689,14 +690,14 @@ pub async fn series_detail(
         }
     }
 
-    // #62 — derive the "Sync from AL/MAL" dropdown option's
-    // visibility + label. Only show when both (a) an account is
-    // currently linked, and (b) this series row has a non-NULL
-    // synced_from_external_account_id pointing at the same account.
-    // Rule (b) keeps manually-added series (synced_from = NULL) from
-    // showing an option that wouldn't do anything useful; if the
-    // user later puts the manual series on their AL list, the next
-    // sync stamps synced_from and the option appears.
+    // #62: whether this series came from the watch-list sync: an
+    // account is linked, and the row's
+    // synced_from_external_account_id points at it. It gates the
+    // "pinned" note and the remove dialog's exclusion box, which only
+    // mean something for a series the list holds. The "Sync from
+    // AL/MAL" row itself is offered whenever an account is linked
+    // (`monitor_choices` below): choosing it on a series the list does
+    // not hold yet is how it starts following the list once it does.
     let synced_from = sqlx::query_scalar::<_, Option<i64>>(
         "SELECT synced_from_external_account_id FROM series WHERE id = ?",
     )
@@ -719,17 +720,28 @@ pub async fn series_detail(
         Some(crate::models::external_accounts::PROVIDER_MAL) => "MyAnimeList".to_string(),
         _ => String::new(),
     };
-    // When the series is sync-tracked and the user hasn't pinned a
-    // manual mode, the dropdown shows "Sync from AL/MAL" as selected.
-    // Otherwise the option matching the current monitor_mode is
-    // selected. Computed here so the template doesn't need a
-    // multi-clause condition per option.
-    let monitor_mode_select_value =
-        if can_sync_from_external_account && !monitor_mode_manual_override {
-            "sync".to_string()
-        } else {
-            monitor_mode.clone()
-        };
+    let future_seasons_in_use = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM series WHERE monitor_mode = 'future_seasons')",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0)
+        != 0;
+    // The menu's rows, shared with the Add New and bulk dialogs.
+    let monitor_choices = crate::models::monitoring::picker_choices(
+        (!sync_provider_label.is_empty()).then_some(sync_provider_label.as_str()),
+    );
+    // With an account linked and no manual mode pinned, the series
+    // follows the list (the sync writes the list's mode onto any
+    // unpinned row it finds there), so the menu shows the sync row as
+    // chosen. Otherwise the row matching the current monitor_mode is.
+    // Computed here so the template doesn't need a multi-clause
+    // condition per row.
+    let monitor_mode_select_value = if linked_account.is_some() && !monitor_mode_manual_override {
+        crate::models::monitoring::SYNC_CHOICE.to_string()
+    } else {
+        monitor_mode.clone()
+    };
 
     // #62 — render the "You: X" badge string per the linked
     // account's score_format. Hidden when no account is linked, the
@@ -988,6 +1000,8 @@ pub async fn series_detail(
         can_sync_from_external_account,
         sync_provider_label,
         monitor_mode_select_value,
+        monitor_choices,
+        future_seasons_in_use,
         user_score_display,
         custom_list_memberships,
         monitored_count,

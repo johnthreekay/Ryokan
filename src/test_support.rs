@@ -714,6 +714,16 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/api/downloads/blocklist/remove",
                 post(crate::handlers::downloads::api_blocklist_remove),
             )
+            // The library's bulk delete (the dialog's choices) and
+            // Refresh selected.
+            .route(
+                "/api/library/bulk/delete",
+                post(crate::handlers::library::bulk::bulk_delete),
+            )
+            .route(
+                "/api/library/bulk/refresh",
+                post(crate::handlers::library::bulk::bulk_refresh),
+            )
             // The queue's poll and its Pause button.
             .route(
                 "/downloads/queue",
@@ -769,12 +779,24 @@ window.addEventListener('DOMContentLoaded', function () {
                 get(crate::handlers::settings::setup_library::setup_library_page)
                     .post(crate::handlers::settings::setup_library::setup_library_submit),
             )
-            // The Add New page and the Monitor Episodes dialog it
-            // shows after an add, which posts to the second route
-            // (`tests/browser/add-series-monitor.spec.js`).
+            // The Add New page and its Monitor Episodes dialog
+            // (`tests/browser/add-series-monitor.spec.js`, which
+            // answers the add request itself: the real handler starts
+            // a metadata fetch). The second route is the series
+            // page's Episode monitoring menu's.
             .route(
                 "/library/add",
                 get(crate::handlers::library::shell::add_page),
+            )
+            // Library Import's start form and its folder picker
+            // (`tests/browser/import-browse.spec.js`).
+            .route(
+                "/library/import",
+                get(crate::handlers::system::manual_import::page),
+            )
+            .route(
+                "/library/import/browse",
+                post(crate::handlers::system::manual_import::browse),
             )
             .route(
                 "/api/library/monitoring",

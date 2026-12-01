@@ -136,6 +136,7 @@ use services::{
         handlers::grab::grab_cancel,
         // Library bulk actions + recycle bin (#123)
         handlers::library::bulk::bulk_delete,
+        handlers::library::bulk::bulk_refresh,
         handlers::library::bulk::bulk_monitor,
         handlers::library::crud::bulk_manual_override,
         handlers::library::recycle::restore,
@@ -779,6 +780,11 @@ async fn main() {
             "/system/import",
             get(handlers::system::manual_import::moved),
         )
+        // The folder picker behind the start form's Browse button.
+        .route(
+            "/library/import/browse",
+            post(handlers::system::manual_import::browse),
+        )
         .route(
             "/library/import/{session_id}/group/{idx}",
             post(handlers::system::manual_import::group_action),
@@ -886,6 +892,10 @@ async fn main() {
         .route(
             "/api/library/bulk/delete",
             post(handlers::library::bulk::bulk_delete),
+        )
+        .route(
+            "/api/library/bulk/refresh",
+            post(handlers::library::bulk::bulk_refresh),
         )
         // Issue #114 — scoped API keys CRUD. All endpoints are
         // cookie-auth gated (the `protected_routes` group's
@@ -1827,6 +1837,7 @@ async fn main() {
     // fresh sweep on every `cargo run`.
     {
         let metadata_db = db.clone();
+        let metadata_state = state.clone();
         let task_registry_metadata_refresh = state.tasks.clone();
         tokio::spawn(async move {
             supervise(
@@ -1834,6 +1845,7 @@ async fn main() {
                 "metadata_refresh",
                 move || {
                     let db = metadata_db.clone();
+                    let state = metadata_state.clone();
                     async move {
                         let period = std::time::Duration::from_secs(12 * 60 * 60);
                         let delay = models::scheduled_tasks::duration_until_next_run(
@@ -1870,6 +1882,10 @@ async fn main() {
                                 &detail,
                             )
                             .await;
+                            // The relation caches were just read
+                            // again: add what the Future Seasons
+                            // series are waiting for.
+                            services::future_seasons::check_all(&state).await;
                             tokio::time::sleep(period).await;
                         }
                     }

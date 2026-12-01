@@ -44,19 +44,16 @@
                 <span class="btn-label">Episode monitoring</span>
             </button>
             <div class="dropdown-menu dropdown-menu-end" hidden>
-                <div class="dropdown-caption" id="monitor-summary"><span id="monitor-count">{{ monitored_count }} monitored</span><span id="monitor-pinned"{% if !(monitor_mode_manual_override && can_sync_from_external_account) %} hidden{% endif %}> · pinned</span></div>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "all" %} active{% endif %}" data-monitor-mode="all" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "all"}' hx-swap="none">All episodes</button>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "future" %} active{% endif %}" data-monitor-mode="future" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "future"}' hx-swap="none">Future episodes</button>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "missing" %} active{% endif %}" data-monitor-mode="missing" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "missing"}' hx-swap="none">Missing episodes</button>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "existing" %} active{% endif %}" data-monitor-mode="existing" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "existing"}' hx-swap="none">Existing episodes</button>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "none" %} active{% endif %}" data-monitor-mode="none" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "none"}' hx-swap="none">None</button>
-                {% if can_sync_from_external_account %}
-                {# #62: clears the manual pin, so the series follows the
-                   linked list again. Offered only for a series that came
-                   from the sync. #}
-                <div class="dropdown-sep"></div>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "sync" %} active{% endif %}" data-monitor-mode="sync" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "sync"}' hx-swap="none">Sync from {{ sync_provider_label }}</button>
-                {% endif %}
+                <div class="dropdown-caption" id="monitor-summary"><span id="monitor-count">{{ monitored_count }} monitored</span><span id="monitor-pinned"{% if !monitor_mode_manual_override || sync_provider_label.is_empty() %} hidden{% endif %} title="This mode was chosen here. The {{ sync_provider_label }} sync leaves it alone."> · pinned</span></div>
+                {# The rows are `models::monitoring::picker_choices`, the
+                   list the Add New and bulk dialogs render too. The
+                   sync row clears the manual pin, so the series
+                   follows the linked list again; with no account
+                   linked it is listed but disabled, and its tooltip
+                   says why. #}
+                {% for c in monitor_choices %}
+                <button type="button" class="dropdown-item{% if monitor_mode_select_value == c.value %} active{% endif %}" data-monitor-mode="{{ c.value }}" data-menu-close title="{% if c.disabled_reason.is_empty() %}{{ c.desc }}{% else %}{{ c.disabled_reason }}{% endif %}"{% if !c.disabled_reason.is_empty() %} disabled{% endif %} hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "{{ c.value }}"}' hx-swap="none">{{ c.label }}</button>
+                {% endfor %}
             </div>
         </div>
         <button type="button" class="btn btn-flat btn-sm" id="btn-edit-series" onclick="openSeriesEdit()" title="Folder, upgrades and search settings for this series">
@@ -862,10 +859,14 @@
             {% else %}
             <p class="remove-series-final-warning">This cannot be undone.</p>
             {% endif %}
-            {% if can_sync_from_external_account %}
+            {# Offered when something could add the series back: the
+               watch-list sync for a series it holds, or a Future Seasons
+               series that adds its sequels (`services::future_seasons`
+               skips an excluded entry too). #}
+            {% if can_sync_from_external_account || future_seasons_in_use %}
             <label class="checkbox-row remove-series-exclude">
                 <input type="checkbox" id="remove-series-exclude">
-                <span>Keep it off my {{ sync_provider_label }} sync. The next sync will not add it back. Undo on Settings → Connections.</span>
+                <span>{% if can_sync_from_external_account %}Keep it off my {{ sync_provider_label }} sync. The next sync will not add it back.{% else %}Keep it out of the library. Future Seasons will not add it back.{% endif %} Undo on Settings → Connections.</span>
             </label>
             {% endif %}
         </div>

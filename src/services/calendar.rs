@@ -68,7 +68,9 @@ pub struct UpcomingEpisode {
     /// Per-episode runtime in minutes. Defaults to 24 — the value
     /// most TV anime series use.
     pub duration_minutes: i32,
-    /// True when this series is monitored (`monitor_mode != 'none'`).
+    /// True when this series' own episodes are monitored: any mode but
+    /// `none` and `future_seasons`, which monitors the sequels and
+    /// none of the entry's episodes.
     /// The `?monitored=true` filter on the iCal endpoint uses this;
     /// the calendar page renders it as a per-row badge.
     pub monitored: bool,
@@ -160,7 +162,7 @@ pub async fn fetch_upcoming(
             episode,
             airing_at,
             duration_minutes,
-            monitored: monitor_mode != "none",
+            monitored: !matches!(monitor_mode.as_str(), "none" | "future_seasons"),
             cover_url,
             search_haystack,
         });
@@ -186,7 +188,7 @@ SELECT s.id AS series_id, s.anilist_id, s.title, s.title_romaji, s.title_english
        ea.episode, ea.airing_at, ea.duration_minutes \
 FROM episode_airings ea \
 JOIN series s ON s.id = ea.series_id \
-WHERE s.anilist_id > 0 AND s.monitor_mode != 'none' \
+WHERE s.anilist_id > 0 AND s.monitor_mode NOT IN ('none', 'future_seasons') \
   AND ea.airing_at >= ? AND ea.airing_at < ? \
 ORDER BY ea.airing_at ASC";
 
@@ -326,7 +328,10 @@ mod tests {
         let pool = pool().await;
         let unmonitored = add_series(&pool, 1, "Off", "none").await;
         let monitored = add_series(&pool, 2, "On", "all").await;
-        for sid in [unmonitored, monitored] {
+        // Future Seasons monitors the sequels, not this entry's own
+        // episodes, so its airings are not monitored ones either.
+        let sequels_only = add_series(&pool, 3, "Later", "future_seasons").await;
+        for sid in [unmonitored, monitored, sequels_only] {
             episode_airings::upsert_for_series(
                 &pool,
                 sid,
@@ -347,7 +352,10 @@ mod tests {
         assert_eq!(with_filter[0].series_id, monitored);
 
         let without_filter = fetch_upcoming(&pool, &cfg, 0, 5_000, false).await.unwrap();
-        assert_eq!(without_filter.len(), 2);
+        assert_eq!(without_filter.len(), 3);
+        for row in &without_filter {
+            assert_eq!(row.monitored, row.series_id == monitored);
+        }
     }
 
     #[tokio::test]

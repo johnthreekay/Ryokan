@@ -1,45 +1,70 @@
-{# AniList / MAL search results panel rendered by `anilist_search` for HTMX
-   callers. The same shape was previously emitted by JS template literals in
-   `static/js/index.js::searchAnilist`; that path was removed when the input
-   gained `hx-get` (issue #166). The full `data-entry` JSON is pre-serialized
-   in the handler so `addSeries` can keep reading it without a separate fetch. #}
+{# Add New's search results, rendered by `anilist_search` for HTMX
+   callers: posters in the library's grid (`.library-grid`, so ten
+   across on a desktop window), each with a strip under it, the title,
+   and the series page's tag boxes for format, episode count and year.
+
+   A result is a library card (`.series-card`), so pointing at it looks
+   as it does in the library. The poster is the control, and the only
+   one: a card has no button, and a click elsewhere on the card is
+   passed on to the poster (add_series.js).
+   On a result that is not in the library it opens the monitor dialog
+   (add_series.js `addSeries`; nothing is added until the dialog is
+   confirmed), and the strip under it names the airing status. On a
+   result already in the library it links to the series' page, and the
+   strip reads "In library" in its place, which is how the two are told
+   apart. The poster has no text of its own, so it carries a label for
+   screen readers and a tooltip. The title opens the provider's page in
+   a new tab, as it did when the results were rows.
+
+   `data-entry` on the card is the entry as JSON, pre-serialized in the
+   handler; `addSeries` reads it from the card, so the request needs no
+   second fetch. #}
 {% if !error.is_empty() %}
 <p class="loading-text" role="alert">Search failed: {{ error }}. Try again in a moment.</p>
 {% else if entries.is_empty() %}
 <p class="loading-text">No results found.</p>
 {% else %}
+<div class="library-grid add-results-grid">
 {% for r in entries %}
-<div class="anilist-result">
-    {% match r.external_href %}
-    {% when Some with (href) %}
-    <a href="{{ href }}" target="_blank" rel="noopener" class="anilist-cover-link" title="Open on {{ r.source_label }}">
-        <img src="{{ r.entry.cover_url }}" alt="" class="anilist-cover" loading="lazy">
+<div class="series-card add-result" data-entry="{{ r.data_entry_json }}">
+    {% if let Some(library_id) = r.library_id %}
+    <a class="add-result-cover" href="/series/{{ library_id }}" title="Open {{ r.title }} in your library" aria-label="Open {{ r.title }} in your library">
+    {% else %}
+    <button type="button" class="add-result-cover" onclick="addSeries({{ r.entry.id }}, this)" title="Add {{ r.title }}" aria-label="Add {{ r.title }}">
+    {% endif %}
+        <span class="series-cover">
+            {% if !r.entry.cover_url.is_empty() %}
+            <img src="{{ r.entry.cover_url }}" alt="" loading="lazy">
+            {% else %}
+            <span class="series-cover-placeholder">No Image</span>
+            {% endif %}
+        </span>
+    {% if r.library_id.is_some() %}
     </a>
-    {% when None %}
-    <img src="{{ r.entry.cover_url }}" alt="" class="anilist-cover" loading="lazy">
-    {% endmatch %}
-    <div class="anilist-info">
-        <p class="anilist-title">
+    {% else %}
+    </button>
+    {% endif %}
+    {% if r.library_id.is_some() %}
+    <div class="add-result-status add-result-in-library">In library</div>
+    {% else %}
+    <div class="add-result-status">{{ r.status_label }}</div>
+    {% endif %}
+    <div class="add-result-info">
+        <p class="series-title" title="{{ r.title }}{% if !r.subtitle.is_empty() %}&#10;{{ r.subtitle }}{% endif %}">
             {% match r.external_href %}
             {% when Some with (href) %}
-            <a href="{{ href }}" target="_blank" rel="noopener" class="anilist-title-link" title="Open on {{ r.source_label }}">{{ r.title }}</a>
+            <a href="{{ href }}" target="_blank" rel="noopener" class="add-result-title-link" title="Open on {{ r.source_label }}">{{ r.title }}</a>
             {% when None %}
             {{ r.title }}
             {% endmatch %}
         </p>
-        <p class="anilist-subtitle">{{ r.subtitle }}</p>
-        <div class="anilist-meta">
-            <span class="tag tag-res">{{ r.format_display }}</span>
-            <span class="tag tag-res">{{ r.episodes_display }}</span>
-            <span class="tag tag-status-{{ r.status_class }}">{{ r.status_label }}</span>
-            <span>{{ r.source_label }}</span>
+        {% if !r.tags.is_empty() %}
+        <div class="add-result-tags">
+            {% for t in r.tags %}<span class="tag tag-res">{{ t }}</span>{% endfor %}
         </div>
+        {% endif %}
     </div>
-    {% if let Some(library_id) = r.library_id %}
-    <a class="btn btn-secondary btn-add" href="/series/{{ library_id }}" title="This series is already in your library">In library</a>
-    {% else %}
-    <button class="btn btn-primary btn-add" onclick="addSeries({{ r.entry.id }}, this)" data-entry="{{ r.data_entry_json }}">Add</button>
-    {% endif %}
 </div>
 {% endfor %}
+</div>
 {% endif %}

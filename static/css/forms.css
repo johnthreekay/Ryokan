@@ -463,6 +463,13 @@ a.btn-flat:hover { color: var(--text-bright); }
    name and a field name read as one family. Sentence case because
    the name is a sentence; text color because, unlike a field, the
    row has no bright control under it to carry the contrast. */
+/* A row whose control is off for now (the bulk delete dialog's list
+   exclusion while nothing is being removed). */
+.setting-row:has(input:disabled) {
+    opacity: 0.5;
+    cursor: default;
+}
+
 .setting-row-title {
     font-size: 13px;
     font-weight: 600;
@@ -937,6 +944,16 @@ a.dropdown-item {
 }
 
 .dropdown-item.active { color: var(--accent); }
+
+/* A row that cannot be picked; its tooltip says why. */
+.dropdown-item:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+.dropdown-item:disabled:hover {
+    background: none;
+}
 
 .dropdown-item-hint {
     font-size: 11px;

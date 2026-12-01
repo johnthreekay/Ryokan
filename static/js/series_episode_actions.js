@@ -68,14 +68,17 @@ function nameMonitorMode(menu) {
     if (menu) nameMonitorMode(menu);
 })();
 
+// True when the menu's "Sync from" row can be picked: an account is
+// linked. With none the row is there but disabled.
 function monitorModeCanSync() {
-    return !!document.querySelector('#monitor-mode [data-monitor-mode="sync"]');
+    return !!document.querySelector('#monitor-mode [data-monitor-mode="sync"]:not([disabled])');
 }
 
 // Apply the server's view of a whole series after a mode change: every
 // bookmark from the monitored list, the count, the Monitor-all button,
 // the "pinned" note (only meaningful when the series can follow a
-// linked list, i.e. the menu offers "Sync from"), and the menu itself.
+// linked list, i.e. the "Sync from" row can be picked), and the menu
+// itself.
 function applyMonitoringState(detail) {
     if (Array.isArray(detail.monitored_episodes)) {
         const monitored = new Set(detail.monitored_episodes.map(Number));
@@ -93,8 +96,9 @@ function applyMonitoringState(detail) {
         const canSync = monitorModeCanSync();
         if (pinned) pinned.hidden = !(detail.monitor_mode_manual_override && canSync);
         // A cleared override means "follow the linked list": the menu
-        // shows Sync, not the mode the list last derived.
-        setMonitorModeValue(detail.monitor_mode_manual_override ? detail.monitor_mode : 'sync');
+        // shows Sync, not the mode the list last derived. With no
+        // account linked there is no list, and the mode is shown.
+        setMonitorModeValue(detail.monitor_mode_manual_override || !canSync ? detail.monitor_mode : 'sync');
     }
 }
 

@@ -4,26 +4,33 @@
 // the top bar search box's job, so neither needs script here.
 
 // Toolbar "Refresh all": run the metadata refresh for every series now,
-// the same task System > Scheduled Tasks runs. The request stays open
-// until the sweep ends, which can be many minutes; leaving the page
-// does not stop the sweep (the handler runs it detached).
+// the same task System > Scheduled Tasks runs. While series are
+// selected the same button is "Refresh selected" and refreshes those
+// only (`/api/library/bulk/refresh`: what Refresh and scan does on a
+// series page, for each of them in turn).
 //
-// Two things follow from how long it runs. A full page load in the
-// middle (F5, Add New's Confirm) would bring the busy toast back with
-// nothing left to finish it, so on the way out the toast is turned
-// into a plain note and the request dropped, as `forceRunTask` in
-// system.js does. And the toolbar can be drawn again while it runs (a
-// sort or filter choice, a visit to another page and back), so the
+// Either request stays open until the work ends, which can be many
+// minutes; leaving the page does not stop it (both handlers run it
+// detached). Two things follow from how long it runs. A full page load
+// in the middle (F5, Add New's Confirm) would bring the busy toast back
+// with nothing left to finish it, so on the way out the toast is
+// turned into a plain note and the request dropped, as `forceRunTask`
+// in system.js does. And the toolbar can be drawn again while it runs
+// (a sort or filter choice, a visit to another page and back), so the
 // "running" state is kept on `window` and every new button takes it
 // from there (`syncRefreshAllButton`).
 function refreshAllSeries(btn) {
     if (!btn || btn.disabled || window.__ryokanRefreshAllRunning) return;
+    var ids = bulkSelectMode ? Array.from(bulkSelectedIds) : [];
+    var selected = ids.length > 0;
     window.__ryokanRefreshAllRunning = true;
     syncRefreshAllButton();
     var toast = window.ryokanToast({
         kind: 'info',
-        title: 'Refreshing all series',
-        body: 'Fetching metadata for every series in the library.',
+        title: selected ? 'Refreshing ' + ids.length + ' series' : 'Refreshing all series',
+        body: selected
+            ? 'Fetching metadata for the selected series.'
+            : 'Fetching metadata for every series in the library.',
         sticky: true,
         busy: true,
     });
@@ -34,18 +41,32 @@ function refreshAllSeries(btn) {
         toast.finalize({
             kind: 'info',
             title: 'Refresh still running',
-            body: 'It carries on in the background. System shows the result under Scheduled Tasks.',
+            body: selected
+                ? 'It carries on in the background. System shows the result under Logs.'
+                : 'It carries on in the background. System shows the result under Scheduled Tasks.',
         });
         controller.abort();
     };
     window.addEventListener('beforeunload', onLeaving, { once: true });
     window.addEventListener('pagehide', onLeaving, { once: true });
-    fetch('/api/tasks/metadata-refresh', { method: 'POST', signal: controller.signal })
+    var request = selected
+        ? fetch('/api/library/bulk/refresh', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ series_ids: ids }),
+            signal: controller.signal,
+        })
+        : fetch('/api/tasks/metadata-refresh', { method: 'POST', signal: controller.signal });
+    request
         .then(function (r) {
             return r.json().then(function (data) { return { ok: r.ok, data: data }; })
                 .catch(function () { return { ok: r.ok, data: null }; });
         })
         .then(function (res) {
+            if (selected) {
+                finishRefreshSelected(toast, res);
+                return;
+            }
             // A 200 with `ok: false` means the sweep was skipped (one
             // is already running) or partly failed: a warning, not a
             // success.
@@ -68,14 +89,51 @@ function refreshAllSeries(btn) {
         });
 }
 
+// Refresh selected has answered: say how it went, and leave selected
+// only the series that failed, so they can be seen and tried again.
+// With none failed the mode ends and the grid is drawn again, since a
+// refresh can change a title, a poster or what has aired.
+function finishRefreshSelected(toast, res) {
+    var outcome = (res.ok && res.data) || { succeeded: [], failed: [] };
+    var ok = (outcome.succeeded || []).length;
+    var failed = outcome.failed || [];
+    if (!res.ok) {
+        toast.finalize({ kind: 'error', title: 'Refresh failed', body: 'The request did not complete.' });
+        return;
+    }
+    if (!failed.length) {
+        toast.finalize({ kind: 'success', title: 'Refresh complete', body: ok + ' series refreshed.' });
+        exitBulkSelectMode();
+        refreshLibraryGrid();
+        return;
+    }
+    var failedIds = new Set(failed.map(function (f) { return f.series_id; }));
+    Array.from(bulkSelectedIds).forEach(function (id) {
+        if (!failedIds.has(id)) toggleSeriesSelectById(id);
+    });
+    toast.finalize({
+        kind: ok ? 'warn' : 'error',
+        title: ok ? 'Refresh not completed' : 'Refresh failed',
+        body: ok + ' refreshed, ' + failed.length + ' failed: ' + (failed[0].reason || 'unknown error')
+            + '. The ones that failed are still selected.',
+    });
+}
+
 // The Refresh all button as it should be now: disabled while a refresh
 // started from this tab is running, whichever copy of the button this
 // is.
 function syncRefreshAllButton() {
     var btn = document.getElementById('library-refresh-all');
-    if (btn) btn.disabled = !!window.__ryokanRefreshAllRunning;
+    if (!btn) return;
+    btn.disabled = !!window.__ryokanRefreshAllRunning;
+    // What a click would refresh: the selected series, or all of them.
+    var selected = bulkSelectMode && bulkSelectedIds.size > 0;
+    var label = document.getElementById('library-refresh-label');
+    if (label) label.textContent = selected ? 'Refresh selected' : 'Refresh all';
+    btn.title = selected
+        ? 'Refresh metadata for the selected series'
+        : 'Refresh metadata for every series';
 }
-syncRefreshAllButton();
 
 // Draw the grid again from the server with the page's current choices,
 // the same in-place swap the Sort and Filter menus do.
@@ -110,6 +168,10 @@ var bulkPendingMode = null;
 // lines above reset its state; the body, which survives the swap, may
 // still carry the mode's marker from before. Drop it so the two agree.
 document.body.classList.remove('bulk-selecting');
+// And the Refresh button as it should be for this page: after the
+// state above is back to "nothing selected", not before, or a return
+// to the library mid-selection left it reading "Refresh selected".
+syncRefreshAllButton();
 
 // Enter / exit bulk-select mode. The mode flag drives:
 //   - .library-grid.selecting class (CSS shows the chip on every card,
@@ -137,6 +199,9 @@ function enterBulkSelectMode() {
         var label = toggle.querySelector('.bulk-select-toggle-label');
         if (label) label.textContent = 'Cancel';
     }
+    // Select all appears beside the button that started the mode.
+    var selectAll = document.getElementById('bulk-select-all');
+    if (selectAll) selectAll.hidden = false;
     renderBulkToolbar();
 }
 
@@ -151,6 +216,8 @@ function exitBulkSelectMode() {
         var label = toggle.querySelector('.bulk-select-toggle-label');
         if (label) label.textContent = 'Select';
     }
+    var selectAll = document.getElementById('bulk-select-all');
+    if (selectAll) selectAll.hidden = true;
     clearBulkSelection();
     renderBulkToolbar();
 }
@@ -208,7 +275,7 @@ function areAllVisibleSelected() {
 
 // Toggle the Select-all action: if every visible card is already
 // selected, deselect all visible. Otherwise select all visible.
-// Bound to the toolbar's #bulk-action-select-all-btn.
+// Bound to the page toolbar's #bulk-select-all.
 function toggleSelectAllVisible() {
     if (!bulkSelectMode) return;
     if (areAllVisibleSelected()) {
@@ -233,7 +300,7 @@ function renderBulkToolbar() {
     var num = document.getElementById('bulk-action-count-num');
     var monitorBtn = document.getElementById('bulk-action-monitor-btn');
     var deleteBtn = document.getElementById('bulk-action-delete-btn');
-    var selectAllBtn = document.getElementById('bulk-action-select-all-btn');
+    var selectAllLabel = document.getElementById('bulk-select-all-label');
     if (!bar || !num) return;
     num.textContent = String(bulkSelectedIds.size);
     // Toolbar visibility tracks selecting MODE, not selection count —
@@ -249,17 +316,11 @@ function renderBulkToolbar() {
     var hasSelection = bulkSelectedIds.size > 0;
     if (monitorBtn) monitorBtn.disabled = !hasSelection;
     if (deleteBtn) deleteBtn.disabled = !hasSelection;
-    if (selectAllBtn) {
-        // The button now contains an inline SVG icon plus a `.bulk-action-label`
-        // span; don't `textContent =` the whole button (that would wipe the
-        // icon). Update just the label span.
-        var selectAllLabel = selectAllBtn.querySelector('.bulk-action-label');
-        var label = areAllVisibleSelected() ? 'Deselect all' : 'Select all';
-        if (selectAllLabel) {
-            selectAllLabel.textContent = label;
-        } else {
-            selectAllBtn.textContent = label;
-        }
+    // Refresh all is Refresh selected while there is a selection.
+    syncRefreshAllButton();
+    // The page toolbar's Select all says what its next click does.
+    if (selectAllLabel) {
+        selectAllLabel.textContent = areAllVisibleSelected() ? 'Unselect all' : 'Select all';
     }
 }
 
@@ -477,43 +538,93 @@ if (!window.__ryokanBulkSelectInit) {
 function openBulkDeleteModal() {
     if (bulkSelectedIds.size === 0) return;
     var modal = document.getElementById('bulk-delete-modal');
-    var count = document.getElementById('bulk-delete-count');
-    var confirmBtn = document.getElementById('bulk-delete-confirm-btn');
-    if (count) count.textContent = String(bulkSelectedIds.size);
-    if (confirmBtn) {
-        confirmBtn.disabled = false;
-        confirmBtn.textContent = 'Remove from library';
-    }
-    // The page never reloads between bulk removals, so a tick from the
-    // last one would otherwise ride along and exclude the next set
-    // from the watch-list sync without a word.
+    var heading = document.getElementById('bulk-delete-modal-title');
+    if (heading) heading.textContent = 'Delete ' + bulkSelectedIds.size + ' series';
+    // Each opening starts from the same choice: out of the library,
+    // files left where they are, no exclusion. The page never reloads
+    // between bulk deletes, so a tick from the last one would
+    // otherwise ride along onto the next set without a word.
+    var remove = document.getElementById('bulk-delete-remove');
+    var files = document.getElementById('bulk-delete-files');
     var exclude = document.getElementById('bulk-delete-exclude');
+    if (remove) remove.checked = true;
+    if (files) files.checked = false;
     if (exclude) exclude.checked = false;
+    syncBulkDeleteChoices();
     window.ryokanModal.open(modal);
+}
+
+// What the dialog's two main switches ask for.
+function bulkDeleteChoices() {
+    return {
+        remove: !!(document.getElementById('bulk-delete-remove') || {}).checked,
+        files: !!(document.getElementById('bulk-delete-files') || {}).checked,
+    };
+}
+
+// The words for a choice: on the button before, and while it runs.
+function bulkDeleteLabel(choice, running) {
+    if (choice.remove && choice.files) return running ? 'Removing…' : 'Remove and delete files';
+    if (choice.files) return running ? 'Deleting…' : 'Delete files';
+    return running ? 'Removing…' : 'Remove';
+}
+
+// Keeps the rest of the dialog in step with those two: the button
+// names what it will do and is off when nothing is chosen, and the
+// list exclusion is only on offer for series that are being removed.
+function syncBulkDeleteChoices() {
+    var choice = bulkDeleteChoices();
+    var confirmBtn = document.getElementById('bulk-delete-confirm-btn');
+    if (confirmBtn) {
+        confirmBtn.disabled = !(choice.remove || choice.files);
+        confirmBtn.textContent = bulkDeleteLabel(choice, false);
+    }
+    var exclude = document.getElementById('bulk-delete-exclude');
+    if (exclude) {
+        exclude.disabled = !choice.remove;
+        if (!choice.remove) exclude.checked = false;
+    }
 }
 
 function confirmBulkDelete() {
     if (bulkSelectedIds.size === 0) return;
     var ids = Array.from(bulkSelectedIds);
-    // Files always go the way the recycle-bin setting says, as a single
-    // remove from the series page does; the modal copy states which.
-    var deleteFiles = true;
+    var choice = bulkDeleteChoices();
+    if (!(choice.remove || choice.files)) return;
     var confirmBtn = document.getElementById('bulk-delete-confirm-btn');
     if (confirmBtn) {
         confirmBtn.disabled = true;
-        confirmBtn.textContent = 'Removing…';
+        confirmBtn.textContent = bulkDeleteLabel(choice, true);
     }
+    // Recycle bin (#123): when files went to the bin, the toast gets a
+    // way there.
+    var modal = document.getElementById('bulk-delete-modal');
+    var recycleOn = !!(modal && modal.dataset.recycleEnabled === 'true');
+    var action = (choice.files && recycleOn)
+        ? { label: 'View recycle bin', onClick: function () { window.location.href = '/library/recycle'; } }
+        : undefined;
     fetch('/api/library/bulk/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
             series_ids: ids,
-            delete_files: deleteFiles,
-            add_exclusion: !!(document.getElementById('bulk-delete-exclude') || {}).checked
+            remove_series: choice.remove,
+            delete_files: choice.files,
+            add_exclusion: choice.remove && !!(document.getElementById('bulk-delete-exclude') || {}).checked
         })
     })
     .then(function (r) { return r.json(); })
     .then(function (outcome) {
+        if (!choice.remove) {
+            // Files only: every series is still in the library, so no
+            // card goes. The grid is drawn again for the bars, which
+            // now count those episodes as missing; with a failure
+            // among them it is left alone, so the failed ones stay
+            // selected (a new grid would drop the selection).
+            renderBulkOutcome(outcome, 'Files deleted', action);
+            if (!(outcome.failed || []).length) refreshLibraryGrid();
+            return;
+        }
         // Remove succeeded cards from the DOM directly — they're
         // gone server-side, so leaving them in the grid would be
         // misleading. Failed cards stay (per renderBulkOutcome's
@@ -549,20 +660,10 @@ function confirmBulkDelete() {
                 log: true
             });
         }
-        // Recycle bin (#123): when files went to the bin, give the toast
-        // a way there.
-        var modal = document.getElementById('bulk-delete-modal');
-        var recycleOn = !!(modal && modal.dataset.recycleEnabled === 'true');
-        var action = (deleteFiles && recycleOn)
-            ? { label: 'View recycle bin', onClick: function () { window.location.href = '/library/recycle'; } }
-            : undefined;
         renderBulkOutcome(outcome, 'Removed from library', action);
     })
     .catch(function (e) {
-        if (confirmBtn) {
-            confirmBtn.disabled = false;
-            confirmBtn.textContent = 'Remove from library';
-        }
+        syncBulkDeleteChoices();
         if (window.ryokanToast) {
             window.ryokanToast({ kind: 'error', title: 'Bulk delete failed', body: (e && e.message) || 'Network error', log: true });
         }

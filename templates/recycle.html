@@ -4,11 +4,26 @@
 {% block title %} - Recycle Bin{% endblock %}
 
 {% block content %}
-<div class="page-header recycle-header">
+{# A sub-page of Library (`page` is `library_recycle`): the page toolbar
+   with the page's name and its one page-wide action, then the content
+   at the library grid's left edge (`.subpage`, topbar.css). The
+   toolbar's Empty button keeps its id for recycle.js, which disables
+   it while the bin is empty and rewrites its `.btn-label` while it
+   works. There is no "Back to Library" button: the sidebar is how to
+   get back. #}
+<div class="page-toolbar">
     <h2>Recycle Bin</h2>
-    <a href="/" class="btn btn-secondary">Back to Library</a>
+    {% if enabled %}
+    <div class="page-toolbar-end">
+        <button type="button" id="recycle-empty-btn" class="btn btn-flat btn-sm toolbar-danger" onclick="recycleEmpty(this)" title="Permanently delete everything in the recycle bin" {% if total_entries == 0 %}disabled{% endif %}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2"/></svg>
+            <span class="btn-label">Empty recycle bin</span>
+        </button>
+    </div>
+    {% endif %}
 </div>
 
+<div class="subpage subpage-narrow">
 {% if !enabled %}
 <div class="alert alert-warn" role="status">
     <strong>Recycle bin is off.</strong>
@@ -35,7 +50,6 @@
         </span>
         <span class="recycle-summary-path" title="{{ bin_path }}"><code>{{ bin_path }}</code></span>
     </div>
-    <button type="button" id="recycle-empty-btn" class="btn btn-danger" onclick="recycleEmpty(this)" {% if total_entries == 0 %}disabled{% endif %}>Empty recycle bin</button>
 </div>
 
 <form method="get" action="/library/recycle" class="recycle-filters">
@@ -110,6 +124,7 @@
 {% endfor %}
 </div>
 {% endif %}
+</div>
 {% endblock %}
 
 {% block page_js %}<script src="/static/js/recycle.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}

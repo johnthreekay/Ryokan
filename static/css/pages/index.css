@@ -1,25 +1,24 @@
 /* pages/index.css — auto-split from style.css. */
 
-.btn-pill {
-    background: transparent;
-    color: var(--text-dim);
-    border: 1px solid var(--border);
-    padding: 4px 10px;
-    font-size: 12px;
-    border-radius: var(--radius-pill);
+/* The library uses the whole width beside the sidebar, not the
+   1100px column the other pages read in: the posters are the page. */
+.content:has(.library-grid) {
+    max-width: none;
 }
 
-.btn-pill:hover { color: var(--text); border-color: var(--accent); }
-
-.btn-pill.active {
-    background: var(--accent);
-    color: var(--bg);
-    border-color: var(--accent);
-}
-
+/* Ten posters across on a desktop window, the owner's choice (it was
+   five, inside the 1100px column). The column's minimum is a tenth of
+   the row once the nine gaps are taken out, so an eleventh never
+   fits, and never under 120px, so a narrower window gets fewer
+   posters, not smaller ones: ten from about 1,660px of window width
+   with the sidebar docked. The 0.1px keeps a rounding error from
+   dropping the tenth. */
 .library-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    grid-template-columns: repeat(
+        auto-fill,
+        minmax(max(120px, calc((100% - 9 * 20px) / 10 - 0.1px)), 1fr)
+    );
     gap: 20px;
 }
 
@@ -32,25 +31,26 @@
     }
 }
 
+/* A series in the grid is three separate pieces on the page, with no
+   box around them: the poster, the episode bar as its own strip under
+   it, and the title. (It was one bordered card holding all three.) The
+   poster and the bar share the small corner the episodes table and the
+   toolbar buttons have. What used to be drawn on the card's border,
+   the hover ring and the selected ring, is drawn around the poster. */
 .series-card {
     display: block;
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    overflow: hidden;
-    transition:
-        border-color 0.2s ease-out,
-        transform 0.2s ease-out,
-        box-shadow 0.2s ease-out;
+    transition: transform 0.2s ease-out;
     text-decoration: none;
     color: var(--text);
 }
 
 .series-card:hover {
-    border-color: var(--border-accent);
     transform: translateY(-4px);
-    /* Mauve-tinted shadow ring on hover — matches the accent palette
-     * so the lift registers as more than a generic shadow. */
+}
+
+/* Mauve-tinted shadow ring on hover — matches the accent palette so
+   the lift registers as more than a generic shadow. */
+.series-card:hover .series-cover {
     box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35),
                 0 0 0 1px rgba(var(--accent-rgb), 0.18);
 }
@@ -61,10 +61,12 @@
     position: relative;
     aspect-ratio: 2/3;
     overflow: hidden;
+    border-radius: var(--radius-sm);
     background: var(--bg-elevated);
+    transition: box-shadow 0.2s ease-out;
 }
 
-/* The bar under the poster: a slim pill holding the episode count, on
+/* The bar under the poster: a slim bar holding the episode count, on
    a color that follows Sonarr's key (CardProgress in
    handlers/library/mod.rs lists the five states). The track is the
    state's color, faint; the fill is the same color solid, as wide as
@@ -81,8 +83,10 @@
     --pct: 0;
     position: relative;
     height: 16px;
-    margin: 10px 12px 0;
-    border-radius: var(--radius-pill);
+    /* Its own strip, a small gap under the poster and as wide as it,
+       with the same barely rounded corner (not a pill). */
+    margin: 6px 0 0;
+    border-radius: var(--radius-sm);
     background: rgba(var(--bar-rgb), 0.22);
     overflow: hidden;
 }
@@ -176,7 +180,8 @@
    whether a title wraps or not. */
 .series-info {
     height: 52px;
-    padding: 8px 12px 10px;
+    /* No side padding: the title starts at the poster's edge. */
+    padding: 8px 0 10px;
     overflow: hidden;
 }
 
@@ -310,8 +315,10 @@
     width: 100%;
 }
 
-.monitor-option-list,
-.monitor-options {
+/* The rows of a monitor picker dialog (the Add New dialog and the
+   library's bulk one, both from partials/library/monitor_options.html):
+   a label and a line of description each. */
+.monitor-option-list {
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -339,9 +346,19 @@
     padding-left: 17px;
 }
 
-.monitor-option-btn:hover:not(.active) {
+.monitor-option-btn:hover:not(.active):not(:disabled) {
     border-color: var(--border-accent);
     background: var(--bg-card);
+}
+
+/* A row that cannot be picked (Sync with no account linked). Its
+   description says why, so it stays readable. */
+.monitor-option-btn:disabled {
+    cursor: default;
+}
+
+.monitor-option-btn:disabled .monitor-option-label {
+    color: var(--text-dim);
 }
 
 .monitor-option-label {
@@ -454,9 +471,8 @@
 .series-card.selected > .series-card-select {
     background: var(--accent);
     border-color: var(--accent);
-    box-shadow:
-        0 0 0 2px rgba(var(--bg-rgb), 0.6),
-        0 2px 8px rgba(var(--accent-rgb), 0.4);
+    /* A dark edge so the box stands off a bright poster. No glow. */
+    box-shadow: 0 0 0 2px rgba(var(--bg-rgb), 0.6);
     /* Inline SVG check mark — using #0f0f13 (page bg) as the stroke
        color so the check reads as "carved out" rather than "drawn on
        top of." */
@@ -472,26 +488,13 @@
    than navigating; cursor stays pointer. */
 .library-grid.selecting .series-card:hover {
     transform: translateY(-1px);
-    border-color: var(--border-accent);
 }
 
-/* Selected card: thicker mauve border + soft mauve glow + a tiny lift
-   so the selected state reads at-a-glance even when the user is
-   scrolled past the checkbox. The transform is scoped to the card
-   itself so the card grid reflows minimally. */
-.series-card.selected {
-    border-color: var(--accent);
-    box-shadow:
-        0 0 0 1px var(--accent),
-        0 8px 24px -4px rgba(var(--accent-rgb), 0.35),
-        0 2px 8px rgba(var(--accent-rgb), 0.18);
-    transform: translateY(-2px);
-}
-.series-card.selected:hover {
-    /* Override the existing card-hover transform so selected state
-       wins on hover instead of competing transforms double-stacking. */
-    transform: translateY(-3px);
-    border-color: var(--accent);
+/* A selected series is marked by its ticked box and nothing else: no
+   ring or glow around the poster, and it stays level with its row.
+   While selecting, pointing at a poster gives it no shadow either. */
+.library-grid.selecting .series-card:hover .series-cover {
+    box-shadow: none;
 }
 
 /* "Select" toggle button in the library toolbar (templates/
@@ -535,11 +538,19 @@
 
 /* Sticky bottom toolbar. Soft-rounded rectangle (was pill in earlier
    pass; squarer reads as "tool" rather than "toast") centered at the
-   bottom, slides up when in selecting mode. The mauve glow ring
-   matches the selected-card glow so the two surfaces feel paired. */
+   bottom, slides up when in selecting mode. A plain raised surface:
+   the mauve ring and glow it had went with the selected cards' own.
+
+   As wide as its content, on one line. A fixed element placed by
+   `left` shrinks to the room between that point and the window's right
+   edge, which is half the content area here: without a width of its
+   own the bar wrapped its labels onto two lines at ordinary laptop
+   widths. */
 .bulk-action-toolbar {
     position: fixed;
     bottom: 24px;
+    width: max-content;
+    max-width: calc(100% - var(--shell-inset) - 32px);
     /* The middle of the content area, not of the window: centered on
        the window, its left end was under the docked sidebar from 901px
        to about 970px. `--shell-inset` is 0 where the sidebar is a
@@ -549,13 +560,10 @@
     background: rgba(var(--bg-card-rgb), 0.92);
     backdrop-filter: blur(16px) saturate(140%);
     -webkit-backdrop-filter: blur(16px) saturate(140%);
-    border: 1px solid rgba(var(--accent-rgb), 0.3);
+    border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     padding: 8px 12px;
-    box-shadow:
-        0 12px 32px -8px rgba(0, 0, 0, 0.6),
-        0 0 0 1px rgba(var(--accent-rgb), 0.12),
-        0 0 24px -4px rgba(var(--accent-rgb), 0.25);
+    box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.6);
     z-index: 50;
     transition:
         transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1),
@@ -608,6 +616,7 @@
     line-height: 1.2;
     border-radius: var(--radius);
     border: 1px solid transparent;
+    white-space: nowrap;
     cursor: pointer;
     transition: background 0.15s ease-out, transform 0.1s ease-out, border-color 0.15s ease-out, color 0.15s ease-out;
 }
@@ -665,6 +674,8 @@
         bottom: 0;
         left: 0;
         right: 0;
+        /* Edge to edge here, not as wide as its content. */
+        width: auto;
         max-width: none;
         transform: translateY(100%);
         background: rgba(var(--bg-rgb), 0.96);
@@ -719,13 +730,19 @@
         text-align: center;
     }
 
-    /* Hide the count slot entirely on mobile — the slot is too
-       narrow for "N selected" to read cleanly, and the empty
-       checkbox icon alone looks like a stray UI element. The
-       Select all button right beside it already shows the user
-       which slot drives selection. */
+    /* The count has a slot of its own, like the buttons: its icon
+       above "N selected". (It was hidden while the bar held five
+       slots; with Select all in the page toolbar there are four, and
+       each is wide enough for it.) */
     .bulk-action-toolbar-inner > .bulk-action-count {
-        display: none;
+        display: flex;
+        border-right: none;
+        color: var(--text-dim);
+        font-family: inherit;
+    }
+    .bulk-action-count-icon {
+        display: block;
+        line-height: 0;
     }
 
     /* Stacked label below the icon. */
@@ -810,27 +827,121 @@
 }
 
 /* ── Add New page (templates/add.html) ─────────────────────────────
-   The add-series search as a page. The result list and the monitor
-   dialog keep the rules above from when this was a dialog on the
-   library page; these are the few it needs as a page. */
-.add-page {
-    max-width: 760px;
+   The add-series search as a page: a search box, and its results as
+   posters in the library's grid (`.library-grid`, so the grid's own
+   rule gives it the page's whole width and ten across). */
+.add-search {
+    max-width: 560px;
 }
 
 .add-page .anilist-search-bar {
     margin-bottom: 16px;
 }
 
+/* A result is a library card (`.series-card`, so it has the library's
+   hover: the card lifts, the poster takes its shadow, the title turns
+   the accent color) with the tag boxes added. It has no button. The
+   poster is the control, and a click anywhere else on the card is
+   passed on to it (add_series.js), as a library card is one target. */
+.add-result {
+    min-width: 0;
+    cursor: pointer;
+}
+
+/* The poster: a button that opens the monitor dialog, or a link to
+   the series' page for a result already in the library. Bare, since
+   all it shows is the poster. */
+.add-result-cover {
+    display: block;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+
+.add-result-cover .series-cover,
+.add-result-cover .series-cover-placeholder {
+    display: block;
+}
+
+.add-result-cover .series-cover-placeholder {
+    display: flex;
+}
+
+/* The keyboard's ring goes around the poster, not the bare button. */
+.add-result-cover:focus-visible {
+    outline: none;
+}
+
+.add-result-cover:focus-visible .series-cover {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+/* The airing status, in the strip where a library card has its
+   episode count: same height, gap and corner. Positioned, as that
+   strip is, for the paint order and nothing else: the poster above it
+   is positioned, so its hover shadow, which reaches some 28px below
+   the poster, was drawn over an unpositioned strip and dimmed its
+   text. Positioned, the strip is painted after the poster. */
+.add-result-status {
+    position: relative;
+    height: 16px;
+    margin: 6px 0 0;
+    padding: 0 6px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    color: var(--text-dim);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 16px;
+    text-align: center;
+    text-transform: uppercase;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* A result that is already in the library says so in the strip, in
+   the accent the selected sidebar entry has. */
+.add-result-in-library {
+    background: rgba(var(--accent-rgb), 0.15);
+    color: var(--accent);
+}
+
+/* The title and the tag boxes. */
+.add-result-info {
+    padding: 8px 0 10px;
+}
+
+.add-result-title-link {
+    color: inherit;
+    text-decoration: none;
+}
+
+.add-result-title-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+}
+
+/* Format, episode count and year, in the series page's tag boxes
+   (`.tag.tag-res`). They wrap when a narrow card cannot hold three. */
+.add-result-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+/* Add New's AniList / MAL pair: two `.btn-sm` buttons, drawn filled
+   or outlined by add_series.js. */
 .search-source-toggle {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     margin-bottom: 16px;
-    font-size: 12px;
-}
-
-.search-source-label {
-    color: var(--text-dim);
 }
 
 .monitor-modal-intro {
@@ -839,9 +950,3 @@
     font-size: 14px;
 }
 
-.monitor-modal-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 20px;
-}

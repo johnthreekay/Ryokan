@@ -111,6 +111,8 @@ struct IndexTemplate {
     /// delete leaves a sign of where the files went. Zero shows
     /// nothing.
     recycle_count: u64,
+    /// The bulk monitor dialog's rows (`monitor_picker_choices`).
+    monitor_choices: Vec<crate::models::monitoring::MonitorChoice>,
     /// The sort and status filter in force, for the top bar search
     /// form's hidden inputs: a search from the library keeps them.
     sort_value: String,
@@ -194,9 +196,10 @@ struct SeriesTemplate {
     /// instead of "cannot be undone."
     recycle_enabled: bool,
     /// Raw `monitor_mode` (`all` / `future` / `missing` / `existing` /
-    /// `none`). Distinct from `monitor_mode_select_value` which encodes
-    /// the dropdown's display state (the latter says `"sync"` when the
-    /// series is following AL/MAL with no manual override).
+    /// `future_seasons` / `none`). Distinct from
+    /// `monitor_mode_select_value` which encodes the dropdown's display
+    /// state (the latter says `"sync"` when the series is following
+    /// AL/MAL with no manual override).
     #[allow(dead_code)]
     monitor_mode: String,
     /// #62 — `true` when the user has manually pinned monitor_mode
@@ -204,19 +207,27 @@ struct SeriesTemplate {
     /// a small "pinned" hint next to the dropdown.
     monitor_mode_manual_override: bool,
     /// #62 — `true` when an external account is linked AND this
-    /// series carries a `synced_from_external_account_id`. Gates the
-    /// "Sync from AL/MAL" dropdown option; for manually-added series
-    /// not on the user's list, the option doesn't make sense.
+    /// series carries a `synced_from_external_account_id`: the series
+    /// came from the watch-list sync. Gates the menu's "pinned" note
+    /// and the remove dialog's exclusion box. The "Sync from AL/MAL"
+    /// row itself is offered whenever an account is linked.
     can_sync_from_external_account: bool,
     /// "AniList" or "MyAnimeList" — used in the dropdown option label
     /// so the user sees provider-specific copy. Empty when no account
     /// is linked.
     sync_provider_label: String,
     /// #62 — value the dropdown should treat as "selected" so
-    /// only one option highlights. Equals `"sync"` when the series
-    /// is following the external account (sync-tracked + override
-    /// cleared); otherwise equals `monitor_mode`.
+    /// only one option highlights. Equals `"sync"` when an account is
+    /// linked and no manual mode is pinned (the series follows the
+    /// list); otherwise equals `monitor_mode`.
     monitor_mode_select_value: String,
+    /// The Episode monitoring menu's rows
+    /// (`models::monitoring::picker_choices`).
+    monitor_choices: Vec<crate::models::monitoring::MonitorChoice>,
+    /// True when some series in the library is set to Future Seasons.
+    /// The remove dialog then offers its exclusion box for any series,
+    /// since a removed sequel would otherwise be added back.
+    future_seasons_in_use: bool,
     /// #62 — pre-rendered "You: X" badge for the detail page,
     /// formatted per the linked account's `score_format`. `None`
     /// when no account is linked, the user hasn't rated this
@@ -402,6 +413,27 @@ pub struct AnilistSearchQuery {
     pub lang: Option<String>,
 }
 
+/// The rows of a monitor picker for the account that is linked now:
+/// the sync row names the provider, or is disabled with none linked.
+/// For the pages that have no account at hand (the library, Add New);
+/// the series page builds its own from the account it already read.
+pub(crate) async fn monitor_picker_choices(
+    db: &sqlx::SqlitePool,
+) -> Vec<crate::models::monitoring::MonitorChoice> {
+    use crate::models::external_accounts;
+    let provider = external_accounts::get_current(db)
+        .await
+        .ok()
+        .flatten()
+        .map(|account| account.provider);
+    let name = match provider.as_deref() {
+        Some(external_accounts::PROVIDER_ANILIST) => Some("AniList"),
+        Some(external_accounts::PROVIDER_MAL) => Some("MyAnimeList"),
+        _ => None,
+    };
+    crate::models::monitoring::picker_choices(name)
+}
+
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct AddSeriesForm {
     anilist_id: i64,
@@ -415,6 +447,12 @@ pub struct AddSeriesForm {
     status: String,
     episodes: Option<i32>,
     season_year: Option<i32>,
+    /// What the Add New dialog's monitor picker chose: a mode slug or
+    /// `sync` (`models::monitoring::picker_choices`). Left out (the
+    /// series page's own Add button, API callers), a new series gets
+    /// `series::default_monitor_mode`.
+    #[serde(default)]
+    monitor_mode: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

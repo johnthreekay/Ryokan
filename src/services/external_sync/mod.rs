@@ -146,6 +146,48 @@ pub async fn tick_once_or_busy(state: &AppState) -> Result<String, String> {
     tick_once_inner(state, true).await
 }
 
+/// Set from the moment a pass asked for by a monitor picker starts
+/// waiting for the sync lock until it has the lock.
+static CHOICE_SYNC_WAITING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A monitor picker's "Sync from AL/MAL" was chosen for a series: run
+/// a full pass now, so the status the list has for it applies. The
+/// next supervised tick would not do it. That tick is a delta, the
+/// entry on the list has not changed, and the cursor filter drops it,
+/// so the choice would take effect only at the weekly full pass.
+///
+/// Waits for a tick in flight, which may already be past this series,
+/// and then runs its own. Choices made while one such pass is waiting
+/// share it: the lock is first come, first served, so by the time a
+/// later caller gets it, the pass ahead of it has run and has read
+/// that caller's series too. Returns when the list has been applied,
+/// so the Add New flow can search afterwards; everyone else spawns
+/// it. Does nothing with no account linked, and a failure is logged,
+/// not returned: the choice itself was saved.
+pub async fn sync_after_choice(state: &AppState) {
+    use std::sync::atomic::Ordering;
+
+    if !has_linked_account(&state.db).await {
+        return;
+    }
+    let shares_a_waiting_pass = CHOICE_SYNC_WAITING.swap(true, Ordering::SeqCst);
+    let _guard = EXTERNAL_SYNC_LOCK.lock().await;
+    if shares_a_waiting_pass {
+        return;
+    }
+    CHOICE_SYNC_WAITING.store(false, Ordering::SeqCst);
+    if let Err(err) = tick_once_inner(state, true).await {
+        logger::warn(
+            &state.db,
+            LogCategory::ExternalSync,
+            "Watch-list sync after a monitor choice failed",
+            &err,
+        )
+        .await;
+    }
+}
+
 /// True when the sync error string indicates the user's auth token
 /// is dead and re-linking is the fix (vs. transient rate-limits,
 /// network errors, or upstream 5xx). Matches the stable prefixes

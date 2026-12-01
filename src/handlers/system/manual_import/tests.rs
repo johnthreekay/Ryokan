@@ -279,8 +279,29 @@ mod router_tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Import an existing library"));
         assert!(body.contains("Scan folder"));
+        // The sub-page shape: the page's name in the page toolbar, then
+        // the content in `.subpage`, which starts at the library grid's
+        // left edge.
+        assert!(
+            body.contains("<div class=\"page-toolbar\">\n    <h2>Library Import</h2>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("class=\"subpage subpage-narrow tabbed-page\""),
+            "{body}"
+        );
+        // The folder field has its Browse button, which posts what is
+        // typed to the picker and opens its dialog.
+        assert!(body.contains("id=\"import-browse-btn\""), "{body}");
+        assert!(
+            body.contains("hx-post=\"/library/import/browse\"")
+                && body.contains("hx-include=\"#import-path\"")
+                && body.contains("data-modal-open=\"import-browse-modal\""),
+            "{body}"
+        );
+        assert!(body.contains("id=\"import-browse-content\""), "{body}");
         // A sub-page of Library in the app sidebar, with its entry active
-        // and Library itself only marked as the open section.
+        // and Library marked as the section it belongs to.
         assert!(
             body.contains(
                 "href=\"/library/import\" class=\"side-link side-sub active\" aria-current=\"page\""
@@ -301,6 +322,101 @@ mod router_tests {
             body.contains("disabled"),
             "scan button disabled without a media root"
         );
+    }
+
+    #[tokio::test]
+    async fn the_folder_picker_lists_folders_and_escapes_their_names() {
+        // The picker's rows post their own folder back, as JSON in an
+        // attribute. A folder name is whatever the disk holds, so a
+        // quote, an apostrophe, an ampersand and a tag all have to
+        // come through as text and as a path that still works.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let odd = r#"It's "quoted" & <b>"#;
+        std::fs::create_dir(root.join(odd)).unwrap();
+        std::fs::create_dir(root.join("Plain")).unwrap();
+        std::fs::write(root.join("a-file.mkv"), b"x").unwrap();
+
+        let Html(html) = browse(Form(BrowseForm {
+            path: root.to_str().unwrap().to_string(),
+        }))
+        .await;
+
+        // The folder shown, and the button that takes it.
+        assert!(
+            html.contains(&format!("<code>{}</code>", root.display())),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!("data-use-folder=\"{}\"", root.display())),
+            "{html}"
+        );
+        // A way up, since a temp folder is never the root.
+        assert!(html.contains("Up one level"), "{html}");
+        // Folders only.
+        assert!(html.contains("<span>Plain</span>"), "{html}");
+        assert!(!html.contains("a-file.mkv"), "{html}");
+        // The odd name is text, never markup.
+        assert!(!html.contains("<b>"), "{html}");
+        assert!(
+            html.contains("<span>It&#39;s &#34;quoted&#34; &#38; &#60;b&#62;</span>"),
+            "{html}"
+        );
+        // Its row's `hx-vals`, read back the way a browser reads the
+        // attribute, is JSON naming the folder.
+        let needle = "hx-vals='";
+        let vals: Vec<serde_json::Value> = html
+            .match_indices(needle)
+            .map(|(at, _)| {
+                let rest = &html[at + needle.len()..];
+                let raw = &rest[..rest.find('\'').expect("single-quoted attribute")];
+                let text = raw
+                    .replace("&#34;", "\"")
+                    .replace("&#39;", "'")
+                    .replace("&#60;", "<")
+                    .replace("&#62;", ">")
+                    .replace("&#38;", "&");
+                serde_json::from_str(&text).expect("hx-vals is JSON")
+            })
+            .collect();
+        let paths: Vec<&str> = vals.iter().filter_map(|v| v["path"].as_str()).collect();
+        assert!(
+            paths.contains(&root.join(odd).to_str().unwrap()),
+            "{paths:?}"
+        );
+        assert!(paths.contains(&root.join("Plain").to_str().unwrap()));
+        assert!(paths.contains(&root.parent().unwrap().to_str().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn the_folder_picker_answers_for_a_folder_that_is_not_there() {
+        // Always a listing, never an error: htmx would not swap an
+        // error in, and the dialog would sit on "Loading folders".
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("not/here");
+        let Html(html) = browse(Form(BrowseForm {
+            path: missing.to_str().unwrap().to_string(),
+        }))
+        .await;
+        assert!(
+            html.contains(&format!("<code>{}</code>", dir.path().display())),
+            "{html}"
+        );
+        assert!(html.contains("is not a folder Ryokan can see"), "{html}");
+        assert!(
+            !html.contains("This folder has no folders inside it."),
+            "the note stands in for the empty line: {html}"
+        );
+
+        // Nothing typed, or something that is not a path: the top.
+        for typed in ["", "anime"] {
+            let Html(html) = browse(Form(BrowseForm {
+                path: typed.to_string(),
+            }))
+            .await;
+            assert!(html.contains("<code>/</code>"), "{typed:?}: {html}");
+            assert!(!html.contains("Up one level"), "{typed:?}");
+        }
     }
 
     #[tokio::test]

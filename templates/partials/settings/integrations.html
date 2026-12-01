@@ -263,9 +263,9 @@
             {% if external_account.is_some() || !sync_exclusions.is_empty() %}
             {% call ui::field("Sync exclusions") %}
                 {% if sync_exclusions.is_empty() %}
-                <span class="form-hint">Nothing yet. Tick the box that keeps a series off your sync when removing it, and it is listed here.</span>
+                <span class="form-hint">Nothing yet. Tick the box that keeps a series out when removing it, and it is listed here.</span>
                 {% else %}
-                <span class="form-hint">Series kept off the sync when they were removed. A sync does not add them back until you allow them again.</span>
+                <span class="form-hint">Series kept out when they were removed. Neither a sync nor Future Seasons adds them back until you allow them again.</span>
                 <ul class="sync-exclusions">
                     {% for x in sync_exclusions %}
                     {# A button, not a form: this partial sits inside the

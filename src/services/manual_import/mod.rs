@@ -21,6 +21,7 @@
 //! The preview side never mutates the library; [`import`] is the one
 //! place that does, and only from a `Ready` session the user confirmed.
 
+pub mod browse;
 pub mod import;
 pub mod mapping;
 pub mod matching;

@@ -6,6 +6,33 @@ The Wanted page lists the episodes Ryokan still needs. It has two tabs.
 
 Monitored episodes that have aired and are neither in your library nor downloading, grouped by series. Episodes that have not aired yet are not listed, and neither are series you do not monitor.
 
+## What is monitored
+
+Each series has a monitoring mode. You pick it when you add the series. Change it later with **Episode monitoring** in the series page's toolbar. To change several series at once, press **Select** in the library, tick them and press **Set monitor mode**.
+
+| Mode | What Ryokan looks for |
+|---|---|
+| **All Episodes** | Every episode. |
+| **Future Episodes** | Episodes that have not aired yet. |
+| **Missing Episodes** | Aired episodes that are not in your library. |
+| **Existing Episodes** | Only the episodes you already have. |
+| **Sync from AniList / MyAnimeList** | Whatever the series' status on your linked list says. See [Watch-list sync](external-accounts.md#watch-list-sync). It can only be picked while an account is linked. |
+| **Future Seasons** | None of this series' own episodes. When a sequel is announced or starts airing, Ryokan adds it to the library with **Future Episodes**. |
+| **None** | Nothing. |
+
+The bookmark at the left of an episode's row turns monitoring on or off for that one episode.
+
+### Future Seasons
+
+On AniList a new season is a separate entry, linked to the one before it as its sequel. A series set to **Future Seasons** watches for those entries.
+
+- Ryokan looks when it refreshes the series' details, which happens about twice a day, and when you press **Refresh and scan** on its page.
+- A sequel is added while it is announced or airing. A season that had already finished is not added. The season after it still is.
+- A film that continues the story counts as a sequel.
+- The added series is set to **Future Episodes**. Change it on its own page like any other.
+- If you remove an added sequel, tick the box that keeps it out when you remove it. Otherwise it is added again at the next check. You can undo that under Settings → Connections, in **Sync exclusions**.
+- It needs AniList. A series that was added from MyAnimeList while AniList was unreachable is not checked.
+
 ## Quality cutoff unmet
 
 Episodes you have whose quality is below your cutoff (Settings → Quality & Releases), with the quality of the current file. Only series that allow upgrades are listed. The daily upgrade search works through this same list.

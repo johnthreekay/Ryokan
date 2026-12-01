@@ -5,13 +5,15 @@
 
 {% block content %}
 {# The import wizard, a sub-page of Library in the app sidebar
-   (`page` is `library_import`). It keeps the `.tabbed-*` wrappers it
-   shared with System, and its own route, because it has states
-   (scanning / preview / importing / report) and HTMX card swaps. #}
-<div class="tabbed-page">
-<div class="tabbed-page-header">
+   (`page` is `library_import`): the page toolbar with the page's
+   name, then the content at the library grid's left edge (`.subpage`,
+   topbar.css). It keeps the `.tabbed-*` wrappers it shared with
+   System, and its own route, because it has states (scanning /
+   preview / importing / report) and HTMX card swaps. #}
+<div class="page-toolbar">
     <h2>Library Import</h2>
 </div>
+<div class="subpage subpage-narrow tabbed-page">
 <div class="tabbed-layout">
 <div class="tabbed-content">
 
@@ -31,8 +33,20 @@
 {% endif %}
 
 <form method="post" action="/library/import" class="import-start-form settings-form">
-    {% call ui::field("Folder to scan", for_id = "import-path") %}
-        <input type="text" id="import-path" name="path" value="{{ form.path }}" placeholder="/mnt/anime" autocomplete="off" spellcheck="false" required>
+    {# Browse opens the folder picker (the dialog after this form) on
+       the folder typed so far, or the nearest one above it that
+       exists. `hx-include` sends the field; the button sits in the
+       form, so the form's other fields go along and are ignored. #}
+    {% call ui::field("Folder to scan", for_id = "import-path", field_hint = "Type the folder as Ryokan sees it, or press Browse to pick from the folders it can see.") %}
+        <div class="import-path-row">
+            <input type="text" id="import-path" name="path" value="{{ form.path }}" placeholder="/mnt/anime" autocomplete="off" spellcheck="false" required>
+            <button type="button" class="btn btn-secondary" id="import-browse-btn"
+                    data-modal-open="import-browse-modal"
+                    hx-post="/library/import/browse"
+                    hx-include="#import-path"
+                    hx-target="#import-browse-content"
+                    hx-swap="innerHTML">Browse</button>
+        </div>
     {% endcall %}
     {% call ui::field("How files reach the media root", for_id = "import-mode") %}
         <select id="import-mode" name="mode">
@@ -53,6 +67,16 @@
         <button type="submit" class="btn btn-primary"{% if media_root.is_empty() %} disabled{% endif %}>Scan folder</button>
     </div>
 </form>
+
+{# The folder picker. Outside the form, so a click in it never submits
+   the scan. Its body and footer both come from the server
+   (`partials/system/import_browse.html`) into `#import-browse-content`,
+   which is `display: contents` so they lay out as the dialog's own. #}
+{% call ui::modal("import-browse-modal", "Choose a folder", max_width = "560px") %}
+        <div id="import-browse-content" class="import-browse-content">
+            <div class="modal-body"><p class="form-hint">Loading folders...</p></div>
+        </div>
+{% endcall %}
 
 {% if !recent.is_empty() %}
 <section class="import-recent">

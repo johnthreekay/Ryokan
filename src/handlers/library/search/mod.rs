@@ -225,9 +225,10 @@ struct SearchResultRow {
     entry: anilist::AnimeEntry,
     title: String,
     subtitle: String,
-    format_display: String,
-    episodes_display: String,
-    status_class: String,
+    /// The boxes under the title, the ones the series page shows for
+    /// the same facts: format, episode count and year, whichever of
+    /// them the provider knows.
+    tags: Vec<String>,
     status_label: String,
     external_href: Option<String>,
     source_label: &'static str,
@@ -317,6 +318,25 @@ fn pick_title<'a>(entry: &'a anilist::AnimeEntry, lang: &str) -> &'a str {
     }
 }
 
+/// A result card's boxes: the format, the episode count and the year,
+/// in the order the series page shows them, each only when known, so
+/// an unannounced count is left out and not shown as a question mark.
+fn result_tags(entry: &anilist::AnimeEntry) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::with_capacity(3);
+    if !entry.format.is_empty() {
+        tags.push(entry.format.replace('_', " "));
+    }
+    match entry.episodes {
+        Some(1) => tags.push("1 ep".to_string()),
+        Some(n) => tags.push(format!("{n} eps")),
+        None => {}
+    }
+    if let Some(year) = entry.season_year {
+        tags.push(year.to_string());
+    }
+    tags
+}
+
 fn build_search_results_partial(
     entries: Vec<anilist::AnimeEntry>,
     lang: &str,
@@ -339,16 +359,7 @@ fn build_search_results_partial(
             } else {
                 entry.title_native.clone()
             };
-            let format_display = if entry.format.is_empty() {
-                "TBA".to_string()
-            } else {
-                entry.format.replace('_', " ")
-            };
-            let episodes_display = match entry.episodes {
-                Some(n) => format!("{n} eps"),
-                None => "?".to_string(),
-            };
-            let status_class = entry.status.to_lowercase();
+            let tags = result_tags(&entry);
             let status_label = if !entry.status_display.is_empty() {
                 entry.status_display.replace('_', " ")
             } else {
@@ -374,9 +385,7 @@ fn build_search_results_partial(
                 entry,
                 title,
                 subtitle,
-                format_display,
-                episodes_display,
-                status_class,
+                tags,
                 status_label,
                 external_href,
                 source_label,

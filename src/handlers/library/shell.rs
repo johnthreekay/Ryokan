@@ -161,6 +161,12 @@ pub struct AddPageQuery {
     /// Text to search for as the page opens (`/library/add?q=toaru`).
     #[serde(default)]
     pub q: String,
+    /// `mal` when the search is to ask MyAnimeList; anything else is
+    /// AniList. The page keeps both in its address as the box and the
+    /// source buttons change (add_series.js), so a refresh, Back or a
+    /// shared link shows the same results.
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Template)]
@@ -169,6 +175,10 @@ struct AddTemplate {
     page: String,
     title_language: String,
     query: String,
+    /// The source buttons are drawn for MyAnimeList (`?source=mal`).
+    source_mal: bool,
+    /// The monitor dialog's rows (`monitor_picker_choices`).
+    monitor_choices: Vec<crate::models::monitoring::MonitorChoice>,
 }
 
 /// `GET /library/add`: the Add New page, a sub-page of Library. It is
@@ -190,6 +200,8 @@ pub async fn add_page(
         page: "library_add".to_string(),
         title_language,
         query: q.q.trim().to_string(),
+        source_mal: q.source.trim().eq_ignore_ascii_case("mal"),
+        monitor_choices: super::monitor_picker_choices(&state.db).await,
     };
     Html(template.render().unwrap_or_default())
 }
@@ -370,11 +382,23 @@ mod tests {
             State(state),
             Query(AddPageQuery {
                 q: "  toaru \"x\" ".to_string(),
+                source: String::new(),
             }),
         )
         .await
         .0;
         assert!(body.contains("value=\"toaru &#34;x&#34;\""), "{body}");
+        // With no source in the address the page is drawn for AniList.
+        assert!(
+            body.contains("data-source=\"al\" aria-pressed=\"true\"")
+                && body.contains("data-source=\"mal\" aria-pressed=\"false\""),
+            "{body}"
+        );
+        // The search input writes the page's address as it searches.
+        assert!(
+            body.contains("hx-on::config:request=\"syncAddSearchUrl()\""),
+            "{body}"
+        );
         assert!(
             body.contains(
                 "href=\"/library/add\" class=\"side-link side-sub active\" aria-current=\"page\""
@@ -385,5 +409,46 @@ mod tests {
             body.contains("href=\"/\" class=\"side-link active-parent\""),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn add_page_is_drawn_for_the_source_in_its_address() {
+        // `?source=mal` is what the page writes while MyAnimeList is
+        // the source, so a refresh has to come back drawn that way and
+        // not flash AniList until the script has run.
+        for (source, mal) in [
+            ("mal", true),
+            (" MAL ", true),
+            ("al", false),
+            ("nope", false),
+        ] {
+            let db = in_memory_pool().await;
+            let state = build_test_app_state(db, None);
+            let body = add_page(
+                State(state),
+                Query(AddPageQuery {
+                    q: String::new(),
+                    source: source.to_string(),
+                }),
+            )
+            .await
+            .0;
+            let (al, other) = if mal {
+                ("false", "true")
+            } else {
+                ("true", "false")
+            };
+            assert!(
+                body.contains(&format!("data-source=\"al\" aria-pressed=\"{al}\""))
+                    && body.contains(&format!("data-source=\"mal\" aria-pressed=\"{other}\"")),
+                "{source:?}: {body}"
+            );
+            let filled = if mal {
+                "btn-primary\" data-source=\"mal\""
+            } else {
+                "btn-primary\" data-source=\"al\""
+            };
+            assert!(body.contains(filled), "{source:?}: {body}");
+        }
     }
 }
