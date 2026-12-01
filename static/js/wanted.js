@@ -156,6 +156,7 @@
         // search to run (the whole wanted set, or the one episode).
         fetch(url, { headers: { 'HX-Request': 'true' }, signal: req.signal })
             .then(async function (resp) {
+                if (sessionEnded(resp)) return;
                 var html = await resp.text();
                 if (req.seq !== menuReq.seq) return;
                 if (!resp.ok) {
@@ -224,6 +225,7 @@
         // `supersede`.
         fetch(url, { headers: { 'HX-Request': 'true' }, signal: req.signal })
             .then(async function (resp) {
+                if (sessionEnded(resp)) return;
                 var html = await resp.text();
                 if (req.seq !== searchReq.seq) return;
                 if (!resp.ok) {
@@ -306,6 +308,19 @@
         if (t && t.closest && t.closest('.dropdown-menu')) return;
         closeDropdowns();
     }, true);
+
+    // These fetches are marked as htmx requests (the handlers answer
+    // them with the partial), so when the session has ended they get
+    // the htmx answer too: an empty 200 with `HX-Redirect`, which
+    // `fetch` does nothing with. Read as content it was an empty menu
+    // ("Nothing is wanted for this series") or a blank results area.
+    // Go where it points.
+    function sessionEnded(resp) {
+        var to = resp.headers.get('HX-Redirect');
+        if (!to) return false;
+        window.location.assign(to);
+        return true;
+    }
 
     function closeWantedInteractive() {
         window.ryokanModal.close(isearchModal());

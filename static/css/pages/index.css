@@ -540,7 +540,11 @@
 .bulk-action-toolbar {
     position: fixed;
     bottom: 24px;
-    left: 50%;
+    /* The middle of the content area, not of the window: centered on
+       the window, its left end was under the docked sidebar from 901px
+       to about 970px. `--shell-inset` is 0 where the sidebar is a
+       drawer, and this is then plain 50%. */
+    left: calc(var(--shell-inset) + (100% - var(--shell-inset)) / 2);
     transform: translateX(-50%) translateY(140%);
     background: rgba(var(--bg-card-rgb), 0.92);
     backdrop-filter: blur(16px) saturate(140%);

@@ -1492,6 +1492,71 @@ mod handler_endpoints {
     ///   - format / episode / status badges,
     ///   - the `data-entry` JSON parses back to the same `id`, which
     ///     is what `addSeries(id, this)` in `static/js/index.js` reads.
+    /// A result that is already in the library links to its page; it
+    /// has no Add button. Adding it again went through the monitor
+    /// picker, whose preselected "All episodes" pinned the series'
+    /// monitoring over whatever it had been set to.
+    #[tokio::test]
+    async fn a_result_already_in_the_library_links_to_it() {
+        use crate::services::anilist::AnimeEntry;
+        use askama::Template;
+
+        let entry = |id: i64, id_mal: Option<i64>, title: &str, source: &str| AnimeEntry {
+            id,
+            id_mal,
+            title_romaji: title.into(),
+            title_english: title.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(12),
+            season_year: None,
+            source: source.into(),
+            average_score: None,
+        };
+        let db = crate::test_support::in_memory_pool().await;
+        // One series known by its AniList id, one added through the MAL
+        // fallback (negative id, found by its MAL id).
+        let by_anilist = crate::test_support::seed_series(&db, 21, "Tracked").await;
+        let by_mal = crate::test_support::seed_series(&db, -9876, "Tracked By MAL").await;
+        sqlx::query("UPDATE series SET mal_id = 9876 WHERE id = ?")
+            .bind(by_mal)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let library = super::super::LibraryIds::load(&db).await;
+        let html = super::super::build_search_results_partial(
+            vec![
+                entry(21, None, "Tracked", "al"),
+                entry(-9876, Some(9876), "Tracked By MAL", "mal"),
+                entry(555, None, "Not Tracked", "al"),
+            ],
+            "english",
+            &library,
+        )
+        .render()
+        .expect("partial renders");
+
+        assert!(
+            html.contains(&format!(r#"href="/series/{by_anilist}""#)),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(r#"href="/series/{by_mal}""#)),
+            "{html}"
+        );
+        assert_eq!(html.matches("In library").count(), 2, "{html}");
+        assert_eq!(
+            html.matches("addSeries(").count(),
+            1,
+            "only the series that is not in the library can be added: {html}"
+        );
+        assert!(html.contains("addSeries(555, this)"), "{html}");
+    }
+
     #[test]
     fn htmx_partial_renders_expected_markers_and_data_entry() {
         use crate::services::anilist::AnimeEntry;
@@ -1530,7 +1595,11 @@ mod handler_endpoints {
             },
         ];
 
-        let partial = super::super::build_search_results_partial(entries, "english");
+        let partial = super::super::build_search_results_partial(
+            entries,
+            "english",
+            &super::super::LibraryIds::default(),
+        );
         let html = partial.render().expect("partial renders");
 
         // AL row: external link to anilist.co with the AL id, format

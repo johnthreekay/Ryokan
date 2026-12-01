@@ -52,7 +52,21 @@ function setMonitorModeValue(value) {
     menu.querySelectorAll('[data-monitor-mode]').forEach(function (row) {
         row.classList.toggle('active', row.dataset.monitorMode === value);
     });
+    nameMonitorMode(menu);
 }
+
+// The mode in force, in the menu button's tooltip: the mode itself is
+// only shown inside the menu, so this is how to see it without opening
+// one on every series.
+function nameMonitorMode(menu) {
+    const trigger = menu.querySelector('[data-menu-trigger]');
+    const active = menu.querySelector('[data-monitor-mode].active');
+    if (trigger && active) trigger.title = 'Episode monitoring: ' + active.textContent.trim();
+}
+(function () {
+    const menu = document.getElementById('monitor-mode');
+    if (menu) nameMonitorMode(menu);
+})();
 
 function monitorModeCanSync() {
     return !!document.querySelector('#monitor-mode [data-monitor-mode="sync"]');

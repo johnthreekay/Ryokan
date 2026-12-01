@@ -257,12 +257,10 @@ pub(crate) struct ExternalAccountView {
     /// ago", "2 hours ago", "3 days ago"). Computed server-side
     /// once per render so the template doesn't carry the time math.
     pub last_sync_label: String,
-    /// Raw unix timestamp the live-updater JS keys off via
-    /// `data-relative-time`. `None` when no sync has succeeded yet
-    /// (the JS skips the element in that case so "Never" stays
-    /// rendered as-is). Splitting this out from the label lets the
-    /// initial render stay correct when JS is disabled while the
-    /// JS path keeps the label fresh between page loads.
+    /// Raw unix timestamp for the label's `data-ts` attribute, which
+    /// base.js keeps ticking like every other "time ago" in the app.
+    /// `None` when no sync has succeeded yet, and the template then
+    /// renders "Never" with no such element.
     pub last_sync_unix_ts: Option<i64>,
 }
 

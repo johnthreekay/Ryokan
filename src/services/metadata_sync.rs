@@ -58,7 +58,7 @@ fn is_authoritative_detail(tracked: &series::Series, detail: &anilist::AnimeDeta
 /// positive AL id or a negative MAL fallback marker. A zero here
 /// would mis-route an AL canonical response to Kitsu, so the
 /// debug_assert in this function pins the contract.
-fn provider_category_for_detail(
+pub(crate) fn provider_category_for_detail(
     tracked: &series::Series,
     detail: &anilist::AnimeDetail,
 ) -> LogCategory {

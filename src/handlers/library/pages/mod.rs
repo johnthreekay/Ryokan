@@ -154,6 +154,22 @@ pub async fn index(
         library.retain(|s| super::shell::title_matches(s, &needle));
     }
 
+    // The Filter menu's status choice. Four of the five read only the
+    // series row, so they are applied here, before the folder scan
+    // below: only the cards that will be shown pay for it. "Missing"
+    // needs the card's own count and is applied after.
+    let status_filter = match q.filter.as_deref().unwrap_or("") {
+        v @ ("monitored" | "unmonitored" | "continuing" | "ended" | "missing") => v,
+        _ => "",
+    };
+    library.retain(|s| match status_filter {
+        "monitored" => s.monitor_mode != "none",
+        "unmonitored" => s.monitor_mode == "none",
+        "continuing" => !series_has_ended(&s.status),
+        "ended" => series_has_ended(&s.status),
+        _ => true,
+    });
+
     // #62 — sort-by-user-score. SQL already returned series
     // ordered by added_at DESC ("recent"); this is an opt-in
     // re-sort applied AFTER filters so the displayed order matches
@@ -259,12 +275,14 @@ pub async fn index(
         .iter()
         .map(|s| (s.id, s.folder_name.clone()))
         .collect();
-    let (disk_map, aired_map, tag_rows) = tokio::join!(
+    let (disk_map, aired_map, tag_rows, monitored_map) = tokio::join!(
         media::scan_series_folders_batch(&media_root, folder_list),
         local_metadata::aired_episode_counts(&state.db),
         episode_tags::active_states_all_series(&state.db),
+        monitoring::get_monitored_all_series(&state.db),
     );
     let aired_map = aired_map.unwrap_or_default();
+    let monitored_map = monitored_map.unwrap_or_default();
     let mut completed_by_series: HashMap<i64, std::collections::HashSet<i32>> = HashMap::new();
     let mut downloading_series: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for (sid, ep, tag_state) in tag_rows.unwrap_or_default() {
@@ -319,11 +337,26 @@ pub async fn index(
             // zero on-disk episodes — an invisible "in flight" state
             // defeats the point of the bar.
             let pct = if downloading { pct.max(6) } else { pct };
+            // Aired episodes that are monitored and not here: what
+            // the Wanted page lists for the series, and what Sonarr
+            // means by "missing". An aired episode nobody asked for
+            // (everything before the join point under the default
+            // `future` mode) is absent, not missing: counting those
+            // turned a series red, and listed it under Filter >
+            // Missing, while Wanted had nothing to search for.
+            let wanted_missing = if s.monitor_mode == "none" {
+                0
+            } else {
+                monitored_map.get(&s.id).map_or(0, |eps| {
+                    eps.iter()
+                        .filter(|ep| **ep >= 1 && i64::from(**ep) <= aired && !have.contains(*ep))
+                        .count()
+                })
+            };
             // Sonarr's key: in flight beats everything, then missing
-            // (split by whether the series is monitored), then complete
-            // (split by whether it is still airing). A series with
-            // nothing aired yet has nothing missing, so it is complete.
-            let monitored = s.monitor_mode != "none";
+            // (red when a missing episode is monitored, orange when
+            // none of them is), then complete (split by whether the
+            // series is still airing).
             let ended = series_has_ended(&s.status);
             let (card_state, label) = if downloading && aired == 0 {
                 // A grab ahead of the first air date: no count to give.
@@ -333,7 +366,7 @@ pub async fn index(
                     "downloading",
                     format!("Downloading: {downloaded} of {aired} aired episodes on disk"),
                 )
-            } else if downloaded < aired && monitored {
+            } else if wanted_missing > 0 {
                 (
                     "missing",
                     format!(
@@ -347,13 +380,24 @@ pub async fn index(
                         "Missing episodes, not monitored: {downloaded} of {aired} aired episodes downloaded"
                     ),
                 )
+            } else if aired == 0 {
+                // Nothing to count against: not aired yet, or a series
+                // whose episode count no provider has given. Before
+                // the finished check, which would call the second kind
+                // "all 0 episodes downloaded".
+                (
+                    "continuing",
+                    if ended {
+                        "No episode count known yet".to_string()
+                    } else {
+                        "Continuing: nothing has aired yet".to_string()
+                    },
+                )
             } else if ended {
                 (
                     "ended",
                     format!("Ended: all {aired} episodes downloaded"),
                 )
-            } else if aired == 0 {
-                ("continuing", "Continuing: nothing has aired yet".to_string())
             } else {
                 (
                     "continuing",
@@ -365,26 +409,19 @@ pub async fn index(
                 downloaded,
                 aired,
                 pct,
+                missing: wanted_missing > 0,
                 label,
             };
             (s, progress)
         })
         .collect();
 
-    // The Filter menu's status choice, applied here because it reads
-    // the card's own summary (what is missing) as well as the series.
-    let status_filter = match q.filter.as_deref().unwrap_or("") {
-        v @ ("monitored" | "unmonitored" | "continuing" | "ended" | "missing") => v,
-        _ => "",
-    };
-    cards.retain(|(s, prog)| match status_filter {
-        "monitored" => s.monitor_mode != "none",
-        "unmonitored" => s.monitor_mode == "none",
-        "continuing" => !series_has_ended(&s.status),
-        "ended" => series_has_ended(&s.status),
-        "missing" => prog.state.starts_with("missing"),
-        _ => true,
-    });
+    // "Missing episodes" goes by the count, not by the bar's color: a
+    // series with one episode downloading and ten missing is purple
+    // and still has missing episodes.
+    if status_filter == "missing" {
+        cards.retain(|(_, prog)| prog.missing);
+    }
 
     // Sort menu. A key's row applies that key's default direction
     // (newest first, A to Z, highest score first); the active key's
@@ -484,6 +521,16 @@ pub async fn index(
         .as_ref()
         .map(|c| !c.recycle_bin_path.trim().is_empty())
         .unwrap_or(false);
+    let recycle_count = if recycle_enabled {
+        crate::services::recycle::cached_entry_count(
+            cfg.as_ref()
+                .map(|c| c.recycle_bin_path.as_str())
+                .unwrap_or(""),
+        )
+        .await
+    } else {
+        0
+    };
     let template = IndexTemplate {
         page: "library".to_string(),
         cards,
@@ -505,6 +552,9 @@ pub async fn index(
         filter_label,
         filtered,
         recycle_enabled,
+        recycle_count,
+        sort_value,
+        status_filter: status_filter.to_string(),
     };
     Html(template.render().unwrap_or_default())
 }

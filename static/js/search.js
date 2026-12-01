@@ -157,6 +157,9 @@ function loadMore() {
             document.getElementById('results-body').insertAdjacentHTML('beforeend', data.rows);
             const cards = document.getElementById('results-cards');
             if (cards) cards.insertAdjacentHTML('beforeend', data.cards);
+            // The new rows go where the column sort in force puts
+            // them, not under the rows already there.
+            if (typeof window.__ryokanSearchResort === 'function') window.__ryokanSearchResort();
 
             totalResults += data.count;
             nextPage++;
@@ -174,6 +177,9 @@ function loadMore() {
         .catch(err => {
             btn.disabled = false;
             btn.textContent = `Load page ${nextPage}`;
+            // Say so: the button going back to its label alone looked
+            // like nothing had been pressed.
+            status.textContent = 'The next page could not be loaded. Try again.';
             console.error('Load more failed:', err);
         });
 }
@@ -257,6 +263,9 @@ function grabRelease(url, btn) {
         // copy. Series title (when applicable) is rendered into the
         // toast body so the user sees what got linked or added.
         if (!result.ok) {
+            // Enabled again: a grab that failed can be tried again
+            // without reloading the page.
+            btn.disabled = false;
             btn.textContent = 'Error';
             btn.classList.add('btn-error');
             if (window.ryokanToast) {
@@ -339,6 +348,7 @@ function grabRelease(url, btn) {
         }
     })
     .catch(() => {
+        btn.disabled = false;
         btn.textContent = 'Error';
         btn.classList.add('btn-error');
         if (window.ryokanToast) {
@@ -548,6 +558,15 @@ function cancelGrabbedRelease(hash, btn) {
             sortRows(tbody, key, dir);
         }
     }
+    // The sort in force, run again: for rows "Load more" has added.
+    window.__ryokanSearchResort = function () {
+        const table = document.getElementById('results-table');
+        const tbody = document.getElementById('results-body');
+        const current = table && table.querySelector('th.sortable.sort-asc, th.sortable.sort-desc');
+        if (!tbody || !current) return;
+        sortRows(tbody, current.dataset.sortKey, current.classList.contains('sort-asc') ? 'asc' : 'desc');
+    };
+
     // Use the page-lifecycle helper so the bind fires AFTER htmx
     // settles each body swap. Direct script-execution-time binding
     // was racy under boost: the script tag runs as part of htmx's

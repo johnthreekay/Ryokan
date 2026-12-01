@@ -1,17 +1,5 @@
 /* pages/series.css — auto-split from style.css. */
 
-@media (max-width: 640px) {
-    .season-section {
-        background: transparent;
-        border: none;
-        border-radius: 0;
-        overflow: visible;
-        margin-bottom: 20px;
-    }
-    .season-header { padding: 10px 0; }
-    .season-body { border-top: none; padding-top: 6px; }
-}
-
 .remove-series-modal {
     max-width: 540px;
 }
@@ -160,6 +148,14 @@
     overflow: hidden;
     margin-top: -32px;
     margin-bottom: -60px;
+}
+
+/* Under the page toolbar the banner starts where the toolbar ends. The
+   -32px above is for a banner that is first in the content; after the
+   toolbar it collapses with the toolbar's 24px bottom margin and left
+   the banner's top 8px behind the toolbar. */
+.page-toolbar + .detail-banner {
+    margin-top: -24px;
 }
 
 .detail-banner img {
@@ -489,6 +485,18 @@
    other columns spread out. */
 .episode-table thead th.ep-col-num { text-align: center; }
 .episode-table thead th.ep-col-actions { text-align: right; }
+.episode-table thead th.ep-col-size { text-align: right; }
+
+/* A table wider than its card scrolls sideways inside it. The card
+   clips (`overflow: hidden` on `.season-section`, for its corners), and
+   with the File name and Size columns turned on at a narrower window
+   the Actions column was cut off with no way to reach it. A phone lays
+   the rows out as a grid and has nothing to scroll. */
+@media (min-width: 641px) {
+    .season-body {
+        overflow-x: auto;
+    }
+}
 
 .episode-table tbody tr {
     transition: background 0.1s;
@@ -516,23 +524,35 @@
 
 .ep-col-quality { width: 140px; text-align: center; }
 
-/* Optional columns, off until turned on in Table options. */
-.ep-col-file {
-    max-width: 280px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+/* Optional columns, off until turned on in Table options. The type
+   is the cells' only: the headings keep the table's own. */
+td.ep-col-file {
     font-family: var(--font-mono);
     font-size: 11px;
     color: var(--text-dim);
 }
 
+/* The name is cut to 280px with an ellipsis on a block inside the
+   cell. On the cell itself `max-width` is not a limit the table has to
+   honor (Firefox ignores it there), and with `nowrap` the column was
+   as wide as the longest file name. */
+.ep-file-name {
+    display: block;
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .ep-col-size {
     width: 84px;
+    white-space: nowrap;
+}
+td.ep-col-size {
+    text-align: right;
     font-family: var(--font-mono);
     font-size: 12px;
     color: var(--text-dim);
-    white-space: nowrap;
 }
 
 /* Table options: `<html data-ep-hide>` lists the columns the browser
@@ -741,7 +761,10 @@ html:not([data-ep-hide]) .ep-col-size {
     }
     .ep-col-status { grid-area: status; width: auto; }
     .ep-col-num { grid-area: num; width: auto; text-align: left; }
-    .ep-col-monitor { grid-area: mon; width: auto; }
+    /* `.episode-table` in front: the base rule for this cell comes
+       later in the file and would otherwise win. The bookmark's size
+       below, the same. */
+    .episode-table .ep-col-monitor { grid-area: mon; width: auto; }
     .ep-col-title {
         grid-area: title;
         min-width: 0;
@@ -782,7 +805,7 @@ html:not([data-ep-hide]) .ep-col-size {
         padding: 0;
         margin: 0 0 0 6px;
     }
-    .ep-mon-btn { width: 36px; height: 36px; }
+    .episode-table .ep-mon-btn { width: 36px; height: 36px; }
 }
 
 .season-body {

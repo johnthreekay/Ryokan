@@ -19,7 +19,7 @@ Click an episode to open its series page.
 
 ## Filtering
 
-- **Search** matches romaji, English and native titles, so "attack on titan" finds *Shingeki no Kyojin*.
+- The **Filter by series…** box matches romaji, English and native titles, so "attack on titan" finds *Shingeki no Kyojin*.
 - **Monitored only** hides series that are not monitored.
 
 ## Subscribing from your calendar app

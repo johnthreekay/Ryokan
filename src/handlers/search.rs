@@ -26,6 +26,14 @@ struct SearchTemplate {
     /// Why the search has no results when Nyaa did not answer it; the
     /// page says so instead of "No results". Empty otherwise.
     search_error: String,
+    /// The search's own category, filter and uploader, rendered back
+    /// into the form. "Load more" reads the form for the next page, and
+    /// a form that had gone back to its defaults fetched page 2 of a
+    /// different search (every uploader's releases under one
+    /// uploader's first page).
+    category: String,
+    filter: String,
+    uploader: String,
 }
 
 async fn load_grab_preview_mode(state: &AppState) -> String {
@@ -170,6 +178,9 @@ pub async fn search_page(State(state): State<AppState>) -> Html<String> {
         grab_preview_mode,
         title_language,
         search_error: String::new(),
+        category: String::new(),
+        filter: String::new(),
+        uploader: String::new(),
     };
     Html(template.render().unwrap_or_default())
 }
@@ -181,9 +192,9 @@ pub async fn search_submit(
     let opts = build_opts(
         &state,
         form.query.clone(),
-        form.category,
-        form.filter,
-        form.uploader,
+        form.category.clone(),
+        form.filter.clone(),
+        form.uploader.clone(),
     )
     .await;
 
@@ -242,6 +253,9 @@ pub async fn search_submit(
         grab_preview_mode,
         title_language,
         search_error,
+        category: form.category,
+        filter: form.filter,
+        uploader: form.uploader,
     };
     Html(template.render().unwrap_or_default())
 }
@@ -845,6 +859,37 @@ mod tests {
                 Ok(_) => panic!("{bad} was accepted"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    //! The results page renders the search's own options back into the
+    //! form, because "Load more" reads the form for the next page.
+    use super::*;
+
+    #[test]
+    fn the_results_page_keeps_the_search_s_category_filter_and_uploader() {
+        let html = SearchTemplate {
+            page: "search".to_string(),
+            results: Vec::new(),
+            query: "frieren".to_string(),
+            searched: true,
+            has_next: false,
+            grab_preview_mode: "batches_only".to_string(),
+            title_language: "english".to_string(),
+            search_error: String::new(),
+            category: "1_2".to_string(),
+            filter: "2".to_string(),
+            uploader: "Subs\"Please".to_string(),
+        }
+        .render()
+        .expect("search page renders");
+        assert!(html.contains(r#"<option value="1_2" selected>"#), "{html}");
+        assert!(html.contains(r#"<option value="2" selected>"#), "{html}");
+        assert!(!html.contains(r#"<option value="1_0" selected>"#), "{html}");
+        // Escaped: an uploader name is typed text.
+        assert!(html.contains(r#"value="Subs&#34;Please""#), "{html}");
     }
 }
 

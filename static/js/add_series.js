@@ -111,6 +111,18 @@ function confirmMonitoringVals() {
     };
 }
 
+// The monitor picker has no way out but Confirm, on purpose (no X): by
+// the time it shows, the series is in the library, and leaving by
+// Escape or a click outside left it there in its default mode with no
+// search started and the page still saying "Added". The dialog
+// controller asks before it closes one; this says no.
+if (!window.__ryokanMonitorPickerStays) {
+    window.__ryokanMonitorPickerStays = true;
+    document.addEventListener('ryokan:modal-close', function (ev) {
+        if (ev.target && ev.target.id === 'monitor-modal') ev.preventDefault();
+    });
+}
+
 // `/library/add?q=toaru` arrives with the box filled in by the server:
 // run that search as the page opens, and put the cursor in the box.
 // Through the lifecycle helper so it also runs when a boosted
@@ -120,6 +132,12 @@ var mountAddSeriesPage = function () {
     if (!input) return;
     if (input.dataset.ryokanAddMounted === '1') return;
     input.dataset.ryokanAddMounted = '1';
+    // The Source choice is kept for the session while the page always
+    // arrives with AniList marked: show the one that is in force, or a
+    // search opened from the top bar ran on MAL under an AniList label.
+    document.querySelectorAll('.search-source-toggle .btn-pill').forEach(function (b) {
+        b.classList.toggle('active', b.dataset.source === window.currentSearchSource);
+    });
     input.focus();
     // Not before htmx has wired the input. On a full load this file
     // runs ahead of DOMContentLoaded, which is when htmx processes the

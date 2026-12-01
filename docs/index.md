@@ -18,7 +18,7 @@ Guides:
 
 1. **[Quick start](quick-start.md)**: from installing Docker to a first episode.
 2. **[Docker installation](install.md)**: setting up a basic install of Ryokan.
-3. **[Configuration](configuration.md)**: what each Settings tab does.
+3. **[Configuration](configuration.md)**: what each Settings section does.
 4. **[Download clients](download-clients.md)**: setup notes for each client.
 5. **[External accounts](external-accounts.md)**: linking AniList/MAL.
 

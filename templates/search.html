@@ -11,14 +11,14 @@
 <form method="post" action="/search" class="search-bar" id="search-form">
     <input type="text" name="query" id="search-query" placeholder="Search for anime releases..." value="{{ query }}" autofocus>
     <select name="category" id="search-category">
-        <option value="1_0">Anime - All</option>
-        <option value="1_2">Anime - English</option>
-        <option value="1_4">Anime - Raw</option>
+        <option value="1_0"{% if category == "1_0" %} selected{% endif %}>Anime - All</option>
+        <option value="1_2"{% if category == "1_2" %} selected{% endif %}>Anime - English</option>
+        <option value="1_4"{% if category == "1_4" %} selected{% endif %}>Anime - Raw</option>
     </select>
     <select name="filter" id="search-filter">
-        <option value="0">No filter</option>
-        <option value="1">No remakes</option>
-        <option value="2">Trusted only</option>
+        <option value="0"{% if filter == "0" %} selected{% endif %}>No filter</option>
+        <option value="1"{% if filter == "1" %} selected{% endif %}>No remakes</option>
+        <option value="2"{% if filter == "2" %} selected{% endif %}>Trusted only</option>
     </select>
     {# `name="uploader"` deliberately, NOT `name="user"`: browsers heuristically
        autofill any text input named `user` / `username` / `email` from saved
@@ -27,7 +27,7 @@
        `name="uploader"` doesn't trip the heuristic. `autocomplete="off"` is a
        belt-and-braces defense; some browsers respect it, some don't, but the
        distinct field name is what does the heavy lifting. #}
-    <input type="text" name="uploader" id="search-user" placeholder="Uploader (optional)" class="search-user" autocomplete="off">
+    <input type="text" name="uploader" id="search-user" placeholder="Uploader (optional)" class="search-user" autocomplete="off" value="{{ uploader }}">
     <button type="submit" class="btn btn-primary">Search</button>
 </form>
 {% if searched %}

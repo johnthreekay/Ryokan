@@ -130,6 +130,11 @@ function pollLogs() {
     fetch('/system/logs/rows?' + params.toString())
         .then(r => (r.ok ? r.text() : ''))
         .then(html => {
+            // Asked for one panel, answered into another: a filter
+            // change, a page jump or Clear swaps #logs-panel while the
+            // request is out, and these rows belong to the old one
+            // (another filter's entries, or rows just cleared).
+            if (document.getElementById('logs-panel') !== panel) return;
             // Rows parse only where rows may be: a template's content.
             const fresh = document.createElement('template');
             fresh.innerHTML = html;

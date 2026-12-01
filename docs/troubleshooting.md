@@ -28,7 +28,7 @@ The download finished but the file has not been placed in your library.
     - the disk is full
     - Ryokan cannot see the download folder at the path the client reports. See [Per-client download paths](download-clients.md#per-client-download-paths).
 
-After 24 hours with nothing to import, Ryokan marks the download failed and puts the release on the blocklist. The limit is **Give up on stuck imports** under Settings → General. To try again, fix the cause, remove the release from Downloads → Blocklist, and search again. The download itself stays in the client, so delete it there if you no longer want it.
+After 24 hours with nothing to import, Ryokan marks the download failed and puts the release on the blocklist. The limit is **Give up on stuck imports** under Settings → General. To try again, fix the cause, remove the release from **Activity → Blocklist**, and search again. The download itself stays in the client, so delete it there if you no longer want it.
 
 ### Finished downloads stay in the client
 
@@ -46,7 +46,7 @@ Ryokan compares the file names in each download with the series it was grabbed f
 
 If the release was right, click **Restore**. Ryokan adds it back and does not flag it again.
 
-If one series keeps producing misgrabs, groups probably name it differently from AniList. Add the name they use under **Advanced search overrides → Alternate titles** on the series page. Ryokan stops searching again automatically after three misgrabs for a series in a day.
+If one series keeps producing misgrabs, groups probably name it differently from AniList. Open the series page, click **Edit** in the toolbar, add the name they use under **Alternate titles**, and click **Save**. Ryokan stops searching again automatically after three misgrabs for a series in a day.
 
 To decide each case yourself, turn off **Remove and blocklist detected misgrabs** under Settings → General.
 
@@ -70,15 +70,15 @@ Check System → Logs, categories `Search` and `AutoSearch`. Common causes:
 
 Automatic search only takes a release whose name contains one of the series' titles exactly. When it skips releases that came close, the toast says "looked close but none named the series exactly" and lists some. System → Logs has them all.
 
-If one is right, add that name on the series page under **Advanced search overrides → Alternate titles** and search again. See [What automatic search will and will not grab](scoring.md#what-automatic-search-will-and-will-not-grab).
+If one is right, open the series page, click **Edit** in the toolbar, add that name under **Alternate titles**, and click **Save**. Then search again. See [What automatic search will and will not grab](scoring.md#what-automatic-search-will-and-will-not-grab).
 
-When the toast says releases "came from a group the group filter leaves out", the releases were there but their groups are not on your list. Check **Only grab from groups** on the series page, or **Preferred Groups** and **Only grab from preferred groups** under Settings → Quality & Releases. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
+When the toast says releases "came from a group the group filter leaves out", the releases were there but their groups are not on your list. Check **Only grab from groups** on the series page (click **Edit** in the toolbar), or **Preferred Groups** and **Only grab from preferred groups** under Settings → Quality & Releases. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
 
 ### RSS skipped a release it used to grab
 
 Since 2.3.0, RSS is stricter about releases that use a shortened title, such as "Ano Hana", or that tag a first season `S01` when the series' titles name no season. System → RSS lists such a release as "No tracked series match".
 
-Add the name the release uses under **Advanced search overrides → Alternate titles** on the series page. The next sync takes it.
+Open the series page, click **Edit** in the toolbar, add the name the release uses under **Alternate titles**, and click **Save**. The next sync takes it.
 
 System → RSS lists a release skipped for its group as "Group not in the group filter" or "Blocked group". Earlier versions applied a non-empty **Preferred Groups** list to RSS this way whenever it was set. Now it applies only while **Only grab from preferred groups** is on, and the upgrade turned that on for you if you had a list.
 
@@ -123,7 +123,7 @@ The page updates download progress every 5 seconds. If something looks wrong, re
 
 ### I deleted an episode or series by accident
 
-If you have a recycle bin set under Settings → General, open **Library → Recycle Bin** in the sidebar. Each deleted episode or series folder has a **Restore** button.
+If you have a recycle bin set under Settings → General, click **Library** in the sidebar, then **Recycle Bin** under it. Each deleted episode or series folder has a **Restore** button.
 
 Restoring a series folder brings back the files but not the library entry. Add the series again and Ryokan finds the files.
 

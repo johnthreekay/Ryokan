@@ -59,11 +59,11 @@ The preferred resolution and source, the cutoffs, and the finished-series rule a
 
 Custom Format scores are added on top. Every format that matches a release contributes its score. See [Custom Formats](configuration.md#custom-formats).
 
-**Minimum Score** on the Custom Formats tab removes releases below that score from automatic searches. Interactive search still shows them.
+**Minimum Score** under **Settings → Custom Formats** removes releases below that score from automatic searches. Interactive search still shows them.
 
 A release that [SeaDex](https://releases.moe) lists as best gets +10,000, which beats everything else combined. Turn it on with the SeaDex switch under Quality & Releases or with the SeaDex Best Custom Format. If both are on, the bonus is still only counted once.
 
-Releases on the blocklist (Downloads → Blocklist) are never scored.
+Releases on the blocklist (**Activity → Blocklist**) are never scored.
 
 ## Replacing a file you already have
 
@@ -79,7 +79,7 @@ The daily upgrade search only looks at files below the quality cutoff. Revision 
 
 **Propers and Repacks** under Quality & Releases controls how revisions are treated: **Prefer and upgrade** (the default), **Prefer, do not upgrade**, or **Do not prefer**.
 
-To stop a series' files from being replaced, turn off **Upgrades** on its series page. Ryokan then only grabs episodes you do not have. Searching a single episode yourself, or picking a release in interactive search, still replaces the file.
+To stop a series' files from being replaced, open its series page, click **Edit** in the toolbar, and turn off **Allow automatic upgrades**. The switch is saved as soon as you flip it. Ryokan then only grabs episodes you do not have. Searching a single episode yourself, or picking a release in interactive search, still replaces the file.
 
 When a release is not taken, the reason is in the RSS log and the automatic search log.
 
@@ -89,8 +89,9 @@ Automatic search and RSS only take a release whose name contains one of the seri
 
 When a search skips releases for this reason, the toast and the log list them. If one of them is right:
 
-1. Open the series page and expand **Advanced search overrides**.
+1. Open the series page and click **Edit** in the toolbar.
 2. Under **Alternate titles**, add the name that group uses, one per line.
+3. Click **Save**.
 
 That name is then searched for and treated as an exact match everywhere: automatic search, RSS, the upgrade search and the misgrab check.
 
@@ -101,7 +102,7 @@ Interactive search shows near matches too, since you choose the release yourself
 When several groups release the same episode, Ryokan grabs the best-scoring one it sees. To take a series only from the groups you choose:
 
 - For every series, list the groups under **Preferred Groups** in **Settings → Quality & Releases** and turn on **Only grab from preferred groups**.
-- For one series, open its page, expand **Advanced search overrides**, and list the groups under **Only grab from groups**. This list is used instead of the global one, and it lets a group through even when it is on the **Blocked Groups** list.
+- For one series, open its page, click **Edit** in the toolbar, list the groups under **Only grab from groups**, and click **Save**. This list is used instead of the global one, and it lets a group through even when it is on the **Blocked Groups** list.
 
 This applies to everything Ryokan grabs by itself: RSS, automatic search, upgrades, batches and autobrr. A release SeaDex recommends is skipped too if its group is not on the list. A release that names no group is skipped while a list is in force.
 
@@ -115,7 +116,7 @@ Fansub groups often keep counting across seasons, so "Jujutsu Kaisen - 56" is se
 
 - The **Search** page searches Nyaa directly. Use the uploader field to find a specific group's releases. The category menu switches between English-translated releases and all anime, and the filter menu can limit results to trusted uploaders.
 - Add "batch" to a query to find season packs, for example "Jujutsu Kaisen batch 1080p".
-- **Interactive search** on a series page searches Nyaa, your indexers and your feeds together and ranks the results. **Default custom query tokens** under Quality & Releases are added to it, and a series can set its own under **Advanced search overrides**.
+- **Interactive search** on a series page searches Nyaa, your indexers and your feeds together and ranks the results. **Default custom query tokens** under Quality & Releases are added to it, and a series can set its own under **Custom query tokens** in its **Edit** dialog.
 
 ## Grabbing a release
 

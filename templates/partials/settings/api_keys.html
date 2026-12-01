@@ -55,7 +55,8 @@
                   hx-target="#api-keys-create-result-step"
                   hx-swap="innerHTML"
                   hx-disable="#api-keys-create-submit"
-                  hx-on::after:swap="var p = document.getElementById('api-keys-plaintext'); if (p) p.select();">
+                  hx-on::after:swap="var p = document.getElementById('api-keys-plaintext'); if (p) p.select();"
+                  hx-on::error="apiKeyCreateFailed()">
                 <div class="api-keys-form-row">
                     <label for="api-keys-create-name" class="api-keys-form-label">Name</label>
                     <input type="text"

@@ -222,14 +222,18 @@
                                 data-ryokan-confirm-body="Imported series stay in your library. User scores and custom-list memberships are cleared. Re-link to restore them."
                                 data-ryokan-confirm-yes="Unlink"
                                 data-ryokan-confirm-no="Cancel"
-                                hx-on::after:request="if (event.detail.ctx.response.status < 400) window.location.reload()">Unlink</button>
+                                hx-on::after:request="if (event.detail.ctx.response.status < 400) window.location.reload()"
+                                hx-on::response:error="window.ryokanToast({kind: 'error', title: 'Account not unlinked', body: 'The account could not be unlinked. It is still linked.'})"
+                                hx-on::error="window.ryokanToast({kind: 'error', title: 'Account not unlinked', body: 'The server could not be reached. The account is still linked.'})">Unlink</button>
                         {# Auto-syncs + last-sync hint. The last-sync
                            span is a `data-ts` element like every
                            other "time ago" in the app: base.js draws
                            it ("4m ago"), sets the exact time as its
-                           tooltip and keeps it ticking. The server's
-                           label inside it is what shows without
-                           script. When `last_sync_unix_ts` is None
+                           tooltip and keeps it ticking (base.css
+                           keeps a `data-ts` element invisible until it
+                           has, so the server's label inside is only
+                           what a reader of the source sees). When
+                           `last_sync_unix_ts` is None
                            there is no span and "Never" stays. #}
                         <span class="form-hint">
                             Auto-syncs every {{ config.external_sync_interval_minutes }} min · last sync

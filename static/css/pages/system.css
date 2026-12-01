@@ -442,7 +442,8 @@
    button reachable. */
 .review-bulk-bar {
     position: sticky;
-    top: 0;
+    /* Under the fixed top bar, not behind it. */
+    top: var(--topbar-h);
     z-index: 20;
     display: flex;
     flex-wrap: wrap;

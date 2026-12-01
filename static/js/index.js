@@ -5,11 +5,21 @@
 
 // Toolbar "Refresh all": run the metadata refresh for every series now,
 // the same task System > Scheduled Tasks runs. The request stays open
-// until the sweep ends; leaving the page does not stop the sweep (the
-// handler runs it detached), so the toast's follow-up is best effort.
+// until the sweep ends, which can be many minutes; leaving the page
+// does not stop the sweep (the handler runs it detached).
+//
+// Two things follow from how long it runs. A full page load in the
+// middle (F5, Add New's Confirm) would bring the busy toast back with
+// nothing left to finish it, so on the way out the toast is turned
+// into a plain note and the request dropped, as `forceRunTask` in
+// system.js does. And the toolbar can be drawn again while it runs (a
+// sort or filter choice, a visit to another page and back), so the
+// "running" state is kept on `window` and every new button takes it
+// from there (`syncRefreshAllButton`).
 function refreshAllSeries(btn) {
-    if (!btn || btn.disabled) return;
-    btn.disabled = true;
+    if (!btn || btn.disabled || window.__ryokanRefreshAllRunning) return;
+    window.__ryokanRefreshAllRunning = true;
+    syncRefreshAllButton();
     var toast = window.ryokanToast({
         kind: 'info',
         title: 'Refreshing all series',
@@ -17,7 +27,20 @@ function refreshAllSeries(btn) {
         sticky: true,
         busy: true,
     });
-    fetch('/api/tasks/metadata-refresh', { method: 'POST' })
+    var controller = new AbortController();
+    var left = false;
+    var onLeaving = function () {
+        left = true;
+        toast.finalize({
+            kind: 'info',
+            title: 'Refresh still running',
+            body: 'It carries on in the background. System shows the result under Scheduled Tasks.',
+        });
+        controller.abort();
+    };
+    window.addEventListener('beforeunload', onLeaving, { once: true });
+    window.addEventListener('pagehide', onLeaving, { once: true });
+    fetch('/api/tasks/metadata-refresh', { method: 'POST', signal: controller.signal })
         .then(function (r) {
             return r.json().then(function (data) { return { ok: r.ok, data: data }; })
                 .catch(function () { return { ok: r.ok, data: null }; });
@@ -34,15 +57,35 @@ function refreshAllSeries(btn) {
             });
         })
         .catch(function () {
+            if (left) return;
             toast.finalize({ kind: 'error', title: 'Refresh failed', body: 'The request did not complete.' });
         })
         .then(function () {
-            // The toolbar may have been re-rendered by a sort or filter
-            // while this ran; re-enable whichever button is there now.
-            var now = document.getElementById('library-refresh-all');
-            if (now) now.disabled = false;
-            btn.disabled = false;
+            window.removeEventListener('beforeunload', onLeaving);
+            window.removeEventListener('pagehide', onLeaving);
+            window.__ryokanRefreshAllRunning = false;
+            syncRefreshAllButton();
         });
+}
+
+// The Refresh all button as it should be now: disabled while a refresh
+// started from this tab is running, whichever copy of the button this
+// is.
+function syncRefreshAllButton() {
+    var btn = document.getElementById('library-refresh-all');
+    if (btn) btn.disabled = !!window.__ryokanRefreshAllRunning;
+}
+syncRefreshAllButton();
+
+// Draw the grid again from the server with the page's current choices,
+// the same in-place swap the Sort and Filter menus do.
+function refreshLibraryGrid() {
+    if (!window.htmx || !document.getElementById('library-page')) return;
+    window.htmx.ajax('GET', window.location.pathname + window.location.search, {
+        target: '#library-page',
+        select: '#library-page',
+        swap: 'outerHTML',
+    }).catch(function () {});
 }
 
 // The add-series flow (search, add, choose what to monitor) lives on
@@ -282,11 +325,12 @@ function confirmBulkMonitor() {
     .then(function (r) { return r.json(); })
     .then(function (outcome) {
         renderBulkOutcome(outcome, 'Monitor mode updated');
-        // No reload necessary — the library page doesn't render
-        // per-episode monitor state. Series-detail pages will reflect
-        // the new monitor mode on next visit. Future bulk actions
-        // that affect visible badges (delete, upgrades) will refresh
-        // their per-card state in place from the response.
+        // A card's bar says whether its missing episodes are monitored
+        // (red or orange), and the Monitored / Unmonitored filters go
+        // by the mode, so the grid is drawn again. Not when some
+        // failed: those stay selected for the user to see, and a new
+        // grid would drop the selection.
+        if (!(outcome.failed || []).length) refreshLibraryGrid();
     })
     .catch(function (e) {
         if (confirmBtn) {
@@ -406,9 +450,11 @@ if (!window.__ryokanBulkSelectInit) {
     // Leave select mode with it, or the floating bar would count
     // cards that are no longer marked.
     document.addEventListener('htmx:after:swap', function (ev) {
-        if (!bulkSelectMode) return;
         var id = typeof window.ryokanSwapTargetId === 'function' ? window.ryokanSwapTargetId(ev) : '';
-        if (id === 'library-page') exitBulkSelectMode();
+        if (id !== 'library-page') return;
+        // The toolbar is new too.
+        syncRefreshAllButton();
+        if (bulkSelectMode) exitBulkSelectMode();
     });
 
     // Esc leaves selecting mode (clearing the selection on the way

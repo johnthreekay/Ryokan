@@ -1,6 +1,6 @@
 # Configuration
 
-This page describes each tab under **Settings**. Changes take effect when you save. Nothing needs a restart.
+This page describes each section under **Settings**. Changes take effect when you save. Nothing needs a restart.
 
 ## Connections
 
@@ -46,11 +46,11 @@ The Nyaa card cannot be removed, but you can click it to:
 - turn its RSS feed on or off
 - choose between English-translated releases and all anime for automatic grabs
 - send its grabs to a specific torrent client
-- restrict searches to one uploader. A series can override this on its own page.
+- restrict searches to one uploader. A series can set its own under **Restrict to Nyaa uploader** in its **Edit** dialog.
 
 ### autobrr webhook
 
-[autobrr](https://autobrr.com) watches tracker announce channels and can push new releases to Ryokan at `/api/webhook/autobrr`. The webhook has its own API key, shown on this tab.
+[autobrr](https://autobrr.com) watches tracker announce channels and can push new releases to Ryokan at `/api/webhook/autobrr`. The webhook has its own API key, shown under **Settings → Indexers**.
 
 Name the indexer in Ryokan the same as autobrr's identifier for it, such as `animebytes`. A push from that indexer then uses its download client and seed rules. A push from `nyaa` uses the Nyaa card's client.
 
@@ -61,7 +61,7 @@ A torrent push from an indexer Ryokan does not know is still grabbed, through th
 These settings decide which release wins when several match an episode. [How releases are scored](scoring.md) explains how they combine.
 
 - **Preferred / blocked groups**: releases from preferred groups score higher, the first group on the list the most. Releases from blocked groups are never grabbed automatically. They still show in manual search, and interactive search on a series page lists them last.
-- **Only grab from preferred groups**: RSS, automatic search, upgrades, batches and autobrr take a release only when it comes from a preferred group. Interactive search on a series page still lists the others, last. A series can have its own list instead. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
+- **Only grab from preferred groups**: RSS, automatic search, upgrades, batches and autobrr take a release only when it comes from a preferred group. Interactive search on a series page still lists the others, last. A series can have its own list instead, under **Only grab from groups** in its **Edit** dialog. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
 - **Preferred resolution / source**: releases below the resolution, or from the wrong source, are filtered out before scoring.
 - **Cutoff source / resolution**: once an episode has a file at or above the cutoff, Ryokan stops looking for a better one.
 - **Finished-series quality**: a second cutoff that applies once AniList marks the series as finished. A common setup is WEB while a show airs and BluRay afterwards.
@@ -72,8 +72,8 @@ These settings decide which release wins when several match an episode. [How rel
 - **Upgrade Until Custom Format Score**: a file that already meets the quality cutoff is still replaced by a release of the same quality with a higher Custom Format score, until the file's score reaches this number. The default, 0, turns this off for any file scoring 0 or more.
 - **Minimum Custom Format Score Increment**: how much higher the new release has to score for that kind of upgrade. Default 1.
 - **Audio preference**: subtitled, dubbed, or no preference. It changes scores but does not filter anything out.
-- **SeaDex enabled**: gives a large score bonus to the releases [SeaDex](https://releases.moe) recommends. If you add a Custom Format that uses `SeaDexBest`, the Custom Format is used and this switch is ignored.
-- **Default custom query tokens**: words added to every search, such as `bd 1080p`. A series can override them on its own page.
+- **Enable SeaDex release boost**: gives a large score bonus to the releases [SeaDex](https://releases.moe) recommends. If you add a Custom Format that uses `SeaDexBest`, the Custom Format is used and this switch is ignored.
+- **Default custom query tokens**: words added to every search, such as `bd 1080p`. A series can set its own under **Custom query tokens** in its **Edit** dialog.
 
 ## Custom Formats
 
@@ -87,11 +87,11 @@ Custom Formats are [Sonarr-style](https://wiki.servarr.com/sonarr/settings#custo
 
 A table of what each release group usually releases, for example that VCB-Studio releases are BluRay encodes. Ryokan uses it when a file name does not say whether the release is BluRay or WEB.
 
-The table comes filled in. The tab also lists **Suggested Mappings** you can accept or edit. Rows you add win over the built-in ones.
+The table comes filled in. The section also lists **Suggested mappings** you can accept or edit. Rows you add win over the built-in ones.
 
 ## API Keys
 
-Keys for other tools that connect to Ryokan. Each key has a name and one or more scopes, which decide what it may do. The key is shown once, when you create it.
+Keys for other tools that connect to Ryokan. Each key has a name and one or more scopes, which decide what it may do. The key is shown when you create it. Each key's card also has **Show** and **Copy** buttons, so you can see or copy it again later.
 
 - **calendar**: read the calendar subscription feed. The [Calendar](calendar.md) page builds the subscription URL for you.
 - **admin**: everything.
@@ -117,7 +117,7 @@ Keys for other tools that connect to Ryokan. Each key has a name and one or more
 
     If none of those match and the download has only one video, every subtitle goes to that episode. When a download has several subtitles of the same kind, they are numbered.
 
-- **Give up on stuck imports after (hours)**: if a download has finished but Ryokan cannot find a video file to import after this long, the download is marked failed, you are notified, and the release goes on the blocklist under Downloads → Blocklist. Remove it from there to allow it to be grabbed again. Default 24. `0` never gives up. The usual cause is that Ryokan cannot see the download folder. Nothing is given up on in the first 15 minutes after a restart, so a download folder that mounts late is not mistaken for a stuck import.
+- **Give up on stuck imports after (hours)**: if a download has finished but Ryokan cannot find a video file to import after this long, the download is marked failed, you are notified, and the release goes on the blocklist under **Activity → Blocklist**. Remove it from there to allow it to be grabbed again. Default 24. `0` never gives up. The usual cause is that Ryokan cannot see the download folder. Nothing is given up on in the first 15 minutes after a restart, so a download folder that mounts late is not mistaken for a stuck import.
 - **Preferred Title Language**: `romaji`, `english` or `native`. Sets the title shown in the UI and used by the `{series.title}` naming token. Searches match all three whichever you pick.
 
 ### File naming
@@ -169,7 +169,7 @@ Things to know:
 
 ### Recycle bin
 
-- **Recycle bin path**: empty by default, which makes deletes permanent. Set a folder (a path inside the container) and deleted episodes, removed series, and files replaced by an upgrade are moved there instead. Restore or delete them for good from the Recycle Bin on the Library page.
+- **Recycle bin path**: empty by default, which makes deletes permanent. Set a folder (a path inside the container) and deleted episodes, removed series, and files replaced by an upgrade are moved there instead. Restore or delete them for good from **Library → Recycle Bin** in the sidebar.
 - **Purge after (days)**: recycled items older than this are deleted. Default 14. `0` keeps them until you empty the bin.
 
 Things to know:
@@ -180,7 +180,7 @@ Things to know:
 
 ### Searching and grabbing
 
-- **Enable automatic RSS sync**: check RSS feeds on a schedule and grab matching releases. Each indexer also has its own RSS switch on the Indexers tab.
+- **Enable automatic RSS sync**: check RSS feeds on a schedule and grab matching releases. Each indexer also has its own RSS switch under **Settings → Indexers**.
 - **RSS Sync Interval (minutes)**: default 15, minimum 1, maximum 60.
 - **Search for monitored episodes when a series is added**: on by default.
 - **Search when monitoring is widened**: search for episodes that become monitored when you change a series' monitoring, for example from none to all. Off by default.
@@ -192,7 +192,7 @@ Things to know:
 - **Remove and blocklist detected misgrabs**: on by default. When the files in a download clearly belong to a different series, Ryokan removes the download, blocklists the release, notifies you and searches again. When off, the download stays in the client, is not imported, and is listed under System → Misgrabs.
 - **Search again after a failed download**: on by default. When the download client reports a download as failed, Ryokan blocklists the release, removes the download, notifies you and searches for another. It stops after three failures for one series in a day.
 
-A download the client only flags with a warning, such as qBittorrent's "missing files", is left alone and stays on the Downloads page.
+A download the client only flags with a warning, such as qBittorrent's "missing files", is left alone and stays in **Activity → Queue**.
 
 Nothing is marked failed in the first 15 minutes after a restart.
 
@@ -202,7 +202,7 @@ Each download client has a **Remove failed downloads** box (on by default) that 
 
 ## Reset or wipe
 
-- **Remove one series**: use **Remove from Library** on its page. You can delete its files at the same time.
+- **Remove one series**: open its series page, click **Delete** in the toolbar, and confirm with **Remove from library**. Its folder goes to the recycle bin if you have one, and is deleted otherwise. To remove several at once, click **Select** on the Library page, tick the series, and click **Delete**.
 - **Wipe everything**: stop Ryokan, delete its data folder (`/srv/docker/ryokan` in the [quick start](quick-start.md)), and start it again. First-run setup runs again.
 - **Forgot your password**: see [Reset auth](docker.md#reset-auth). Your library and linked accounts are kept.
 

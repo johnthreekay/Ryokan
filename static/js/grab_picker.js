@@ -38,6 +38,9 @@
     // an open session are a no-op so a double-click on Grab doesn't
     // spawn two preview rows.
     let session = null;
+    // The attempt whose preview has been asked for and not answered
+    // yet (see `openGrabPicker`); null otherwise.
+    let opening = null;
 
     function $(id) { return document.getElementById(id); }
 
@@ -150,6 +153,7 @@
     // Left running, the heartbeat kept the row alive for as long as
     // the tab lived and the torrent sat paused with nothing wanted.
     function unmountGrabPicker() {
+        opening = null;
         flushSelectionSync(false);
         resetSession();
     }
@@ -158,6 +162,8 @@
     // closed (the X, Escape, a click outside, or `closeModal` below):
     // bound to the dialog's close event in `bindGrabPickerHandlers`.
     function onPickerClosed() {
+        // A preview still on its way has nothing to open into.
+        opening = null;
         // The last tick state goes out before the session is dropped:
         // the sweep commits it once the heartbeat lapses.
         flushSelectionSync(false);
@@ -607,6 +613,11 @@
         const confirmBtn = $('grab-picker-confirm');
         if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = 'Sending…'; }
         const wantedIndices = Array.from(session.wanted).sort((a, b) => a - b);
+        // Read now: the dialog can be closed while this is being sent,
+        // which drops the session, and the answer still has to be
+        // reported and handed to the page that asked.
+        const fileCount = session.files.length;
+        const onConfirm = session.onConfirm;
         fetch('/api/grab/confirm', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
@@ -644,10 +655,9 @@
                 window.ryokanToast && window.ryokanToast({
                     kind: 'success',
                     title: 'Grab sent',
-                    body: `${session.wanted.size} of ${session.files.length} files queued`,
+                    body: `${wantedIndices.length} of ${fileCount} files queued`,
                 });
             }
-            const onConfirm = session && session.onConfirm;
             closeModal();
             if (typeof onConfirm === 'function') {
                 try { onConfirm(data); } catch (e) { console.error('[grab-picker] onConfirm threw:', e); }
@@ -673,7 +683,7 @@
     // (search results carry `info_hash` in their row data).
     window.openGrabPicker = function openGrabPicker(url, ctx) {
         ctx = ctx || {};
-        if (session) return; // one modal at a time
+        if (session || opening) return; // one modal at a time
 
         const infoHash = (ctx.infoHash || extractInfoHash(url) || '').toLowerCase();
         if (!infoHash) {
@@ -686,6 +696,15 @@
         }
 
         if (!openModal()) return;
+        // This attempt, until its preview answers. Closing the dialog
+        // first clears it (`onPickerClosed`), and the answer then finds
+        // it is no longer the one being waited for. Without this a
+        // dialog closed during the wait still got a session when the
+        // answer came: a heartbeat with no dialog, which kept the
+        // pending grab alive and made every later Grab on the page
+        // return at "one modal at a time".
+        const attempt = {};
+        opening = attempt;
         renderHeader(ctx);
         renderStatus('Adding torrent and waiting for metadata…', { spinner: true });
 
@@ -719,6 +738,11 @@
             return data;
         })
         .then(data => {
+            // Closed meanwhile: no session, so no heartbeat, and the
+            // pending grab runs out like any other that was walked
+            // away from.
+            if (opening !== attempt) return;
+            opening = null;
             session = {
                 previewId: data.preview_id,
                 files: [],
@@ -743,6 +767,8 @@
             pollPreview();
         })
         .catch(err => {
+            if (opening !== attempt) return;
+            opening = null;
             renderStatus((err && err.message) || 'Failed to open grab preview', {
                 error: true,
                 hint: 'Check that the download client is configured and reachable in Settings.',
@@ -773,9 +799,10 @@
             el.dataset.gpBound = '1';
             el.addEventListener(ev, handler);
         }
-        // The dialog's element is new on every visit and this script
-        // runs again with it, so the handler bound here always belongs
-        // to the instance that owns `session`.
+        // The dialog's element is new on every page and this script
+        // runs again with it. The page lifecycle calls this for each
+        // new page with the newest copy's functions, so the handlers
+        // bound here belong to the instance that owns `session`.
         bindOnce(backdrop, 'ryokan:modal-close', onPickerClosed);
         bindOnce(confirm, 'click', confirmGrab);
         bindOnce(flatBtn, 'click', () => {

@@ -114,7 +114,11 @@ fn uses_of(code: &str, name: &str) -> Vec<usize> {
         let at = from + pos;
         let before = code[..at].chars().next_back();
         let after = code[at + name.len()..].chars().next();
-        if !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char) {
+        // `item.heading` is a field of `item`, which a parameter called
+        // `heading` cannot stand in for.
+        if !before.is_some_and(|c| is_ident_char(c) || c == '.')
+            && !after.is_some_and(is_ident_char)
+        {
             out.push(at);
         }
         from = at + name.len();
@@ -237,19 +241,255 @@ fn dialogs_and_setting_rows_are_macro_calls_not_copies() {
             continue;
         }
         let text = without_comments(&std::fs::read_to_string(&file).expect("read template"));
-        for (needle, instead) in [
-            ("class=\"modal-backdrop", "ui::modal or ui::modal_shell"),
-            ("class=\"setting-row\"", "ui::setting_row"),
+        for (class, instead) in [
+            ("modal-backdrop", "ui::modal or ui::modal_shell"),
+            ("setting-row", "ui::setting_row"),
         ] {
-            if text.contains(needle) {
+            if has_class(&text, class) {
                 problems.push(format!(
-                    "{}: hand-written `{}`; use {}",
+                    "{}: hand-written `class=\"{}\"`; use {}",
                     file.strip_prefix(&dir).unwrap_or(&file).display(),
-                    needle,
+                    class,
                     instead
                 ));
             }
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Whether some `class` attribute in `html` lists `class` as one of
+/// its classes, wherever in the list and in either kind of quote
+/// (`class="x modal-backdrop"` is a hand-written backdrop too, and one
+/// the dialog controller would not own).
+fn has_class(html: &str, class: &str) -> bool {
+    let mut rest = html;
+    while let Some(pos) = rest.find("class=") {
+        let after = &rest[pos + "class=".len()..];
+        let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            rest = after;
+            continue;
+        };
+        let value = &after[1..];
+        let end = value.find(quote).unwrap_or(value.len());
+        if value[..end].split_whitespace().any(|c| c == class) {
+            return true;
+        }
+        rest = &value[end..];
+    }
+    false
+}
+
+#[test]
+fn the_class_check_reads_the_whole_class_list() {
+    assert!(has_class(
+        r#"<div class="modal-backdrop">"#,
+        "modal-backdrop"
+    ));
+    assert!(has_class(
+        r#"<div class="x modal-backdrop y">"#,
+        "modal-backdrop"
+    ));
+    assert!(has_class("<div class='modal-backdrop'>", "modal-backdrop"));
+    assert!(has_class(
+        r#"<label class="setting-row is-off">"#,
+        "setting-row"
+    ));
+    // The rows' wrapper and their inner spans are other classes.
+    assert!(!has_class(r#"<div class="setting-rows">"#, "setting-row"));
+    assert!(!has_class(
+        r#"<span class="setting-row-text">"#,
+        "setting-row"
+    ));
+}
+
+// ── What the unescaped arguments are given ─────────────────────────
+
+/// The macro parameters `ui.html` writes out with `|safe`.
+const UNESCAPED: [&str; 6] = [
+    "row_title",
+    "row_desc",
+    "field_label",
+    "field_hint",
+    "card_title",
+    "backdrop_attrs",
+];
+
+/// `name -> its parameters, in order`, for every macro in `ui.html`.
+fn macro_signatures(ui: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for tag in tags(&without_comments(ui)) {
+        let tag = tag.trim().trim_matches('-').trim();
+        let Some(sig) = tag.strip_prefix("macro ") else {
+            continue;
+        };
+        let open = sig.find('(').expect("macro has a parameter list");
+        let close = sig.rfind(')').expect("macro parameter list closes");
+        let params = split_args(&sig[open + 1..close])
+            .into_iter()
+            .map(|p| p.split('=').next().unwrap_or("").trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        out.push((sig[..open].trim().to_string(), params));
+    }
+    out
+}
+
+/// Arguments of a call, split at the commas that are not inside a
+/// string or a nested pair of parentheses.
+fn split_args(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for c in args.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            current.push(c);
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                current.push(c);
+            }
+            '(' => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(c);
+            }
+            ',' if depth == 0 => out.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    if !current.trim().is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Names bound by a block `let` (`{% let name %}...{% endlet %}`) in a
+/// template: text Askama has already escaped.
+fn block_lets(text: &str) -> Vec<String> {
+    tags(text)
+        .into_iter()
+        .filter_map(|tag| {
+            let tag = tag.trim().trim_matches('-').trim();
+            let name = tag.strip_prefix("let ")?.trim();
+            (!name.is_empty() && name.chars().all(is_ident_char)).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// `(parameter, value)` for every unescaped argument of every `ui::`
+/// call in `text` whose value is neither a string literal nor a block
+/// `let` of the same file.
+fn unescaped_values(text: &str, signatures: &[(String, Vec<String>)]) -> Vec<(String, String)> {
+    let text = without_comments(text);
+    let lets = block_lets(&text);
+    let mut out = Vec::new();
+    for tag in tags(&text) {
+        let Some(at) = tag.find("ui::") else {
+            continue;
+        };
+        let call = &tag[at + "ui::".len()..];
+        let Some(open) = call.find('(') else {
+            continue;
+        };
+        let name = call[..open].trim();
+        let Some((_, params)) = signatures.iter().find(|(n, _)| n == name) else {
+            continue;
+        };
+        let close = call.rfind(')').unwrap_or(call.len());
+        for (i, arg) in split_args(&call[open + 1..close]).iter().enumerate() {
+            // `name = value` names its parameter; anything else takes
+            // the one at its position.
+            let bare = without_strings(arg);
+            let (param, value) = match bare.find('=') {
+                Some(eq) if !bare[eq..].starts_with("==") => {
+                    (arg[..eq].trim().to_string(), arg[eq + 1..].trim())
+                }
+                _ => (params.get(i).cloned().unwrap_or_default(), arg.trim()),
+            };
+            if !UNESCAPED.contains(&param.as_str()) {
+                continue;
+            }
+            let literal = value.starts_with('"') && value.ends_with('"');
+            if !literal && !lets.iter().any(|l| l == value) {
+                out.push((param, value.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// `ui.html` writes these arguments out as HTML, so that a hint can
+/// hold `<code>` or a link. That is only safe while every call gives
+/// them text the template wrote: a literal, or a block `let`, whose
+/// content Askama escaped. A value from data passed straight in
+/// (`ui::card(series.title)`) would compile, render, and run whatever
+/// markup a release group put in a title.
+#[test]
+fn unescaped_macro_text_is_a_literal_or_a_block_let() {
+    let dir = templates_dir();
+    let ui = std::fs::read_to_string(dir.join("ui.html")).expect("read ui.html");
+    let signatures = macro_signatures(&ui);
+    let mut files = Vec::new();
+    html_files(&dir, &mut files);
+    let mut problems = Vec::new();
+    for file in files {
+        if file.file_name().is_some_and(|n| n == "ui.html") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).expect("read template");
+        for (param, value) in unescaped_values(&text, &signatures) {
+            problems.push(format!(
+                "{}: `{}` is given `{}`",
+                file.strip_prefix(&dir).unwrap_or(&file).display(),
+                param,
+                value
+            ));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "a `ui::` call passes something other than a string literal or a block `let` to an \
+         argument that is written out unescaped. Wrap it: \
+         `{{% let x %}}{{{{ value }}}}{{% endlet %}}`, then pass `x`.\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn the_unescaped_check_tells_data_from_template_text() {
+    let ui = r#"{% macro card(card_title) %}{% endmacro %}
+{% macro field(field_label, for_id = "", field_hint = "") %}{% endmacro %}"#;
+    let signatures = macro_signatures(ui);
+    let values = |text: &str| unescaped_values(text, &signatures);
+
+    // Literals, with commas and parentheses inside them, are fine.
+    assert!(values(r#"{% call ui::card("Seerr (Sonarr, Radarr)") %}"#).is_empty());
+    assert!(
+        values(r#"{% call ui::field("URL", for_id = row.id, field_hint = "a, b") %}"#).is_empty()
+    );
+    // So is a block let of the same file.
+    assert!(values("{% let hint %}{{ count }} kept{% endlet %}{% call ui::field(\"Keep\", field_hint = hint) %}").is_empty());
+    // Data is not, by position or by name. `for_id` is escaped by the
+    // macro and may be anything.
+    assert_eq!(
+        values("{% call ui::card(series.title) %}"),
+        vec![("card_title".to_string(), "series.title".to_string())]
+    );
+    assert_eq!(
+        values(r#"{% call ui::field("Name", field_hint = indexer.name) %}"#),
+        vec![("field_hint".to_string(), "indexer.name".to_string())]
+    );
 }

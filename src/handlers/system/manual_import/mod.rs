@@ -529,7 +529,6 @@ fn empty_form() -> StartFormView {
 
 fn base_template(ctx: &RenderContext) -> ImportTemplate {
     ImportTemplate {
-        // Reached from System → Import Library; highlight that nav entry.
         // Its own `page` value: base.html lists it under Library and
         // marks the entry active from this.
         page: "library_import".to_string(),

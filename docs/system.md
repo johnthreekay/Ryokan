@@ -17,7 +17,7 @@ Entries are listed newest first, 200 to a page. Filters and the page number are 
 
 ## RSS
 
-The history of RSS checks, one row per feed each time it was checked: how many items came back, the newest title, and the error if the check failed.
+A **Status** card shows whether automatic RSS sync is on, how often it runs, and the result of the last sync. Below it, **Recent RSS decisions** lists the releases the feeds brought in: the series, the release, what Ryokan decided (grabbed, rejected, skipped or error), and why. You can filter the list by text or by decision.
 
 Use it to see whether Ryokan saw a release you expected it to grab, or whether a feed has stopped working.
 
@@ -38,7 +38,7 @@ A backup is a `.tar.gz` containing the database, the encryption key that protect
 !!! warning "A backup contains your passwords"
     It holds the encryption key, your account tokens, and every download client password. Store it as you would any secret.
 
-    To send a backup to someone for support, tick **Sanitize**. Passwords, API keys and tokens are blanked, the log is cut to its last 1000 lines, and the encryption key is left out.
+    To send a backup to someone for support, tick **Sanitize for support**. Passwords, API keys and tokens are blanked, the log is cut to its last 1000 lines, and the encryption key is left out.
 
 - **Download backup** builds a backup and downloads it in your browser.
 - **Save to backup folder** writes one to the folder set under Settings → General and deletes old ones beyond the number you keep. The folder's backups are listed below, each with Download and Delete.
@@ -51,7 +51,7 @@ By default the backup folder is `/data/backups`, on the same volume as the datab
 1. Upload a backup. Ryokan checks it, saves a backup of the current state to the backup folder (`auto-pre-restore-<time>.tar.gz`), and stages the restore.
 2. Restart Ryokan. In Docker: `docker compose restart ryokan`. Ryokan does not restart itself.
 
-Until you restart, the tab shows the staged backup and a **Cancel restore** button. After the restart everyone is signed out.
+Until you restart, the Backup section shows the staged backup and a **Cancel restore** button. After the restart everyone is signed out.
 
 Things to know:
 
@@ -61,7 +61,7 @@ Things to know:
 
 ## Needs Review
 
-Episodes where Ryokan was not sure of the source (BluRay or WEB) or the release group. For each one you can accept its guess or set the right value.
+Episodes where Ryokan was not sure of a file's source (BluRay or WEB) or resolution. Every episode starts ticked. Untick any you do not want to change, pick the right source and resolution, and click **Apply to selected**.
 
 Keeping these correct matters for upgrades, since Ryokan compares new releases against the quality it thinks you have. Unusual file names and imported libraries produce most of the entries.
 
@@ -71,7 +71,7 @@ Notifications for these are off by default, because a reclassify run can produce
 
 A misgrab is a download whose files clearly belong to a different series than the one it was grabbed for. By default Ryokan removes it from the download client, blocklists the release, notifies you, and searches again.
 
-This tab lists what was caught: the series, the release, some of its file names, and what happened to it.
+This section lists what was caught: the series, the release, some of its file names, and what happened to it.
 
 - **Restore**: the release was right after all. Ryokan stops treating it as a misgrab and adds the download back if it was removed.
 - **Dismiss**: it was a misgrab. The release stays blocklisted and the row is removed. If the download is still in the client, it is removed now.

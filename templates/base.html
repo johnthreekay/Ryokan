@@ -154,8 +154,9 @@
     // series_config.js reads and saves through
     // `window.ryokanEpisodeColumns`.
     //
-    // Stored as { order: [keys], hidden: [keys] }. The first version
-    // stored { key: true|false } with no order; `read` still takes it.
+    // Stored as { order: [keys], hidden: [keys], known: [keys] }. The
+    // first version stored { key: true|false } with no order; `read`
+    // still takes it.
     (function() {
         var KEY = 'ryokanEpisodeColumns';
         var ORDER = ['status', 'num', 'title', 'file', 'aired', 'size', 'quality', 'actions'];
@@ -180,10 +181,17 @@
                 order.splice(at + 1, 0, k);
             }
             var hidden = Array.isArray(saved.hidden) ? saved.hidden : null;
+            // The columns that existed when the choice was saved. One
+            // added since is not in `hidden` because it was never
+            // offered, not because it was ticked, so it starts as its
+            // default says. A choice saved before this list was kept
+            // counts every column of that time as known.
+            var known = Array.isArray(saved.known) ? saved.known : null;
             var show = {};
             for (i = 0; i < ORDER.length; i++) {
                 k = ORDER[i];
-                if (hidden) show[k] = hidden.indexOf(k) === -1;
+                if (hidden && known && known.indexOf(k) === -1) show[k] = !OFF[k];
+                else if (hidden) show[k] = hidden.indexOf(k) === -1;
                 else if (typeof saved[k] === 'boolean') show[k] = saved[k];
                 else show[k] = !OFF[k];
             }
@@ -218,7 +226,7 @@
         function save(state) {
             var hidden = [];
             for (var k in state.show) if (!state.show[k]) hidden.push(k);
-            try { localStorage.setItem(KEY, JSON.stringify({ order: state.order, hidden: hidden })); } catch (_) {}
+            try { localStorage.setItem(KEY, JSON.stringify({ order: state.order, hidden: hidden, known: ORDER })); } catch (_) {}
             var now = read();
             applyHidden(now);
             moveCells(now.order);
@@ -270,12 +278,24 @@
         <a href="/" class="nav-brand"><span class="brand-kanji">旅館</span><span class="brand-latin">Ryokan</span></a>
         <form class="topbar-search" method="get" action="/" role="search">
             <label for="topbar-search-input" class="visually-hidden">Search</label>
+            {# `hx-sync="this:replace"`: a new keystroke's request takes
+               the place of one still out. htmx 4's default ("queue
+               first") holds the second request behind the first and
+               drops the ones after it, so on a slow server the
+               dropdown showed matches for text typed a while ago. #}
             <input type="search" id="topbar-search-input" class="settings-input" name="search" placeholder="Search&hellip;" autocomplete="off"
+                   title="Press / to search"
                    aria-controls="topbar-search-results"
                    hx-get="/shell/search"
                    hx-trigger="input changed delay:200ms"
                    hx-target="#topbar-search-results"
-                   hx-swap="innerHTML">
+                   hx-swap="innerHTML"
+                   hx-sync="this:replace">
+            {# What a search from this page should keep. The library
+               fills it with its sort, list and filter, as its own
+               search form did, so Enter narrows the grid being looked
+               at and does not reset it. #}
+            {% block topbar_search_scope %}{% endblock %}
             <div id="topbar-search-results" class="topbar-search-results"></div>
         </form>
         <div class="topbar-actions">
@@ -296,7 +316,7 @@
             {% if page == "library" || page == "library_add" || page == "library_import" || page == "library_recycle" %}
             <a href="/library/add" class="side-link side-sub{% if page == "library_add" %} active{% endif %}"{% if page == "library_add" %} aria-current="page"{% endif %}>Add New</a>
             <a href="/library/import" class="side-link side-sub{% if page == "library_import" %} active{% endif %}"{% if page == "library_import" %} aria-current="page"{% endif %}>Library Import</a>
-            <a href="/library/recycle" class="side-link side-sub{% if page == "library_recycle" %} active{% endif %}"{% if page == "library_recycle" %} aria-current="page"{% endif %}>Recycle Bin</a>
+            <a href="/library/recycle" class="side-link side-sub{% if page == "library_recycle" %} active{% endif %}"{% if page == "library_recycle" %} aria-current="page"{% endif %}>Recycle Bin{% block nav_recycle_count %}{% endblock %}</a>
             {% endif %}
             <a href="/calendar" class="side-link{% if page == "calendar" %} active{% endif %}"{% if page == "calendar" %} aria-current="page"{% endif %}>Calendar</a>
             <a href="/wanted" class="side-link{% if page == "wanted" %} active{% endif %}"{% if page == "wanted" %} aria-current="page"{% endif %}>Wanted</a>

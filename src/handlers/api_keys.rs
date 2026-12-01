@@ -27,10 +27,11 @@
 //! partial, rendered again from the table.
 //!
 //! - `POST /settings/api-keys/create` → the new key to copy, plus out
-//!   of band the list and the form's error line. A validation error is
-//!   a 200 with only the error line filled, because `noSwap` in
-//!   `base.html` skips the swap on a 4xx and the message would never
-//!   show (the "always 200 for an inline result" rule).
+//!   of band the list and the form's error line. Any error, a
+//!   validation refusal or a failed write, is a 200 with only the
+//!   error line filled, because `noSwap` in `base.html` skips the swap
+//!   on a 4xx or 5xx and the message would never show (the "always 200
+//!   for an inline result" rule).
 //! - `POST /settings/api-keys/{id}/toggle` → the cards.
 //! - `POST /settings/api-keys/{id}/delete` → the cards.
 //!
@@ -362,14 +363,17 @@ struct ApiKeyCreatedPartial {
     api_keys: Option<Vec<ApiKey>>,
 }
 
-/// The cards, read fresh. A failed read is a 500, which htmx does not
-/// swap, so the list on screen stays as it was.
+/// The cards, read fresh, after a change that went through. If they
+/// cannot be read the page is told to reload (`HX-Refresh`), not that
+/// the request failed: the change is in the table, and an error status
+/// would have the switch flip back and say "not changed", or leave a
+/// deleted key's card in place.
 async fn cards(state: &AppState) -> Response {
     match api_key::list(&state.db).await {
         Ok(api_keys) => {
             Html(ApiKeyCardsPartial { api_keys }.render().unwrap_or_default()).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(_) => (StatusCode::OK, [("HX-Refresh", "true")]).into_response(),
     }
 }
 
@@ -392,7 +396,18 @@ pub async fn ui_create(
             error: Some(message),
             api_keys: None,
         },
-        Err(other) => return other.into_response(),
+        // Anything else is shown there too. Passed on as its 5xx it
+        // was never swapped in (`noSwap`), and the dialog sat on the
+        // form with no word of what had happened. The key may or may
+        // not exist by now, so the message says to look before trying
+        // again.
+        Err((_, message)) => ApiKeyCreatedPartial {
+            plaintext: None,
+            error: Some(format!(
+                "Could not create the key: {message}. Reload the page to see whether it was created before trying again."
+            )),
+            api_keys: None,
+        },
     };
     Html(partial.render().unwrap_or_default()).into_response()
 }

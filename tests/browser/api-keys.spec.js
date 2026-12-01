@@ -21,7 +21,7 @@ import {
   withMessage,
 } from './harness.js';
 
-test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ page }) => {
+test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ app, page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/settings?tab=api_keys');
   await withMessage(assertHtmxLoaded(page), 'htmx loaded');
@@ -87,36 +87,60 @@ test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ page })
   await expect(cards.first().locator('[data-api-key-reveal-input]')).toHaveValue(created);
   await expect(cards.first().locator('.api-key-show-btn')).toHaveText('Hide');
 
+  // A second key, straight into the table: the one that must come
+  // through the changes below untouched. It shows up with the next
+  // answer, since every answer is the cards rendered from the table.
+  await app.sql(
+    "INSERT INTO api_keys (name, key, scopes) VALUES ('Survivor', 'survivor-key', '[\"calendar\"]')",
+  );
+  const phone = page.locator('article.api-key-card', { hasText: 'Phone calendar' });
+  const survivor = page.locator('article.api-key-card', { hasText: 'Survivor' });
+  const enabledInDb = async (name) =>
+    (await app.sql('SELECT enabled FROM api_keys WHERE name = ?', name)).map((r) => r.enabled);
+
   // A post that never reaches the server puts the switch back and
   // says so. (htmx raises `htmx:error` for this, not the
   // `htmx:response:error` an error answer gets.)
   await page.route('**/settings/api-keys/*/toggle', (route) => route.abort());
-  await cards.first().locator('.api-key-switch-track').click();
+  await phone.locator('.api-key-switch-track').click();
   await expect(page.locator('.ryokan-toast', { hasText: 'API key not changed' })).toBeVisible();
-  await expect(cards.first().locator('.api-key-enabled-toggle')).toBeChecked();
-  await expect(cards.first()).not.toHaveClass(/api-key-card-disabled/);
+  await expect(phone.locator('.api-key-enabled-toggle')).toBeChecked();
+  await expect(phone).not.toHaveClass(/api-key-card-disabled/);
   await page.unroute('**/settings/api-keys/*/toggle');
+  expect(await enabledInDb('Phone calendar'), 'nothing was written').toEqual([1]);
 
   // The switch posts as it is flipped, and the card that comes back is
-  // the disabled one.
-  await cards.first().locator('.api-key-switch-track').click();
-  await expect(cards.first()).toHaveClass(/api-key-card-disabled/);
-  await expect(cards.first().locator('.api-key-status-pill')).toHaveText('Disabled');
-  await expect(cards.first().locator('.api-key-enabled-toggle')).not.toBeChecked();
+  // the disabled one. Read back from the table too: the answer is
+  // rendered from it, but a handler that wrote nothing and a script
+  // that only flipped the box would look the same on screen.
+  await phone.locator('.api-key-switch-track').click();
+  await expect(phone).toHaveClass(/api-key-card-disabled/);
+  await expect(phone.locator('.api-key-status-pill')).toHaveText('Disabled');
+  await expect(phone.locator('.api-key-enabled-toggle')).not.toBeChecked();
+  expect(await enabledInDb('Phone calendar')).toEqual([0]);
+  // The other key came with the answer and was not touched by it.
+  await expect(survivor).toHaveCount(1);
+  await expect(survivor.locator('.api-key-enabled-toggle')).toBeChecked();
+  expect(await enabledInDb('Survivor')).toEqual([1]);
 
   // The X asks first, with this key's name. Cancel keeps the card.
-  await cards.first().locator('.api-key-delete-btn').click();
+  await phone.locator('.api-key-delete-btn').click();
   await waitForConfirmModal(page, 2000);
   await assertModalText(page, 'title', 'Delete API key');
   await assertModalText(page, 'body', 'Phone calendar');
   await page.locator('#ryokan-confirm-no').click();
-  await expect(cards).toHaveCount(1);
+  await expect(phone).toHaveCount(1);
 
-  // Delete removes it and leaves the create tile.
-  await cards.first().locator('.api-key-delete-btn').click();
+  // Delete removes that key, in the table as on the page, and leaves
+  // the other one and the create tile.
+  await phone.locator('.api-key-delete-btn').click();
   await waitForConfirmModal(page, 2000);
   await page.locator('#ryokan-confirm-yes').click();
-  await expect(cards).toHaveCount(0);
+  await expect(phone).toHaveCount(0);
+  await expect(survivor).toHaveCount(1);
+  await expect(cards).toHaveCount(1);
+  expect(await enabledInDb('Phone calendar'), 'the row is gone').toEqual([]);
+  expect(await enabledInDb('Survivor'), 'the other row is still there').toEqual([1]);
   await expect(page.locator('#api-keys-create-btn')).toBeVisible();
 
   expect(

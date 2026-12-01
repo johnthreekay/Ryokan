@@ -20,8 +20,8 @@ if (!window.__ryokanFetchSessionWrapped && typeof window.fetch === 'function') {
     };
 }
 
-// The alert and prompt modals below each need one document keydown
-// listener (the confirm modal has none: see there). This file runs again on every boosted navigation
+// The prompt modal below needs one document keydown listener (the
+// confirm and alert modals have none: see there). This file runs again on every boosted navigation
 // (it sits in the swapped body), and a listener added per run stayed
 // on `document` for good, holding the previous page's modal nodes with
 // it. Each kind is bound once and dispatches to the handler the newest
@@ -152,10 +152,11 @@ function bindModalKeys(kind, handler) {
     modal.addEventListener('ryokan:modal-close', settle);
 
     okBtn.addEventListener('click', close);
-    bindModalKeys('alert', function (ev) {
-        if (!current) return;
-        if (ev.key === 'Enter') close();
-    });
+    // No key handler: OK has the focus, so Enter presses it. A
+    // document-level handler closed the dialog on the keydown, the
+    // controller put the focus back on the button that had opened it,
+    // and the browser then delivered the same key press to that
+    // button, which opened the alert again, on every Enter.
 
     window.ryokanAlert = function (opts) {
         opts = opts || {};
@@ -947,22 +948,6 @@ function ryokanFormIsHtmxDriven(form) {
     return form.matches('[hx-get], [hx-post], [hx-put], [hx-patch], [hx-delete]');
 }
 
-window.addEventListener('DOMContentLoaded', function () {
-    document.querySelectorAll('form[data-ryokan-confirm-title]').forEach(function (form) {
-        form.addEventListener('submit', function (ev) {
-            if (ryokanFormIsHtmxDriven(form)) return; // htmx:confirm bridge owns it
-            ev.preventDefault();
-            ryokanConfirmFromAttrs(form).then(function (result) {
-                if (!result || !result.ok) return;
-                // HTMLFormElement.submit() bypasses event handlers
-                // by spec — this listener won't re-fire, so no
-                // re-prompt loop possible.
-                form.submit();
-            });
-        });
-    });
-});
-
 // Bridge `data-ryokan-confirm-*` into htmx's request-confirmation hook.
 //
 // htmx 4 fires `htmx:confirm` only for a request whose context carries
@@ -979,26 +964,55 @@ window.addEventListener('DOMContentLoaded', function () {
 // Both listeners sit on <body> rather than per element because htmx
 // processes swapped-in content automatically; per-element registration
 // would miss anything added to the DOM after initial load.
-document.body.addEventListener('htmx:config:request', function (ev) {
-    var ctx = ev.detail && ev.detail.ctx;
-    var elt = ctx && ctx.sourceElement;
-    if (elt && elt.hasAttribute && elt.hasAttribute('data-ryokan-confirm-title')) {
-        ctx.confirm = 'ryokan';
-    }
-});
-document.body.addEventListener('htmx:confirm', function (ev) {
-    var detail = ev.detail || {};
-    var elt = detail.ctx && detail.ctx.sourceElement;
-    if (!elt || !elt.hasAttribute || !elt.hasAttribute('data-ryokan-confirm-title')) return;
-    ev.preventDefault();
-    ryokanConfirmFromAttrs(elt).then(function (result) {
-        if (result && result.ok) {
-            detail.issueRequest();
-        } else {
-            detail.dropRequest();
+//
+// Registered once: this file runs again on every boosted navigation
+// and `document.body` outlives them all, so a listener added per run
+// asked the question once more for every page visited. The functions
+// they call are this file's top-level ones, looked up by name when the
+// event fires, so they are always the newest copy's.
+if (!window.__ryokanConfirmBridgeBound) {
+    window.__ryokanConfirmBridgeBound = true;
+    document.body.addEventListener('htmx:config:request', function (ev) {
+        var ctx = ev.detail && ev.detail.ctx;
+        var elt = ctx && ctx.sourceElement;
+        if (elt && elt.hasAttribute && elt.hasAttribute('data-ryokan-confirm-title')) {
+            ctx.confirm = 'ryokan';
         }
     });
-});
+    document.body.addEventListener('htmx:confirm', function (ev) {
+        var detail = ev.detail || {};
+        var elt = detail.ctx && detail.ctx.sourceElement;
+        if (!elt || !elt.hasAttribute || !elt.hasAttribute('data-ryokan-confirm-title')) return;
+        ev.preventDefault();
+        ryokanConfirmFromAttrs(elt).then(function (result) {
+            if (result && result.ok) {
+                detail.issueRequest();
+            } else {
+                detail.dropRequest();
+            }
+        });
+    });
+    // A form htmx does not drive (inside `hx-ignore`, or
+    // `hx-boost="false"`) submits natively, so its confirm is asked
+    // here. By delegation, for whatever form is on the page when it is
+    // submitted: this used to be bound to each form in a
+    // DOMContentLoaded handler, which never runs again after a boosted
+    // navigation, so a form reached that way (the custom format
+    // editor's Delete, opened by clicking a card) submitted without
+    // asking.
+    document.addEventListener('submit', function (ev) {
+        var form = ev.target;
+        if (!form || !form.matches || !form.matches('form[data-ryokan-confirm-title]')) return;
+        if (ryokanFormIsHtmxDriven(form)) return; // htmx:confirm bridge owns it
+        ev.preventDefault();
+        ryokanConfirmFromAttrs(form).then(function (result) {
+            if (!result || !result.ok) return;
+            // HTMLFormElement.submit() fires no submit event, so this
+            // listener does not ask again.
+            form.submit();
+        });
+    }, true);
+}
 
 // The element an `htmx:after:swap` event swapped. htmx 4 dispatches
 // that event on the request's *source* element (re-pointed at the
@@ -1330,14 +1344,47 @@ window.ryokanCopy = function (text, btn) {
     // scripts loaded in, and the dialog stays. The dialog on top is the
     // last open backdrop in the document, since they share a z-index;
     // if that one is not ours, its own script has the key.
-    window.addEventListener('keydown', function (ev) {
-        if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+    function topOpen() {
         var all = document.querySelectorAll('.modal-backdrop');
         for (var i = all.length - 1; i >= 0; i--) {
-            if (!window.ryokanModal.isOpen(all[i])) continue;
-            if (all[i].hasAttribute('data-modal') && window.ryokanModal.close(all[i])) ev.preventDefault();
+            if (window.ryokanModal.isOpen(all[i])) return all[i];
+        }
+        return null;
+    }
+    window.addEventListener('keydown', function (ev) {
+        // A key pressed while an input method is composing is its own
+        // (Escape there cancels a conversion, not the dialog).
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === 'Tab') {
+            // Tab stays inside the dialog on top. Without this it
+            // walked on into the page behind the backdrop, where Enter
+            // on a link navigated away with the dialog still waiting.
+            var top = topOpen();
+            if (!top || !top.hasAttribute('data-modal')) return;
+            var stops = Array.prototype.filter.call(
+                top.querySelectorAll('a[href], button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])'),
+                function (el) { return !el.disabled && el.type !== 'hidden' && el.getClientRects().length > 0; }
+            );
+            if (!stops.length) { ev.preventDefault(); return; }
+            var first = stops[0];
+            var last = stops[stops.length - 1];
+            var at = document.activeElement;
+            if (!top.contains(at) || stops.indexOf(at) === -1) {
+                // On the box itself (where opening puts it), or outside.
+                ev.preventDefault();
+                (ev.shiftKey ? last : first).focus();
+            } else if (ev.shiftKey && at === first) {
+                ev.preventDefault();
+                last.focus();
+            } else if (!ev.shiftKey && at === last) {
+                ev.preventDefault();
+                first.focus();
+            }
             return;
         }
+        if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+        var open = topOpen();
+        if (open && open.hasAttribute('data-modal') && window.ryokanModal.close(open)) ev.preventDefault();
     });
 })();
 
@@ -1510,8 +1557,10 @@ window.ryokanCopy = function (text, btn) {
     // while typing in a field, so a literal slash still works there.
     document.addEventListener('keydown', function (evt) {
         if (evt.key !== '/' || evt.ctrlKey || evt.metaKey || evt.altKey) return;
-        // Not under a dialog: the box is behind its backdrop there.
+        // Not under a dialog or the phone drawer: the box is behind
+        // the backdrop or the scrim there.
         if (window.ryokanModal && window.ryokanModal.anyOpen()) return;
+        if (isOpen()) return;
         const el = document.activeElement;
         if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ||
                    el.tagName === 'SELECT' || el.isContentEditable)) return;
@@ -1545,7 +1594,16 @@ window.ryokanCopy = function (text, btn) {
             // (`data-menu-close`: the series page's monitoring modes).
             // Rows that are links navigate, which closes it anyway.
             const inPanel = target ? target.closest('[data-menu] .dropdown-menu') : null;
-            if (!inPanel || target.closest('[data-menu-close]')) closeMenus(null);
+            if (!inPanel || target.closest('[data-menu-close]')) {
+                // A row that acts in place hides the panel it is in:
+                // the focus goes back to the menu's button, not to
+                // nowhere.
+                const back = inPanel && inPanel.contains(document.activeElement)
+                    ? inPanel.closest('[data-menu]').querySelector('[data-menu-trigger]')
+                    : null;
+                closeMenus(null);
+                if (back) back.focus();
+            }
             return;
         }
         const menu = trigger.closest('[data-menu]');
@@ -1582,13 +1640,38 @@ window.ryokanCopy = function (text, btn) {
         if (target && target.closest('.topbar-search')) return;
         closeSearch();
     });
+    // The keyboard's way out: when the focus leaves the box and its
+    // rows (Tab past the last row), the dropdown closes with it.
+    document.addEventListener('focusout', function (evt) {
+        const from = evt.target instanceof Element ? evt.target.closest('.topbar-search') : null;
+        if (!from) return;
+        const to = evt.relatedTarget instanceof Element ? evt.relatedTarget : null;
+        if (to && from.contains(to)) return;
+        // Not for a click inside the box's own area, which moves the
+        // focus through nothing for an instant.
+        if (!to && from.matches(':hover')) return;
+        closeSearch();
+    });
+    // An answer that arrives after the box was left (a click elsewhere
+    // within the typing delay, or while the request was out) must not
+    // open the dropdown again over whatever the user moved on to.
+    document.addEventListener('htmx:after:swap', function (evt) {
+        if (window.ryokanSwapTargetId(evt) !== 'topbar-search-results') return;
+        const box = document.querySelector('.topbar-search');
+        if (box && !box.contains(document.activeElement)) closeSearch();
+    });
     document.addEventListener('keydown', function (evt) {
+        // Keys pressed while an input method is composing (choosing
+        // kana or kanji candidates) belong to it.
+        if (evt.isComposing || evt.keyCode === 229) return;
         const target = evt.target instanceof Element ? evt.target : null;
         const box = target ? target.closest('.topbar-search') : null;
         if (!box) return;
         const results = searchResults();
         const rows = results ? Array.from(results.querySelectorAll('.tsr-item')) : [];
         if (evt.key === 'Escape') {
+            // Already claimed (an open menu closed on this key).
+            if (evt.defaultPrevented) return;
             if (!rows.length) return;
             closeSearch();
             const input = box.querySelector('input');

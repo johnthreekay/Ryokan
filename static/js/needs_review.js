@@ -84,7 +84,10 @@ var bindReviewBulkActions = function () {
             }
         });
         document.addEventListener('keydown', function (ev) {
-            if (ev.key !== 'Escape') return;
+            // Not when the key already had a job (the drawer, a menu)
+            // or a dialog is open: the selection stays.
+            if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+            if (window.ryokanModal && window.ryokanModal.anyOpen()) return;
             const liveBar = document.getElementById('review-bulk-bar');
             if (!liveBar || liveBar.hidden) return;
             document.querySelectorAll('.review-row-check').forEach(function (cb) {

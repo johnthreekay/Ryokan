@@ -164,7 +164,52 @@ function openSeriesEdit() {
     // A "Saved" pill from the last visit says nothing about this one.
     const status = document.getElementById('series-search-overrides-status');
     if (status) status.replaceChildren();
+    // Back to what is saved: text typed and then abandoned with Close
+    // must not sit in the fields looking like the stored values.
+    const form = document.getElementById('series-edit-form');
+    if (form) form.reset();
     window.ryokanModal.open('series-edit-modal');
+}
+
+// A save of the overrides form went through: what the fields hold now
+// is what `reset()` goes back to (it restores each control's default,
+// which is otherwise the value the page was rendered with).
+//
+// Called once the answer is in the status line. A refused save is also
+// a 200 (the error pill is swapped into the same place), so the pill
+// is what says which it was.
+function seriesOverridesSaved(form) {
+    if (!document.querySelector('#series-search-overrides-status .save-status-pill-ok')) return;
+    Array.prototype.forEach.call(form.elements, function (el) {
+        if (el.type === 'checkbox' || el.type === 'radio') {
+            el.defaultChecked = el.checked;
+        } else if (el.tagName === 'SELECT') {
+            Array.prototype.forEach.call(el.options, function (o) { o.defaultSelected = o.selected; });
+        } else if ('defaultValue' in el) {
+            el.defaultValue = el.value;
+        }
+    });
+}
+
+// The Edit dialog's two switches post as they are flipped. The state
+// the server last confirmed is kept as the box's `defaultChecked`, so a
+// failed post puts the box back to it: by returning to that state, not
+// by toggling, since an error answer and an unreachable server reach
+// here through different events and must not undo each other.
+function seriesSwitchSaved(box, event) {
+    const response = event && event.detail && event.detail.ctx && event.detail.ctx.response;
+    if (response && response.status < 400) box.defaultChecked = box.checked;
+}
+function seriesSwitchFailed(box, title) {
+    box.checked = box.defaultChecked;
+    window.ryokanToast({ kind: 'error', category: 'library', title: title, body: 'The setting could not be saved.', log: true });
+}
+
+// A monitoring mode chosen from the toolbar's menu could not be saved.
+// The menu has closed and nothing on the page changed, so without this
+// there was no sign the choice did not take.
+function monitorModeFailed() {
+    window.ryokanToast({ kind: 'error', category: 'library', title: 'Monitoring not changed', body: 'The mode could not be saved.', log: true });
 }
 
 // ── Table options dialog (#table-options-modal): which columns the

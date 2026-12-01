@@ -207,8 +207,15 @@ var initRelationsCarousel = function (section) {
             return;
         }
         row.classList.remove('no-scroll');
-        setAtEdge(btnLeft, track.scrollLeft <= EDGE_SLOP);
-        setAtEdge(btnRight, track.scrollLeft >= track.scrollWidth - track.clientWidth - EDGE_SLOP);
+        const atStart = track.scrollLeft <= EDGE_SLOP;
+        const atEnd = track.scrollLeft >= track.scrollWidth - track.clientWidth - EDGE_SLOP;
+        // An arrow that reaches its end while it has the focus hands
+        // it to the other one: disabling the focused button would drop
+        // a keyboard user's place to the top of the page.
+        if (atStart && document.activeElement === btnLeft && !atEnd) btnRight.focus();
+        if (atEnd && document.activeElement === btnRight && !atStart) btnLeft.focus();
+        setAtEdge(btnLeft, atStart);
+        setAtEdge(btnRight, atEnd);
     };
 
     const scrollByViewport = direction => {
@@ -395,7 +402,9 @@ function syncEpisodeDataset(row, ep) {
     if (typeof ep.filename === 'string') {
         const fileCell = row.querySelector('.ep-col-file');
         if (fileCell) {
-            fileCell.textContent = ep.filename;
+            // The name sits in a block inside the cell (it carries the
+            // width limit and the ellipsis).
+            (fileCell.querySelector('.ep-file-name') || fileCell).textContent = ep.filename;
             fileCell.title = ep.filename;
         }
     }

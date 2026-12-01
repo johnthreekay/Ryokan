@@ -23,7 +23,7 @@ function addSeries() {
             format: SD.format,
             status: SD.status,
             episodes: SD.episodes ? parseInt(SD.episodes) : null,
-            // Needed at add time for the folder name; see index.js.
+            // Needed at add time for the folder name; see add_series.js.
             season_year: SD.seasonYear ? parseInt(SD.seasonYear) : null,
         })
     })
@@ -173,13 +173,21 @@ function performRemoveSeries(dbId) {
 }
 
 // Refresh and scan (the toolbar's first button): this series' metadata
-// and air dates fetched again and its folder scanned, then a reload so
-// the page shows what came back. The toast outlives the reload (live
+// and air dates fetched again and the classify scan started, then a
+// reload so the page shows what came back. The toast outlives the reload (live
 // toasts are restored on a full load), so the result is read on the
 // refreshed page. A failure keeps the page as it is: there is nothing
 // new to show, and the message says why.
+// Whether the page on screen is still the series page for this library
+// id (`#series-data` carries it; see series_helpers.js).
+function seriesPageShowing(dbId) {
+    const data = document.getElementById('series-data');
+    return !!data && String(data.dataset.dbId || '') === String(dbId);
+}
+
 function refreshAndScanSeries(btn) {
     if (!SD.dbId || (btn && btn.disabled)) return;
+    const refreshedId = SD.dbId;
     setBusyButton(btn, true, 'Refreshing…');
     const toast = window.ryokanToast({
         kind: 'info',
@@ -199,16 +207,22 @@ function refreshAndScanSeries(btn) {
         if (!r.ok) throw new Error((await r.text()) || 'Refresh failed');
         return r.json().catch(() => ({}));
     })
-    .then(data => {
-        const classified = Number(data.files_classified) || 0;
+    .then(() => {
         toast.finalize({
             kind: 'success',
             title: 'Series refreshed',
-            body: classified > 0
-                ? `Metadata updated. ${classified} file${classified === 1 ? ' was' : 's were'} classified.`
-                : 'Metadata updated and the folder scanned.',
+            body: 'Metadata and air dates updated. Files with no quality tag yet are being classified in the background.',
         });
-        window.location.reload();
+        // Reload to show what came back, but only this series' own
+        // page: the request can take a while, and by now the user may
+        // be somewhere else (a boosted navigation does not cancel a
+        // fetch). Reloading that page would throw away whatever they
+        // were doing there.
+        if (seriesPageShowing(refreshedId)) {
+            window.location.reload();
+        } else {
+            setBusyButton(btn, false);
+        }
     })
     .catch(err => {
         setBusyButton(btn, false);

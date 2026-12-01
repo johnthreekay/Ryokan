@@ -86,6 +86,8 @@
               hx-post="/settings/api-keys/{{ key.id }}/delete"
               hx-target="#api-keys-list"
               hx-swap="innerHTML"
+              hx-on::response:error="apiKeyDeleteFailed()"
+              hx-on::error="apiKeyDeleteFailed()"
               data-ryokan-confirm-title="Delete API key"
               data-ryokan-confirm-body="Delete the &quot;{{ key.name }}&quot; API key? Any integration using it will start receiving 401 errors immediately. This cannot be undone."
               data-ryokan-confirm-yes="Delete"

@@ -449,7 +449,11 @@
     font-weight: 600;
 }
 
-@media (max-width: 900px) {
+/* The month grid's compact cells, for a content area about 900px wide
+   or less. With the sidebar docked (above 900px) the content is a
+   sidebar narrower than the window, so the window is that much wider
+   when the grid needs it: 1120px. */
+@media (max-width: 1120px) {
     .calendar-month-cell {
         min-height: 90px;
         padding: 4px;

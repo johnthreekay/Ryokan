@@ -132,7 +132,7 @@ cargo clippy --workspace --all-targets --features test-support -- -D warnings   
 
 ## Where next
 
-- **[Configuration](configuration.md)**: the Settings tabs.
+- **[Configuration](configuration.md)**: the Settings sections.
 - **[Download clients](download-clients.md)**: per-client setup notes.
 - **[Docker reference](docker.md)**: the environment variable table; the `RYOKAN_*` variables work the same way when running from source.
 

@@ -488,7 +488,7 @@ In Ryokan, go to **Settings → Download Clients → Add download client**. Pick
 
 </div>
 
-Click **Test connection**. It should say Connected, with a version number. If it does not, see [Download clients](download-clients.md). Then save.
+Click **Test connection**. It should say Connected, with a version number. If it does not, see [Download clients](download-clients.md). Then click **Add**.
 
 The first torrent client you add becomes the default for torrents, and the first Usenet client the default for Usenet.
 
@@ -497,9 +497,9 @@ The first torrent client you add becomes the default for torrents, and the first
 
 ## 8. Add a show and watch it land
 
-In the sidebar, open **Library → Add New**, type a title, and pick the show from the results.
+Click **Library** in the sidebar, then **Add New** under it. Type a title and click **Add** beside the show. Choose which episodes to monitor and click **Confirm**. Ryokan takes you back to the library.
 
-On the series page, each episode has two buttons. **Interactive search** lists the available releases, best first, each with a **Grab** button. **Auto search** grabs the best one for you. **Search Monitored Episodes** at the top does the same for every monitored episode.
+Click the show's poster to open its page. At the right of each episode row, the list icon (**Interactive search**) lists the available releases, best first, each with a **Grab** button. The magnifying glass (**Auto search**) grabs the best one for you. **Search monitored episodes** in the toolbar at the top does the same for every monitored episode.
 
 When the download finishes:
 
@@ -644,7 +644,7 @@ Nyaa is built in, so Ryokan already searches it. Prowlarr adds other trackers an
 
 The `1` in the URL is the indexer's number in Prowlarr. To find it, click the indexer in Prowlarr's list. Its Torznab Url ends in a number and `/api`.
 
-Click **Test**, then save.
+Click **Test**, then **Add Indexer**.
 
 </div>
 
@@ -670,7 +670,7 @@ Nyaa is built in, so Ryokan already searches it. Jackett adds other trackers.
 
 Put the indexer's own name in place of `NAME`. To find it, click **Copy Torznab Feed** beside the indexer in Jackett and look at the address it copies.
 
-Click **Test**, then save.
+Click **Test**, then **Add Indexer**.
 
 </div>
 
@@ -686,7 +686,7 @@ To have Ryokan add shows when you mark them as watching on AniList or MAL, see *
 
 ## What next?
 
-- **[Configuration](configuration.md)**: every Settings tab.
+- **[Configuration](configuration.md)**: every Settings section.
 - **[Importing an existing library](manual-import.md)**: bring in anime you already have without downloading it again.
 - **[How releases are scored](scoring.md)**: why Ryokan picks the release it picks.
 

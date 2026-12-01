@@ -98,7 +98,7 @@ Your data is in the volume and is kept. The database is upgraded automatically o
 
 ## Where next
 
-- **[Configuration](configuration.md)**: the Settings tabs.
+- **[Configuration](configuration.md)**: the Settings sections.
 - **[Download clients](download-clients.md)**: setup notes for each client.
 - **[External accounts](external-accounts.md)**: link AniList or MAL.
 - **[Docker reference](docker.md)**: environment variables, reverse proxies and other details.

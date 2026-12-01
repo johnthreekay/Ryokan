@@ -11,7 +11,8 @@
    edge in `.page-toolbar-end`. Actions only: the AniList and
    MyAnimeList links stay in the header, where six labelled buttons
    leave them no room on a laptop. A series that is not in the library
-   has one action, adding it, and that one keeps the primary fill. The
+   has two: searching for it, and adding it, which keeps the primary
+   fill. The
    buttons keep a `.btn-label` span because `setBusyButton` swaps that
    text while a job runs and must leave the icon alone. #}
 <div class="page-toolbar series-toolbar">
@@ -44,17 +45,17 @@
             </button>
             <div class="dropdown-menu dropdown-menu-end" hidden>
                 <div class="dropdown-caption" id="monitor-summary"><span id="monitor-count">{{ monitored_count }} monitored</span><span id="monitor-pinned"{% if !(monitor_mode_manual_override && can_sync_from_external_account) %} hidden{% endif %}> · pinned</span></div>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "all" %} active{% endif %}" data-monitor-mode="all" data-menu-close hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "all"}' hx-swap="none">All episodes</button>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "future" %} active{% endif %}" data-monitor-mode="future" data-menu-close hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "future"}' hx-swap="none">Future episodes</button>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "missing" %} active{% endif %}" data-monitor-mode="missing" data-menu-close hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "missing"}' hx-swap="none">Missing episodes</button>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "existing" %} active{% endif %}" data-monitor-mode="existing" data-menu-close hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "existing"}' hx-swap="none">Existing episodes</button>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "none" %} active{% endif %}" data-monitor-mode="none" data-menu-close hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "none"}' hx-swap="none">None</button>
+                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "all" %} active{% endif %}" data-monitor-mode="all" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "all"}' hx-swap="none">All episodes</button>
+                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "future" %} active{% endif %}" data-monitor-mode="future" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "future"}' hx-swap="none">Future episodes</button>
+                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "missing" %} active{% endif %}" data-monitor-mode="missing" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "missing"}' hx-swap="none">Missing episodes</button>
+                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "existing" %} active{% endif %}" data-monitor-mode="existing" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "existing"}' hx-swap="none">Existing episodes</button>
+                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "none" %} active{% endif %}" data-monitor-mode="none" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "none"}' hx-swap="none">None</button>
                 {% if can_sync_from_external_account %}
                 {# #62: clears the manual pin, so the series follows the
                    linked list again. Offered only for a series that came
                    from the sync. #}
                 <div class="dropdown-sep"></div>
-                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "sync" %} active{% endif %}" data-monitor-mode="sync" data-menu-close hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "sync"}' hx-swap="none">Sync from {{ sync_provider_label }}</button>
+                <button type="button" class="dropdown-item{% if monitor_mode_select_value == "sync" %} active{% endif %}" data-monitor-mode="sync" data-menu-close hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "sync"}' hx-swap="none">Sync from {{ sync_provider_label }}</button>
                 {% endif %}
             </div>
         </div>
@@ -69,6 +70,14 @@
     </div>
     {% endif %}
     {% else %}
+    {# A series that is not in the library yet can still be searched,
+       as it could before the toolbar: a sequel opened from a Relations
+       card, grabbed without adding it first. The request carries the
+       AniList id (`seriesIdKindParam`, `?by=anilist`). #}
+    <button type="button" class="btn btn-flat btn-sm" id="btn-auto-search" onclick="autoSearchSeries(this)" title="Search for this series' aired episodes">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+        <span class="btn-label">Search monitored episodes</span>
+    </button>
     <button type="button" class="btn btn-primary btn-sm" id="btn-track" onclick="addSeries()">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         <span class="btn-label">Add to library</span>
@@ -450,7 +459,7 @@
                     {# File name and Size are off until turned on in Table
                        options; `syncEpisodeDataset` (series.js) keeps
                        both current as imports land. #}
-                    <td class="ep-col-file" title="{{ ep.filename }}">{{ ep.filename }}</td>
+                    <td class="ep-col-file" title="{{ ep.filename }}"><span class="ep-file-name">{{ ep.filename }}</span></td>
                     <td class="ep-col-aired">{{ ep.aired }}</td>
                     <td class="ep-col-size">{{ ep.size_display }}</td>
                     <td class="ep-col-quality" style="text-align:center"
@@ -552,7 +561,9 @@
                            hx-post="/api/library/allow-upgrades"
                            hx-vals='js:{series_id: parseInt(SD.dbId), allow: this.checked}'
                            hx-swap="none"
-                           hx-on::response:error="this.checked = !this.checked; window.ryokanToast({kind: 'error', category: 'library', title: 'Upgrades toggle failed', body: 'Failed to update upgrades toggle', log: true})">
+                           hx-on::after:request="seriesSwitchSaved(this, event)"
+                           hx-on::response:error="seriesSwitchFailed(this, 'Upgrades not changed')"
+                           hx-on::error="seriesSwitchFailed(this, 'Upgrades not changed')">
                 {% endcall %}
                 {# Issue #28: a sub-decision of "upgrades at all". #}
                 {% call ui::setting_row("Include private trackers", "Let an upgrade come from a private tracker.") %}
@@ -561,7 +572,9 @@
                            hx-post="/api/library/allow-pt-upgrades"
                            hx-vals='js:{series_id: parseInt(SD.dbId), allow: this.checked}'
                            hx-swap="none"
-                           hx-on::response:error="this.checked = !this.checked; window.ryokanToast({kind: 'error', category: 'library', title: 'PT-upgrades toggle failed', body: 'Failed to update PT-upgrades toggle', log: true})">
+                           hx-on::after:request="seriesSwitchSaved(this, event)"
+                           hx-on::response:error="seriesSwitchFailed(this, 'Private tracker upgrades not changed')"
+                           hx-on::error="seriesSwitchFailed(this, 'Private tracker upgrades not changed')">
                 {% endcall %}
             </div>
             {# #23: per-series search overrides. Blank inherits the
@@ -572,7 +585,8 @@
             <form id="series-edit-form" class="series-edit-form"
                 hx-post="/api/library/search-overrides"
                 hx-target="#series-search-overrides-status"
-                hx-swap="innerHTML">
+                hx-swap="innerHTML"
+                hx-on::after:swap="seriesOverridesSaved(this)">
                 <input type="hidden" name="series_id" value="{% if let Some(db_id_val) = db_id %}{{ db_id_val }}{% endif %}">
                 {% call ui::field("Custom query tokens", for_id = "series-custom-query-tokens", field_hint = "Keywords added to every search for this series. Blank uses the global default.") %}
                     <input type="text" name="custom_query_tokens" id="series-custom-query-tokens" value="{{ custom_query_tokens }}"

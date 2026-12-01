@@ -903,3 +903,117 @@ async fn a_download_before_anything_has_aired_is_just_downloading() {
     assert!(page.contains(r#"title="Downloading""#), "{page}");
     assert!(!page.contains("0 of 0"), "{page}");
 }
+
+async fn library_filtered(state: &crate::AppState, filter: &str) -> String {
+    index(
+        State(state.clone()),
+        Query(LibraryIndexQuery {
+            filter: Some(filter.to_string()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .0
+}
+
+/// A series row with an episode count and a status, and which of its
+/// episodes are monitored.
+async fn seed_counted(
+    db: &sqlx::SqlitePool,
+    anilist_id: i64,
+    title: &str,
+    episodes: Option<i32>,
+    status: &str,
+    monitored: &[i32],
+) -> i64 {
+    let id = crate::test_support::seed_series(db, anilist_id, title).await;
+    sqlx::query("UPDATE series SET episodes = ?, status = ?, monitor_mode = 'future' WHERE id = ?")
+        .bind(episodes)
+        .bind(status)
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+    let states: Vec<_> = (1..=episodes.unwrap_or(0))
+        .map(|n| crate::models::monitoring::EpisodeMonitorState {
+            episode_number: n,
+            monitored: monitored.contains(&n),
+        })
+        .collect();
+    crate::models::monitoring::replace_series_states(db, id, &states)
+        .await
+        .unwrap();
+    id
+}
+
+/// What "missing" means on a card, and what the Filter menu's Missing
+/// episodes keeps. Two things were wrong: a series with a download in
+/// flight dropped out of the filter (it went by the bar's color, and
+/// purple outranks red), and a series whose missing episodes nobody had
+/// asked for (everything before the join point under `future`) was red
+/// and listed, while the Wanted page had nothing for it.
+#[tokio::test]
+async fn missing_goes_by_monitored_episodes_whatever_the_bar_shows() {
+    let db = crate::test_support::in_memory_pool().await;
+    // Five aired, none here. Episodes 4 and 5 are wanted; 5 is
+    // downloading, so the bar is purple, and 4 is still missing.
+    let downloading = seed_counted(&db, 1, "Downloading One", Some(5), "FINISHED", &[4, 5]).await;
+    crate::models::episode_tags::record_grab(
+        &db,
+        downloading,
+        5,
+        &crate::services::source::ClassificationResult::unknown(),
+        "[Group] Downloading One - 05",
+        "Group",
+        0,
+        false,
+    )
+    .await
+    .unwrap();
+    // Five aired, none here, none wanted.
+    seed_counted(&db, 2, "Nobody Asked", Some(5), "FINISHED", &[]).await;
+    // Five aired, none here, all wanted.
+    seed_counted(
+        &db,
+        3,
+        "Plainly Missing",
+        Some(5),
+        "FINISHED",
+        &[1, 2, 3, 4, 5],
+    )
+    .await;
+    let state = crate::test_support::build_test_app_state(db, None);
+
+    let all = library_filtered(&state, "").await;
+    assert!(all.contains("card-progress-downloading"), "{all}");
+    assert!(
+        all.contains("Missing episodes, not monitored: 0 of 5"),
+        "aired episodes nobody asked for are orange, not red: {all}"
+    );
+    assert!(all.contains("Missing episodes, monitored: 0 of 5"), "{all}");
+
+    let missing = library_filtered(&state, "missing").await;
+    assert!(
+        missing.contains("Downloading One"),
+        "one episode in flight does not hide the one still missing: {missing}"
+    );
+    assert!(missing.contains("Plainly Missing"), "{missing}");
+    assert!(
+        !missing.contains("Nobody Asked"),
+        "nothing wanted is missing here, as on the Wanted page: {missing}"
+    );
+}
+
+/// A finished series no provider has given an episode count for has
+/// nothing to count against. The bar said "Ended: all 0 episodes
+/// downloaded", in green, with nothing on disk.
+#[tokio::test]
+async fn a_finished_series_with_no_episode_count_is_not_called_complete() {
+    let db = crate::test_support::in_memory_pool().await;
+    seed_counted(&db, 1, "Count Unknown", None, "FINISHED", &[]).await;
+    let state = crate::test_support::build_test_app_state(db, None);
+    let page = library_filtered(&state, "").await;
+    assert!(page.contains("No episode count known yet"), "{page}");
+    assert!(!page.contains("all 0 episodes"), "{page}");
+    assert!(!page.contains("card-progress-ended"), "{page}");
+}

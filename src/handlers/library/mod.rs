@@ -23,9 +23,10 @@ pub mod shell;
 ///   still airing (blue). Also a series with nothing aired yet.
 /// - `ended`: every episode is here and the series has finished
 ///   (green).
-/// - `missing`: aired episodes are missing and the series is
-///   monitored (red).
-/// - `missing-unmonitored`: the same with monitoring off (orange).
+/// - `missing`: an aired episode that is monitored is missing (red).
+///   The Wanted page lists the same episodes.
+/// - `missing-unmonitored`: aired episodes are missing and none of
+///   them is monitored (orange).
 /// - `downloading`: at least one episode is in flight (purple).
 ///
 /// The page shows no key for the colors; the bar's tooltip (`label`)
@@ -42,6 +43,11 @@ pub struct CardProgress {
     pub aired: i64,
     /// Fill percentage, `downloaded / aired` clamped to 0..=100.
     pub pct: i64,
+    /// An aired, monitored episode is not here. What the Filter menu's
+    /// "Missing episodes" keeps, whatever color the bar is (a series
+    /// with a download in flight is purple and can still be missing
+    /// others).
+    pub missing: bool,
     /// Tooltip text for the bar: the state in words, with the counts.
     pub label: String,
 }
@@ -100,6 +106,15 @@ struct IndexTemplate {
     /// Recycle bin configured (#123): switches the bulk-delete modal's
     /// "cannot be undone" copy to "moves to the recycle bin".
     recycle_enabled: bool,
+    /// Entries in the bin (cached a minute), shown as a count on the
+    /// sidebar's Recycle Bin entry while this page is open, so a
+    /// delete leaves a sign of where the files went. Zero shows
+    /// nothing.
+    recycle_count: u64,
+    /// The sort and status filter in force, for the top bar search
+    /// form's hidden inputs: a search from the library keeps them.
+    sort_value: String,
+    status_filter: String,
 }
 
 /// Issue #219 — an adult title (AniList `isAdult`) can only be found

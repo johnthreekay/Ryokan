@@ -32,6 +32,7 @@
             hx-target="#anilist-results"
             hx-swap="innerHTML"
             hx-vals='js:{source: window.currentSearchSource || "al", lang: localStorage.getItem("titleLanguage") || ""}'
+            hx-sync="this:replace"
             hx-indicator="#anilist-search-indicator">
         <span id="anilist-search-indicator" class="anilist-search-spinner htmx-indicator" aria-hidden="true"></span>
     </div>

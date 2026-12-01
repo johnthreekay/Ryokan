@@ -4,6 +4,17 @@
 
 {% block title %} - Library{% endblock %}
 
+{# The sidebar's Recycle Bin entry shows how many items the bin holds
+   while the library is open (the old toolbar icon's badge). #}
+{% block nav_recycle_count %}{% if recycle_count > 0 %}<span class="side-count" title="{{ recycle_count }} item{% if recycle_count != 1 %}s{% endif %} in the recycle bin">{{ recycle_count }}</span>{% endif %}{% endblock %}
+
+{# A search from the top bar keeps this page's sort, list and filter. #}
+{% block topbar_search_scope %}
+{% if sort_value != "recent" %}<input type="hidden" name="sort" value="{{ sort_value }}">{% endif %}
+{% if !custom_list_filter.is_empty() %}<input type="hidden" name="list" value="{{ custom_list_filter }}">{% endif %}
+{% if !status_filter.is_empty() %}<input type="hidden" name="filter" value="{{ status_filter }}">{% endif %}
+{% endblock %}
+
 {% block content %}
 {# Everything the sort controls re-render: the header (count, chips,
    search box, tools) and the grid. The sort select and direction
@@ -92,7 +103,7 @@
     </div>
     {% else %}
     <p>Your library is empty.</p>
-    <p class="form-hint">Add your first series to get Ryokan watching for new episodes. You can also browse releases directly on Nyaa via the Search tab.</p>
+    <p class="form-hint">Add your first series to get Ryokan watching for new episodes. You can also browse releases directly on Nyaa on the Search page.</p>
     <div class="empty-state-actions">
         <a href="/library/add" class="btn btn-primary">Search AniList to add anime</a>
         <a class="btn btn-secondary" href="/search">Browse Nyaa</a>

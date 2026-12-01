@@ -236,6 +236,44 @@ struct SearchResultRow {
     /// reads it back via `JSON.parse(btn.dataset.entry)` to seed the
     /// monitor-mode modal without re-querying.
     data_entry_json: String,
+    /// The library row this result already is, if any. The result then
+    /// links to its page in place of the Add button: adding it again
+    /// went through the monitor picker, whose preselected "All
+    /// episodes" replaced the series' monitoring with a manual pin.
+    library_id: Option<i64>,
+}
+
+/// Which results are already in the library, by AniList id and by MAL
+/// id (a series added through the MAL fallback has no AniList id of
+/// its own to match on).
+#[derive(Default)]
+pub(crate) struct LibraryIds {
+    by_anilist: std::collections::HashMap<i64, i64>,
+    by_mal: std::collections::HashMap<i64, i64>,
+}
+
+impl LibraryIds {
+    pub(crate) async fn load(db: &sqlx::SqlitePool) -> Self {
+        let mut ids = Self::default();
+        for s in crate::models::series::get_all(db).await.unwrap_or_default() {
+            if s.anilist_id > 0 {
+                ids.by_anilist.insert(s.anilist_id, s.id);
+            }
+            if let Some(mal) = s.mal_id {
+                ids.by_mal.insert(mal, s.id);
+            }
+        }
+        ids
+    }
+
+    fn find(&self, entry: &anilist::AnimeEntry) -> Option<i64> {
+        let by_anilist = (entry.id > 0)
+            .then(|| self.by_anilist.get(&entry.id))
+            .flatten();
+        by_anilist
+            .or_else(|| entry.id_mal.and_then(|mal| self.by_mal.get(&mal)))
+            .copied()
+    }
 }
 
 #[derive(Template)]
@@ -282,6 +320,7 @@ fn pick_title<'a>(entry: &'a anilist::AnimeEntry, lang: &str) -> &'a str {
 fn build_search_results_partial(
     entries: Vec<anilist::AnimeEntry>,
     lang: &str,
+    library: &LibraryIds,
 ) -> AnilistSearchResultsPartial {
     let rows = entries
         .into_iter()
@@ -329,7 +368,9 @@ fn build_search_results_partial(
             // into `&quot;`, which the browser parses back to a literal
             // `"` inside the attribute — no manual escAttr needed.
             let data_entry_json = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
+            let library_id = library.find(&entry);
             SearchResultRow {
+                library_id,
                 entry,
                 title,
                 subtitle,
@@ -435,7 +476,8 @@ pub async fn anilist_search(
 
     if is_htmx {
         let lang = params.lang.as_deref().unwrap_or("english");
-        let partial = build_search_results_partial(results, lang);
+        let library = LibraryIds::load(&state.db).await;
+        let partial = build_search_results_partial(results, lang, &library);
         let html = partial
             .render()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

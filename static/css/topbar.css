@@ -77,10 +77,23 @@ body {
     font-size: 13px;
 }
 
+/* On a phone the box is 16px like every other field there (base.css).
+   iOS zooms the whole page when a field under 16px takes the focus,
+   and the rule above, more specific than the phone one, kept this box
+   at 13px. */
+@media (max-width: 640px) {
+    .topbar-search .settings-input {
+        font-size: 16px;
+    }
+}
+
 /* The dropdown under the search box (partials/shell/search_results.html,
    swapped in by htmx as the user types). An empty body means nothing
-   to show, so the box itself disappears with `:empty`. One layer above
-   the drawer, so it is never under anything the shell draws. */
+   to show, so the box itself disappears with `:empty`. Its z-index
+   only orders it inside `.topbar`, which is a stacking context of its
+   own: the drawer and its scrim still paint over it, which is fine
+   because opening the drawer takes a click outside the box, and that
+   closes the dropdown. */
 .topbar-search {
     position: relative;
 }

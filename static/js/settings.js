@@ -272,7 +272,15 @@ function applyDcKindCopy(form, option) {
     if (defaultBox) {
         if (form.dataset.dcPrevKind !== kind) {
             const flag = copy.protocol === 'usenet' ? defaultBox.dataset.firstUsenet : defaultBox.dataset.firstTorrent;
-            defaultBox.checked = flag === '1';
+            // The client being edited may itself be the default for
+            // its protocol. "No default exists yet" is false then
+            // (this one is it), which unticked the box on any change
+            // of kind, and saving handed the default to another
+            // client. It stays the default while the new kind is of
+            // the protocol it was the default for.
+            const keepsOwnDefault = defaultBox.dataset.rowDefault === '1'
+                && defaultBox.dataset.rowProtocol === copy.protocol;
+            defaultBox.checked = keepsOwnDefault || flag === '1';
         }
         form.dataset.dcPrevKind = kind;
     }
@@ -1114,7 +1122,13 @@ function autoSubmitExternalAccount(provider, data) {
     // Tiny delay so the user catches the auto-fill visually before
     // the modal closes on success — better feedback than an instant
     // disappear.
-    setTimeout(() => submitExternalAccountPaste(provider), 200);
+    // Kept so that closing the dialog in that moment calls it off (the
+    // close listener below): the link attempt itself is already over
+    // by now, so there is nothing else left to cancel.
+    window.__ryokanExtAutoSubmit = setTimeout(() => {
+        window.__ryokanExtAutoSubmit = null;
+        submitExternalAccountPaste(provider);
+    }, 200);
 }
 
 // The dialog a Link button opens is in the template, one per provider
@@ -1149,6 +1163,10 @@ if (!window.__ryokanExtPasteCloseBound) {
     document.addEventListener('ryokan:modal-close', function (ev) {
         if (ev.target && ev.target.id && ev.target.id.indexOf('ext-accounts-paste-') === 0) {
             clearExtLinkAttempt();
+            if (window.__ryokanExtAutoSubmit) {
+                clearTimeout(window.__ryokanExtAutoSubmit);
+                window.__ryokanExtAutoSubmit = null;
+            }
         }
     });
 }
@@ -1323,7 +1341,8 @@ function saveExternalAccountPrefs() {
 //     unticks and dims them.
 //   - Putting the create dialog back to an empty form when it opens.
 //   - The comma-separated `scopes` field the create form sends.
-//   - Putting a switch back when its post fails.
+//   - Putting a switch back when its post fails, and saying so when a
+//     create or a delete could not be sent.
 //
 // Every listener is on `document`, bound once: the cards are swapped
 // in and out, and nothing here holds on to an element.
@@ -1335,6 +1354,23 @@ window.apiKeyCreateVals = function () {
     return {
         scopes: Array.from(ticked).map(function (el) { return el.value; }).join(','),
     };
+};
+
+// A create whose request got no usable answer: the server could not be
+// reached. (An answer the server did give, a refusal included, comes
+// back as the form's error line: see `ui_create`.) Without this the
+// dialog just sat there.
+window.apiKeyCreateFailed = function () {
+    var error = document.getElementById('api-keys-create-error');
+    if (!error) return;
+    var text = error.querySelector('.api-keys-form-error-text');
+    if (text) text.textContent = 'The server could not be reached, so no key was created. Try again.';
+    error.hidden = false;
+};
+
+// A delete that failed leaves the card where it is, and says so.
+window.apiKeyDeleteFailed = function () {
+    window.ryokanToast({ kind: 'error', title: 'API key not deleted', body: 'The key could not be deleted.' });
 };
 
 // A switch whose post failed goes back to the state the server
@@ -1381,13 +1417,13 @@ window.apiKeyToggleFailed = function (box) {
             var res = await fetch('/api/api-keys/' + id + '/reveal', { credentials: 'same-origin' });
             if (!res.ok) {
                 var msg = await res.text();
-                if (window.ryokanToast) window.ryokanToast(msg || 'Reveal failed', 'error');
+                window.ryokanToast({ kind: 'error', title: 'API key', body: msg || 'The key could not be shown.' });
                 return null;
             }
             var data = await res.json();
             return data.plaintext || null;
         } catch (_) {
-            if (window.ryokanToast) window.ryokanToast('Network error', 'error');
+            window.ryokanToast({ kind: 'error', title: 'API key', body: 'The server could not be reached.' });
             return null;
         }
     }

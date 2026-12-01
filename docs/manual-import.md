@@ -89,7 +89,7 @@ The bar at the bottom shows how many files will be written. Click **Import** and
 
 What the import does:
 
-- **New series** are added the way **Add New** adds them. They are set to monitor future episodes only, so importing does not start downloads for episodes you are missing. You can change that on the series page.
+- **New series** are added the way **Add New** adds them. They are set to monitor future episodes only, so importing does not start downloads for episodes you are missing. You can change that with **Episode monitoring** in the series page's toolbar.
 - **Series already in your library** keep their monitoring and folder.
 - **Replaced files** go to the recycle bin if you have one, and are deleted otherwise.
 - Each imported episode gets a quality tag, and NFO files and artwork are written for Jellyfin.

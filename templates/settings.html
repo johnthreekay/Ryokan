@@ -98,10 +98,12 @@
 </div>
 {% endif %}
 
-{# Issue #114 — scoped API keys. CRUD goes through JSON endpoints
-   under /api/api-keys/* rather than form-POST so the create flow
-   can render the plaintext inline. JS lives in static/js/settings.js
-   under the api-keys section. #}
+{# Issue #114 — scoped API keys. The tab's actions post through htmx
+   to /settings/api-keys/* and get the cards back rendered
+   (`handlers::api_keys::ui_*`); the JSON API under /api/api-keys/* is
+   for other callers, and for Show and Copy, which fetch the key.
+   What script is left is in static/js/settings.js under the api-keys
+   section. #}
 {% if tab == "api_keys" %}
 <div class="settings-tab-panel active">
 {%~ include "partials/settings/api_keys.html" ~%}

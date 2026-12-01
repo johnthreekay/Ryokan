@@ -30,7 +30,7 @@
 
         <div class="form-group">
             <label for="indexer-edit-url-{{ row.id }}">URL</label>
-            <input id="indexer-edit-url-{{ row.id }}" type="url" name="url" required value="{{ row.url }}" data-indexer-url-input>
+            <input id="indexer-edit-url-{{ row.id }}" type="url" name="url" required value="{{ row.url }}" placeholder="{{ crate::handlers::settings::indexers::url_placeholder_for_kind(row.kind.as_str()) }}" data-indexer-url-input>
         </div>
 
         <div class="form-group">

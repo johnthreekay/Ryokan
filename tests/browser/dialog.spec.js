@@ -157,3 +157,63 @@ test('escape_on_an_open_menu_keeps_the_bulk_selection', async ({ app, page }) =>
   expect(await exec(page, 'return bulkSelectedIds.size;')).toBe(0);
 });
 
+// The alert dialog had a document-level handler that closed it on
+// Enter. Once closing put the focus back on the button that had opened
+// the alert, the browser delivered that same key press to the button,
+// which opened the alert again: Enter could not dismiss it. Enter is
+// now simply the focused OK button's.
+test('enter_dismisses_an_alert_without_pressing_what_opened_it', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/');
+  await withMessage(assertHtmxLoaded(page), 'htmx loaded');
+  await exec(
+    page,
+    `var b = document.createElement('button');
+     b.id = 'alert-probe';
+     b.type = 'button';
+     b.textContent = 'probe';
+     window.__alertOpens = 0;
+     b.addEventListener('click', function () {
+       window.__alertOpens += 1;
+       window.ryokanAlert({ title: 'Probe', body: 'x' });
+     });
+     document.querySelector('main.content').appendChild(b);
+     b.focus();`,
+  );
+  await page.keyboard.press('Enter');
+  const alert = page.locator('#ryokan-alert-modal');
+  await expect(alert).toBeVisible();
+  await expect(page.locator('#ryokan-alert-ok')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(alert).toBeHidden();
+  await expect(page.locator('#alert-probe'), 'focus is back on the opener').toBeFocused();
+  // Give a repeated key press the time it would need to reopen it.
+  await page.waitForTimeout(200);
+  await expect(alert).toBeHidden();
+  expect(await exec(page, 'return window.__alertOpens;'), 'opened once').toBe(1);
+});
+
+// Tab stays inside the dialog on top. It used to walk on into the page
+// behind the backdrop, where Enter on a link navigated away with the
+// dialog still waiting for its answer.
+test('tab_stays_inside_the_open_dialog', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/');
+  await withMessage(assertHtmxLoaded(page), 'htmx loaded');
+  await exec(page, "window.ryokanConfirm({title: 'Check', body: 'x'});");
+  const dialog = page.locator('#ryokan-confirm-modal');
+  await expect(page.locator('#ryokan-confirm-no')).toBeFocused();
+  const inside = () =>
+    exec(page, "return document.getElementById('ryokan-confirm-modal').contains(document.activeElement);");
+  for (let i = 0; i < 6; i++) {
+    await page.keyboard.press('Tab');
+    expect(await inside(), `after Tab ${i + 1}`).toBe(true);
+  }
+  for (let i = 0; i < 6; i++) {
+    await page.keyboard.press('Shift+Tab');
+    expect(await inside(), `after Shift+Tab ${i + 1}`).toBe(true);
+  }
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+});
+

@@ -33,6 +33,21 @@ pub(crate) fn title_matches(s: &series::Series, needle: &str) -> bool {
         || s.title.to_lowercase().contains(needle)
 }
 
+/// How well a series that matches does: 0 when one of its titles is
+/// the text, 1 when one starts with it, 2 when it is only somewhere
+/// inside. `sort_by_key` is stable, so equals keep their order.
+fn match_rank(s: &series::Series, needle: &str) -> u8 {
+    let titles = [&s.title_english, &s.title_romaji, &s.title_native, &s.title];
+    let lowered: Vec<String> = titles.iter().map(|t| t.to_lowercase()).collect();
+    if lowered.iter().any(|t| t == needle) {
+        0
+    } else if lowered.iter().any(|t| t.starts_with(needle)) {
+        1
+    } else {
+        2
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ShellSearchQuery {
     /// The search box's text. Named after the box (`name="search"`),
@@ -121,6 +136,11 @@ pub async fn search(
     let needle = query.to_lowercase();
     let mut library = series::get_all(&state.db).await.unwrap_or_default();
     library.retain(|s| title_matches(s, &needle));
+    // Best match first, then the library's own order (newest added):
+    // with more matches than rows, a title that is the text, or starts
+    // with it, must not be the one cut off behind eight newer series
+    // that merely contain it.
+    library.sort_by_key(|s| match_rank(s, &needle));
     library.truncate(MAX_MATCHES);
     populate_series_cover_urls(
         &state.db,
@@ -282,6 +302,32 @@ mod tests {
         }
         let state = build_test_app_state(db, None);
         let body = dropdown(&state, "same name").await;
+        assert_eq!(body.matches("class=\"tsr-item\"").count(), MAX_MATCHES);
+    }
+
+    #[tokio::test]
+    async fn an_exact_or_leading_match_is_not_cut_off_by_newer_series() {
+        let db = in_memory_pool().await;
+        // Seeded first, so it is the oldest and last in library order.
+        let exact = seed_series(&db, 1, "Monster").await;
+        let leading = seed_series(&db, 2, "Monster Musume").await;
+        for i in 0..(MAX_MATCHES as i64 + 2) {
+            seed_series(&db, 100 + i, &format!("Little Monster Friends {i}")).await;
+        }
+        let state = build_test_app_state(db, None);
+        let body = dropdown(&state, "monster").await;
+        let at = |id: i64| {
+            body.find(&format!("href=\"/series/{id}\""))
+                .unwrap_or(usize::MAX)
+        };
+        assert!(
+            at(exact) < at(leading),
+            "the exact title comes first: {body}"
+        );
+        assert!(
+            at(leading) != usize::MAX,
+            "the leading match is listed: {body}"
+        );
         assert_eq!(body.matches("class=\"tsr-item\"").count(), MAX_MATCHES);
     }
 

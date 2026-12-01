@@ -35,7 +35,11 @@
             <span>{{ r.source_label }}</span>
         </div>
     </div>
+    {% if let Some(library_id) = r.library_id %}
+    <a class="btn btn-secondary btn-add" href="/series/{{ library_id }}" title="This series is already in your library">In library</a>
+    {% else %}
     <button class="btn btn-primary btn-add" onclick="addSeries({{ r.entry.id }}, this)" data-entry="{{ r.data_entry_json }}">Add</button>
+    {% endif %}
 </div>
 {% endfor %}
 {% endif %}

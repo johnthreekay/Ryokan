@@ -88,6 +88,8 @@
                 <input type="checkbox" name="is_default"
                        {% if row.is_default || (row.kind == "sabnzbd" && first_usenet_client) || (row.kind != "sabnzbd" && first_torrent_client) %}checked{% endif %}
                        data-dc-default-checkbox
+                       data-row-default="{% if row.is_default %}1{% else %}0{% endif %}"
+                       data-row-protocol="{% if row.kind == "sabnzbd" %}usenet{% else %}torrent{% endif %}"
                        data-first-torrent="{% if first_torrent_client %}1{% else %}0{% endif %}"
                        data-first-usenet="{% if first_usenet_client %}1{% else %}0{% endif %}">
             {% endcall %}

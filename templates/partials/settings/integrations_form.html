@@ -5,10 +5,14 @@
 {% macro link_dialog(link_dialog_id, link_provider, link_heading, link_site, link_field, link_noun) %}
 {%- let link_value_id %}{{ link_dialog_id }}-value{% endlet -%}
 {%- let link_state_id %}{{ link_dialog_id }}-state{% endlet -%}
+{#- `ui::field` writes its label out as HTML, so it is handed text
+    Askama has escaped, not the parameter itself
+    (tests/ui_macro_audit.rs). -#}
+{%- let link_field_label %}{{ link_field }}{% endlet -%}
 {% call ui::modal(link_dialog_id, link_heading, max_width = "480px") %}
 <div class="modal-body" style="padding:18px">
     <p class="form-hint" style="margin-top:0">Approve in the {{ link_site }} tab. The {{ link_noun }} and state fill in here on their own once the callback page loads, so there is usually nothing to paste. If your popup blocker stopped the tab from opening, copy both values from the callback page and paste them below.</p>
-    {% call ui::field(link_field, for_id = link_value_id) %}
+    {% call ui::field(link_field_label, for_id = link_value_id) %}
         <textarea id="{{ link_value_id }}" data-ext-paste-value rows="3" style="width:100%;font-family:var(--font-mono);font-size:12px"></textarea>
     {% endcall %}
     {% call ui::field("State", for_id = link_state_id, field_hint = "CSRF nonce. Required. Both fields appear on the callback page.") %}
