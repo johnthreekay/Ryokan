@@ -28,25 +28,17 @@ body {
     border-bottom: 1px solid var(--border);
 }
 
-/* Two-span brand mark: 旅館 at Murecho 500 + Ryokan at Murecho 600,
- * both tracked (0.08em kanji, 0.05em Latin). Mixed case, inline.
- * The kanji and Latin halves each live in a dedicated span so the
- * weight + tracking can diverge without the whole mark inheriting
- * one set of values. Baseline-aligned via inline-flex. */
+/* The brand: the mark (`.brand-mark`, base.css) and the name in
+ * Murecho 600, tracked 0.05em. Centered on each other, because the
+ * mark is taller than the letters. */
 .nav-brand {
     display: inline-flex;
-    align-items: baseline;
-    gap: 8px;
+    align-items: center;
+    gap: 9px;
     font-family: var(--font-display);
     font-size: 18px;
     color: var(--text-bright);
     text-decoration: none;
-    line-height: 1;
-}
-
-.nav-brand .brand-kanji {
-    font-weight: 500;
-    letter-spacing: 0.08em;
     line-height: 1;
 }
 
@@ -524,6 +516,12 @@ body {
         justify-content: space-between;
         min-height: 36px;
         padding: 0 2px 0 12px;
+    }
+    /* The head is an even height and the mark an odd one, which would
+       center the mark on a half pixel. One pixel above it makes the
+       pair even. */
+    .side-drawer-head .brand-mark {
+        margin-top: 1px;
     }
     .side-link {
         min-height: 44px;

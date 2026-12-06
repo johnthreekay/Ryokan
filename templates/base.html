@@ -33,6 +33,7 @@
        full external CSS application. #}
     <meta name="color-scheme" content="dark">
     <title>Ryokan{% block title %}{% endblock %}</title>
+    {% include "partials/shell/favicon.html" %}
     {# Critical inline CSS — paint background + base text color + body
        font on the *very first paint*, before any external stylesheet
        has finished arriving. Five render-blocking `<link>` tags + a
@@ -276,7 +277,7 @@
         <button type="button" class="btn-icon shell-menu-btn" data-sidebar-toggle aria-label="Open menu" aria-controls="app-sidebar" aria-expanded="false">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
         </button>
-        <a href="/" class="nav-brand"><span class="brand-kanji">旅館</span><span class="brand-latin">Ryokan</span></a>
+        <a href="/" class="nav-brand">{% include "partials/shell/brand_mark.html" %}<span class="brand-latin">Ryokan</span></a>
         <form class="topbar-search" method="get" action="/" role="search">
             <label for="topbar-search-input" class="visually-hidden">Search</label>
             {# `hx-sync="this:replace"`: a new keystroke's request takes
@@ -312,7 +313,7 @@
     </header>
     <nav class="sidebar" id="app-sidebar" aria-label="Primary">
         <div class="side-drawer-head">
-            <span class="nav-brand"><span class="brand-kanji">旅館</span><span class="brand-latin">Ryokan</span></span>
+            <span class="nav-brand">{% include "partials/shell/brand_mark.html" %}<span class="brand-latin">Ryokan</span></span>
             <button type="button" class="btn-icon" data-sidebar-close aria-label="Close menu">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
             </button>

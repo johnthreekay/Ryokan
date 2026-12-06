@@ -415,6 +415,19 @@ a:hover {
     border: 0;
 }
 
+/* The brand mark (the 東屋 Genji-mon, partials/shell/brand_mark.html)
+   beside the name: the shell's brand and the sign-in pages' heading.
+   One color, the accent. 23px is one pixel to each of its 23 units;
+   the sign-in heading draws it at 46px, two to each. An odd height
+   also centers on a whole pixel in the top bar, whose inside is 55px
+   tall. */
+.brand-mark {
+    flex: none;
+    width: 23px;
+    height: 23px;
+    color: var(--accent);
+}
+
 .page-header { margin-bottom: 28px; }
 
 .tabbed-page-header h2,

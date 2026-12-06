@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- The 東屋 (Azumaya) Genji-mon, chapter 50 of The Tale of Genji.
+       Bars are 2 wide with gaps of 1, so at 16 and 32 pixels every edge
+       lands on a whole pixel. Do not mirror it: the mirror image is
+       another chapter's mark. -->
+  <rect width="16" height="16" rx="3" fill="#1e1e28"/>
+  <path fill="#cba6f7" d="M1 1h14v14h-2V3H6v12H4V3H3v12H1zM7 4h2v11H7zM10 4h2v11h-2z"/>
+</svg>

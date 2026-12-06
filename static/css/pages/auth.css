@@ -92,11 +92,21 @@
     }
 }
 
+/* The mark over the name, both centered. */
 .auth-brand {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
     font-size: 28px;
     color: var(--text-bright);
     text-align: center;
     margin-bottom: 4px;
+}
+
+.auth-brand .brand-mark {
+    width: 46px;
+    height: 46px;
 }
 
 .auth-sub {

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use utoipa::OpenApi;
@@ -1586,10 +1586,21 @@ async fn main() {
         HeaderValue::from_static("public, max-age=3600"),
     );
     let static_service = ServeDir::new("static");
+    // The tab icon at the site root. Every page links its own icons
+    // under `/static/icons/`, but a dashboard or a bookmark tool asks
+    // for `/favicon.ico` without reading a page. No session, like
+    // `/static`: the sign-in page has an icon too.
+    let favicon_service = ServeFile::new("static/icons/favicon.ico");
 
     let mut browser_routes = Router::new()
         .merge(public_routes)
         .merge(protected_routes)
+        .route_service(
+            "/favicon.ico",
+            tower::ServiceBuilder::new()
+                .layer(static_cache_control.clone())
+                .service(favicon_service),
+        )
         .nest_service(
             "/static",
             tower::ServiceBuilder::new()
