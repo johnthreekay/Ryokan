@@ -371,23 +371,25 @@ fn validate_resolution_falls_back_to_default_on_garbage() {
 
 #[test]
 fn normalize_settings_tab_known_tabs_pass_through() {
-    for tab in ["quality", "custom_formats", "groups", "general", "indexers"] {
+    for tab in [
+        "integrations",
+        "quality",
+        "custom_formats",
+        "groups",
+        "general",
+        "indexers",
+    ] {
         assert_eq!(normalize_settings_tab(Some(tab.into())), tab);
     }
 }
 
 #[test]
-fn normalize_settings_tab_unknown_or_missing_defaults_to_integrations() {
-    // Integrations is the default landing — first-run users
-    // most often need to wire a download client + Jellyfin
-    // before doing anything else, so that's the natural first
-    // tab.
-    assert_eq!(normalize_settings_tab(None), "integrations");
-    assert_eq!(
-        normalize_settings_tab(Some("garbage".into())),
-        "integrations"
-    );
-    assert_eq!(normalize_settings_tab(Some("".into())), "integrations");
+fn normalize_settings_tab_unknown_or_missing_defaults_to_general() {
+    // General is where Settings opens: the media root, post-processing
+    // and file naming are what an install needs first.
+    assert_eq!(normalize_settings_tab(None), "general");
+    assert_eq!(normalize_settings_tab(Some("garbage".into())), "general");
+    assert_eq!(normalize_settings_tab(Some("".into())), "general");
 }
 
 // ── min_score_display ────────────────────────────────────────────
@@ -585,8 +587,8 @@ mod indexer_picker {
 /// 1. The DB write happened — the handler did the same persistence
 ///    work as the HTMX path.
 /// 2. The response is the full `SettingsTemplate` HTML (carries
-///    the `<h2>Settings</h2>` page header from `settings.html`,
-///    which the per-tab subform partials don't include) — so
+///    the page toolbar from `settings.html`, which the per-tab
+///    subform partials don't include) — so
 ///    a regression that returns the partial regardless of the
 ///    HxRequest flag would visibly break a no-JS save (the
 ///    user would see a fragment with no nav / chrome).
@@ -706,7 +708,7 @@ mod non_htmx_path {
         // value — caught by the per-field assertion below.
         //
         // Also checks the non-HTMX render returns the full
-        // SettingsTemplate (`<h2>Settings</h2>` only appears in
+        // SettingsTemplate (the page toolbar only appears in
         // settings.html, not the per-tab partial).
         let db = in_memory_pool().await;
         seed_distinct_config(&db).await;
@@ -746,7 +748,7 @@ mod non_htmx_path {
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let body = body_string(resp).await;
         assert!(
-            body.contains("<h2>Settings</h2>"),
+            body.contains(r#"class="page-toolbar settings-toolbar""#),
             "non-HTMX response must be the full SettingsTemplate, not the partial"
         );
         let saved = config::get_config(&db)
@@ -800,11 +802,13 @@ mod non_htmx_path {
                 proper_policy: "prefer_and_upgrade".to_string(),
                 custom_format_cutoff_score: String::new(),
                 custom_format_upgrade_increment: String::new(),
+                custom_format_minimum_score: None,
                 finished_series_quality: "bd_only".to_string(), // seed=same
                 prefer_subs: "1".to_string(),                   // seed=false → submit→true
                 upgrade_search_enabled: Some(String::new()),    // seed=false → submit→true
                 seadex_enabled: None,                           // seed=true → submit→false
                 default_custom_query_tokens: Some("submit-tokens".to_string()), // seed=seed-tokens
+                search_default_sort: None,
             }),
         )
         .await
@@ -812,7 +816,7 @@ mod non_htmx_path {
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let body = body_string(resp).await;
         assert!(
-            body.contains("<h2>Settings</h2>"),
+            body.contains(r#"class="page-toolbar settings-toolbar""#),
             "non-HTMX response must be the full SettingsTemplate, not the partial"
         );
         let saved = config::get_config(&db)
@@ -885,6 +889,13 @@ mod non_htmx_path {
                 radarr_enabled: None, // seed=true → submit→false
                 radarr_api_key: Some("radarr-submit-key-0123".to_string()),
                 external_sync_interval_minutes: Some(120), // seed=60
+                ext_prefs: None,
+                ext_import_watching: None,
+                ext_import_planning: None,
+                ext_import_paused: None,
+                ext_import_dropped: None,
+                ext_import_completed: None,
+                ext_skip_already_watched: None,
             }),
         )
         .await
@@ -892,7 +903,7 @@ mod non_htmx_path {
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let body = body_string(resp).await;
         assert!(
-            body.contains("<h2>Settings</h2>"),
+            body.contains(r#"class="page-toolbar settings-toolbar""#),
             "non-HTMX response must be the full SettingsTemplate, not the partial"
         );
         let saved = config::get_config(&db)
@@ -1137,6 +1148,27 @@ mod non_htmx_path {
             "non-existent media_root must surface the inaccessible-path warning"
         );
         assert!(body.contains("/nonexistent-test-path-9b3a2"));
+        // The problem is a warning that stays on the page. The
+        // confirmation is the hidden element a toast is made from, with
+        // no banner, and holds no more than the confirmation.
+        let confirmation = body
+            .split(r#"data-ryokan-toast="success""#)
+            .nth(1)
+            .and_then(|rest| rest.split("</div>").next())
+            .unwrap_or("");
+        assert!(confirmation.contains("Settings saved."));
+        assert!(
+            !confirmation.contains("not accessible"),
+            "the warning is not part of the confirmation toast"
+        );
+        assert!(
+            body.contains(r#"class="alert alert-warn" data-ryokan-toast="warn""#),
+            "the warning is a banner of its own"
+        );
+        assert!(
+            !body.contains("alert-success"),
+            "a save has no confirmation banner"
+        );
     }
 
     /// media_root pointing at a real directory → no warning.
@@ -1314,11 +1346,13 @@ mod non_htmx_path {
                 proper_policy: "prefer_and_upgrade".to_string(),
                 custom_format_cutoff_score: String::new(),
                 custom_format_upgrade_increment: String::new(),
+                custom_format_minimum_score: None,
                 finished_series_quality: "garbage".to_string(),
                 prefer_subs: "1".to_string(),
                 upgrade_search_enabled: None,
                 seadex_enabled: None,
                 default_custom_query_tokens: None,
+                search_default_sort: None,
             }),
         )
         .await
@@ -1363,6 +1397,13 @@ mod non_htmx_path {
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
+                ext_prefs: None,
+                ext_import_watching: None,
+                ext_import_planning: None,
+                ext_import_paused: None,
+                ext_import_dropped: None,
+                ext_import_completed: None,
+                ext_skip_already_watched: None,
             }),
         )
         .await
@@ -1372,6 +1413,195 @@ mod non_htmx_path {
             .expect("get_config")
             .expect("config row");
         assert_eq!(saved.active_client, "qbittorrent");
+    }
+
+    /// A Connections form with every field blank.
+    fn integrations_form() -> IntegrationsForm {
+        IntegrationsForm {
+            active_client: String::new(),
+            qbit_url: String::new(),
+            qbit_user: String::new(),
+            qbit_category: String::new(),
+            qbit_download_path: String::new(),
+            deluge_url: String::new(),
+            deluge_label: String::new(),
+            deluge_download_path: String::new(),
+            transmission_url: String::new(),
+            transmission_user: String::new(),
+            transmission_label: String::new(),
+            transmission_download_path: String::new(),
+            rtorrent_url: String::new(),
+            rtorrent_user: String::new(),
+            rtorrent_label: String::new(),
+            rtorrent_download_path: String::new(),
+            jellyfin_url: String::new(),
+            jellyfin_api_key: String::new(),
+            media_server_kind: None,
+            sonarr_enabled: None,
+            sonarr_api_key: None,
+            radarr_enabled: None,
+            radarr_api_key: None,
+            external_sync_interval_minutes: None,
+            ext_prefs: None,
+            ext_import_watching: None,
+            ext_import_planning: None,
+            ext_import_paused: None,
+            ext_import_dropped: None,
+            ext_import_completed: None,
+            ext_skip_already_watched: None,
+        }
+    }
+
+    async fn link_an_account(db: &SqlitePool) {
+        use crate::models::external_accounts::{LinkRequest, PROVIDER_ANILIST, link};
+        link(
+            db,
+            LinkRequest {
+                provider: PROVIDER_ANILIST.to_string(),
+                provider_user_id: "1".to_string(),
+                username: "u".to_string(),
+                access_token: "tok".to_string(),
+                refresh_token: String::new(),
+                access_token_expires_at: None,
+                score_format: "POINT_10".to_string(),
+            },
+        )
+        .await
+        .expect("link");
+    }
+
+    /// The linked account's import options are saved with the
+    /// Connections form (they used to post themselves as they were
+    /// ticked, through an endpoint of their own).
+    #[tokio::test]
+    async fn integrations_save_writes_the_linked_account_s_import_options() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        link_an_account(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+
+        let mut form = integrations_form();
+        form.ext_prefs = Some("1".to_string());
+        form.ext_import_watching = Some("on".to_string());
+        form.ext_import_paused = Some("on".to_string());
+        form.ext_skip_already_watched = Some("on".to_string());
+        let _ = settings_integrations_submit(State(state), HxRequest(true), axum::Form(form))
+            .await
+            .into_response();
+
+        let acct = crate::models::external_accounts::get_current(&db)
+            .await
+            .expect("get_current")
+            .expect("account");
+        assert!(acct.import_watching);
+        assert!(!acct.import_planning, "an unticked box is off");
+        assert!(acct.import_paused);
+        assert!(!acct.import_dropped);
+        assert!(!acct.import_completed);
+        assert!(acct.skip_already_watched);
+    }
+
+    /// A form without the options' marker field (a page drawn with no
+    /// account linked, or before this change) leaves them alone: with
+    /// no marker, "no box ticked" cannot be told from "no boxes".
+    #[tokio::test]
+    async fn integrations_save_without_the_options_leaves_them_alone() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        link_an_account(&db).await;
+        let before = crate::models::external_accounts::get_current(&db)
+            .await
+            .expect("get_current")
+            .expect("account");
+        let state = build_test_app_state(db.clone(), None);
+
+        let _ = settings_integrations_submit(
+            State(state),
+            HxRequest(true),
+            axum::Form(integrations_form()),
+        )
+        .await
+        .into_response();
+
+        let after = crate::models::external_accounts::get_current(&db)
+            .await
+            .expect("get_current")
+            .expect("account");
+        assert_eq!(
+            (
+                after.import_watching,
+                after.import_planning,
+                after.import_paused,
+                after.import_dropped,
+                after.import_completed,
+                after.skip_already_watched,
+            ),
+            (
+                before.import_watching,
+                before.import_planning,
+                before.import_paused,
+                before.import_dropped,
+                before.import_completed,
+                before.skip_already_watched,
+            ),
+        );
+        // A default that is on is what makes this a test at all.
+        assert!(before.import_watching || before.import_planning);
+    }
+
+    /// With the marker and no account (unlinked in another tab since
+    /// the page was drawn) the save still goes through.
+    #[tokio::test]
+    async fn integrations_save_with_options_and_no_account_still_saves() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let mut form = integrations_form();
+        form.ext_prefs = Some("1".to_string());
+        form.external_sync_interval_minutes = Some(45);
+        let resp = settings_integrations_submit(State(state), HxRequest(true), axum::Form(form))
+            .await
+            .into_response();
+        let body = body_string(resp).await;
+        assert!(body.contains("Settings saved."), "the save is not refused");
+        let saved = config::get_config(&db)
+            .await
+            .expect("get_config")
+            .expect("config row");
+        assert_eq!(saved.external_sync_interval_minutes, 45);
+    }
+
+    /// A refused save (a shim key under the minimum) answers with what
+    /// was typed, not the saved settings: the refusal used to throw
+    /// every other change on the page away.
+    #[tokio::test]
+    async fn integrations_save_refused_hands_back_what_was_typed() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let mut form = integrations_form();
+        form.sonarr_api_key = Some("short".to_string());
+        form.jellyfin_url = "http://typed.example:8096".to_string();
+        let resp = settings_integrations_submit(State(state), HxRequest(true), axum::Form(form))
+            .await
+            .into_response();
+        let body = body_string(resp).await;
+        assert!(
+            body.contains("The Sonarr API key must be at least"),
+            "the refusal says why"
+        );
+        assert!(
+            body.contains("http://typed.example:8096"),
+            "the other fields come back as typed"
+        );
+        let saved = config::get_config(&db)
+            .await
+            .expect("get_config")
+            .expect("config row");
+        assert_ne!(
+            saved.jellyfin_url, "http://typed.example:8096",
+            "nothing is saved"
+        );
     }
 
     // ─── general_response cfg-fallback path ───────────────────────
@@ -1406,6 +1636,136 @@ mod non_htmx_path {
             body.contains("/seed/media"),
             "general_response with cfg=None must read the row from the DB"
         );
+    }
+
+    /// A Quality form that changes nothing but what a test sets.
+    fn quality_form() -> QualityForm {
+        QualityForm {
+            preferred_groups: String::new(),
+            blocked_groups: String::new(),
+            strict_preferred_groups: None,
+            preferred_source: "web".to_string(),
+            preferred_resolution: "1080".to_string(),
+            cutoff_source: "bluray".to_string(),
+            cutoff_resolution: "1080".to_string(),
+            proper_policy: "prefer_and_upgrade".to_string(),
+            custom_format_cutoff_score: String::new(),
+            custom_format_upgrade_increment: String::new(),
+            custom_format_minimum_score: None,
+            finished_series_quality: "prefer_bd".to_string(),
+            prefer_subs: "1".to_string(),
+            upgrade_search_enabled: None,
+            seadex_enabled: None,
+            default_custom_query_tokens: None,
+            search_default_sort: None,
+        }
+    }
+
+    async fn saved_minimum_score(db: &SqlitePool) -> i32 {
+        config::get_config(db)
+            .await
+            .expect("get_config")
+            .expect("config row")
+            .custom_format_minimum_score
+    }
+
+    /// The minimum Custom Format score is saved with the Quality form
+    /// (it had a form of its own on the Custom Formats section). A
+    /// number sets it, blank clears it, and a form without the field
+    /// leaves it alone.
+    #[tokio::test]
+    async fn quality_save_sets_clears_and_keeps_the_minimum_score() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let save = |typed: Option<&str>| {
+            let mut form = quality_form();
+            form.custom_format_minimum_score = typed.map(str::to_string);
+            settings_quality_submit(State(state.clone()), HxRequest(true), axum::Form(form))
+        };
+
+        let _ = save(Some(" 150 ")).await;
+        assert_eq!(saved_minimum_score(&db).await, 150);
+        // A page left open across an upgrade posts no such field.
+        let _ = save(None).await;
+        assert_eq!(saved_minimum_score(&db).await, 150);
+        let _ = save(Some("-20")).await;
+        assert_eq!(saved_minimum_score(&db).await, -20);
+        let _ = save(Some("")).await;
+        assert_eq!(
+            saved_minimum_score(&db).await,
+            i32::MIN,
+            "blank is no minimum"
+        );
+    }
+
+    /// A number that is not one refuses the whole save, and the answer
+    /// is the form with the rest of what was typed, not the saved
+    /// settings: the refusal used to throw every other change away.
+    #[tokio::test]
+    async fn quality_save_refused_for_a_bad_number_hands_back_what_was_typed() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let _ = {
+            let mut form = quality_form();
+            form.custom_format_minimum_score = Some("40".to_string());
+            settings_quality_submit(State(state.clone()), HxRequest(true), axum::Form(form)).await
+        };
+
+        let mut form = quality_form();
+        form.custom_format_minimum_score = Some("lots".to_string());
+        form.preferred_groups = "TypedGroup".to_string();
+        let resp = settings_quality_submit(State(state), HxRequest(true), axum::Form(form))
+            .await
+            .into_response();
+        let body = body_string(resp).await;
+        assert!(
+            body.contains("Minimum Custom Format score must be a whole number"),
+            "the refusal names the field"
+        );
+        assert!(
+            body.contains("TypedGroup"),
+            "the other fields come back as typed"
+        );
+        let saved = config::get_config(&db)
+            .await
+            .expect("get_config")
+            .expect("config row");
+        assert_eq!(saved.custom_format_minimum_score, 40, "nothing is saved");
+        assert_ne!(saved.preferred_groups, "TypedGroup", "nothing is saved");
+    }
+
+    /// The Search page's order is saved with the Quality form (it was
+    /// on the Nyaa card), and only when it is one the page knows.
+    #[tokio::test]
+    async fn quality_save_stores_the_search_page_order_when_the_page_knows_it() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        // Until someone chooses: the score, as the page always was.
+        assert_eq!(config::get_search_default_sort(&db).await, "score");
+        let save = |sort: Option<&str>| {
+            let mut form = quality_form();
+            form.search_default_sort = sort.map(str::to_string);
+            settings_quality_submit(State(state.clone()), HxRequest(true), axum::Form(form))
+        };
+
+        let resp = save(Some("date")).await.into_response();
+        assert_eq!(config::get_search_default_sort(&db).await, "date");
+        let body = body_string(resp).await;
+        assert!(
+            body.contains(r#"<option value="date" selected>"#),
+            "the answer shows the order that was saved"
+        );
+        // An order nobody offers, or a form without the field, keeps
+        // the saved one.
+        let _ = save(Some("comments")).await;
+        assert_eq!(config::get_search_default_sort(&db).await, "date");
+        let _ = save(None).await;
+        assert_eq!(config::get_search_default_sort(&db).await, "date");
+        let _ = save(Some("score")).await;
+        assert_eq!(config::get_search_default_sort(&db).await, "score");
     }
 
     /// Companion to `general_response_with_no_cfg_falls_back_to_db_row`
@@ -1485,6 +1845,13 @@ mod non_htmx_path {
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
+                ext_prefs: None,
+                ext_import_watching: None,
+                ext_import_planning: None,
+                ext_import_paused: None,
+                ext_import_dropped: None,
+                ext_import_completed: None,
+                ext_skip_already_watched: None,
             }),
         )
         .await
@@ -1533,6 +1900,13 @@ mod non_htmx_path {
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
+                ext_prefs: None,
+                ext_import_watching: None,
+                ext_import_planning: None,
+                ext_import_paused: None,
+                ext_import_dropped: None,
+                ext_import_completed: None,
+                ext_skip_already_watched: None,
             }),
         )
         .await
@@ -1595,6 +1969,13 @@ mod non_htmx_path {
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
+                ext_prefs: None,
+                ext_import_watching: None,
+                ext_import_planning: None,
+                ext_import_paused: None,
+                ext_import_dropped: None,
+                ext_import_completed: None,
+                ext_skip_already_watched: None,
             }),
         )
         .await
@@ -1645,6 +2026,13 @@ mod non_htmx_path {
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
+                ext_prefs: None,
+                ext_import_watching: None,
+                ext_import_planning: None,
+                ext_import_paused: None,
+                ext_import_dropped: None,
+                ext_import_completed: None,
+                ext_skip_already_watched: None,
             }),
         )
         .await
@@ -1725,11 +2113,13 @@ mod non_htmx_path {
                 proper_policy: "prefer_and_upgrade".to_string(),
                 custom_format_cutoff_score: String::new(),
                 custom_format_upgrade_increment: String::new(),
+                custom_format_minimum_score: None,
                 finished_series_quality: "prefer_bd".to_string(),
                 prefer_subs: "1".to_string(),
                 upgrade_search_enabled: None,
                 seadex_enabled: None,
                 default_custom_query_tokens: None,
+                search_default_sort: None,
             }),
         );
         let (_a, _b) = tokio::join!(general, quality);
@@ -2057,7 +2447,7 @@ mod sync_exclusions_list {
         assert!(html.contains("Sync exclusions"));
         assert!(html.contains("Death Note"));
         assert!(html.contains("Allow again"));
-        assert!(!html.contains("Nothing yet"));
+        assert!(!html.contains("None yet"));
     }
 
     #[tokio::test]
@@ -2079,7 +2469,7 @@ mod sync_exclusions_list {
         .expect("link account");
         let html = render_integrations(&db).await;
         assert!(html.contains("Sync exclusions"));
-        assert!(html.contains("Nothing yet"));
+        assert!(html.contains("None yet"));
         assert!(!html.contains("Allow again"));
     }
 }

@@ -21,7 +21,7 @@ A **Status** card shows whether automatic RSS sync is on, how often it runs, and
 
 Use it to see whether Ryokan saw a release you expected it to grab, or whether a feed has stopped working.
 
-**Sync RSS Now** checks all feeds immediately. The schedule is set under **Settings → General → RSS Sync Interval**.
+**Sync RSS Now** checks all feeds immediately. The schedule is set under **Settings → General → RSS sync interval**.
 
 ## Scheduled Tasks
 
@@ -149,10 +149,6 @@ A custom script runs with the same access to your files as Ryokan itself, and an
 ## Docs
 
 Opens this site.
-
-## Credits
-
-The services, data sources, libraries and fonts Ryokan uses, with their licenses.
 
 ## Debug
 

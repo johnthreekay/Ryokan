@@ -53,8 +53,10 @@ async function openTab(page, tab) {
 }
 
 /**
- * Submit the visible subform's first `button[type="submit"]` and wait
- * for the "Settings saved." alert to render in the swapped region. This
+ * Press the page toolbar's Save, which belongs to the tab's form by
+ * its `form=` (the forms no longer end on a button of their own), and
+ * wait for "Settings saved." to arrive in the swapped region (the hidden
+ * element the toast is made from; there is no banner for a save). This
  * captures the swap-completion signal: without waiting, the test could
  * read the DB / DOM before htmx has swung the response into place.
  */
@@ -64,13 +66,15 @@ async function submitAndWaitForSave(page, regionSelector) {
     `
             const region = document.querySelector(arguments[0]);
             if (!region) throw new Error('region not found: ' + arguments[0]);
-            const btn = region.querySelector('button[type="submit"]');
-            if (!btn) throw new Error('no submit button in ' + arguments[0]);
+            const form = region.querySelector('form');
+            if (!form || !form.id) throw new Error('no form with an id in ' + arguments[0]);
+            const btn = document.querySelector('.page-toolbar button[type="submit"][form="' + form.id + '"]');
+            if (!btn) throw new Error('no Save in the page toolbar for #' + form.id);
             btn.click();
             `,
     regionSelector,
   );
-  await waitUntilSubstring(page, `${regionSelector} .alert-success`, 'Settings saved', 5000);
+  await waitUntilSubstring(page, `${regionSelector} [data-ryokan-toast="success"]`, 'Settings saved', 5000);
 }
 
 // ─── General tab ────────────────────────────────────────────────────
@@ -227,22 +231,21 @@ test('integrations_save_persists_swaps_in_place_and_isolates_other_tabs', async 
   expect(cfg.rss_enabled).toBe(0);
   expect(cfg.post_processing_mode).toBe('copy');
 
-  // Integrations-tab side effect: the failed Jellyfin connection
-  // surfaces as a "connection failed" string somewhere in the alert.
-  // The wait-for-save keyed on "Settings saved", so the success alert is
-  // already there; the failure-side text appears alongside ("Settings
-  // saved. Jellyfin connection failed: ...").
+  // Integrations-tab side effect: the save went through, and the
+  // failed Jellyfin connection is a warning that stays on the page (the
+  // confirmation itself is a toast and nothing on the page). The
+  // wait-for-save keyed on "Settings saved", so the answer is in.
   const alertResult = await exec(
     page,
     `
-                const el = document.querySelector('#settings-integrations-region .alert-success');
+                const el = document.querySelector('#settings-integrations-region .alert-warn');
                 return el ? (el.textContent || '') : '';
                 `,
   );
   const alertText = typeof alertResult === 'string' ? alertResult : '';
   expect(
     alertText.toLowerCase(),
-    `expected Jellyfin connection-test failure notice in save toast; got \`${alertText}\``,
+    `expected the Jellyfin connection failure as a warning on the page; got \`${alertText}\``,
   ).toContain('jellyfin connection failed');
 
   expect(cfg.jellyfin_api_key).toBe('retyped-jellyfin-key');

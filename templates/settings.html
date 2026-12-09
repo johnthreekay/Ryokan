@@ -8,10 +8,35 @@
    sidebar (the `nav_settings_sub` block at the end of this file);
    the `.tabbed-*` wrappers keep their names from the in-page sidebar
    layout this replaced. #}
-<div class="tabbed-page">
-<div class="tabbed-page-header">
-    <h2>Settings</h2>
+{# The page toolbar (topbar.css): the section's name, and for a
+   section that is one form, its Save. The bar stays under the top bar
+   while the page scrolls, so a change at the top of a long form does
+   not mean a scroll to the bottom to save it; the forms used to end on
+   their own "Save Settings" button. The button belongs to its form by
+   `form=`, since it stands outside it. #}
+<div class="page-toolbar settings-toolbar">
+    <h2>{% if tab == "integrations" %}Connections{% else if tab == "downloads" %}Download Clients{% else if tab == "indexers" %}Indexers{% else if tab == "quality" %}Quality &amp; Releases{% else if tab == "custom_formats" %}Custom Formats{% else if tab == "groups" %}Release Groups{% else if tab == "api_keys" %}API Keys{% else if tab == "general" %}General{% else %}Settings{% endif %}</h2>
+    {% if tab == "integrations" || tab == "quality" || tab == "general" %}
+    <div class="page-toolbar-end">
+        {# Shown by settings.js while the form holds something Save has
+           not been pressed for. #}
+        <span class="settings-unsaved" id="settings-unsaved" role="status" hidden>Unsaved changes</span>
+        <button type="submit" form="settings-{{ tab }}-form" class="btn btn-flat btn-sm settings-save">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+            <span>Save</span>
+        </button>
+    </div>
+    {% else if tab == "groups" %}
+    <div class="page-toolbar-end">
+        <button type="button" class="btn btn-flat btn-sm" data-modal-open="group-edit-modal">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span>Add Group</span>
+        </button>
+    </div>
+    {% endif %}
 </div>
+
+<div class="tabbed-page">
 
 {# Toast/alert rendering is per-tab partial, not page-level. Each
    partial owns its own `{% if let Some(msg) %}…` block at its top,
@@ -19,8 +44,10 @@
    (integrations / quality / general). XSS escaping is unchanged:
    the partials use `{{ msg }}` (auto-escape), never `|safe`. #}
 
+{# `.setting-list` (forms.css): every section's cards have the title
+   band, and a card's settings are rows of one shape. #}
 <div class="tabbed-layout">
-<div class="tabbed-content">
+<div class="tabbed-content setting-list">
 
 {# Issue #129 completion — all three previously-bulk-form
    tabs (Integrations, Quality, General) now have their own subforms
@@ -120,10 +147,12 @@
 {# The section list renders in the app sidebar, under Settings
    (base.html's `nav_settings_sub` block). Same `?tab=X` URLs as the
    in-page sidebar it replaces. The order follows setting Ryokan up
-   from scratch: where releases come from (Connections, Download
-   Clients, Indexers), how they are graded (Quality, Custom Formats,
-   Release Groups), then the rest (API Keys, General). #}
+   from scratch: the basics (General, which is also where Settings
+   opens), where releases come from (Connections, Download Clients,
+   Indexers), how they are graded (Quality, Custom Formats, Release
+   Groups), then API Keys. #}
 {% block nav_settings_sub %}
+<a href="/settings?tab=general" class="side-link side-sub{% if tab == "general" %} active{% endif %}"{% if tab == "general" %} aria-current="page"{% endif %}>General</a>
 <a href="/settings?tab=integrations" class="side-link side-sub{% if tab == "integrations" %} active{% endif %}"{% if tab == "integrations" %} aria-current="page"{% endif %}>Connections</a>
 <a href="/settings?tab=downloads" class="side-link side-sub{% if tab == "downloads" %} active{% endif %}"{% if tab == "downloads" %} aria-current="page"{% endif %}>Download Clients</a>
 <a href="/settings?tab=indexers" class="side-link side-sub{% if tab == "indexers" %} active{% endif %}"{% if tab == "indexers" %} aria-current="page"{% endif %}>Indexers</a>
@@ -131,7 +160,6 @@
 <a href="/settings?tab=custom_formats" class="side-link side-sub{% if tab == "custom_formats" %} active{% endif %}"{% if tab == "custom_formats" %} aria-current="page"{% endif %}>Custom Formats</a>
 <a href="/settings?tab=groups" class="side-link side-sub{% if tab == "groups" %} active{% endif %}"{% if tab == "groups" %} aria-current="page"{% endif %}>Release Groups</a>
 <a href="/settings?tab=api_keys" class="side-link side-sub{% if tab == "api_keys" %} active{% endif %}"{% if tab == "api_keys" %} aria-current="page"{% endif %}>API Keys</a>
-<a href="/settings?tab=general" class="side-link side-sub{% if tab == "general" %} active{% endif %}"{% if tab == "general" %} aria-current="page"{% endif %}>General</a>
 {% endblock %}
 
 {% block page_js %}<script src="/static/js/settings.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}

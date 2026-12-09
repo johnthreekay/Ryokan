@@ -41,6 +41,8 @@ async fn the_live_poll_s_rows_are_the_logs_tab_s_own_rows() {
             level: None,
             category: None,
             search: None,
+            from: None,
+            to: None,
         })
     };
     let Html(rows) = logs_rows(axum::extract::State(state.clone()), query(cursor)).await;
@@ -102,6 +104,8 @@ async fn api_logs_poll_returns_only_entries_strictly_after_cursor() {
             level: None,
             category: None,
             search: None,
+            from: None,
+            to: None,
         }),
     )
     .await;
@@ -149,6 +153,8 @@ async fn api_logs_poll_filters_by_level_and_category_at_sql_layer() {
             level: Some("warn".to_string()),
             category: Some("grab".to_string()),
             search: None,
+            from: None,
+            to: None,
         }),
     )
     .await;

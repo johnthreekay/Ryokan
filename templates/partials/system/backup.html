@@ -19,13 +19,12 @@
     {% endif %}
 
     {% call ui::card("Backup") %}
-        <p class="form-hint">A backup holds the database, the encryption key, and the activity log. Treat the file like a password export.</p>
+        <p class="form-hint">Holds the database, the encryption key and the activity log. Treat the file like a password export.</p>
         <div class="setting-rows backup-options">
             {% call ui::setting_row("Include cached artwork", "Makes the file much larger.") %}
                 <input type="checkbox" id="backup-include-artwork" data-backup-option="include_artwork">
             {% endcall %}
-            {%- let desc_text %}Blanks passwords, keys, and tokens, keeps the last {{ crate::services::backup::SANITIZED_LOG_ROWS }} log lines, and leaves the encryption key out.{% endlet -%}
-            {% call ui::setting_row("Sanitize for support", desc_text) %}
+            {% call ui::setting_row("Sanitize for support", "Blanks passwords, keys and tokens and leaves the encryption key out.") %}
                 <input type="checkbox" id="backup-sanitize" data-backup-option="sanitize">
             {% endcall %}
         </div>
@@ -37,7 +36,7 @@
                 <button type="submit" class="btn btn-secondary">Save to backup folder</button>
             </form>
         </div>
-        <p class="form-hint">Scheduled backups: {{ b.schedule }}, newest {{ b.retention }} kept in <code>{{ b.backup_dir }}</code>{% if let Some(free) = b.free_space %} ({{ free }} free){% endif %}. Change this in <a href="/settings?tab=general">Settings → General</a>.</p>
+        <p class="form-hint">Scheduled backups: {{ b.schedule }}, newest {{ b.retention }} kept in <code>{{ b.backup_dir }}</code>{% if let Some(free) = b.free_space %} ({{ free }} free){% endif %}. Change this under <a href="/settings?tab=general#backup_schedule">Scheduled backups</a>.</p>
         {% if b.files.is_empty() %}
         <div class="logs-empty">No backups in the folder yet.</div>
         {% else %}
@@ -78,7 +77,7 @@
     {% endcall %}
 
     {% call ui::card("Restore") %}
-        <p class="form-hint">Upload a backup from this or an older Ryokan. The current state is backed up first, and the restore is applied when Ryokan restarts.</p>
+        <p class="form-hint">From this or an older Ryokan. The current state is backed up first, and the restore is applied on the next restart.</p>
         {# Same shape as the Backup section above: the input on its
            own row, the action row under it. The native picker stays
            for the OS dialog and keyboard focus but is visually

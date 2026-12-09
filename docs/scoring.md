@@ -59,7 +59,7 @@ The preferred resolution and source, the cutoffs, and the finished-series rule a
 
 Custom Format scores are added on top. Every format that matches a release contributes its score. See [Custom Formats](configuration.md#custom-formats).
 
-**Minimum Score** under **Settings → Custom Formats** removes releases below that score from automatic searches. Interactive search still shows them.
+**Minimum Custom Format score** under **Settings → Quality & Releases** removes releases below that score from automatic searches. Interactive search still shows them.
 
 A release that [SeaDex](https://releases.moe) lists as best gets +10,000, which beats everything else combined. Turn it on with the SeaDex switch under Quality & Releases or with the SeaDex Best Custom Format. If both are on, the bonus is still only counted once.
 
@@ -73,11 +73,11 @@ Ryokan replaces an episode you already have when a release is better in one of t
 
 **Revision.** A v2, PROPER or REPACK of the same release from the same group. This replaces the file even if it already meets the cutoff, because a v2 is a fix. Through RSS, this only happens while the file is less than a week old. A v2 from a different group is ignored.
 
-**Custom Format score.** A release of the same quality with a higher Custom Format score, until the file's score reaches **Upgrade Until Custom Format Score**. The new release has to score higher by at least the **Minimum Custom Format Score Increment**. The default cutoff of 0 turns this off for any file scoring 0 or more. This also happens only through RSS, and only for files Ryokan grabbed itself.
+**Custom Format score.** A release of the same quality with a higher Custom Format score, until the file's score reaches **Upgrade until Custom Format score**. The new release has to score higher by at least the **Minimum Custom Format score increment**. The default cutoff of 0 turns this off for any file scoring 0 or more. This also happens only through RSS, and only for files Ryokan grabbed itself.
 
 The daily upgrade search only looks at files below the quality cutoff. Revision and score upgrades for files that already meet it come through RSS.
 
-**Propers and Repacks** under Quality & Releases controls how revisions are treated: **Prefer and upgrade** (the default), **Prefer, do not upgrade**, or **Do not prefer**.
+**Propers and repacks** under Quality & Releases controls how revisions are treated: **Prefer and upgrade** (the default), **Prefer, do not upgrade**, or **Do not prefer**.
 
 To stop a series' files from being replaced, open its series page, click **Edit** in the toolbar, and turn off **Allow automatic upgrades**. The switch is saved as soon as you flip it. Ryokan then only grabs episodes you do not have. Searching a single episode yourself, or picking a release in interactive search, still replaces the file.
 
@@ -101,8 +101,8 @@ Interactive search shows near matches too, since you choose the release yourself
 
 When several groups release the same episode, Ryokan grabs the best-scoring one it sees. To take a series only from the groups you choose:
 
-- For every series, list the groups under **Preferred Groups** in **Settings → Quality & Releases** and turn on **Only grab from preferred groups**.
-- For one series, open its page, click **Edit** in the toolbar, list the groups under **Only grab from groups**, and click **Save**. This list is used instead of the global one, and it lets a group through even when it is on the **Blocked Groups** list.
+- For every series, list the groups under **Preferred groups** in **Settings → Quality & Releases** and turn on **Only grab from preferred groups**.
+- For one series, open its page, click **Edit** in the toolbar, list the groups under **Only grab from groups**, and click **Save**. This list is used instead of the global one, and it lets a group through even when it is on the **Blocked groups** list.
 
 This applies to everything Ryokan grabs by itself: RSS, automatic search, upgrades, batches and autobrr. A release SeaDex recommends is skipped too if its group is not on the list. A release that names no group is skipped while a list is in force.
 

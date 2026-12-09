@@ -538,7 +538,18 @@ a:hover {
 .folder-select:focus { outline: none; }
 .folder-select:focus-visible { border-color: var(--accent); }
 
-.help-content { max-width: 700px; }
+/* Code text is the mono face wherever it stands. No rule gave a bare
+   `<code>` a family, so it was the browser's own `monospace`: the
+   system's font, a different one on every install, which is what the
+   self-hosted faces are there to stop. A hint's file name, a dialog's
+   key name and a card's path were all in it. Family only: the size is
+   the text's around it unless a rule says otherwise. */
+code,
+kbd,
+samp,
+pre {
+    font-family: var(--font-mono);
+}
 
 /* A block of literal text the user copies out (a webhook body, a
    path): mono on the elevated fill with the control radius. */
@@ -562,11 +573,46 @@ a:hover {
     
 }
 
+/* What a link jumped to (base.js, "Jump to what a link names"): tinted
+   for a moment. The shadow is the same tint carried 8px past the row,
+   so the color does not stop hard against the text. */
+@keyframes jump-target {
+    0%, 35% {
+        background-color: rgba(var(--accent-rgb), 0.16);
+        box-shadow: 0 0 0 8px rgba(var(--accent-rgb), 0.16);
+    }
+    100% {
+        background-color: transparent;
+        box-shadow: 0 0 0 8px transparent;
+    }
+}
+
+.is-jump-target {
+    border-radius: var(--radius-sm);
+    animation: jump-target 2.6s ease-out;
+}
+
+/* A target scrolled to its start stops under the pinned bars. */
+:target,
+.cf-section,
+.form-group,
+.setting-row {
+    scroll-margin-top: calc(var(--topbar-h) + var(--page-toolbar-h) + 16px);
+}
+
 .settings-inline-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 12px;
     margin-top: 8px;
+}
+
+/* A button keeps its label on one line; on a narrow card the status
+   text beside it goes to the next line instead. */
+.settings-inline-actions > .btn {
+    flex: none;
+    white-space: nowrap;
 }
 
 .text-error { color: var(--red); }
@@ -694,9 +740,8 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
 
 /* Card titles: the same 15px whether the h3 sits in a header wrapper
    (Custom Formats, Debug) or directly in the card (Backup, Misgrabs,
-   Release Groups), and for the API Keys and Import page titles. */
+   Release Groups), and for the Import page's title. */
 .cf-section > h3:not(.settings-subheading),
-.settings-section-title,
 .import-title {
     font-size: 15px;
     font-weight: 600;
@@ -835,6 +880,13 @@ input[type="file"]::file-selector-button:hover {
     display: flex;
     flex-direction: column;
     gap: 20px;
+}
+
+/* The panel's gap is what parts its cards: with a card's own bottom
+   margin on top of it they stood 40px apart, twice the distance cards
+   have on Settings. */
+.rss-panel > .cf-section {
+    margin-bottom: 0;
 }
 
 /* `separate` with zero spacing, not `collapse`: Firefox offsets a

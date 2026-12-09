@@ -37,7 +37,11 @@ function startHost() {
   }
   // stdin stays open and unused: the host exits when it closes, so it
   // cannot outlive this process. stderr passes through for RUST_LOG.
-  const child = spawn(hostBinary, [], { cwd: repoRoot, stdio: ['pipe', 'pipe', 'inherit'] });
+  // A key of its own: without one the host reads, or creates, the
+  // checkout's `data/.ryokan-key` the first time a seed encrypts
+  // something (the linked account's token).
+  const env = { ...process.env, RYOKAN_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64') };
+  const child = spawn(hostBinary, [], { cwd: repoRoot, env, stdio: ['pipe', 'pipe', 'inherit'] });
   return new Promise((resolve, reject) => {
     const lines = createInterface({ input: child.stdout });
     child.once('error', reject);
@@ -80,8 +84,8 @@ class App {
    * Seed a row through the model function the app itself uses.
    * Kinds: series {anilist_id, title}, episode_monitored {series_id,
    * episode, monitored}, indexer {name, api_key?}, download_client {name,
-   * is_default}, custom_format {name}, group {name}, config_default,
-   * config_distinct,
+   * is_default}, custom_format {name}, group {name}, external_account
+   * (a linked AniList account), config_default, config_distinct,
    * grab {hash, name, series_id, episodes, batch},
    * import_review (a finished Library Import preview of three series;
    * resolves to its id for `/library/import?session=<id>`).

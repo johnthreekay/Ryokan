@@ -24,7 +24,7 @@ A MyAnimeList link renews itself. You only have to link again if you remove Ryok
 
 Ryokan checks the linked account every 30 minutes. Change that with **Sync interval (minutes)**. The minimum is 15.
 
-Tick the lists you want synced: Watching, Plan to Watch, Paused, Dropped, Completed. On each check, Ryokan adds series that are new on those lists and updates monitoring for series whose status changed. About once a week it reads the whole list again, which is when it notices anime you removed.
+Tick the lists you want synced (Watching, Plan to Watch, Paused, Dropped, Completed) and press **Save**. On each check, Ryokan adds series that are new on those lists and updates monitoring for series whose status changed. About once a week it reads the whole list again, which is when it notices anime you removed.
 
 **Sync now** runs a check immediately.
 

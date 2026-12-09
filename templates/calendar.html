@@ -99,11 +99,11 @@
    page header. Sonarr-style: the URL helper is one click away
    from the calendar surface but doesn't take vertical space on
    the page when not needed. #}
-{% call ui::modal("calendar-subscribe-modal", "iCal subscription", max_width = "560px") %}
+{% call ui::modal("calendar-subscribe-modal", "iCal subscription") %}
         <div class="api-keys-form" style="padding: 4px 0 12px">
             {% if calendar_keys.is_empty() %}
             <div class="api-keys-form-row">
-                <p class="form-hint">
+                <p class="modal-message">
                     No <code>calendar</code>-scoped API keys configured. Create one under
                     <a class="link-accent" href="/settings?tab=api_keys">Settings &rarr; API Keys</a>
                     to subscribe.

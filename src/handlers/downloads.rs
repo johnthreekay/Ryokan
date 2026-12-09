@@ -131,6 +131,7 @@ struct DownloadsTemplate {
     tab: String,
     queue: Vec<QueueTorrentView>,
     queue_error: String,
+    queue_pointer: &'static str,
     history: Vec<grabbed_torrents::GrabbedTorrentWithSeries>,
     blocklist: Vec<grabbed_torrents::GrabbedTorrentWithSeries>,
     title_language: String,
@@ -169,8 +170,16 @@ pub(crate) struct QueueLoad {
     /// Downloading first, then by progress; whatever answered.
     pub items: Vec<crate::services::download_client::DownloadItem>,
     /// Interface-voice notice, empty when every client answered (and
-    /// at least one is configured).
+    /// at least one is configured). The whole of it as plain text, for
+    /// the JSON queue; the page shows `lead` and words the pointer
+    /// itself, as links.
     pub error: String,
+    /// `error` without its last sentence, the one that says where to
+    /// go.
+    pub lead: String,
+    /// Which pointer the page adds after `lead`: `"add"` (no client is
+    /// configured), `"check"` (one did not answer), or none.
+    pub pointer: &'static str,
     /// No client answered (or none is configured): `items` is empty
     /// because nothing could be read, not because nothing is queued.
     pub nothing_loaded: bool,
@@ -190,6 +199,8 @@ pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
         return QueueLoad {
             items: Vec::new(),
             error: "No download client is configured. Add one under Settings → Download Clients to see its queue here.".to_string(),
+            lead: "No download client is configured.".to_string(),
+            pointer: "add",
             nothing_loaded: true,
         };
     }
@@ -223,6 +234,8 @@ pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
         return QueueLoad {
             items: torrents,
             error: String::new(),
+            lead: String::new(),
+            pointer: "",
             nothing_loaded: false,
         };
     }
@@ -282,16 +295,18 @@ pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
             "{}{} Check the connection details under Settings → Download Clients; the full error is in System → Logs.",
             lead, partial
         ),
+        lead: format!("{}{}", lead, partial),
+        pointer: "check",
         nothing_loaded,
     }
 }
 
 /// The queue as the page shows it: a row per item, and the notice
 /// about the clients that did not answer (empty when all did).
-async fn queue_views(state: &AppState) -> (Vec<QueueTorrentView>, String) {
+async fn queue_views(state: &AppState) -> (Vec<QueueTorrentView>, String, &'static str) {
     let loaded = load_queue(state).await;
     let views = loaded.items.iter().map(torrent_to_view).collect();
-    (views, loaded.error)
+    (views, loaded.lead, loaded.pointer)
 }
 
 /// The queue's own part of the Downloads page, which the page includes
@@ -301,6 +316,8 @@ async fn queue_views(state: &AppState) -> (Vec<QueueTorrentView>, String) {
 struct QueuePartial {
     queue: Vec<QueueTorrentView>,
     queue_error: String,
+    /// `QueueLoad::pointer`.
+    queue_pointer: &'static str,
 }
 
 /// `GET /downloads/queue`: the queue, rendered. The Downloads page
@@ -314,11 +331,15 @@ struct QueuePartial {
 /// script's rows had no tooltip on the name and its empty state had
 /// lost a line, so both changed five seconds after the page loaded.
 pub async fn downloads_queue(State(state): State<AppState>) -> Html<String> {
-    let (queue, queue_error) = queue_views(&state).await;
+    let (queue, queue_error, queue_pointer) = queue_views(&state).await;
     Html(
-        QueuePartial { queue, queue_error }
-            .render()
-            .unwrap_or_default(),
+        QueuePartial {
+            queue,
+            queue_error,
+            queue_pointer,
+        }
+        .render()
+        .unwrap_or_default(),
     )
 }
 
@@ -338,10 +359,10 @@ pub async fn downloads_page(
         .map(|c| c.title_language)
         .unwrap_or_else(|| "english".to_string());
 
-    let (queue, queue_error) = if tab == "queue" {
+    let (queue, queue_error, queue_pointer) = if tab == "queue" {
         queue_views(&state).await
     } else {
-        (Vec::new(), String::new())
+        (Vec::new(), String::new(), "")
     };
 
     let history = if tab == "history" {
@@ -365,6 +386,7 @@ pub async fn downloads_page(
         tab,
         queue,
         queue_error,
+        queue_pointer,
         history,
         blocklist,
         title_language: title_language.clone(),

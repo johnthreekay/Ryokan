@@ -27,13 +27,13 @@
 {% if !enabled %}
 <div class="alert alert-warn" role="status">
     <strong>Recycle bin is off.</strong>
-    Deletes are permanent right now. Set a recycle bin path under <a href="/settings">Settings &rarr; General</a> to make episode and series deletes restorable.
+    Deletes are permanent right now. Set a <a href="/settings?tab=general#recycle_bin_path">recycle bin path</a> to make episode and series deletes restorable.
 </div>
 {% else %}
 {% if unwritable %}
 <div class="alert alert-warn" role="status">
     <strong>Recycle bin is not writable. Deletes are refused until this is fixed.</strong>
-    The last delete could not write to <code>{{ bin_path }}</code> and was refused, so nothing was removed. Check the path and permissions under <a href="/settings">Settings &rarr; General</a>. Details are in <a href="/system?tab=logs">System &rarr; Logs</a>.
+    The last delete could not write to <code>{{ bin_path }}</code> and was refused, so nothing was removed. Check the <a href="/settings?tab=general#recycle_bin_path">recycle bin path</a> and its permissions. Details are in <a href="/system?tab=logs">System &rarr; Logs</a>.
 </div>
 {% endif %}
 {% if !load_error.is_empty() %}

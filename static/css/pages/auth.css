@@ -16,9 +16,11 @@
     border-radius: var(--radius-lg);
 }
 
+/* The forgotten password page: the sign-in card, wide enough for a
+   line of steps. */
 .recovery-container {
     width: 100%;
-    max-width: 720px;
+    max-width: 520px;
     min-width: 0;
     padding: 40px;
     background: var(--bg-card);
@@ -26,57 +28,38 @@
     border-radius: var(--radius-lg);
 }
 
-.recovery-container .help-content { max-width: none; }
-
-.recovery-container pre {
-    overflow-x: auto;
-    white-space: pre-wrap;
-    word-break: break-word;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 12px 14px;
-    margin: 12px 0;
-    font-family: var(--font-mono);
-    font-size: 13px;
-    line-height: 1.5;
+.recovery-lead,
+.recovery-steps {
+    font-size: 14px;
+    line-height: 1.6;
     color: var(--text);
 }
 
-.recovery-container pre code {
-    background: none;
-    padding: 0;
-    border: none;
-    white-space: inherit;
-    font-size: inherit;
+.recovery-steps {
+    margin: 16px 0;
+    padding-left: 22px;
+}
+
+.recovery-steps li + li {
+    margin-top: 10px;
+}
+
+/* The one command, on a line of its own so it can be copied whole. */
+.recovery-steps .code-block {
+    margin: 8px 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 
 .recovery-container code {
-    font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: 13px;
     background: var(--bg-elevated);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     padding: 1px 6px;
     color: var(--text);
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
-
-.recovery-container h4 {
-    font-size: 15px;
-    color: var(--text-bright);
-    margin: 20px 0 8px;
-}
-
-.recovery-container ol {
-    margin: 12px 0;
-    padding-left: 22px;
-    color: var(--text);
-    font-size: 14px;
-    line-height: 1.7;
-}
-
-.recovery-container ol li { margin-bottom: 6px; }
 
 @media (max-width: 640px) {
     .recovery-container {
@@ -86,19 +69,21 @@
         border-radius: 0;
         align-self: flex-start;
     }
-    .recovery-container pre {
-        padding: 10px 12px;
-        font-size: 12px;
-    }
 }
 
-/* The mark over the name, both centered. */
+/* The mark over the name, both centered. The name is the wordmark
+   the top bar sets (`.nav-brand`, topbar.css): Murecho 600, tracked
+   0.05em. It was the page's body face at 700 here, so the name was in
+   one typeface before signing in and another after. */
 .auth-brand {
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 14px;
+    font-family: var(--font-display);
     font-size: 28px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
     color: var(--text-bright);
     text-align: center;
     margin-bottom: 4px;
@@ -150,16 +135,25 @@
     opacity: 0.7;
 }
 
+/* The error page's text is on the app's sizes. It was sized in rem
+   (16px, not the page's 15px), which put every line between two
+   steps: the title at 25.6px, the message at 16px, the details at
+   13.6px and 12.8px. The title is a page heading (`.page-header h2`:
+   the display face, 22px), the message is the page's own text, as an
+   empty state's is, and the technical detail is the size a log
+   entry's detail is. */
 .error-title {
-    font-size: 1.6rem;
-    font-weight: 600;
-    color: var(--text);
+    font-family: var(--font-display);
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.005em;
+    color: var(--text-bright);
     margin: 0 0 12px;
 }
 
 .error-message {
     color: var(--text-dim);
-    font-size: 1rem;
+    font-size: 15px;
     max-width: 520px;
     line-height: 1.6;
     margin: 0 0 24px;
@@ -179,13 +173,13 @@
 .error-details summary {
     cursor: pointer;
     color: var(--text-dim);
-    font-size: 0.85rem;
+    font-size: 13px;
     user-select: none;
 }
 
 .error-details pre {
     margin: 10px 0 0;
-    font-size: 0.8rem;
+    font-size: 12px;
     color: var(--text-dim);
     white-space: pre-wrap;
     word-break: break-all;

@@ -708,7 +708,7 @@
         <div class="modal-body">
             <div id="ep-detail-body" class="ep-detail-info"></div>
         </div>
-        <div class="modal-footer modal-footer-compact" id="ep-detail-footer">
+        <div class="modal-footer" id="ep-detail-footer">
             {# HTMX migration (issue #129, Phase 2): per-episode delete is
                wired declaratively. The `hx-post` URL is set per-modal-open
                in `series.js::showEpisodeDetail` so the singleton button
@@ -742,8 +742,8 @@
 {% endcall %}
 
 <!-- Manual Source Override Modal -->
-{% call ui::modal("override-modal", "Override classification", heading_id = "override-title", max_width = "420px") %}
-        <div class="modal-body modal-body-compact">
+{% call ui::modal("override-modal", "Override classification", box_class = "modal-sm", heading_id = "override-title") %}
+        <div class="modal-body">
             <p class="form-hint" style="margin-top:0">Pin the source and resolution for this episode. Clear the override to let Ryokan classify it again.</p>
             <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px">
                 <label class="form-row">
@@ -782,7 +782,7 @@
                 <div id="override-status" class="form-hint"></div>
             </div>
         </div>
-        <div class="modal-footer modal-footer-compact modal-footer-end" style="flex-wrap:wrap">
+        <div class="modal-footer modal-footer-end" style="flex-wrap:wrap">
             {# Issue #166 — Re-classify renders the verdict pill into
                `#override-status` and schedules a 600ms delayed reload
                via `hx-on::after:request` so the user can read the new
@@ -815,7 +815,7 @@
      the stakes of a library remove (folder deletion, download-client
      side-effects, media server cleanup). This one inlines the concrete path, file count, and
      size so the user can read exactly what is about to disappear. -->
-{% call ui::modal_shell("remove-series-modal", "remove-series-title", box_class = "remove-series-modal") %}
+{% call ui::modal_shell("remove-series-modal", "remove-series-title", box_class = "remove-series-modal modal-sm") %}
         <div class="modal-header remove-series-header">
             <div class="remove-series-heading">
                 <div class="remove-series-icon" aria-hidden="true">
@@ -866,7 +866,7 @@
             {% if can_sync_from_external_account || future_seasons_in_use %}
             <label class="checkbox-row remove-series-exclude">
                 <input type="checkbox" id="remove-series-exclude">
-                <span>{% if can_sync_from_external_account %}Keep it off my {{ sync_provider_label }} sync. The next sync will not add it back.{% else %}Keep it out of the library. Future Seasons will not add it back.{% endif %} Undo on Settings → Connections.</span>
+                <span>{% if can_sync_from_external_account %}Keep it off my {{ sync_provider_label }} sync. The next sync will not add it back.{% else %}Keep it out of the library. Future Seasons will not add it back.{% endif %} Undo under <a href="/settings?tab=integrations#sync-exclusions">Sync exclusions</a>.</span>
             </label>
             {% endif %}
         </div>

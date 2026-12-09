@@ -99,7 +99,7 @@ fn admit_log_event_zero_max_rejects_everything() {
 
 #[test]
 fn normalize_system_tab_recognized_values_pass_through() {
-    for tab in ["debug", "rss", "tasks", "review", "credits"] {
+    for tab in ["debug", "rss", "tasks", "review"] {
         assert_eq!(normalize_system_tab(Some(tab.to_string())), tab);
     }
 }

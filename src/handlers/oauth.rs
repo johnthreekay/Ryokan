@@ -339,48 +339,6 @@ pub async fn mal_submit(
 
 // ── Shared unlink ────────────────────────────────────────────────────
 
-/// Update per-list import preferences on the currently-linked
-/// account. Settings → External Accounts auto-saves checkbox changes
-/// via this endpoint so the sync task's next tick picks them up
-/// without a full settings-form submit.
-#[derive(Deserialize)]
-pub struct PreferencesForm {
-    pub import_watching: bool,
-    pub import_planning: bool,
-    pub import_paused: bool,
-    pub import_dropped: bool,
-    pub import_completed: bool,
-    pub skip_already_watched: bool,
-}
-
-pub async fn update_preferences(
-    State(state): State<AppState>,
-    Json(form): Json<PreferencesForm>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let account = external_accounts::get_current(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .ok_or((
-            StatusCode::BAD_REQUEST,
-            "No external account is linked.".into(),
-        ))?;
-    external_accounts::update_preferences(
-        &state.db,
-        account.id,
-        external_accounts::ImportPreferences {
-            import_watching: form.import_watching,
-            import_planning: form.import_planning,
-            import_paused: form.import_paused,
-            import_dropped: form.import_dropped,
-            import_completed: form.import_completed,
-            skip_already_watched: form.skip_already_watched,
-        },
-    )
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(serde_json::json!({"ok": true})))
-}
-
 pub async fn unlink(State(state): State<AppState>) -> impl IntoResponse {
     let current = external_accounts::get_current(&state.db).await;
     match current {
@@ -1194,53 +1152,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_preferences_persists_to_db_for_linked_account() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
-        let app_state = crate::test_support::build_test_app_state(db.clone(), None);
-        external_accounts::link(
-            &db,
-            LinkRequest {
-                provider: PROVIDER_ANILIST.to_string(),
-                provider_user_id: "1".to_string(),
-                username: "u".to_string(),
-                access_token: "tok".to_string(),
-                refresh_token: String::new(),
-                access_token_expires_at: None,
-                score_format: "POINT_10".to_string(),
-            },
-        )
-        .await
-        .unwrap();
-
-        let resp = update_preferences(
-            State(app_state),
-            Json(PreferencesForm {
-                import_watching: true,
-                import_planning: false,
-                import_paused: true,
-                import_dropped: false,
-                import_completed: true,
-                skip_already_watched: true,
-            }),
-        )
-        .await
-        .expect("ok");
-        assert_eq!(resp.0["ok"], true);
-
-        let acct = external_accounts::get_current(&db)
-            .await
-            .unwrap()
-            .expect("account");
-        assert!(acct.import_watching);
-        assert!(!acct.import_planning);
-        assert!(acct.import_paused);
-        assert!(!acct.import_dropped);
-        assert!(acct.import_completed);
-        assert!(acct.skip_already_watched);
-    }
-
-    #[tokio::test]
     async fn unlink_returns_already_unlinked_when_no_account() {
         // Idempotent endpoint: a click when nothing is linked must not
         // 500. The toast renders the success state without trying to
@@ -1256,33 +1167,6 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(body["already"], "unlinked");
-    }
-
-    // ── update_preferences ──────────────────────────────────────────
-
-    #[tokio::test]
-    async fn update_preferences_returns_400_when_no_account_is_linked() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
-        let app_state = crate::test_support::build_test_app_state(db, None);
-
-        let result = update_preferences(
-            State(app_state),
-            Json(PreferencesForm {
-                import_watching: true,
-                import_planning: true,
-                import_paused: false,
-                import_dropped: false,
-                import_completed: false,
-                skip_already_watched: false,
-            }),
-        )
-        .await;
-        let (status, _) = match result {
-            Err(e) => e,
-            Ok(_) => panic!("must reject without a linked account"),
-        };
-        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

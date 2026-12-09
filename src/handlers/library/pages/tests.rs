@@ -647,7 +647,7 @@ fn should_persist_detail_cache_real_anilist_id_requires_match() {
 
 #[test]
 fn normalize_system_tab_known_tabs_pass_through() {
-    for tab in ["debug", "rss", "tasks", "review", "credits"] {
+    for tab in ["debug", "rss", "tasks", "review"] {
         assert_eq!(
             crate::handlers::system::normalize_system_tab_for_test(Some(tab.into())),
             tab

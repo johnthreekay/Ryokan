@@ -1,32 +1,32 @@
 {% import "ui.html" as ui %}
         {% call ui::card("Media Library") %}
-            {% call ui::field("Media Root Path", for_id = "media_root", field_hint = "Inside Docker this must be a mounted volume.") %}
+            {% call ui::field("Media root path", for_id = "media_root", field_hint = "In Docker, a path inside the container.") %}
                 <input type="text" name="media_root" id="media_root" value="{{ config.media_root }}" placeholder="/srv/media/anime">
             {% endcall %}
         {% endcall %}
 
         {% call ui::card("Post-Processing") %}
             <div class="setting-rows">
-                {% call ui::setting_row("Enable post-processing", "Rename and move finished downloads into the media library and write NFO files for Jellyfin, Emby and Kodi.") %}
+                {% call ui::setting_row("Enable post-processing", "Imports finished downloads into the media library.") %}
                     <input type="checkbox" name="post_processing_enabled" id="post_processing_enabled" {% if config.post_processing_enabled %}checked{% endif %}>
                 {% endcall %}
             </div>
-            {% call ui::field("File operation mode", for_id = "post_processing_mode", field_hint = "Hardlink needs the download client and the media library on the same filesystem. Ryokan falls back to copy when a hardlink fails.") %}
+            {% call ui::field("File operation mode", for_id = "post_processing_mode", field_hint = "Hardlink keeps seeding and uses no extra space, and needs downloads and the library on one filesystem. Move stops seeding.") %}
                 <select name="post_processing_mode" id="post_processing_mode">
-                    <option value="hardlink" {% if config.post_processing_mode == "hardlink" %}selected{% endif %}>Hardlink (recommended; preserves seeding, no extra disk space)</option>
-                    <option value="copy" {% if config.post_processing_mode == "copy" %}selected{% endif %}>Copy (safe across filesystems, uses extra disk space)</option>
-                    <option value="move" {% if config.post_processing_mode == "move" %}selected{% endif %}>Move (frees download space, breaks seeding)</option>
+                    <option value="hardlink" {% if config.post_processing_mode == "hardlink" %}selected{% endif %}>Hardlink (recommended)</option>
+                    <option value="copy" {% if config.post_processing_mode == "copy" %}selected{% endif %}>Copy</option>
+                    <option value="move" {% if config.post_processing_mode == "move" %}selected{% endif %}>Move</option>
                 </select>
             {% endcall %}
-            {% call ui::field("Give up on stuck imports after (hours)", for_id = "import_stall_hours", field_hint = "A finished download that still has no video file to import after this long is marked failed and listed under Downloads → Blocklist. 0 keeps retrying forever.") %}
+            {% call ui::field("Give up on stuck imports after (hours)", for_id = "import_stall_hours", field_hint = "The download is then marked failed and <a href=\"/downloads?tab=blocklist\">blocklisted</a>. 0 never gives up.") %}
                 <input type="number" min="0" max="720" required name="import_stall_hours" id="import_stall_hours" value="{{ config.import_stall_hours }}">
             {% endcall %}
             <div class="setting-rows">
-                {% call ui::setting_row("Import subtitle files", "Subtitle files that come with a download are placed next to the episode, named after it with their language, and deleted with it.") %}
+                {% call ui::setting_row("Import subtitle files") %}
                     <input type="checkbox" name="import_extra_files" id="import_extra_files" {% if config.import_extra_files %}checked{% endif %}>
                 {% endcall %}
             </div>
-            {% call ui::field("Subtitle file extensions", for_id = "extra_file_extensions", field_hint = "Comma separated. A subtitle belongs to a video when its name starts with the video's, when it carries the same episode number, or when it is the only video in the folder.") %}
+            {% call ui::field("Subtitle file extensions", for_id = "extra_file_extensions", field_hint = "Comma separated.") %}
                 <input type="text" name="extra_file_extensions" id="extra_file_extensions" value="{{ config.extra_file_extensions }}" placeholder="srt,ass">
             {% endcall %}
         {% endcall %}
@@ -65,7 +65,7 @@
         </div>
 
         {% call ui::card("Grabbing") %}
-            {% call ui::field("Interactive file picker", for_id = "grab_preview_mode", field_hint = "Batches only opens a picker for multi-file releases so you can drop samples and extras first.") %}
+            {% call ui::field("Interactive file picker", for_id = "grab_preview_mode", field_hint = "Lets you choose a batch's files before it is grabbed.") %}
                 <select name="grab_preview_mode" id="grab_preview_mode">
                     <option value="batches_only" {% if config.grab_preview_mode != "never" %}selected{% endif %}>Batches only (default)</option>
                     <option value="never" {% if config.grab_preview_mode == "never" %}selected{% endif %}>Never</option>
@@ -81,10 +81,10 @@
                 {% call ui::setting_row("Add the series to the library when grabbing from Search", "Off sends the release to the download client without tracking the series.") %}
                     <input type="checkbox" name="manual_search_auto_add" id="manual_search_auto_add" {% if config.manual_search_auto_add %}checked{% endif %}>
                 {% endcall %}
-                {% call ui::setting_row("Remove and blocklist detected misgrabs", "A download whose files name a different series is removed from the client, blocklisted, and searched again. Off keeps it in the client and lists it under System → Misgrabs.") %}
+                {% call ui::setting_row("Remove and blocklist detected misgrabs", "A download whose files belong to another series. Off lists it under <a href=\"/system?tab=misgrabs\">System → Misgrabs</a> instead.") %}
                     <input type="checkbox" name="misgrab_auto_remove" id="misgrab_auto_remove" {% if config.misgrab_auto_remove %}checked{% endif %}>
                 {% endcall %}
-                {% call ui::setting_row("Search again after a failed download", "When the download client reports a grab as failed, the release is blocklisted and a replacement is searched for. Stops after three failed grabs of one series in a day. Imports that fail are left for you to look at.") %}
+                {% call ui::setting_row("Search again after a failed download", "Blocklists the release and looks for another, up to three times a day for a series.") %}
                     <input type="checkbox" name="auto_redownload_failed" id="auto_redownload_failed" {% if config.auto_redownload_failed %}checked{% endif %}>
                 {% endcall %}
             </div>
@@ -92,17 +92,17 @@
 
         {% call ui::card("RSS") %}
             <div class="setting-rows">
-                {% call ui::setting_row("Enable automatic RSS sync", "Poll Nyaa, your indexers, and your direct feeds on the interval below, and grab matching releases. Each source has its own RSS switch on the Indexers tab.") %}
+                {% call ui::setting_row("Enable automatic RSS sync", "For every feed. Each source also has its own switch under <a href=\"/settings?tab=indexers\">Indexers</a>.") %}
                     <input type="checkbox" name="rss_master_enabled" id="rss_master_enabled" {% if config.rss_master_enabled %}checked{% endif %}>
                 {% endcall %}
             </div>
-            {% call ui::field("RSS Sync Interval (minutes)", for_id = "rss_interval_minutes", field_hint = "Run a sync by hand from System → RSS.") %}
+            {% call ui::field("RSS sync interval (minutes)", for_id = "rss_interval_minutes") %}
                 <input type="number" min="1" max="60" required name="rss_interval_minutes" id="rss_interval_minutes" value="{{ config.rss_interval_minutes }}">
             {% endcall %}
         {% endcall %}
 
         {% call ui::card("Display") %}
-            {% call ui::field("Preferred Title Language", for_id = "title_language") %}
+            {% call ui::field("Preferred title language", for_id = "title_language") %}
                 <select name="title_language" id="title_language" onchange="syncTitleLanguagePreview(this.value)">
                     <option value="english" {% if config.title_language == "english" %}selected{% endif %}>English</option>
                     <option value="romaji" {% if config.title_language == "romaji" %}selected{% endif %}>Romaji</option>
@@ -112,28 +112,28 @@
         {% endcall %}
 
         {% call ui::card("Backups") %}
-            {% call ui::field("Scheduled backups", for_id = "backup_schedule", field_hint = "A backup holds the database and the encryption key. Download or restore one from <a href=\"/system?tab=backup\">System → Backup</a>.") %}
+            {% call ui::field("Scheduled backups", for_id = "backup_schedule", field_hint = "Download or restore one under <a href=\"/system?tab=backup\">System → Backup</a>.") %}
                 <select name="backup_schedule" id="backup_schedule">
                     <option value="disabled" {% if config.backup_schedule == "disabled" %}selected{% endif %}>Off</option>
                     <option value="daily" {% if config.backup_schedule == "daily" %}selected{% endif %}>Daily</option>
                     <option value="weekly" {% if config.backup_schedule == "weekly" %}selected{% endif %}>Weekly</option>
                 </select>
             {% endcall %}
-            {% call ui::field("Backup folder", for_id = "backup_directory", field_hint = "Path inside Ryokan's container. Empty keeps backups next to the database.") %}
+            {% call ui::field("Backup folder", for_id = "backup_directory", field_hint = "Empty keeps backups next to the database.") %}
                 <input type="text" name="backup_directory" id="backup_directory" value="{{ config.backup_directory }}" placeholder="{{ crate::services::backup::default_backup_dir_display() }}">
             {% endcall %}
-            {% call ui::field("Backups to keep", for_id = "backup_retention_count", field_hint = "Older scheduled backups are deleted. Backups taken before a restore are kept.") %}
+            {% call ui::field("Backups to keep", for_id = "backup_retention_count") %}
                 <input type="number" min="1" max="365" required name="backup_retention_count" id="backup_retention_count" value="{{ config.backup_retention_count }}">
             {% endcall %}
             <div class="setting-rows">
-                {% call ui::setting_row("Include cached artwork in scheduled backups", "Makes the file much larger. Artwork is downloaded again when missing, so this only saves time after a restore.") %}
+                {% call ui::setting_row("Include cached artwork in scheduled backups", "Makes backups much larger. Missing artwork is downloaded again anyway.") %}
                     <input type="checkbox" name="backup_include_artwork" id="backup_include_artwork" {% if config.backup_include_artwork %}checked{% endif %}>
                 {% endcall %}
             </div>
         {% endcall %}
 
         {% call ui::card("Recycle Bin") %}
-            {% call ui::field("Recycle bin path", for_id = "recycle_bin_path", field_hint = "Keep it on the same filesystem as the media library. Empty disables the <a href=\"/library/recycle\">Recycle Bin</a>.") %}
+            {% call ui::field("Recycle bin path", for_id = "recycle_bin_path", field_hint = "Best on the same filesystem as the media library. Empty turns the <a href=\"/library/recycle\">Recycle Bin</a> off.") %}
                 <input type="text" name="recycle_bin_path" id="recycle_bin_path" value="{{ config.recycle_bin_path }}" placeholder="/media/anime/.recycle">
             {% endcall %}
             {% call ui::field("Purge after (days)", for_id = "recycle_bin_age_days", field_hint = "0 keeps files until you empty the bin.") %}
@@ -145,4 +145,9 @@
             <div class="form-group">
                 <span class="settings-version">Ryokan v{{ version }}</span>
             </div>
+            {# The license texts Ryokan ships with what it bundles. They
+               were linked from System → Credits, a page of prose that
+               is gone; this row is what has to stay reachable. It has
+               no control. #}
+            {% call ui::field("Licenses", field_hint = "Fonts: <a href=\"/static/fonts/Murecho-OFL.txt\" target=\"_blank\" rel=\"noopener noreferrer\">Murecho</a>, <a href=\"/static/fonts/NotoSans-OFL.txt\" target=\"_blank\" rel=\"noopener noreferrer\">Noto Sans</a>, <a href=\"/static/fonts/NotoSansJP-OFL.txt\" target=\"_blank\" rel=\"noopener noreferrer\">Noto Sans JP</a>, <a href=\"/static/fonts/NotoSansMono-OFL.txt\" target=\"_blank\" rel=\"noopener noreferrer\">Noto Sans Mono</a>. Bundled data: <a href=\"/static/licenses/anime-relations-LICENSE.txt\" target=\"_blank\" rel=\"noopener noreferrer\">anime-relations</a>, <a href=\"/static/licenses/anibridge-mappings-LICENSE.txt\" target=\"_blank\" rel=\"noopener noreferrer\">anibridge-mappings</a>, <a href=\"/static/licenses/trash-guides-LICENSE.txt\" target=\"_blank\" rel=\"noopener noreferrer\">TRaSH Guides</a>. Libraries: <a href=\"https://github.com/johnthreekay/Ryokan/blob/main/licenses/THIRD_PARTY_LICENSES.html\" target=\"_blank\" rel=\"noopener noreferrer\">third-party notices</a>.") %}{% endcall %}
         {% endcall %}

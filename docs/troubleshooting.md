@@ -63,7 +63,7 @@ A `.ryokan-new` file is a complete episode that was about to replace an older on
 Check System → Logs, categories `Search` and `AutoSearch`. Common causes:
 
 - **Your quality settings exclude everything on offer.** Loosen them under Settings → Quality & Releases, or use **Interactive search** on the episode to see everything.
-- **Minimum Score** under Settings → Custom Formats is filtering releases out of automatic searches. Interactive search still shows them.
+- **Minimum Custom Format score** under Settings → Quality & Releases is filtering releases out of automatic searches. Interactive search still shows them.
 - **An indexer is down.** It simply adds nothing to the results. Run **Test** on each indexer.
 
 ### Auto search saw releases but grabbed none
@@ -72,7 +72,7 @@ Automatic search only takes a release whose name contains one of the series' tit
 
 If one is right, open the series page, click **Edit** in the toolbar, add that name under **Alternate titles**, and click **Save**. Then search again. See [What automatic search will and will not grab](scoring.md#what-automatic-search-will-and-will-not-grab).
 
-When the toast says releases "came from a group the group filter leaves out", the releases were there but their groups are not on your list. Check **Only grab from groups** on the series page (click **Edit** in the toolbar), or **Preferred Groups** and **Only grab from preferred groups** under Settings → Quality & Releases. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
+When the toast says releases "came from a group the group filter leaves out", the releases were there but their groups are not on your list. Check **Only grab from groups** on the series page (click **Edit** in the toolbar), or **Preferred groups** and **Only grab from preferred groups** under Settings → Quality & Releases. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
 
 ### RSS skipped a release it used to grab
 
@@ -80,7 +80,7 @@ Since 2.3.0, RSS is stricter about releases that use a shortened title, such as 
 
 Open the series page, click **Edit** in the toolbar, add the name the release uses under **Alternate titles**, and click **Save**. The next sync takes it.
 
-System → RSS lists a release skipped for its group as "Group not in the group filter" or "Blocked group". Earlier versions applied a non-empty **Preferred Groups** list to RSS this way whenever it was set. Now it applies only while **Only grab from preferred groups** is on, and the upgrade turned that on for you if you had a list.
+System → RSS lists a release skipped for its group as "Group not in the group filter" or "Blocked group". Earlier versions applied a non-empty **Preferred groups** list to RSS this way whenever it was set. Now it applies only while **Only grab from preferred groups** is on, and the upgrade turned that on for you if you had a list.
 
 ### An adult title finds nothing
 

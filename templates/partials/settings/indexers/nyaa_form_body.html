@@ -12,22 +12,22 @@
       hx-swap="outerHTML">
     <div class="modal-body">
         <div class="setting-rows">
-            {% call ui::setting_row("Enabled", "Off skips Nyaa in automatic and interactive searches and stops its feed. The Search page still works.") %}
+            {% call ui::setting_row("Enabled", "Off skips Nyaa in searches and stops its feed. The Search page still works.") %}
                 <input type="checkbox" name="enabled" {% if config.nyaa_enabled %}checked{% endif %}>
             {% endcall %}
-            {% call ui::setting_row("Enable RSS auto-sync", "Poll the Nyaa anime feed on every RSS sync.") %}
+            {% call ui::setting_row("Enable RSS auto-sync") %}
                 <input type="checkbox" name="rss_enabled" {% if config.rss_enabled && !config.disable_nyaa_rss %}checked{% endif %}>
             {% endcall %}
         </div>
 
-        {% call ui::field("Categories", for_id = "nyaa-categories", field_hint = "Automatic search and RSS search this category. Interactive search always shows every category.") %}
+        {% call ui::field("Categories", for_id = "nyaa-categories", field_hint = "For automatic search and RSS. Interactive search shows every category.") %}
             <select id="nyaa-categories" name="categories">
                 <option value="english" {% if !config.allow_non_english %}selected{% endif %}>English-translated</option>
                 <option value="all" {% if config.allow_non_english %}selected{% endif %}>All anime</option>
             </select>
         {% endcall %}
 
-        {% call ui::field("Download Client", for_id = "nyaa-dc", field_hint = "Blank sends Nyaa grabs to the default torrent client.") %}
+        {% call ui::field("Download Client", for_id = "nyaa-dc") %}
             <select id="nyaa-dc" name="download_client_id">
                 <option value="">(use default)</option>
                 {# Torrent clients only: Nyaa items are torrents, so a
@@ -44,16 +44,8 @@
             </select>
         {% endcall %}
 
-        {% call ui::field("Restrict to Uploader", for_id = "nyaa-uploader", field_hint = "Only take releases from this Nyaa account. A series can override this on its own page.") %}
+        {% call ui::field("Restrict to Uploader", for_id = "nyaa-uploader", field_hint = "Only take releases from this Nyaa account. A series can set its own.") %}
             <input id="nyaa-uploader" type="text" name="default_restrict_to_uploader" value="{{ config.default_restrict_to_uploader }}" placeholder="SubsPlease" autocomplete="off">
-        {% endcall %}
-
-        {% call ui::field("Search page order", for_id = "nyaa-search-sort", field_hint = "How the Search page orders its results until you pick another order there. Best score ranks each page of Nyaa's newest results. The others are sorted by Nyaa across every result.") %}
-            <select id="nyaa-search-sort" name="search_default_sort">
-                {% for c in search_sorts %}
-                <option value="{{ c.slug }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>
-                {% endfor %}
-            </select>
         {% endcall %}
     </div>
     <div class="modal-footer">

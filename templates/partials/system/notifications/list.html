@@ -127,7 +127,7 @@
        (Add or Edit). Initial render is the Add form so a section-
        partial swap (after a successful save) leaves the modal at
        display:none with the right body for the next Add click. #}
-    {% call ui::modal("notif-modal", "Add notification provider", max_width = "720px") %}
+    {% call ui::modal("notif-modal", "Add notification provider", box_class = "modal-lg") %}
             <div id="notif-modal-body">
 {%~ include "partials/system/notifications/add_form_body.html" ~%}
             </div>

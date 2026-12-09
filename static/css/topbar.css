@@ -21,10 +21,10 @@ body {
     height: var(--topbar-h);
     padding: 0 24px 0 0;
     /* The shell's own fill, the one the sidebar and the page toolbar
-       have, so the three read as one frame around the page. (It was
-       the page's color.) */
-    background: rgba(var(--bg-card-rgb), 0.92);
-    backdrop-filter: blur(10px);
+       have, so the three read as one frame around the page. Solid like
+       theirs: it was 92% of it over a blur, and the page showed
+       through the top bar alone. */
+    background: var(--bg-card);
     border-bottom: 1px solid var(--border);
 }
 

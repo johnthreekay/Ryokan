@@ -294,11 +294,6 @@
     padding: 20px 0;
 }
 
-.modal-sm {
-    max-width: 480px;
-    width: 100%;
-}
-
 /* The rows of a monitor picker dialog (the Add New dialog and the
    library's bulk one, both from partials/library/monitor_options.html):
    a label and a line of description each. */

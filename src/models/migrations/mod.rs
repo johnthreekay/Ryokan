@@ -1997,6 +1997,42 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
+    // A stored summary is only replaced by the next run, so a task that
+    // has not run since a summary's wording changed (RSS sync, with RSS
+    // off) goes on showing the old line: on Scheduled Tasks from
+    // `scheduled_task_runs.last_detail`, and on System → RSS from the
+    // newest `rss_runs.detail`. Two rewrites of each, both of which
+    // touch nothing once no row holds the old form:
+    //
+    // The RSS summary is "Processed 75 items | Matched 0 | Grabbed 0 |
+    // Skipped 75" (the owner's wording). It was a dot list first, then
+    // a comma list, in lower case.
+    //
+    // Any other summary still holding a dot separator becomes the comma
+    // list those tasks write today.
+    for (table, column) in [
+        ("scheduled_task_runs", "last_detail"),
+        ("rss_runs", "detail"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table}
+             SET {column} = REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE({column},
+                 ' • matched ', ' | Matched '), ' • grabbed ', ' | Grabbed '), ' • skipped ', ' | Skipped '),
+                 ', matched ', ' | Matched '), ', grabbed ', ' | Grabbed '), ', skipped ', ' | Skipped ')
+             WHERE {column} LIKE 'Processed % items%'
+               AND ({column} LIKE '% matched %' OR {column} LIKE '% grabbed %' OR {column} LIKE '% skipped %')"
+        )))
+        .execute(db)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table}
+             SET {column} = REPLACE(REPLACE({column}, ' • ', ', '), ' · ', ', ')
+             WHERE {column} LIKE '% • %' OR {column} LIKE '% · %'"
+        )))
+        .execute(db)
+        .await?;
+    }
+
     // Backfill folder_name for any existing series that have an empty value.
     // Uses English title → Romaji → title, with filesystem-unsafe chars sanitized.
     let empty_folder_rows: Vec<(i64, String, String, String)> = sqlx::query_as(

@@ -7,34 +7,10 @@
 // every event fires N callbacks. Surfaced as the "Episode 10 deleted ×7"
 // toast spam after my Phase 2 delete migration. Same pattern applied
 // to all module-scope listeners across system.js, settings.js, series.js.
-if (!window.__ryokanSystemListeners) {
-    window.__ryokanSystemListeners = true;
-
-    // Click-outside-to-close for the log-download dropdown. The .open
-    // toggle on the trigger button is enough to show the menu; this
-    // listener handles dismissal — clicking anywhere outside the menu
-    // (or on a menu item, which navigates) closes it.
-    document.addEventListener('click', function (ev) {
-        const menu = document.getElementById('log-download-options');
-        if (!menu || !menu.classList.contains('open')) return;
-        // The trigger button is inside .log-download-menu — let its
-        // own click open + immediately re-toggle (don't fight it). For
-        // option clicks, the navigation closes the menu naturally; for
-        // any other click, dismiss.
-        if (ev.target.closest('.log-download-menu') && !ev.target.closest('.log-download-option')) {
-            return;
-        }
-        menu.classList.remove('open');
-    });
-
-    // A filter change or page jump swaps #logs-panel in from the
-    // server with the Live checkbox in its default state; put the
-    // user's choice back.
-    document.body.addEventListener('htmx:after:swap', function () {
-        const toggle = document.getElementById('poll-toggle');
-        if (toggle) toggle.checked = window.__ryokanLogsLive;
-    });
-}
+//
+// Nothing on this tab binds a document listener now: the Download menu
+// is the app's own button menu (`[data-menu]`, base.js) and Live is a
+// button outside the swapped panel. Both had a listener here.
 
 // `var` (not `let`) at module scope is deliberate across every per-page
 // JS file: htmx body-swap re-executes the inserted `<script>` tag when
@@ -51,13 +27,20 @@ if (!window.__ryokanSystemListeners) {
 // the Logs tab added another 3 s poller (three round trips: three
 // polls every 3 s, until a full page load).
 
-// The Live toggle's state outlives the panel: every filter change and
-// page jump swaps #logs-panel (and its checkbox) back in from the
-// server, so the choice is kept here and re-applied after each swap.
+// Live is a button in the page toolbar (`#poll-toggle`), pressed while
+// new entries are being shown as they arrive. Its state is kept here so
+// it survives leaving the tab and coming back; the button is outside
+// `#logs-panel`, so a filter change or a page jump leaves it alone.
 window.__ryokanLogsLive = window.__ryokanLogsLive !== false;
+
+function showLogsLive() {
+    const toggle = document.getElementById('poll-toggle');
+    if (toggle) toggle.setAttribute('aria-pressed', window.__ryokanLogsLive ? 'true' : 'false');
+}
 
 function setLogsLive(on) {
     window.__ryokanLogsLive = !!on;
+    showLogsLive();
     if (on) startPolling(); else stopPolling();
 }
 
@@ -77,6 +60,33 @@ function dropEmptyLogParams(ev) {
 function refreshLogsPanel() {
     const form = document.getElementById('logs-filter-form');
     if (form) form.requestSubmit();
+}
+
+// One entry as text, for a bug report: its time, level, category and
+// message on a line, and its detail under it. Read off the row, so a
+// row the live poll added copies the same way. The detail's whole text
+// is in its `title` (the cell shows one line of it).
+function copyLogEntry(btn) {
+    const row = btn.closest('tr');
+    if (!row) return;
+    const cell = function (sel) {
+        const el = row.querySelector(sel);
+        return el ? el.textContent.trim() : '';
+    };
+    const detailEl = row.querySelector('.log-detail');
+    const detail = detailEl ? (detailEl.getAttribute('title') || detailEl.textContent).trim() : '';
+    let text = [cell('.log-col-time'), cell('.log-col-level').toUpperCase(), cell('.log-col-cat'), cell('.log-message')]
+        .filter(Boolean).join(' ');
+    if (detail) text += '\n' + detail;
+    window.ryokanCopy(text, btn);
+}
+
+// The filter box filters as it is typed in, a moment after the last
+// key, so there is no button to press. The timer is on `window`: this
+// file runs again on every visit.
+function filterLogsSoon() {
+    clearTimeout(window.__ryokanLogsFilterTimer);
+    window.__ryokanLogsFilterTimer = setTimeout(refreshLogsPanel, 300);
 }
 
 async function clearLogs() {
@@ -101,8 +111,7 @@ async function clearLogs() {
 // (partials/system/log_rows.html, the file the tab itself is built
 // from), so there is no copy of a row in this script.
 function pollLogs() {
-    const toggle = document.getElementById('poll-toggle');
-    if (!toggle || !toggle.checked) return;
+    if (!window.__ryokanLogsLive || !document.getElementById('poll-toggle')) return;
     // Only the newest page receives live rows: prepending them to an
     // older page put the newest entries above page 3's, which read as
     // "it jumped back to page 1".
@@ -122,6 +131,12 @@ function pollLogs() {
     if (level) params.set('level', level);
     if (category) params.set('category', category);
     if (search) params.set('search', search);
+    // A time range in the address (the page has no fields for one yet)
+    // goes along, so an entry outside it is not added to what is shown.
+    const here = new URLSearchParams(location.search);
+    for (const end of ['from', 'to']) {
+        if (here.get(end)) params.set(end, here.get(end));
+    }
 
     // One request at a time: two sent from the same top row would each
     // bring the same new rows, and both sets would be put in.
@@ -185,12 +200,9 @@ window.ryokanRegisterPageInit('system-logs-poll', {
         return !!document.getElementById('poll-toggle');
     },
     mount: function () {
-        const pollToggle = document.getElementById('poll-toggle');
-        if (!pollToggle) return; // defensive; check() should preclude this
-        // The checkbox carries its own `onchange` (setLogsLive), so a
-        // freshly swapped-in panel needs no binding; the toggle only
-        // has to show the state kept across swaps.
-        pollToggle.checked = window.__ryokanLogsLive;
+        // The button carries its own `onclick` (setLogsLive); it only
+        // has to show the state kept across visits.
+        showLogsLive();
         if (window.__ryokanLogsLive) startPolling(); else stopPolling();
     },
     unmount: function () {
@@ -214,9 +226,7 @@ function filterRssRows() {
 }
 
 function runRssSync(btn) {
-    const result = document.getElementById('rss-sync-result');
     btn.disabled = true;
-    result.textContent = 'Syncing...';
     window.ryokanToast({kind: 'info', title: 'RSS sync running', body: 'Checking the feed for new episodes.'});
     // AbortController + pagehide/beforeunload listeners so a user who
     // tabs out mid-sync doesn't see a misleading "RSS sync failed:
@@ -235,7 +245,6 @@ function runRssSync(btn) {
         .then(async r => {
             const data = await r.json();
             if (!r.ok) throw new Error(data.message || 'RSS sync failed');
-            result.textContent = data.message || 'RSS sync finished.';
             // Queue across the reload so the toast survives the
             // navigation that re-renders the RSS decisions table.
             window.ryokanQueueToast({
@@ -247,7 +256,6 @@ function runRssSync(btn) {
         })
         .catch(err => {
             if (controller.signal.aborted) return;
-            result.textContent = err.message;
             window.ryokanToast({
                 kind: 'error',
                 title: 'RSS sync failed',
@@ -368,7 +376,11 @@ function forceRunTask(btn, taskKey) {
 // tells us the abort was ours (navigation) vs. a real network/server
 // failure, and we skip the toast on the navigation case.
 function runDebugAction(btn, opts) {
+    // The button says it is running, as a Scheduled Tasks row's Run
+    // now does, and gets its word back when the job ends.
+    const word = btn.textContent;
     btn.disabled = true;
+    btn.textContent = 'Running...';
     window.ryokanToast({
         kind: 'info',
         title: opts.startTitle,
@@ -416,6 +428,7 @@ function runDebugAction(btn, opts) {
         window.removeEventListener('beforeunload', onLeaving);
         window.removeEventListener('pagehide', onLeaving);
         btn.disabled = false;
+        btn.textContent = word;
     });
 }
 
@@ -469,6 +482,7 @@ async function clearRssHistory(btn) {
         title: 'Clear RSS history',
         body: 'Clear all RSS grab history? Previously grabbed episodes will be re-evaluated on the next RSS sync.',
         yesLabel: 'Clear',
+        danger: true,
     });
     if (!confirmed.ok) return;
     runDebugAction(btn, {

@@ -85,7 +85,6 @@ use services::{
         // Settings — Custom Formats
         handlers::settings::custom_formats::settings_custom_formats_upsert,
         handlers::settings::custom_formats::settings_custom_formats_delete,
-        handlers::settings::custom_formats::settings_custom_formats_minimum_score,
         handlers::settings::custom_formats::settings_custom_formats_import,
         handlers::settings::custom_formats::settings_custom_formats_import_resolve,
         handlers::settings::custom_formats::settings_custom_formats_install_defaults,
@@ -219,7 +218,6 @@ use services::{
         handlers::settings::custom_formats::CustomFormatUpsertForm,
         handlers::settings::custom_formats::CfTestRequest,
         handlers::settings::custom_formats::CustomFormatDeleteForm,
-        handlers::settings::custom_formats::CustomFormatMinScoreForm,
         handlers::settings::custom_formats::CustomFormatImportForm,
         handlers::grab::GrabPreviewForm,
         handlers::grab::GrabPreviewCreated,
@@ -1137,10 +1135,6 @@ async fn main() {
             "/settings/oauth/mal/submit",
             post(handlers::oauth::mal_submit),
         )
-        .route(
-            "/settings/oauth/preferences",
-            post(handlers::oauth::update_preferences),
-        )
         .route("/settings/oauth/unlink", post(handlers::oauth::unlink))
         .route(
             "/settings/sync-exclusions/{id}/delete",
@@ -1283,10 +1277,6 @@ async fn main() {
         .route(
             "/settings/autobrr/regenerate-key",
             post(handlers::settings::autobrr_key::settings_autobrr_regenerate_key),
-        )
-        .route(
-            "/settings/custom-formats/minimum-score",
-            post(handlers::settings::custom_formats::settings_custom_formats_minimum_score),
         )
         // 256 KiB is generous for TRaSH-Guides anime CF JSON (the
         // entire vendored set is ~70 KiB) but well below axum's 2 MiB
@@ -1678,7 +1668,7 @@ async fn main() {
         &db,
         "post_processing",
         "Post-processing",
-        "Every 1 minute (when enabled)",
+        "Every 1 minute",
         false,
     )
     .await;
@@ -1692,7 +1682,7 @@ async fn main() {
         &db,
         "upgrade_search",
         "Quality upgrade search",
-        "Every 24 hours (when enabled)",
+        "Every 24 hours",
         upgrade_enabled,
     )
     .await;
@@ -2001,7 +1991,7 @@ async fn main() {
                             &db,
                             "backup",
                             "Backup",
-                            "Daily or weekly (Settings → General)",
+                            "Daily or weekly",
                             enabled,
                         )
                         .await;
@@ -2405,7 +2395,7 @@ async fn main() {
                             &pp_state.db,
                             "post_processing",
                             "Post-processing",
-                            "Every 1 minute (when enabled)",
+                            "Every 1 minute",
                             enabled,
                         )
                         .await;
@@ -2554,7 +2544,7 @@ async fn main() {
                             &upgrade_state.db,
                             "upgrade_search",
                             "Quality upgrade search",
-                            "Every 24 hours (when enabled)",
+                            "Every 24 hours",
                             enabled,
                         )
                         .await;

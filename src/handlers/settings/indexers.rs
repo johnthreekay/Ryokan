@@ -195,8 +195,6 @@ async fn render_section(state: &AppState) -> Response {
 struct NyaaFormPartial {
     config: config::Config,
     download_clients: Vec<DownloadClientRow>,
-    /// The Search page's orders, the saved default marked.
-    search_sorts: Vec<crate::handlers::search::SortChoice>,
 }
 
 impl NyaaFormPartial {
@@ -225,10 +223,6 @@ pub struct NyaaSettingsForm {
     /// Only take releases from this Nyaa account. Empty = any.
     #[serde(default)]
     pub default_restrict_to_uploader: Option<String>,
-    /// The Search page's order when its address names none: a
-    /// `SearchSort` slug. Absent or unknown keeps the saved one.
-    #[serde(default)]
-    pub search_default_sort: Option<String>,
 }
 
 #[utoipa::path(
@@ -254,14 +248,9 @@ pub async fn settings_indexers_nyaa_form(State(state): State<AppState>) -> Respo
     let download_clients = crate::models::download_clients::list_all(&state.db)
         .await
         .unwrap_or_default();
-    let default_sort = crate::handlers::search::SearchSort::from_slug(
-        &config::get_search_default_sort(&state.db).await,
-    )
-    .unwrap_or(crate::handlers::search::SearchSort::Score);
     NyaaFormPartial {
         config,
         download_clients,
-        search_sorts: crate::handlers::search::SearchSort::choices(default_sort),
     }
     .into_html_ok()
 }
@@ -350,7 +339,7 @@ pub async fn settings_indexers_nyaa_save(
     // `save_config` leaves `nyaa_download_client_id` alone on purpose
     // (the column has always had a single dedicated writer), so the
     // pin is written separately, still under the lock.
-    let mut saved = match config::save_config(&state.db, &cfg).await {
+    let saved = match config::save_config(&state.db, &cfg).await {
         Ok(()) => sqlx::query("UPDATE config SET nyaa_download_client_id = ? WHERE id = 1")
             .bind(pin)
             .execute(&state.db)
@@ -359,19 +348,6 @@ pub async fn settings_indexers_nyaa_save(
             .map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     };
-    // The Search page's default order has its own column and writer
-    // (`config::set_search_default_sort`). Only a slug the page knows
-    // is stored, so the column never holds what the page cannot read.
-    if saved.is_ok()
-        && let Some(sort) = form
-            .search_default_sort
-            .as_deref()
-            .and_then(crate::handlers::search::SearchSort::from_slug)
-    {
-        saved = config::set_search_default_sort(&state.db, sort.slug())
-            .await
-            .map_err(|e| e.to_string());
-    }
     match saved {
         Ok(()) => {
             logger::info(
@@ -1700,7 +1676,6 @@ mod tests {
                 categories: Some(categories.to_string()),
                 download_client_id: Some(pin.map(|p| p.to_string()).unwrap_or_default()),
                 default_restrict_to_uploader: Some(uploader.to_string()),
-                search_default_sort: None,
             }
         }
 
@@ -1751,30 +1726,6 @@ mod tests {
             assert!(!saved.allow_non_english);
             assert_eq!(saved.nyaa_download_client_id, None);
             assert_eq!(saved.default_restrict_to_uploader, "");
-        }
-
-        #[tokio::test]
-        async fn the_search_page_s_default_order_is_saved_when_it_is_one_the_page_knows() {
-            let db = in_memory_pool().await;
-            let state = build_test_app_state(db.clone(), None);
-            // Until someone chooses: the score, as the page always was.
-            assert_eq!(config::get_search_default_sort(&db).await, "score");
-
-            let save = |sort: Option<&str>| {
-                let mut f = form(true, true, "english", None, "");
-                f.search_default_sort = sort.map(str::to_string);
-                settings_indexers_nyaa_save(State(state.clone()), HxRequest(false), Form(f))
-            };
-            let _ = save(Some("date")).await;
-            assert_eq!(config::get_search_default_sort(&db).await, "date");
-            // An order nobody offers, or a form without the field (an
-            // older page still open), keeps the saved one.
-            let _ = save(Some("comments")).await;
-            assert_eq!(config::get_search_default_sort(&db).await, "date");
-            let _ = save(None).await;
-            assert_eq!(config::get_search_default_sort(&db).await, "date");
-            let _ = save(Some("score")).await;
-            assert_eq!(config::get_search_default_sort(&db).await, "score");
         }
 
         #[tokio::test]

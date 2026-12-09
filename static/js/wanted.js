@@ -169,7 +169,7 @@
             })
             .catch(function (err) {
                 if (req.seq !== menuReq.seq || (err && err.name === 'AbortError')) return;
-                body.innerHTML = emptyHtml('Could not load the search menu.', 'Check System &rarr; Logs, then try again.');
+                body.innerHTML = emptyHtml('Could not load the search menu.', 'Check <a href="/system?tab=logs">System &rarr; Logs</a>, then try again.');
             });
     }
 
@@ -229,7 +229,7 @@
                 var html = await resp.text();
                 if (req.seq !== searchReq.seq) return;
                 if (!resp.ok) {
-                    body.innerHTML = emptyHtml('Search failed.', html && html.trim() ? escapeText(html.trim()) : 'Check System &rarr; Logs for the indexer error.');
+                    body.innerHTML = emptyHtml('Search failed.', html && html.trim() ? escapeText(html.trim()) : 'Check <a href="/system?tab=logs">System &rarr; Logs</a> for the indexer error.');
                     return;
                 }
                 body.innerHTML = html;
@@ -237,7 +237,7 @@
             })
             .catch(function (err) {
                 if (req.seq !== searchReq.seq || (err && err.name === 'AbortError')) return;
-                body.innerHTML = emptyHtml('Search failed.', 'Check System &rarr; Logs for the indexer error.');
+                body.innerHTML = emptyHtml('Search failed.', 'Check <a href="/system?tab=logs">System &rarr; Logs</a> for the indexer error.');
             });
     }
 

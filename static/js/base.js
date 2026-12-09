@@ -108,17 +108,21 @@ function bindModalKeys(kind, handler) {
             // close() so the next confirm starts neutral.
             yesBtn.classList.toggle('btn-danger', !!opts.danger);
             yesBtn.classList.toggle('btn-primary', !opts.danger);
-            // Build extras checkboxes.
+            // Build extras checkboxes. `checkbox-row` is the inline
+            // tick box recipe (forms.css): the app's tick box is drawn
+            // only inside the containers that rule lists, and this
+            // label's class used to be `checkbox-label`, which no
+            // stylesheet has, so the box was the browser's own.
             extrasEl.innerHTML = '';
             for (const e of current.extras) {
                 const label = document.createElement('label');
-                label.className = 'checkbox-label';
+                label.className = 'checkbox-row';
                 const cb = document.createElement('input');
                 cb.type = 'checkbox';
                 cb.id = 'ryokan-confirm-extra-' + e.id;
                 cb.checked = !!e.default;
                 label.appendChild(cb);
-                label.appendChild(document.createTextNode(' ' + (e.label || e.id)));
+                label.appendChild(document.createTextNode(e.label || e.id));
                 extrasEl.appendChild(label);
             }
             window.ryokanModal.open(modal);
@@ -877,24 +881,116 @@ if (typeof window.__ryokanRestoreToasts === 'function') {
     window.__ryokanRestoreToasts();
 }
 
+// ─── Jump to what a link names ───────────────────────────────────
+//
+// A link can name one setting and not only its page:
+// `/settings?tab=quality#cutoff_resolution`. The fragment is an id on
+// the page (a control's, since `ui::field` and the setting rows give
+// every control one). Arriving with a fragment puts that setting's row
+// in the middle of the view and tints it for a moment, so a hint can
+// say "Cutoff resolution" as a link and not spell out the way there.
+//
+// The browser's own fragment scroll is not enough: it puts the target
+// at the very top, under the two pinned bars, and it does nothing for
+// a boosted navigation, which changes the address without loading a
+// page.
+//
+// It runs when the address changes to one with a fragment (a page
+// load, a boosted navigation, a link within the page), and never for
+// a swap that leaves the address alone: a save on a page whose address
+// still carries a fragment must not scroll back to it.
+(function () {
+    window.__ryokanJumpToFragment = function () {
+        let id = '';
+        try { id = decodeURIComponent(location.hash.slice(1)); } catch (_) { return false; }
+        if (!id) return false;
+        const el = document.getElementById(id);
+        if (!el) return false;
+        const row = el.closest('.form-group, .setting-row') || el;
+        // A whole card can be taller than the view: start it under the
+        // bars (its `scroll-margin-top`, base.css) instead of centering.
+        const tall = row.getBoundingClientRect().height > window.innerHeight * 0.6;
+        row.scrollIntoView({ block: tall ? 'start' : 'center' });
+        row.classList.remove('is-jump-target');
+        void row.offsetWidth; // so the tint starts over
+        row.classList.add('is-jump-target');
+        setTimeout(function () { row.classList.remove('is-jump-target'); }, 2600);
+        return true;
+    };
+    if (window.__ryokanJumpBound) return;
+    window.__ryokanJumpBound = true;
+    let seen = null;
+    const check = function () {
+        if (location.href === seen) return;
+        seen = location.href;
+        window.__ryokanJumpToFragment();
+    };
+    const later = function () { setTimeout(check, 0); };
+    window.addEventListener('DOMContentLoaded', check);
+    // The browser's own scroll to the fragment can come after that, at
+    // the end of the load, and would put the row back under the bars.
+    window.addEventListener('load', function () {
+        if (location.hash && location.href === seen) window.__ryokanJumpToFragment();
+    });
+    document.addEventListener('htmx:after:swap', later);
+    document.addEventListener('htmx:after:settle', later);
+    // Back and Forward put the page where it was: note the address,
+    // do not jump.
+    window.addEventListener('popstate', function () { seen = location.href; });
+    // A link within the page. It is a `popstate` first, so it cannot
+    // go through `check`, which would find the address already noted.
+    window.addEventListener('hashchange', function () {
+        seen = location.href;
+        window.__ryokanJumpToFragment();
+    });
+})();
+
 // Auto-promote any `[data-ryokan-toast]` element on the page into a
-// ryokanToast on DOM ready. Lets server-side flash banners (Settings,
-// System Debug) double as toast notifications without duplicating the
-// message content. The banner stays in place as durable context; the
-// toast is the transient eye-catch.
+// ryokanToast on DOM ready. It is how a server-rendered answer says
+// what happened: an error is a banner that stays in place and a toast,
+// and a success on Settings is the toast alone (its element is
+// `hidden`; the banner over the form said the same thing a second time
+// and pushed the page down, the owner's call). A success can carry a
+// second sentence worth reading (a media server that did not answer),
+// so a longer message stays up longer.
 //
 // Pass `log: false` so we don't re-log these: the backend already
 // wrote the log row that produced the flash banner in the first
 // place, so re-ingesting via /api/logs/client would double the entry.
-window.addEventListener('DOMContentLoaded', function () {
-    document.querySelectorAll('[data-ryokan-toast]').forEach(function (el) {
-        const kind = el.getAttribute('data-ryokan-toast') || 'info';
-        const title = el.getAttribute('data-ryokan-toast-title') || '';
-        const body = (el.textContent || '').trim();
-        if (!body) return;
-        window.ryokanToast({kind: kind, title: title, body: body, log: false});
-    });
-});
+//
+// A banner that arrives by a swap is promoted too, in-page or a
+// boosted navigation. It used to be only the ones a full page load
+// brought: a Settings section saves by swapping its own region, so its
+// "Settings saved" was a banner at the top of the form and nothing
+// else, out of sight for anyone who saved from further down. Each
+// element is promoted once.
+//
+// This file runs again with every boosted page (it sits in the swapped
+// body), so the set of promoted elements and the two listeners live on
+// `window` and are made once; the listeners call whichever copy of the
+// function is newest.
+(function () {
+    const promoted = window.__ryokanPromotedFlash
+        || (window.__ryokanPromotedFlash = new WeakSet());
+    window.__ryokanPromoteFlashToasts = function () {
+        document.querySelectorAll('[data-ryokan-toast]').forEach(function (el) {
+            if (promoted.has(el)) return;
+            promoted.add(el);
+            const kind = el.getAttribute('data-ryokan-toast') || 'info';
+            const title = el.getAttribute('data-ryokan-toast-title') || '';
+            const body = (el.textContent || '').trim();
+            if (!body) return;
+            // About 60 ms a character, between the usual 4 s and 12 s.
+            const duration = Math.min(12000, Math.max(4000, body.length * 60));
+            window.ryokanToast({kind: kind, title: title, body: body, log: false, duration: duration});
+        });
+    };
+    if (window.__ryokanFlashToastsBound) return;
+    window.__ryokanFlashToastsBound = true;
+    const run = function () { window.__ryokanPromoteFlashToasts(); };
+    window.addEventListener('DOMContentLoaded', run);
+    document.addEventListener('htmx:after:swap', run);
+})();
 
 // Declarative confirm-on-submit. Any <form data-ryokan-confirm-title="...">
 // has its submit intercepted; the in-app ryokanConfirm modal is shown

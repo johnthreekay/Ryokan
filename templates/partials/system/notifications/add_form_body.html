@@ -41,10 +41,10 @@
            toggles `display: none` on this and the discord group as a
            pair. #}
         <div data-notif-field-group="webhook">
-            {% call ui::field("URL", for_id = "notif-add-webhook-url", field_hint = "Any receiver that accepts a JSON POST, such as ntfy, Apprise, or n8n. Its path or query often carries a token, so a saved URL is never shown again.") %}
+            {% call ui::field("URL", for_id = "notif-add-webhook-url", field_hint = "Any receiver that takes a JSON POST, such as ntfy, Apprise or n8n.") %}
                 <input id="notif-add-webhook-url" type="password" name="webhook_url" autocomplete="new-password" placeholder="https://example.com/hook">
             {% endcall %}
-            {% call ui::field("HMAC secret <span class=\"form-hint\">(optional)</span>", for_id = "notif-add-webhook-secret", field_hint = "Adds <code>X-Ryokan-Signature</code> (the body, GitHub style) and <code>X-Ryokan-Signature-V2</code> (<code>t=</code> plus the timestamp and body, so a receiver that checks the time can refuse a replayed delivery).") %}
+            {% call ui::field("HMAC secret <span class=\"form-hint\">(optional)</span>", for_id = "notif-add-webhook-secret", field_hint = "Signs each delivery in <code>X-Ryokan-Signature</code> and <code>X-Ryokan-Signature-V2</code>.") %}
                 <input id="notif-add-webhook-secret" type="password" name="webhook_secret" autocomplete="new-password">
             {% endcall %}
             {% call ui::field("Custom headers <span class=\"form-hint\">(optional)</span>", for_id = "notif-add-webhook-headers", field_hint = "One per line as <code>Header-Name: value</code>.") %}
@@ -55,7 +55,7 @@
         {# Discord field group — hidden initially; kind-flip JS shows
            it when the user picks Discord from the dropdown. #}
         <div data-notif-field-group="discord" style="display:none">
-            {% call ui::field("Discord webhook URL", for_id = "notif-add-discord-webhook-url", field_hint = "From Discord: Server Settings → Integrations → Webhooks → Copy Webhook URL. Keep it secret.") %}
+            {% call ui::field("Discord webhook URL", for_id = "notif-add-discord-webhook-url", field_hint = "From Discord: Server Settings → Integrations → Webhooks → Copy Webhook URL.") %}
                 <input id="notif-add-discord-webhook-url" type="password" name="discord_webhook_url" autocomplete="new-password" placeholder="https://discord.com/api/webhooks/...">
             {% endcall %}
         </div>
@@ -63,30 +63,33 @@
         {# Custom script — hidden initially. The path is not a secret,
            so it is a plain field. #}
         <div data-notif-field-group="script" style="display:none">
-            {% call ui::field("Path", for_id = "notif-add-script-path", field_hint = "The full path to a program Ryokan can run, such as a shell script marked executable. In Docker this is the path inside the container. It is run with no arguments and gets the event as environment variables: <code>ryokan_eventtype</code>, and for an import <code>ryokan_dest_path</code>, <code>ryokan_source_path</code>, <code>ryokan_series_title</code>, <code>ryokan_episode_number</code> and <code>ryokan_quality_tag</code>.") %}
+            {% call ui::field("Path", for_id = "notif-add-script-path", field_hint = "A program Ryokan can run, such as an executable shell script. In Docker, a path inside the container. It gets the event as environment variables.") %}
                 <input id="notif-add-script-path" type="text" name="script_path" autocomplete="off" spellcheck="false" placeholder="/config/scripts/after-import.sh">
             {% endcall %}
-            {% call ui::field("Time limit (minutes)", for_id = "notif-add-script-timeout", field_hint = "A script still running after this long is stopped. Scripts run one at a time, so a long one holds up the next. The exit code and the end of what it wrote go to System → Logs.") %}
+            {% call ui::field("Time limit (minutes)", for_id = "notif-add-script-timeout", field_hint = "A script still running after this long is stopped. Scripts run one at a time.") %}
                 <input id="notif-add-script-timeout" type="number" name="script_timeout_minutes" min="1" max="{{ crate::services::notifications::script::MAX_TIMEOUT_MINUTES }}" step="1" value="{{ crate::services::notifications::script::DEFAULT_TIMEOUT_MINUTES }}">
             {% endcall %}
         </div>
 
         <fieldset class="settings-subform" style="margin-top: 12px">
             <legend>Events</legend>
+            {# The rows are siblings in one list, so the list's rule
+               parts them. Each used to sit in a list of its own, where
+               it was both the first and the last row: no rule between
+               events and no room around them. #}
             <div class="setting-rows">
             {% for ev in notification_event_toggles %}
-                <div class="setting-rows">
-                    {%- let title_text %}{{ ev.label }}{% endlet -%}
-                    {%- let desc_text %}{{ ev.description }}{% endlet -%}
-                    {% call ui::setting_row(title_text, desc_text) %}
-                        <input type="checkbox" name="event_{{ ev.kind }}" {% if ev.enabled %}checked{% endif %}>
-                    {% endcall %}
-                </div>
+                {%- let title_text %}{{ ev.label }}{% endlet -%}
+                {%- let desc_text %}{{ ev.description }}{% endlet -%}
+                {% call ui::setting_row(title_text, desc_text) %}
+                    <input type="checkbox" name="event_{{ ev.kind }}" {% if ev.enabled %}checked{% endif %}>
+                {% endcall %}
             {% endfor %}
             </div>
         </fieldset>
     </div>
-    <div class="modal-footer">
+    {# At the right end, where every other dialog's are. #}
+    <div class="modal-footer modal-footer-end">
         <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Add</button>
     </div>

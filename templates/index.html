@@ -229,8 +229,8 @@
    says which. #}
 {%- let bulk_delete_attrs -%}data-recycle-enabled="{% if recycle_enabled %}true{% else %}false{% endif %}"{%- endlet %}
 {%- let bulk_delete_files_desc -%}{% if recycle_enabled %}Folders go to the recycle bin. Downloads leave the client.{% else %}Folders are deleted for good. Downloads leave the client.{% endif %}{%- endlet %}
-{% call ui::modal("bulk-delete-modal", "Delete series", max_width = "440px", backdrop_attrs = bulk_delete_attrs) %}
-        <div class="modal-body modal-body-compact">
+{% call ui::modal("bulk-delete-modal", "Delete series", box_class = "modal-sm", backdrop_attrs = bulk_delete_attrs) %}
+        <div class="modal-body">
             <div class="setting-rows">
                 {% call ui::setting_row("Remove from Ryokan", "The series leave your library.") %}
                     <input type="checkbox" id="bulk-delete-remove" checked onchange="syncBulkDeleteChoices()">
@@ -243,7 +243,7 @@
                 {% endcall %}
             </div>
         </div>
-        <div class="modal-footer modal-footer-compact modal-footer-end">
+        <div class="modal-footer modal-footer-end">
             <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
             <button type="button" id="bulk-delete-confirm-btn" class="btn btn-danger" onclick="confirmBulkDelete()">Remove</button>
         </div>
@@ -252,7 +252,7 @@
 {# Bulk monitor mode picker: the same rows as the Add New dialog's
    (`partials/library/monitor_options.html`), with nothing chosen
    until one is clicked. #}
-{% call ui::modal("bulk-monitor-modal", "Set monitor mode", max_width = "520px") %}
+{% call ui::modal("bulk-monitor-modal", "Set monitor mode") %}
         <div class="modal-body">
             <p class="form-hint" style="margin: 0 0 16px;">Apply the same monitor mode to <span id="bulk-monitor-count">0</span> selected series.</p>
             <div class="monitor-option-list" id="bulk-monitor-options">

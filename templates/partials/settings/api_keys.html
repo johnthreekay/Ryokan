@@ -13,18 +13,12 @@
 <div class="api-keys-tab" id="api-keys-tab">
     {# Per-tab toast — see settings.html comment for the rationale. #}
     {% if let Some(msg) = message %}
-    <div class="alert alert-success" data-ryokan-toast="success" data-ryokan-toast-title="API Keys">{{ msg }}</div>
+    <div data-ryokan-toast="success" data-ryokan-toast-title="API Keys" hidden>{{ msg }}</div>
     {% endif %}
     {% if let Some(err) = error %}
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="API Keys">{{ err }}</div>
     {% endif %}
 
-    <div class="api-keys-section-header">
-        <div>
-            <h3 class="settings-section-title">API Keys</h3>
-            <p class="settings-section-hint">Apps that talk to Ryokan need an API key. Each key gets its own set of permissions.</p>
-        </div>
-    </div>
 
     {# The list. Every action on a key answers with the cards partial
        again, swapped in here, so there is one copy of a card's markup
@@ -38,7 +32,7 @@
    (`data-modal-open`). A successful create fills the result step
    below with the new key, and the stylesheet shows that step in place
    of the form. #}
-{% call ui::modal("api-keys-create-modal", "Create API key", max_width = "560px") %}
+{% call ui::modal("api-keys-create-modal", "Create API key") %}
 
         {# State 1: form for name + scopes #}
         <div id="api-keys-create-form-step">
@@ -137,7 +131,7 @@
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
                     <span class="api-keys-form-error-text"></span>
                 </div>
-                <div class="modal-footer modal-footer-compact modal-footer-end">
+                <div class="modal-footer modal-footer-end">
                     <button type="button" class="btn btn-ghost" data-modal-close="api-keys-create-modal">
                         Cancel
                     </button>

@@ -196,7 +196,7 @@
            so a section-partial swap (after a successful save) leaves
            the modal at display:none with the right body for the
            next Add click. #}
-        {% call ui::modal("indexer-modal", "Add indexer", max_width = "720px") %}
+        {% call ui::modal("indexer-modal", "Add indexer", box_class = "modal-lg") %}
                 {# Empty on initial render — `openIndexerAddModal` /
                    `openIndexerEditModal` fetch the right body via
                    htmx.ajax on first click. Different from the DC

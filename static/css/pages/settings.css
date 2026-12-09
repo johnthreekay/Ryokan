@@ -20,6 +20,33 @@
 .tabbed-page-header {
     margin-bottom: 16px;
 }
+
+/* Beside the toolbar's Save while the form holds an unsaved change. */
+.settings-unsaved {
+    margin-right: 8px;
+    font-size: 13px;
+    color: var(--yellow);
+    white-space: nowrap;
+}
+
+/* A setting that has no effect while another is off (settings.js,
+   `RYOKAN_SETTING_NEEDS`). Dimmed, not disabled: it can still be set
+   up beforehand, and a disabled field would not be posted. */
+.settings-form .form-group.is-off,
+.settings-form .setting-row.is-off {
+    opacity: 0.45;
+}
+
+/* Settings' page toolbar is a name and at most a Save: one row, so it
+   stays pinned on a phone too, where a toolbar otherwise scrolls away
+   (topbar.css). The Save is the reason for the bar. */
+@media (max-width: 640px) {
+    .page-toolbar.settings-toolbar {
+        position: sticky;
+        top: var(--topbar-h);
+        flex-wrap: nowrap;
+    }
+}
 .tabbed-content {
     min-width: 0;
 }
@@ -103,23 +130,22 @@
     display: inline;
 }
 
-.settings-tab-panel .settings-form.group-upsert-form {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 16px;
-    max-width: 720px;
-    margin-bottom: 24px;
+/* The row's Edit and Delete sit side by side. */
+.group-source-table td:last-child > * {
+    vertical-align: middle;
 }
 
-.settings-tab-panel .settings-form.group-upsert-form button[type="submit"] {
-    grid-column: 1 / -1;
-    justify-self: start;
+/* A group's name while its row is edited: shown, not changeable (it is
+   the row's key). The other read-only fields in Settings are values to
+   copy and keep the field's own look. */
+#group-edit-form input[readonly] {
+    color: var(--text-dim);
+    background: transparent;
+    cursor: default;
 }
 
-@media (max-width: 720px) {
-    .settings-tab-panel .settings-form.group-upsert-form {
-        grid-template-columns: 1fr;
-    }
+#group-edit-form input[readonly]:focus {
+    border-color: var(--border);
 }
 
 .cf-count-pill {
@@ -133,28 +159,6 @@
     text-transform: uppercase;
     letter-spacing: 0.5px;
     margin: 0 0 10px;
-}
-
-.cf-min-score-form {
-    margin: 0;
-}
-
-.cf-min-score-group {
-    display: flex;
-    flex-direction: row;
-    gap: 8px;
-    align-items: center;
-    max-width: 360px;
-    margin: 0;
-}
-
-.cf-min-score-group input[type="number"] {
-    flex: 1 1 auto;
-    min-width: 0;
-}
-
-.cf-min-score-group .btn {
-    flex-shrink: 0;
 }
 
 .cf-editor-form {
@@ -1009,7 +1013,7 @@
 }
 
 /* The modal-body container divs (#dc-modal-body, #indexer-modal-body)
-   sit between `.modal` (a column flex container with max-height: 80vh)
+   sit between `.modal` (a column flex container with max-height: 90vh)
    and the form. Without flex routing through them the form collapses
    to its content height and the bottom of a tall form (the indexer
    Add form has 11 fields in 7 rows) gets clipped by the modal's
@@ -1070,17 +1074,6 @@
    chips it grants, last-used / created meta, an enable/disable
    switch, and a corner × delete. The "+ Create API key" tile at
    the end opens the create modal. */
-.api-keys-section-header {
-    margin-bottom: 16px;
-}
-
-.api-keys-section-header .settings-section-hint {
-    margin: 4px 0 0;
-    color: var(--text-dim);
-    font-size: 13px;
-    line-height: 1.5;
-}
-
 .api-keys-list {
     margin-top: 4px;
 }
@@ -1366,7 +1359,7 @@
 /* Both step containers (form / reveal) need to flex into the
    parent .modal's flex column AND own their own scroll area, so a
    long form (or a future reveal screen) doesn't push the
-   modal-footer off the bottom edge of the 80vh-capped modal.
+   modal-footer off the bottom edge of the 90vh-capped modal.
    `min-height: 0` is the load-bearing flex incantation that lets
    the child shrink below its intrinsic content size; without it
    `overflow-y: auto` does nothing because the child is sized to
@@ -1660,10 +1653,14 @@
     color: var(--green);
 }
 
-/* ── File naming (issue #124) ─────────────────────────────────────── */
+/* ── File naming (issue #124) ───────────────────────────────────────
+   Sizes here were in rem, which is 16px whatever the page's own text
+   size is, so they fell between the app's steps: the sample and the
+   token table at 13.6px, the Tokens line at 14.4px. They are the mono
+   field's 13px now, and the spacing is in px like everywhere else. */
 .naming-input-row {
     display: flex;
-    gap: 0.5rem;
+    gap: 8px;
     align-items: center;
 }
 .naming-input-row input {
@@ -1674,9 +1671,9 @@
 }
 .naming-preview {
     font-family: var(--font-mono);
-    font-size: 0.85rem;
+    font-size: 13px;
     color: var(--text-dim);
-    margin-top: 0.35rem;
+    margin-top: 6px;
     word-break: break-all;
 }
 .naming-preview:empty {
@@ -1687,27 +1684,44 @@
 }
 .naming-path {
     font-family: var(--font-mono);
-    font-size: 0.85rem;
+    font-size: 13px;
     color: var(--text);
     background: var(--bg-elevated);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    padding: 0.5rem 0.75rem;
+    padding: 8px 12px;
     word-break: break-all;
     min-height: 1.2em;
 }
+/* File naming in the setting list (forms.css): a template is longer
+   than the control column, so this card's rows are stacked: the name,
+   the field at the card's width, its sample, the hint. */
+.setting-list #naming-settings .form-group {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 6px;
+}
+
+.setting-list #naming-settings .form-group > * {
+    grid-column: 1;
+    grid-row: auto;
+}
+
+.setting-list #naming-settings .form-group > label {
+    padding-top: 0;
+}
+
 .naming-tokens summary {
     cursor: pointer;
     color: var(--text-dim);
-    font-size: 0.9rem;
+    font-size: 13px;
 }
 .naming-token-table {
-    margin-top: 0.5rem;
-    font-size: 0.85rem;
+    margin-top: 8px;
+    font-size: 13px;
     border-collapse: collapse;
 }
 .naming-token-table td {
-    padding: 0.2rem 0.75rem 0.2rem 0;
+    padding: 3px 12px 3px 0;
     vertical-align: top;
     color: var(--text-dim);
 }

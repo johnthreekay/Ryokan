@@ -436,7 +436,7 @@ impl DownloadClient for SabClient {
                 let body_text = std::str::from_utf8(&body_bytes).unwrap_or_default();
                 if body_text.to_ascii_lowercase().contains("api key") {
                     return Err(format!(
-                        "SAB rejected addurl: API key missing. Set the API Key field on the SABnzbd download-client row (Settings → Connections → Downloads → click the SAB row). Use SAB's full API Key (not the NZB Key — Ryokan needs queue access too). Find it in SABnzbd → Config → General → Security → API Key. SAB body: {}",
+                        "SAB rejected addurl: API key missing. Set the API Key field on the SABnzbd download-client row (Settings → Download Clients, the SABnzbd card). Use SAB's full API Key (not the NZB Key — Ryokan needs queue access too). Find it in SABnzbd → Config → General → Security → API Key. SAB body: {}",
                         body_text.trim()
                     ));
                 }
@@ -861,7 +861,7 @@ impl SabClient {
                 let body_text = std::str::from_utf8(&body_bytes).unwrap_or_default();
                 if body_text.to_ascii_lowercase().contains("api key") {
                     return Err(format!(
-                        "SAB rejected addurl: API key missing. Set the API Key field on the SABnzbd download-client row (Settings → Connections → Downloads → click the SAB row). Use SAB's full API Key (not the NZB Key — Ryokan needs queue access too). Find it in SABnzbd → Config → General → Security → API Key. SAB body: {}",
+                        "SAB rejected addurl: API key missing. Set the API Key field on the SABnzbd download-client row (Settings → Download Clients, the SABnzbd card). Use SAB's full API Key (not the NZB Key — Ryokan needs queue access too). Find it in SABnzbd → Config → General → Security → API Key. SAB body: {}",
                         body_text.trim()
                     ));
                 }

@@ -1,172 +1,58 @@
 /* pages/system.css — auto-split from style.css. */
 
-.debug-panel {
-    max-width: 980px;
+/* ── Logs ─────────────────────────────────────────────────────────
+   The Search page's shape (pages/search.css), since it is the same
+   kind of page: a search box with its filters, a line that counts the
+   results, a table the page itself scrolls, the pager. The form's
+   fields are `.search-bar`'s and the table is `.results-table`; what
+   is here is the layout of this form and the log's own columns.
+
+   It was a row of toolbar-size filters with a search button, over a
+   table in a box that scrolled on its own inside the page. */
+.logs-page {
+    container: logs / inline-size;
 }
 
-.logs-toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 12px;
-    flex-wrap: wrap;
-}
-
-.logs-filters {
-    display: flex;
-    align-items: center;
+/* The box takes the line and the two lists sit beside it where there
+   is room, under it where there is not (the Search form's rule). */
+.logs-search {
+    display: grid;
+    max-width: 1052px;
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
-    flex-wrap: wrap;
-    /* Basis 0, not auto: measured at its content width the filter row
-       plus the actions no longer fit the System page's column, and
-       the whole row broke onto two lines. From 0 it takes what the
-       actions leave and the search box gives way first. */
-    flex: 1 1 0;
+}
+
+.logs-search > input[type="text"] {
     min-width: 0;
 }
 
-.log-filter-select {
-    /* `background-color:` longhand, not the shorthand — see
-     * `.folder-select` in base.css for the rationale. The shorthand
-     * resets `background-image` to none, clobbering the global chevron
-     * rule from forms.css. */
-    background-color: var(--bg);
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 6px 30px 6px 10px; /* right: chevron room */
-    font-size: 13px;
-    font-family: var(--font-body);
-    cursor: pointer;
-}
-
-/* Strip the default UA focus ring on every focus; gate the accent
- * border tint on `:focus-visible` (keyboard-only) so a mouse click
- * + option-pick doesn't stick the purple border. Mirrors
- * `.folder-select` in base.css. */
-.log-filter-select:focus {
-    outline: none;
-}
-.log-filter-select:focus-visible {
-    border-color: var(--accent);
-}
-
-.log-filter-input {
-    background: var(--bg);
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 6px 10px;
-    font-size: 13px;
-    font-family: var(--font-body);
-    /* Flexes between 120 and 240px: at the System page's content
-       width the two selects plus a fixed 200px box no longer fit
-       beside the actions. */
-    flex: 1 1 140px;
-    min-width: 120px;
-    max-width: 240px;
-}
-
-.log-filter-input:focus {
-    outline: none;
-    border-color: var(--accent);
-}
-
-.log-filter-input::placeholder { color: var(--text-dim); }
-
-.logs-actions {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-}
-
-/* Download menu — small inline-block container with a click-to-toggle
- * options list. Position absolute so the options float above the
- * surrounding actions row without re-flowing it. The .open class is
- * toggled by a one-line onclick on the button (not a hover-menu —
- * hover would dismiss too easily on touch). */
-.log-download-menu {
-    position: relative;
-    display: inline-block;
-}
-
-.log-download-options {
-    display: none;
-    position: absolute;
-    top: 100%;
-    right: 0;
-    margin-top: 4px;
-    padding: 6px 0;
-    min-width: 140px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
-    z-index: 10;
-}
-
-.log-download-options.open { display: block; }
-
-.log-download-option {
-    display: block;
-    padding: 6px 14px;
-    color: var(--text);
-    text-decoration: none;
-    font-size: 13px;
-    transition: background 0.15s ease-out;
-}
-
-.log-download-option:hover {
-    background: var(--bg-card);
-    color: var(--accent);
-}
-
-/* Pagination strip below the logs table. Newest / Older links sit
- * to the right; centered would compete with the page-header rhythm.
- * Conditionally rendered (template only emits the wrapper when at
- * least one direction is reachable). */
-.logs-pagination {
-    display: flex;
-    justify-content: flex-end;
-    align-items: center;
-    flex-wrap: wrap;
+.logs-search-filters {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
-    padding: 12px 16px 4px;
-    margin-top: 4px;
-    border-top: 1px solid var(--border);
 }
 
-/* Numbered pages: ghost buttons, the current one filled, a dim
-   ellipsis where the window skips pages, and a "Page [n] of N" jump
-   box on the toolbar field recipe. */
-.logs-page-links {
-    display: flex;
-    align-items: center;
-    gap: 4px;
+.logs-search-filters select {
+    width: 100%;
+    min-width: 0;
 }
 
-.logs-page-links .btn-sm {
-    min-width: 32px;
-    padding-left: 8px;
-    padding-right: 8px;
-    font-variant-numeric: tabular-nums;
+@container logs (min-width: 700px) {
+    .logs-search {
+        grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .logs-search-filters {
+        grid-template-columns: auto auto;
+    }
 }
 
-.logs-page-current {
-    cursor: default;
-}
-
-.logs-page-gap {
-    color: var(--text-dim);
-    padding: 0 2px;
-}
-
+/* The page links under the log: the app's pager (base.css) with a
+   "Page [n] of N" box at its end, on the toolbar field recipe. */
 .logs-jump {
     display: flex;
     align-items: center;
     gap: 6px;
-    margin-left: 8px;
+    margin-left: 12px;
 }
 
 .logs-jump-label {
@@ -175,153 +61,108 @@
 }
 
 .logs-jump-input {
-    flex: 0 0 auto;
-    min-width: 0;
     width: 64px;
+    padding: 6px 10px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    font-size: 13px;
+    font-family: var(--font-body);
     text-align: center;
     font-variant-numeric: tabular-nums;
     -moz-appearance: textfield;
     appearance: textfield;
 }
 
-.log-count {
-    font-size: 13px;
-    color: var(--text-dim);
-}
-
-.log-poll-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    font-size: 13px;
-    color: var(--text-dim);
-}
-
-.log-poll-toggle input[type="checkbox"] {
-    accent-color: var(--accent);
-    appearance: none;
-    -webkit-appearance: none;
-    width: 16px;
-    height: 16px;
-    background: var(--bg);
-    border: 2px solid var(--border-accent);
-    border-radius: var(--radius-sm);
-    box-sizing: border-box;
-    cursor: pointer;
-    position: relative;
-    display: inline-grid;
-    place-items: center;
-    flex-shrink: 0;
-    vertical-align: middle;
-    margin: 0;
-    transition: background 0.15s, border-color 0.15s;
-}
-
-.log-poll-toggle input[type="checkbox"]:checked {
-    background: var(--accent);
+.logs-jump-input:focus {
+    outline: none;
     border-color: var(--accent);
 }
 
-.log-poll-toggle input[type="checkbox"]:checked::after {
-    content: '';
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    width: 4px;
-    height: 8px;
-    border: solid var(--bg);
-    border-width: 0 2px 2px 0;
-    transform: translate(-50%, -58%) rotate(45deg);
-}
-
-.log-poll-label { user-select: none; }
-
-.logs-container {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    overflow: hidden;
-    /* Leave room under the box for the page strip (about 50px plus its
-       top margin), so the numbered pages are visible without scrolling
-       the page. */
-    max-height: calc(100vh - 324px);
-    overflow-y: auto;
-}
-
-.log-table {
-    width: 100%;
-    border-collapse: separate;
-    border-spacing: 0;
-    font-size: 13px;
-    font-family: var(--font-mono);
-    table-layout: fixed;
-}
-
-.log-table thead {
-    position: sticky;
-    top: 0;
-    z-index: 2;
-}
-
-.log-table th {
-    background: var(--bg-elevated);
-    color: var(--text-dim);
-    font-weight: 600;
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    padding: 8px 10px;
-    text-align: left;
-    border-bottom: 1px solid var(--border);
-    font-family: var(--font-body);
-}
-
+/* The log's columns. Widths with the padding in them (the results
+   table's layout is fixed); the message takes the rest. A log is read
+   down a long list, so its rows are closer set than a search result's. */
 .log-table td {
-    padding: 5px 10px;
-    border-bottom: 1px solid rgba(var(--border-rgb), 0.4);
-    vertical-align: top;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    background: var(--bg-card);
+    padding: 8px 10px;
 }
 
-.log-col-time { width: 160px; white-space: nowrap; color: var(--text-dim); font-size: 12px; }
+.log-table .log-col-time {
+    width: 168px;
+    white-space: nowrap;
+}
 
-.log-col-level { width: 70px; }
-
-.log-col-cat { width: 140px; color: var(--text-dim); font-size: 12px; white-space: nowrap; }
-
-.log-message { color: var(--text); }
-
-.log-detail {
-    display: block;
-    color: var(--text-dim);
+.log-table td.log-col-time {
+    font-family: var(--font-mono);
     font-size: 12px;
-    margin-top: 2px;
+    color: var(--text-dim);
+}
+
+.log-table .log-col-level {
+    width: 76px;
+}
+
+.log-table .log-col-cat {
+    width: 150px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 100%;
 }
 
-.log-badge-trace { background: rgba(var(--text-dim-rgb), 0.15); color: var(--text-dim); }
-
-.log-level-error { background: rgba(var(--red-rgb), 0.04); }
-
-.log-level-warn { background: rgba(var(--orange-rgb), 0.03); }
-
-.log-row-new {
-    animation: log-flash 2s ease-out;
+.log-table td.log-col-cat {
+    color: var(--text-dim);
 }
 
-.log-row:hover {
-    background: rgba(var(--accent-rgb), 0.04);
+.log-message {
+    color: var(--text);
+    overflow-wrap: anywhere;
+}
+
+/* What the entry carries beside its message (a path, an id, an
+   error): one line in the mono face, opened to its whole length under
+   the pointer. */
+.log-detail {
+    display: block;
+    margin-top: 2px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .log-row:hover .log-detail {
     white-space: normal;
     word-break: break-word;
 }
+
+/* The copy button: a quiet icon at the row's end, shown while the row
+   is pointed at or the button has the keyboard. Where there is no
+   pointer to hover with it is always there. */
+.log-table .log-col-copy {
+    width: 44px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+    text-align: right;
+}
+
+@media (hover: hover) {
+    .log-row .log-col-copy .icon-btn {
+        opacity: 0;
+    }
+    .log-row:hover .log-col-copy .icon-btn,
+    .log-row .log-col-copy .icon-btn:focus-visible {
+        opacity: 1;
+    }
+}
+
+/* A row the live poll has just added. */
+.log-row-new {
+    animation: log-flash 2s ease-out;
+}
+
+.log-badge-trace { background: rgba(var(--text-dim-rgb), 0.15); color: var(--text-dim); }
 
 .rss-stat-row {
     display: flex;
@@ -393,35 +234,32 @@
     color: var(--blue);
 }
 
-.debug-actions-group {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    margin-top: 16px;
-}
-
-.debug-action-row {
-    display: inline-flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 6px;
-    /* Equal tiles so the three actions line up now that their hints are
-       one line each. */
-    flex: 1 1 260px;
-}
-
-.debug-action-row > .btn {
-    min-width: 260px;
-    text-align: center;
-    justify-content: center;
-}
-
 /* Scheduled-tasks: wrap the long Detail column so the "Run now" column
    doesn't get pushed off-screen, and keep the button on a single line.
    Mobile may still need horizontal scroll — accept that over squeezing
    the table further. */
-.task-detail-cell {
-    max-width: 360px;
+/* The task table's columns (the results table's layout is fixed, so
+   the widths carry the padding): the result takes what is left. */
+.task-table .task-name {
+    width: 280px;
+}
+
+.task-table .task-schedule {
+    width: 180px;
+}
+
+.task-table .task-last {
+    width: 130px;
+    white-space: nowrap;
+}
+
+.task-table .task-action {
+    width: 116px;
+    text-align: right;
+}
+
+.task-table td {
+    vertical-align: middle;
 }
 .task-detail-text {
     overflow-wrap: anywhere;
@@ -435,6 +273,81 @@
 }
 .task-run-btn {
     white-space: nowrap;
+}
+
+/* A status pill stands on the line over the run's detail. */
+.task-detail-cell .pill {
+    margin-bottom: 4px;
+}
+
+.task-name .pill {
+    margin-left: 6px;
+}
+
+/* On a phone a task is a block, not a row squeezed into five columns
+   that had to be scrolled sideways: its name with Run now beside it,
+   then the schedule, the last run and what the run said. The heading
+   row is gone there, so the last run says what it is. */
+@media (max-width: 640px) {
+    .task-table thead {
+        display: none;
+    }
+
+    .task-table,
+    .task-table tbody {
+        display: block;
+    }
+
+    .task-table tr {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 2px 12px;
+        margin-bottom: 8px;
+        padding: 12px 14px;
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+    }
+
+    .task-table td {
+        grid-column: 1;
+        width: auto;
+        padding: 0;
+        border: 0;
+        background: transparent;
+    }
+
+    .task-table .task-name {
+        font-weight: 600;
+        color: var(--text-bright);
+    }
+
+    .task-table .task-action {
+        grid-column: 2;
+        grid-row: 1 / span 3;
+        align-self: start;
+        width: auto;
+    }
+
+    .task-table .task-schedule,
+    .task-table .task-last {
+        font-size: 12px;
+        color: var(--text-dim);
+    }
+
+    .task-table .task-last::before {
+        content: 'Last run ';
+    }
+
+    .task-table .task-detail-cell {
+        grid-column: 1 / -1;
+        font-size: 12px;
+        color: var(--text-dim);
+    }
+
+    .task-table .task-detail-text:empty {
+        display: none;
+    }
 }
 
 /* Needs Review tab — bulk action bar that appears when ≥1 row is
@@ -459,76 +372,6 @@
     font-weight: 600;
     color: var(--accent);
     margin-right: 6px;
-}
-
-/* ─── Credits tab (colophon) ──────────────────────────────────
- * Editorial-column treatment — prose paragraphs, not bullet lists.
- * Narrower max-width than the rest of System so the page reads
- * like a magazine acknowledgments section rather than a UI panel.
- * Section labels are tracked-out small caps in the display font;
- * inline credit names get a mauve link with a hover underline that
- * draws on the border rather than text-decoration so the baseline
- * stays clean. */
-.credits-content {
-    max-width: 620px;
-    padding-top: 8px;
-    padding-bottom: 40px;
-}
-
-.credits-section {
-    margin-bottom: 28px;
-    padding-bottom: 28px;
-    border-bottom: 1px solid var(--border);
-}
-
-.credits-section:last-child {
-    margin-bottom: 0;
-    padding-bottom: 0;
-    border-bottom: none;
-}
-
-.credits-section h3 {
-    font-family: var(--font-display);
-    font-weight: 600;
-    font-size: 11.5px;
-    color: var(--text-dim);
-    text-transform: uppercase;
-    letter-spacing: 0.18em;
-    margin-bottom: 14px;
-}
-
-.credits-section p {
-    font-size: 14.5px;
-    line-height: 1.7;
-    color: var(--text);
-    margin: 0;
-}
-
-.credits-section p + p {
-    margin-top: 12px;
-}
-
-.credits-section a {
-    color: var(--accent);
-    text-decoration: none;
-    font-weight: 600;
-    border-bottom: 1px solid transparent;
-    transition: border-color 0.15s ease-out, color 0.15s ease-out;
-}
-
-.credits-section a:hover {
-    border-bottom-color: var(--accent);
-    color: var(--accent-hover);
-}
-
-.credits-section code {
-    font-family: var(--font-mono);
-    font-size: 12px;
-    padding: 1px 5px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    color: var(--text);
 }
 
 /* ── Notifications card+modal (issue gh-121) ──────────────────────
@@ -844,96 +687,66 @@
     display: contents;
 }
 
-/* Phone layout for the Logs tab. Kept at the end of the file: these
-   selectors match the desktop rules' specificity, so placed above
-   them (as this block once was) the desktop cell padding and borders
-   won and every cell of a log card was underlined (#314). */
+/* Logs on a phone: an entry is a card, as a search result is there.
+   Its time, level and category share the first line and the message
+   has the card's width. Kept after the desktop rules above and after
+   pages/search.css in the page's sheets: these selectors have the
+   specificity of the table rules they undo. */
 @media (max-width: 640px) {
     .rss-reason-cell {
         min-width: 0;
     }
-    .log-col-time,
-    .log-col-level,
-    .log-col-cat {
-        width: auto;
-        min-width: 0;
-    }
-    .log-col-time {
-        font-size: 11px;
-        white-space: nowrap;
-    }
-    .log-table {
-        table-layout: auto;
+    .log-table,
+    .log-table tbody {
         display: block;
     }
-    .log-table thead { display: none; }
-    .log-table tbody { display: block; }
+    .log-table thead {
+        display: none;
+    }
     .log-table tr.log-row {
         display: block;
+        margin-bottom: 8px;
         padding: 10px 12px;
-        border-bottom: 1px solid rgba(var(--border-rgb), 0.4);
         background: var(--bg-card);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
     }
     .log-table td {
         display: block;
+        width: auto;
         padding: 0;
-        border: none;
-        overflow: visible;
-        text-overflow: clip;
-        background: transparent;
+        border: 0;
     }
     .log-table td.log-col-time,
     .log-table td.log-col-level,
     .log-table td.log-col-cat {
         display: inline-block;
-        vertical-align: middle;
+        width: auto;
         margin-right: 8px;
+        vertical-align: middle;
         font-size: 11px;
     }
-    .log-table td.log-col-time { white-space: nowrap; }
-    .log-table td.log-col-msg { margin-top: 6px; }
-    .log-row .log-message {
-        display: block;
-        overflow-wrap: break-word;
-        word-break: normal;
-        color: var(--text);
+    .log-table td.log-col-msg {
+        margin-top: 6px;
+    }
+    .log-table tr.log-row {
+        position: relative;
+    }
+    .log-table td.log-col-copy {
+        position: absolute;
+        top: 2px;
+        right: 2px;
+        width: auto;
     }
     .log-row .log-detail {
-        display: block;
         white-space: normal;
         overflow-wrap: break-word;
-        word-break: normal;
         margin-top: 4px;
     }
-}
-
-@media (max-width: 640px) {
-    /* #314: the filter row's `flex: 1 1 0` let it shrink to a sliver
-       beside the actions, so its controls stacked and ran under them.
-       On a phone each group takes a full row: the two selects share
-       one line, the search box and its button the next (at the 44px
-       touch height the button has here), and the count sits at the
-       left of the actions row. */
-    .logs-filters,
-    .logs-actions {
-        flex: 1 1 100%;
-    }
-    .logs-filters .log-filter-select {
-        flex: 1 1 40%;
-        min-width: 0;
+    /* The box and the two lists at one touch height. */
+    .logs-search > input[type="text"],
+    .logs-search-filters select {
         min-height: 44px;
-    }
-    .logs-filters .log-filter-input {
-        flex: 1 1 60%;
-        min-width: 0;
-        max-width: none;
-        min-height: 44px;
-    }
-    .logs-actions {
-        flex-wrap: wrap;
-    }
-    .logs-actions .log-count {
-        margin-right: auto;
     }
 }
 

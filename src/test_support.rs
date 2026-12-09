@@ -928,6 +928,10 @@ window.addEventListener('DOMContentLoaded', function () {
                 post(crate::handlers::settings::custom_formats::settings_custom_formats_delete),
             )
             .route(
+                "/settings/groups",
+                post(crate::handlers::settings::settings_groups_upsert),
+            )
+            .route(
                 "/settings/groups/delete",
                 post(crate::handlers::settings::settings_groups_delete),
             )

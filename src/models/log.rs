@@ -215,11 +215,36 @@ pub struct LogQuery {
     pub level: Option<String>,
     pub category: Option<String>,
     pub search: Option<String>,
+    /// The time range, both ends included, as [`time_bound`] wrote
+    /// them: the stored timestamp's own form, so SQLite compares text.
+    pub from: Option<String>,
+    pub to: Option<String>,
     pub limit: i64,
     /// Rows to skip before `limit` applies: the Logs page's numbered
     /// pages are `(page - 1) * page_size`. `0` for the first page.
     pub offset: i64,
     pub before_id: Option<i64>,
+}
+
+/// One end of the Logs page's time range, in the form the timestamps
+/// are stored in (`YYYY-MM-DD HH:MM:SS`, UTC, which is also what the
+/// page's Time column shows).
+///
+/// Takes a date (`2026-12-09`) or a date and a time, to the minute or
+/// to the second, with a space or a `T` between them (a
+/// `datetime-local` field posts `2026-12-09T19:30`). What is left out
+/// is rounded outward: a date alone is the whole day and a time to the
+/// minute the whole minute, so `end` picks which edge. Anything else
+/// is `None`, and the range has no such end.
+pub fn time_bound(text: &str, end: bool) -> Option<String> {
+    let text = text.trim().replace('T', " ");
+    let full = match text.len() {
+        10 => format!("{text} {}", if end { "23:59:59" } else { "00:00:00" }),
+        16 => format!("{text}:{}", if end { "59" } else { "00" }),
+        19 => text,
+        _ => return None,
+    };
+    crate::services::datetime::parse_sqlite(&full).map(crate::services::datetime::format_sqlite)
 }
 
 impl Default for LogQuery {
@@ -228,6 +253,8 @@ impl Default for LogQuery {
             level: None,
             category: None,
             search: None,
+            from: None,
+            to: None,
             limit: 200,
             offset: 0,
             before_id: None,
@@ -294,6 +321,16 @@ fn filter_clause(params: &LogQuery) -> (String, Vec<BindValue>) {
         let pattern = format!("%{}%", search);
         binds.push(BindValue::Text(pattern.clone()));
         binds.push(BindValue::Text(pattern));
+    }
+
+    if let Some(ref from) = params.from {
+        sql.push_str(" AND timestamp >= ?");
+        binds.push(BindValue::Text(from.clone()));
+    }
+
+    if let Some(ref to) = params.to {
+        sql.push_str(" AND timestamp <= ?");
+        binds.push(BindValue::Text(to.clone()));
     }
 
     if let Some(before) = params.before_id {
@@ -398,6 +435,7 @@ pub async fn entries_after(
     level: Option<&str>,
     category: Option<&str>,
     search: Option<&str>,
+    range: (Option<&str>, Option<&str>),
 ) -> Result<Vec<LogEntry>, sqlx::Error> {
     let mut sql = String::from(
         "SELECT id, timestamp, level, category, message, detail FROM logs WHERE id > ?",
@@ -425,6 +463,18 @@ pub async fn entries_after(
         let pattern = format!("%{needle}%");
         binds.push(BindValue::Text(pattern.clone()));
         binds.push(BindValue::Text(pattern));
+    }
+
+    // The page's time range ([`time_bound`] values): with an end in
+    // the past the poll finds nothing, which is right, since a new
+    // entry is outside what the page is showing.
+    if let Some(from) = range.0 {
+        sql.push_str(" AND timestamp >= ?");
+        binds.push(BindValue::Text(from.to_string()));
+    }
+    if let Some(to) = range.1 {
+        sql.push_str(" AND timestamp <= ?");
+        binds.push(BindValue::Text(to.to_string()));
     }
 
     sql.push_str(" ORDER BY id DESC LIMIT ?");
@@ -671,6 +721,132 @@ mod tests {
             .unwrap();
     }
 
+    // ── the time range ───────────────────────────────────────────────
+
+    #[test]
+    fn a_time_bound_is_rounded_outward_to_what_was_left_out() {
+        // A date alone is the whole day.
+        assert_eq!(
+            time_bound("2026-12-09", false).as_deref(),
+            Some("2026-12-09 00:00:00")
+        );
+        assert_eq!(
+            time_bound("2026-12-09", true).as_deref(),
+            Some("2026-12-09 23:59:59")
+        );
+        // A `datetime-local` field's value: to the minute, with a `T`.
+        assert_eq!(
+            time_bound("2026-12-09T19:30", false).as_deref(),
+            Some("2026-12-09 19:30:00")
+        );
+        assert_eq!(
+            time_bound("2026-12-09T19:30", true).as_deref(),
+            Some("2026-12-09 19:30:59")
+        );
+        // To the second, as a row shows it, is taken as it stands.
+        assert_eq!(
+            time_bound(" 2026-12-09 19:30:07 ", true).as_deref(),
+            Some("2026-12-09 19:30:07")
+        );
+        // Not a time: no bound, never a guess.
+        for odd in [
+            "",
+            "yesterday",
+            "2026-13-40",
+            "2026-12-09T25:00",
+            "2026-12-09 19",
+        ] {
+            assert_eq!(time_bound(odd, false), None, "{odd:?}");
+        }
+    }
+
+    /// Three entries an hour apart, stamped by hand.
+    async fn seed_three_hours(db: &SqlitePool) {
+        for (at, message) in [
+            ("2026-12-09 18:00:00", "six"),
+            ("2026-12-09 19:00:00", "seven"),
+            ("2026-12-09 20:00:00", "eight"),
+        ] {
+            sqlx::query(
+                "INSERT INTO logs (timestamp, level, category, message, detail) VALUES (?, 'info', 'system', ?, '')",
+            )
+            .bind(at)
+            .bind(message)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_time_range_takes_both_ends_and_either_one_alone() {
+        let db = in_memory_pool().await;
+        seed_three_hours(&db).await;
+        let messages = |from: Option<&str>, to: Option<&str>| {
+            let q = LogQuery {
+                from: from.map(str::to_string),
+                to: to.map(str::to_string),
+                ..Default::default()
+            };
+            let db = db.clone();
+            async move {
+                let rows = query(&db, &q).await.unwrap();
+                // The count the page sizes its pager by is over the
+                // same range.
+                assert_eq!(count_filtered(&db, &q).await.unwrap(), rows.len() as i64);
+                rows.into_iter().map(|r| r.message).collect::<Vec<_>>()
+            }
+        };
+        // Both ends are included.
+        assert_eq!(
+            messages(Some("2026-12-09 19:00:00"), Some("2026-12-09 20:00:00")).await,
+            ["eight", "seven"]
+        );
+        assert_eq!(messages(Some("2026-12-09 19:00:01"), None).await, ["eight"]);
+        assert_eq!(messages(None, Some("2026-12-09 18:59:59")).await, ["six"]);
+        assert!(messages(Some("2026-12-10 00:00:00"), None).await.is_empty());
+    }
+
+    /// The live poll asks for what is newer than the top row. With the
+    /// range's end in the past it gets nothing, so the page is not
+    /// given an entry it is not showing.
+    #[tokio::test]
+    async fn the_poll_keeps_to_the_time_range() {
+        let db = in_memory_pool().await;
+        seed_three_hours(&db).await;
+        let inside = entries_after(
+            &db,
+            0,
+            100,
+            None,
+            None,
+            None,
+            (None, Some("2026-12-09 19:30:00")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            inside
+                .iter()
+                .map(|r| r.message.as_str())
+                .collect::<Vec<_>>(),
+            ["seven", "six"]
+        );
+        let from_only = entries_after(
+            &db,
+            0,
+            100,
+            None,
+            None,
+            None,
+            (Some("2026-12-09 19:30:00"), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(from_only.len(), 1);
+        assert_eq!(from_only[0].message, "eight");
+    }
+
     #[tokio::test]
     async fn query_returns_newest_first_with_no_filters() {
         let db = in_memory_pool().await;
@@ -784,7 +960,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rows = entries_after(&db, after, 100, None, None, None)
+        let rows = entries_after(&db, after, 100, None, None, None, (None, None))
             .await
             .unwrap();
         assert_eq!(rows.len(), 2);
@@ -805,7 +981,7 @@ mod tests {
             .unwrap();
 
         // level=warn + category=grab ⇒ only the second row.
-        let rows = entries_after(&db, 0, 100, Some("warn"), Some("grab"), None)
+        let rows = entries_after(&db, 0, 100, Some("warn"), Some("grab"), None, (None, None))
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -825,7 +1001,7 @@ mod tests {
         insert(&db, LogLevel::Info, LogCategory::Grab, "g", "")
             .await
             .unwrap();
-        let rows = entries_after(&db, 0, 100, None, Some(""), None)
+        let rows = entries_after(&db, 0, 100, None, Some(""), None, (None, None))
             .await
             .unwrap();
         assert_eq!(rows.len(), 2);
@@ -914,6 +1090,8 @@ mod tests {
             level: Some("info".to_string()),
             category: None,
             search: Some("swap".to_string()),
+            from: None,
+            to: None,
             limit: 3,
             offset: 0,
             before_id: None,
@@ -930,7 +1108,7 @@ mod tests {
         );
         assert_eq!(third[0].message, "swap 0");
 
-        let newest_other = entries_after(&db, 0, 100, None, None, Some("other"))
+        let newest_other = entries_after(&db, 0, 100, None, None, Some("other"), (None, None))
             .await
             .unwrap();
         assert_eq!(newest_other.len(), 7);

@@ -6,17 +6,16 @@
    render for non-HTMX clients. #}
 <div id="settings-quality-region">
     {% if let Some(msg) = message %}
-    <div class="alert alert-success" data-ryokan-toast="success" data-ryokan-toast-title="Settings saved">{{ msg }}</div>
+    <div data-ryokan-toast="success" data-ryokan-toast-title="Quality &amp; Releases" hidden>{{ msg }}</div>
     {% endif %}
     {% if let Some(err) = error %}
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Settings error">{{ err }}</div>
     {% endif %}
 
-    <form method="post" action="/settings/quality" class="settings-form"
+    <form id="settings-quality-form" method="post" action="/settings/quality" class="settings-form"
           hx-post="/settings/quality"
           hx-target="#settings-quality-region"
           hx-swap="outerHTML">
 {%~ include "partials/settings/quality.html" ~%}
-        <button type="submit" class="btn btn-primary">Save Settings</button>
     </form>
 </div>

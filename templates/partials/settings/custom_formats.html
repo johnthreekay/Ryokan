@@ -4,7 +4,7 @@
        `.tabbed-content` rather than spanning the breakout
        `.tabbed-page` width across the sidebar. #}
     {% if let Some(msg) = message %}
-    <div class="alert alert-success" data-ryokan-toast="success" data-ryokan-toast-title="Custom Formats">{{ msg }}</div>
+    <div data-ryokan-toast="success" data-ryokan-toast-title="Custom Formats" hidden>{{ msg }}</div>
     {% endif %}
     {% if let Some(err) = error %}
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Custom Formats">{{ err }}</div>
@@ -20,7 +20,7 @@
         <div class="cf-section-header">
             <h3>Test a release title</h3>
         </div>
-        <p class="cf-section-desc">Paste a release name to see which Custom Formats match it and the score it would get. Size and SeaDex specs cannot match here.</p>
+        <p class="cf-section-desc">Shows which Custom Formats a release name matches and what it scores. Size and SeaDex rules cannot match here.</p>
         <div class="form-group" style="max-width: 820px;">
             <input type="text" id="cf-test-input" placeholder="[SubsPlease] Sousou no Frieren - 01 (1080p) [F02B9CEE].mkv" autocomplete="off">
         </div>
@@ -48,7 +48,7 @@
             <span class="cf-count-pill">0 total</span>
         </div>
         <div class="cf-empty-state">
-            <p>You don't have any Custom Formats yet. Install the bundled anime-tuned defaults to get started with SeaDex, tier-S BD groups, 10-bit/x265, FLAC/Opus, and other curated rules.</p>
+            <p>No Custom Formats yet. The bundled defaults are a set made for anime.</p>
             <form method="post" action="/settings/custom-formats/install-defaults"
                   data-ryokan-confirm-title="Install bundled defaults"
                   data-ryokan-confirm-body="Install the bundled default Custom Formats? CFs whose name already exists will be skipped."
@@ -155,14 +155,14 @@
        see `edit_id`. Letting the server own the open/closed initial
        state cuts JS out of the timing-sensitive path entirely. #}
     {%- let cf_editor_title -%}{%- if custom_format_edit.is_some() -%}Edit Custom Format{%- else -%}Add Custom Format{%- endif -%}{%- endlet %}
-    {% call ui::modal("cf-editor-modal", cf_editor_title, box_class = "cf-editor-modal", max_width = "780px", starts_open = custom_format_edit.is_some(), backdrop_attrs = "hx-ignore") %}
+    {% call ui::modal("cf-editor-modal", cf_editor_title, box_class = "cf-editor-modal modal-lg", starts_open = custom_format_edit.is_some(), backdrop_attrs = "hx-ignore") %}
             {# Upsert form wraps only the body. The Save button in the
                footer uses the HTML5 `form="cf-upsert-form"` attribute to
                submit from outside the form element, which lets the
                Delete form sit in the same footer without being nested
                (invalid HTML) or colliding on submit. #}
             <form id="cf-upsert-form" method="post" action="/settings/custom-formats/upsert" class="settings-form cf-editor-form">
-                <div class="modal-body modal-body-compact">
+                <div class="modal-body">
                     <p class="cf-section-desc" style="margin-top:0">A full Sonarr v4 Custom Format object. Invalid JSON is rejected on save.</p>
                     {% if let Some(edit) = custom_format_edit %}
                     <input type="hidden" name="id" value="{{ edit.row.id }}">
@@ -200,7 +200,7 @@
                stuck at the start when the Delete form was JS-hidden
                during the in-place Add reset (flex space-between with
                one child aligns to start). #}
-            <div class="modal-footer modal-footer-compact">
+            <div class="modal-footer">
                 {# Delete lives on the left so it doesn't sit adjacent to
                    Save Changes (reduces the chance of a misclick). Only
                    rendered when editing; hidden by JS for the in-place
@@ -313,12 +313,12 @@
         </div>
         {% else %}
         <form method="post" action="/settings/custom-formats/import" class="settings-form">
-            <p class="cf-section-desc" style="margin-top:0">Paste a Sonarr v4 export or upload a .json file. A single object, an array, or a <code class="nowrap">{"custom_formats": [...]}</code> wrapper all work. Nothing is written until you review the preview.</p>
-            {% call ui::field("Upload JSON file <span class=\"form-hint\">(optional; fills the textarea below)</span>", for_id = "cf_import_file") %}
+            <p class="cf-section-desc" style="margin-top:0">Takes a Sonarr v4 export: one format, a list, or a <code class="nowrap">{"custom_formats": [...]}</code> wrapper. You review it before anything is saved.</p>
+            {% call ui::field("JSON file", for_id = "cf_import_file", field_hint = "Fills the box below.") %}
                 <input type="file" id="cf_import_file" accept="application/json,.json"
                     onchange="cfImportFilePicked(this)">
             {% endcall %}
-            {% call ui::field("Paste Sonarr v4 CF export", for_id = "cf_import_payload") %}
+            {% call ui::field("Sonarr v4 export", for_id = "cf_import_payload") %}
                 <textarea name="payload" id="cf_import_payload" rows="10" spellcheck="false"
                     placeholder='[{"name": "...", "specifications": [...], "score": 100}, ...]' required></textarea>
             {% endcall %}
@@ -377,23 +377,6 @@
         </div>
     </div>
     {% endif %}
-
-    {# ── Minimum Score ───────────────────────────────────────────── #}
-    <div class="cf-section">
-        <div class="cf-section-header">
-            <h3>Minimum Score</h3>
-        </div>
-        <p class="cf-section-desc">Auto-search skips releases whose Custom Format score is below this. Interactive search still shows them. Blank means no floor.</p>
-        <form method="post" action="/settings/custom-formats/minimum-score" class="settings-form cf-min-score-form">
-            <div class="form-group cf-min-score-group">
-                <input type="number" name="minimum_score" id="cf_min_score"
-                    value="{{ custom_format_min_score_display }}"
-                    placeholder="(blank = no floor)"
-                    aria-label="Minimum score">
-                <button type="submit" class="btn btn-primary">Save</button>
-            </div>
-        </form>
-    </div>
 
     {# ── Bundled Defaults (#11.5) ────────────────────────────────── #}
     <div class="cf-section">

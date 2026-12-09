@@ -11,16 +11,37 @@
     padding: 24px;
 }
 
+/* A dialog is one of three widths, and each grows with the window
+   between two stops, so a dialog is a fair share of a large screen
+   and not a fixed box that looks smaller the larger the screen is
+   (the questions were 420px on any window, the owner: "they just
+   look... so tiny"). The idea is Sonarr's, whose question dialogs are
+   720px; the sizes are ours. The default is the middle one, for a
+   form. `.modal-sm` is for a question or a form of a field or two,
+   `.modal-lg` for an editor. A dialog that holds a table of releases
+   or files sizes itself (`.modal-ep`, `.grab-picker-modal`). No
+   template writes a pixel width: `ui::modal` takes the class.
+
+   The box never passes the room the backdrop leaves it (`width:
+   100%`), and a phone gets the full-screen sheet further down. */
 .modal {
     background: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     width: 100%;
-    max-width: 600px;
-    max-height: 80vh;
+    max-width: clamp(600px, 50vw, 820px);
+    max-height: 90vh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
+}
+
+.modal-sm {
+    max-width: clamp(520px, 44vw, 680px);
+}
+
+.modal-lg {
+    max-width: clamp(720px, 62vw, 960px);
 }
 
 /* The dialog controller (base.js) moves focus onto the box when a
@@ -64,21 +85,43 @@
     flex: 1;
 }
 
-/* A small dialog (a question, a short form, a result to copy) is
-   tighter than a full one: less padding in its body and footer, and
-   its buttons held at the right. These were the same inline style on
-   thirteen elements. */
-.modal-body-compact {
-    padding: 16px 24px;
-}
-
-.modal-footer-compact {
-    padding: 12px 24px;
-    gap: 8px;
-}
-
+/* Every dialog has the same padding. A small one (a question, a
+   short form, a result to copy) used to be tighter than a full one,
+   in its body and its footer, which made the smallest dialogs smaller
+   still. */
 .modal-footer-end {
     justify-content: flex-end;
+}
+
+/* What a dialog says when that is the whole of it (a question, a
+   notice, a prompt, "nothing to choose from yet"): the page's own
+   text size and color. It was a hint (13px, dimmed), which is for a
+   line under a field, not for the one thing the dialog is there to
+   say. `-lines` is for one a script fills in, whose text may carry
+   line breaks of its own. */
+.modal-message {
+    margin: 0;
+    color: var(--text);
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+
+.modal-message-lines {
+    white-space: pre-wrap;
+}
+
+/* The tick boxes a question can carry under its text ("Also delete
+   downloaded files"). Gone when there are none, so a plain question
+   has no gap under it. */
+.modal-extras {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 16px;
+}
+
+.modal-extras:empty {
+    display: none;
 }
 
 @media (max-width: 640px) {

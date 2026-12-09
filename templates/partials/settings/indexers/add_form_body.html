@@ -62,19 +62,19 @@
         {% endcall %}
 
         <div class="form-row">
-            {% call ui::field("Priority", for_id = "indexer-add-priority", field_hint = "Lower = preferred. Range 1-50.") %}
+            {% call ui::field("Priority", for_id = "indexer-add-priority", field_hint = "Lower is preferred. 1 to 50.") %}
                 <input id="indexer-add-priority" type="number" name="priority"
                        value="{% if let Some(seed) = seed %}{{ seed.default_priority }}{% else %}25{% endif %}"
                        min="1" max="50">
             {% endcall %}
-            {% call ui::field("Min Seeders", for_id = "indexer-add-min-seeders", field_hint = "Releases below this floor are dropped before scoring.") %}
+            {% call ui::field("Min Seeders", for_id = "indexer-add-min-seeders", field_hint = "Releases with fewer are dropped.") %}
                 <input id="indexer-add-min-seeders" type="number" name="min_seeders"
                        value="{% if let Some(seed) = seed %}{{ seed.default_min_seeders }}{% else %}1{% endif %}"
                        min="0">
             {% endcall %}
         </div>
 
-        {% call ui::field("Categories", for_id = "indexer-add-categories", field_hint = "Comma separated ids, such as 5070 for anime or 6000 for adult. Blank asks for what each series needs. After saving, the edit form lists what the indexer offers.") %}
+        {% call ui::field("Categories", for_id = "indexer-add-categories", field_hint = "Comma separated ids, such as 5070 for anime. Blank asks for what each series needs.") %}
             <input id="indexer-add-categories" type="text" name="categories" value="" placeholder="automatic" data-indexer-categories-input>
         {% endcall %}
 
@@ -83,12 +83,12 @@
         {% endcall %}
 
         <div class="form-row">
-            {% call ui::field("Seed Ratio", for_id = "indexer-add-ratio", field_hint = "Per-torrent seed ratio passed to the download client at add time.") %}
+            {% call ui::field("Seed Ratio", for_id = "indexer-add-ratio", field_hint = "Blank uses the client's own.") %}
                 <input id="indexer-add-ratio" type="number" name="seed_ratio" step="0.1" min="0"
                        value="{% if let Some(seed) = seed %}{% if let Some(r) = seed.default_seed_ratio %}{{ r }}{% endif %}{% endif %}"
                        placeholder="(client default)">
             {% endcall %}
-            {% call ui::field("Seed Time (minutes)", for_id = "indexer-add-seed-time", field_hint = "Per-torrent minimum seed time.") %}
+            {% call ui::field("Seed Time (minutes)", for_id = "indexer-add-seed-time", field_hint = "Blank uses the client's own.") %}
                 <input id="indexer-add-seed-time" type="number" name="seed_time_minutes" min="0"
                        value="{% if let Some(seed) = seed %}{% if let Some(m) = seed.default_seed_time_minutes %}{{ m }}{% endif %}{% endif %}"
                        placeholder="(client default)">
@@ -115,13 +115,13 @@
                primary use case for the auto-sync (new uploads,
                freeleech windows, etc.). Public trackers default
                off. #}
-            {% call ui::setting_row("Enable RSS auto-sync", "Poll this indexer's feed on every RSS sync.") %}
+            {% call ui::setting_row("Enable RSS auto-sync") %}
                 <input type="checkbox" name="rss_enabled"
                        {% if let Some(seed) = seed %}{% if seed.is_private_tracker %}checked{% endif %}{% endif %}>
             {% endcall %}
         </div>
 
-        {% call ui::field("Download Client", for_id = "indexer-add-dc", field_hint = "Send this indexer's grabs to one client. Torznab indexers take torrent clients, newznab indexers take usenet clients.") %}
+        {% call ui::field("Download Client", for_id = "indexer-add-dc", field_hint = "Torznab indexers take torrent clients, newznab indexers usenet clients.") %}
             <select id="indexer-add-dc" name="download_client_id">
                 <option value="">(use default)</option>
                 {% for dc in download_clients %}

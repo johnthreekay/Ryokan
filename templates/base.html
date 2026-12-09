@@ -356,12 +356,12 @@
          `extras` is an optional list of {id, label, default} describing
          checkboxes to render inside the modal body; the resolved promise
          carries back their values. -->
-    {% call ui::modal("ryokan-confirm-modal", "Confirm", heading_id = "ryokan-confirm-title", max_width = "420px") %}
-            <div class="modal-body modal-body-compact">
-                <p id="ryokan-confirm-body" class="form-hint" style="margin-top:0;white-space:pre-wrap"></p>
-                <div id="ryokan-confirm-extras" style="display:flex;flex-direction:column;gap:8px;margin-top:12px"></div>
+    {% call ui::modal("ryokan-confirm-modal", "Confirm", box_class = "modal-sm", heading_id = "ryokan-confirm-title") %}
+            <div class="modal-body">
+                <p id="ryokan-confirm-body" class="modal-message modal-message-lines"></p>
+                <div id="ryokan-confirm-extras" class="modal-extras"></div>
             </div>
-            <div class="modal-footer modal-footer-compact modal-footer-end">
+            <div class="modal-footer modal-footer-end">
                 <button class="btn btn-secondary" type="button" id="ryokan-confirm-no">No</button>
                 <!-- `btn-primary` is the load-bearing neutral default for the danger toggle.
                      `static/js/base.js` calls `classList.toggle('btn-primary', !opts.danger)`
@@ -376,11 +376,11 @@
     <!-- Shared alert modal — in-app replacement for browser alert().
          Invoked via window.ryokanAlert({title, body, okLabel}). Returns
          a promise that resolves when the user dismisses the modal. -->
-    {% call ui::modal("ryokan-alert-modal", "Notice", heading_id = "ryokan-alert-title", max_width = "420px") %}
-            <div class="modal-body modal-body-compact">
-                <p id="ryokan-alert-body" class="form-hint" style="margin-top:0;white-space:pre-wrap"></p>
+    {% call ui::modal("ryokan-alert-modal", "Notice", box_class = "modal-sm", heading_id = "ryokan-alert-title") %}
+            <div class="modal-body">
+                <p id="ryokan-alert-body" class="modal-message modal-message-lines"></p>
             </div>
-            <div class="modal-footer modal-footer-compact modal-footer-end">
+            <div class="modal-footer modal-footer-end">
                 <button class="btn btn-primary" type="button" id="ryokan-alert-ok">OK</button>
             </div>
     {% endcall %}
@@ -390,16 +390,16 @@
          placeholder, okLabel, cancelLabel, validator}). Returns a promise
          that resolves to the submitted string, or null if cancelled.
          `validator` is an optional sync function (value) => errorString | null. -->
-    {% call ui::modal("ryokan-prompt-modal", "Enter value", heading_id = "ryokan-prompt-title", max_width = "420px") %}
-            <div class="modal-body modal-body-compact">
-                <p id="ryokan-prompt-body" class="form-hint" style="margin-top:0;white-space:pre-wrap"></p>
+    {% call ui::modal("ryokan-prompt-modal", "Enter value", box_class = "modal-sm", heading_id = "ryokan-prompt-title") %}
+            <div class="modal-body">
+                <p id="ryokan-prompt-body" class="modal-message modal-message-lines"></p>
                 <div class="form-group" style="margin-top:12px;margin-bottom:0">
                     <label id="ryokan-prompt-label" for="ryokan-prompt-input"></label>
                     <input type="text" id="ryokan-prompt-input" autocomplete="off">
                 </div>
                 <p id="ryokan-prompt-error" class="form-hint" style="margin-top:8px;color:var(--red);display:none"></p>
             </div>
-            <div class="modal-footer modal-footer-compact modal-footer-end">
+            <div class="modal-footer modal-footer-end">
                 <button class="btn btn-secondary" type="button" id="ryokan-prompt-cancel">Cancel</button>
                 <button class="btn btn-primary" type="button" id="ryokan-prompt-ok">OK</button>
             </div>

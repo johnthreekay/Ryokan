@@ -58,12 +58,12 @@
                 <input id="dc-add-label" type="text" name="label" placeholder="anime">
                 <span class="form-hint" data-dc-label-hint>{{ copy.label_hint }}</span>
             </div>
-            {% call ui::field("Download path (as Ryokan sees it)", for_id = "dc-add-download-path", field_hint = "Where Ryokan sees the client's finished downloads. Blank if both see the same paths.") %}
+            {% call ui::field("Download path (as Ryokan sees it)", for_id = "dc-add-download-path", field_hint = "Blank if Ryokan and the client see the same paths.") %}
                 <input id="dc-add-download-path" type="text" name="download_path" placeholder="/downloads">
             {% endcall %}
         </div>
         <div class="setting-rows">
-            {% call ui::setting_row("Enabled", "Disable to keep the row but exclude it from grab routing.") %}
+            {% call ui::setting_row("Enabled") %}
                 <input type="checkbox" name="enabled" checked>
             {% endcall %}
             {# Auto-checked when no row of this protocol is the
@@ -75,17 +75,17 @@
                state semantics mirror the Edit form so users
                see the same copy regardless of which path they
                arrived through. #}
-            {% call ui::setting_row("Default client", "Receives grabs from indexers without a client of their own. Torrent and usenet have separate defaults.") %}
+            {% call ui::setting_row("Default client", "Takes grabs from indexers with no client of their own. Torrent and usenet each have a default.") %}
                 <input type="checkbox" name="is_default"
                        {% if first_torrent_client %}checked{% endif %}
                        data-dc-default-checkbox
                        data-first-torrent="{% if first_torrent_client %}1{% else %}0{% endif %}"
                        data-first-usenet="{% if first_usenet_client %}1{% else %}0{% endif %}">
             {% endcall %}
-            {% call ui::setting_row("Remove completed downloads", "Remove an imported download from this client, files included, once the client reports it finished seeding. Usenet jobs and Move-mode torrents go right after import. Partial and failed imports stay; the library keeps its own copy.") %}
+            {% call ui::setting_row("Remove completed downloads", "Removes an imported download, files included, once it has finished seeding.") %}
                 <input type="checkbox" name="remove_completed" checked>
             {% endcall %}
-            {% call ui::setting_row("Remove failed downloads", "When this client reports a download as failed, remove it from the client, files included, before Ryokan searches for a replacement. Off keeps the failed download in the client for a look; the release is blocklisted either way.") %}
+            {% call ui::setting_row("Remove failed downloads", "Removes a download the client reports as failed, files included. The release is blocklisted either way.") %}
                 <input type="checkbox" name="remove_failed" checked>
             {% endcall %}
         </div>

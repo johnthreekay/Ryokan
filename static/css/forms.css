@@ -370,6 +370,14 @@
     outline-offset: -2px;
 }
 
+/* A flat button that is a switch (Logs' Live): on, it is the accent
+   color. A state is the icon's and the label's color, never a fill,
+   as with the icon buttons. */
+.btn-flat[aria-pressed="true"],
+.btn-flat[aria-pressed="true"]:hover:not(:disabled) {
+    color: var(--accent);
+}
+
 /* A flat button that destroys something (the series page's Delete,
    Recycle Bin's Empty, the bulk bar's Delete) turns red under the
    pointer and is plain at rest, like its neighbors. */
@@ -413,18 +421,21 @@ a.btn-flat-danger:hover { color: var(--red); }
 
 /* ─── Setting rows ────────────────────────────────────────────────
  *
- * A boolean setting is a row: its name with a one-line description
- * underneath on the left, the checkbox on the right, a hairline
- * between rows. The description belongs to the row instead of
- * trailing the control as a footnote, so a card of five switches
- * reads as five items rather than ten alternating lines. The whole
- * row is the label, so clicking anywhere on it toggles the box. Each
- * row is its own card-fill box with the control radius; a bare
- * hairline on the page background gave almost no separation. */
+ * A boolean setting is a row of plain text with its control at the
+ * right end: its name, a one-line description underneath, and nothing
+ * drawn around them. The description belongs to the row instead of trailing
+ * the control as a footnote, so a card of five switches reads as five
+ * items rather than ten alternating lines. The whole row is the label,
+ * so a click anywhere on it flips the control.
+ *
+ * Each row used to be a box of its own (card fill, an edge, the control
+ * corner) with a tick box at the far end. A box that wide with a
+ * pointer over it read as a button, in a card that was already a box;
+ * the control is now the one thing in the row that looks pressable.
+ * Rows that follow one another are parted by a hairline. */
 .setting-rows {
     display: flex;
     flex-direction: column;
-    gap: 8px;
     margin-bottom: 16px;
 }
 
@@ -432,25 +443,33 @@ a.btn-flat-danger:hover { color: var(--red); }
     margin-bottom: 0;
 }
 
+/* `flex-start`: the switch stands on the name's line, however many
+   lines the description runs to. */
 .setting-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 24px;
-    padding: 12px 16px;
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
+    padding: 12px 0;
     color: var(--text);
     text-transform: none;
     cursor: pointer;
 }
 
-/* The field-label recipe in sentence case and the text color: same
-   size, weight, and tracking as the caption over a field, so a row
-   name and a field name read as one family. Sentence case because
-   the name is a sentence; text color because, unlike a field, the
-   row has no bright control under it to carry the contrast. */
+/* A lone row keeps the rhythm of the fields around it: the padding is
+   only what parts a row from the next. */
+.setting-row:first-child {
+    padding-top: 0;
+}
+
+.setting-row:last-child {
+    padding-bottom: 0;
+}
+
+.setting-row + .setting-row {
+    border-top: 1px solid var(--border);
+}
+
 /* A row whose control is off for now (the bulk delete dialog's list
    exclusion while nothing is being removed). */
 .setting-row:has(input:disabled) {
@@ -458,16 +477,17 @@ a.btn-flat-danger:hover { color: var(--red); }
     cursor: default;
 }
 
+/* The field-label recipe in sentence case and the text color: same
+   size, weight, and tracking as the caption over a field, so a row
+   name and a field name read as one family. Sentence case because
+   the name is a sentence; text color because, unlike a field, the
+   row has no bright control under it to carry the contrast. */
 .setting-row-title {
     font-size: 13px;
     font-weight: 600;
     letter-spacing: 0.5px;
+    line-height: 20px;
     color: var(--text);
-}
-
-/* Modals are card-fill already, so a row inside one steps up a level. */
-.modal .setting-row {
-    background: var(--bg-elevated);
 }
 
 /* The field-label rule outranks the checkbox resets by one element
@@ -495,6 +515,344 @@ a.btn-flat-danger:hover { color: var(--red); }
     color: var(--text-dim);
     line-height: 1.45;
     max-width: 72ch;
+}
+
+/* The control. A setting that is saved with its form's button is a
+   tick box (the shared recipe below); one that takes effect the moment
+   it is flipped is a switch. That is the line Sonarr and the design
+   guides draw (a switch promises "now"), and the script-free way to
+   tell here is the control itself: one that posts on change carries
+   `hx-post`. The switch has the look of the API key cards' own
+   (pages/settings.css), which act at once too. Round, as switches are
+   (static/AGENTS.md, "Corners"). */
+.setting-row input[type="checkbox"] {
+    flex: none;
+    margin-top: 0;
+}
+
+.setting-row input[type="checkbox"][hx-post] {
+    width: 32px;
+    height: 18px;
+    margin-top: 1px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-accent);
+    border-radius: var(--radius-pill);
+}
+
+.setting-row input[type="checkbox"][hx-post]::after {
+    content: '';
+    position: absolute;
+    top: 1px;
+    left: 1px;
+    width: 14px;
+    height: 14px;
+    border: 0;
+    background: var(--text-dim);
+    border-radius: var(--radius-pill);
+    transform: none;
+    transition: transform 0.15s, background 0.15s;
+}
+
+.setting-row input[type="checkbox"][hx-post]:checked {
+    background: rgba(var(--accent-rgb), 0.2);
+    border-color: var(--accent);
+}
+
+.setting-row input[type="checkbox"][hx-post]:checked::after {
+    width: 14px;
+    height: 14px;
+    border: 0;
+    background: var(--accent);
+    transform: translateX(14px);
+}
+
+.setting-row input[type="checkbox"]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+/* A field with the buttons that act on it beside it (a key's Show,
+   Copy and Generate). On a phone the field takes a line of its own. */
+.field-with-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.field-with-actions > input {
+    flex: 1;
+    min-width: 0;
+}
+
+.field-with-actions > .btn {
+    flex: none;
+    white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+    .field-with-actions {
+        flex-wrap: wrap;
+    }
+
+    .field-with-actions > input {
+        flex-basis: 100%;
+    }
+}
+
+/* ─── Setting list ────────────────────────────────────────────────
+ *
+ * Settings (`.setting-list` on the page's content, `settings.html`).
+ *
+ * Every setting in a card is one row of the same shape, a field and an
+ * on/off alike: its name with the description under it in the left
+ * half, the control in the right half, a hairline between rows. It is
+ * what Sonarr's v5 forms do (`FormRow`), and it answers what was wrong
+ * with the rows above: there a field was a caption over a full-width
+ * control with a hint under it, and an on/off was a line of text with
+ * its control at the far end, so one card held two layouts.
+ *
+ * The rows are the same two macros' output (`ui::field`,
+ * `ui::setting_row`), placed on a grid, so no template changes for it.
+ * A card with less than 760px inside stacks: the name, the control,
+ * the description; an on/off keeps its control beside the name. Under
+ * that width the text column was a third of the card and a description
+ * ran to five lines beside its field.
+ *
+ * A dialog's form is not a setting list, and the dialogs sit inside
+ * the sections' markup: every rule that reaches a row is
+ * `:not(.modal *)`. */
+.setting-list .cf-section {
+    container: setting-card / inline-size;
+}
+
+.setting-list .setting-rows:not(.modal *) {
+    display: block;
+    margin: 0;
+}
+
+/* Two fields side by side are two rows here. */
+.setting-list .form-row:not(.modal *) {
+    display: block;
+    margin: 0;
+}
+
+/* The control column is 380px and the text takes the rest: split in
+   halves, a description wrapped onto four lines beside a field with
+   room to spare. */
+.setting-list .form-group:not(.modal *),
+.setting-list .setting-row:not(.modal *) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 380px);
+    column-gap: 40px;
+    row-gap: 2px;
+    align-items: start;
+    margin: 0;
+    padding: 16px 0;
+    border-top: 1px solid var(--border);
+}
+
+/* A card's title is its header: a band across the top of the card in
+   the display face, on the fill the tables' heading rows have, with a
+   rule under it. As a 15px line of text over the first row it was one
+   pixel larger than a setting's name and read as another row. The
+   negative margins are the card's own padding (base.css `.cf-section`).
+   A title with something beside it (a count, a button) is a
+   `.cf-section-header`, and that is the band. */
+.setting-list .cf-section > h3:not(.settings-subheading),
+.setting-list .cf-section > .cf-section-header {
+    margin: -22px -24px 16px;
+    padding: 12px 24px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border);
+    border-radius: calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px) 0 0;
+}
+
+.setting-list .cf-section > .cf-section-header {
+    align-items: center;
+}
+
+.setting-list .cf-section > h3:not(.settings-subheading),
+.setting-list .cf-section > .cf-section-header h3 {
+    font-family: var(--font-display);
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.005em;
+    line-height: 22px;
+    color: var(--text-bright);
+}
+
+@media (max-width: 640px) {
+    .setting-list .cf-section > h3:not(.settings-subheading),
+    .setting-list .cf-section > .cf-section-header {
+        margin: -16px -16px 16px;
+        padding: 10px 16px;
+    }
+}
+
+/* The first row under the header has no rule over it (the header's
+   own is there), and the last closes on the card's own padding. "The
+   first" is a row with nothing before it but the header and things
+   that are not shown (a hidden field, a banner that is hidden for
+   now), which is what the long `:not()` says. */
+.setting-list .cf-section > .form-group:not(:not(h3, .cf-section-header, [hidden], input[type="hidden"]) ~ *),
+.setting-list .cf-section > .form-row:not(:not(h3, .cf-section-header, [hidden], input[type="hidden"]) ~ *) > .form-group:first-child,
+.setting-list .cf-section > .setting-rows:not(:not(h3, .cf-section-header, [hidden], input[type="hidden"]) ~ *) > .setting-row:first-child {
+    border-top: 0;
+    padding-top: 0;
+}
+
+.setting-list .cf-section > .form-group:last-child,
+.setting-list .cf-section > .form-row:last-child > .form-group:last-child,
+.setting-list .cf-section > .setting-rows:last-child > .setting-row:last-child {
+    padding-bottom: 0;
+}
+
+/* Buttons that act on the card's settings (Test, Sync now) stand
+   between rows like a row: the row above ends 16px over them, and
+   another row after them starts 16px under. As a field's control (the
+   Link buttons) they sit on the field's line. */
+.setting-list .cf-section > .settings-inline-actions {
+    margin: 0 0 16px;
+}
+
+.setting-list .cf-section > .settings-inline-actions:last-child {
+    margin-bottom: 0;
+}
+
+.setting-list .form-group:not(.modal *) > .settings-inline-actions {
+    margin: 0;
+}
+
+/* A name, whichever kind of row it heads, in sentence case. No
+   tracking: the caption recipe's 0.5px is for capitals, and spread a
+   mixed-case name out. 10px down, so it stands on the first line of a
+   41px control beside it. */
+.setting-list .form-group:not(.modal *) > label,
+.setting-list .setting-row:not(.modal *) .setting-row-title {
+    font-size: 14px;
+    font-weight: 500;
+    letter-spacing: 0;
+    line-height: 20px;
+    color: var(--text-bright);
+    text-transform: none;
+}
+
+.setting-list .form-group:not(.modal *) > .form-hint,
+.setting-list .setting-row:not(.modal *) .setting-row-desc {
+    max-width: 60ch;
+}
+
+.setting-list .form-group:not(.modal *) > label,
+.setting-list .setting-row:not(.modal *) > .setting-row-text {
+    grid-column: 1;
+    grid-row: 1;
+    padding-top: 10px;
+}
+
+.setting-list .form-group:not(.modal *) > .form-hint {
+    grid-column: 1;
+    grid-row: 2;
+}
+
+/* The control, down the right half. One that follows another (a
+   warning under a key field) takes the next line of that half. */
+.setting-list .form-group:not(.modal *) > :not(label):not(.form-hint) {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    min-width: 0;
+}
+
+.setting-list .form-group:not(.modal *) > :not(label):not(.form-hint) ~ :not(label):not(.form-hint) {
+    grid-row: auto;
+}
+
+/* The box stands at the card's right edge, where the fields end, on
+   the name's line. At the control column's left edge it sat in the
+   middle of the card with nothing around it. */
+.setting-list .setting-row:not(.modal *) > input[type="checkbox"] {
+    grid-column: 2;
+    justify-self: end;
+    margin-top: 10px;
+}
+
+/* A control too wide for the right half (a block of text to paste, a
+   table, a key with its buttons beside it) makes its row a stack: the
+   name, the control at the card's width, the description. So does a
+   group with no name at all (the About card's version line, the
+   Custom Format test box), which has no left half to fill. `.form-group`
+   twice in the two rules for the row's parts: they have to outrank the
+   control rule above, whose `:not()`s count. */
+.setting-list .form-group:not(.modal *):is(:has(> textarea), :has(> pre), :has(> table), :has(> .rss-table-wrap), :has(> .field-with-actions), :not(:has(> label))) {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 6px;
+}
+
+.setting-list .form-group.form-group:not(.modal *):is(:has(> textarea), :has(> pre), :has(> table), :has(> .rss-table-wrap), :has(> .field-with-actions), :not(:has(> label))) > * {
+    grid-column: 1;
+    grid-row: auto;
+}
+
+.setting-list .form-group.form-group:not(.modal *):is(:has(> textarea), :has(> pre), :has(> table), :has(> .rss-table-wrap), :has(> .field-with-actions), :not(:has(> label))) > label {
+    padding-top: 0;
+}
+
+/* A row whose control is a button (System → Debug's maintenance
+   actions): at the card's right edge, like a tick box. It is the
+   small button, the one a Scheduled Tasks row runs its task with; the
+   form size is for a button beside a field. A floor on its width, so
+   a column of one-word buttons has one left edge (they were 77px to
+   107px, each as wide as its word). */
+.setting-list .form-group:not(.modal *) > .btn {
+    justify-self: end;
+}
+
+/* The floor is a rule of its own, with the class doubled: the control
+   rule above (`min-width: 0`, so a field can shrink) is the more
+   specific of the two otherwise. The edge above stays as it is, so
+   the narrow card's rule further down still moves the button left. */
+.setting-list .form-group.form-group:not(.modal *) > .btn {
+    min-width: 88px;
+}
+
+/* A group with no name is not a row among rows either: no rule over
+   it. */
+.setting-list .form-group.form-group:not(.modal *):not(:has(> label)) {
+    border-top: 0;
+    padding-top: 0;
+}
+
+@container setting-card (max-width: 759px) {
+    .setting-list .form-group:not(.modal *) {
+        grid-template-columns: minmax(0, 1fr);
+        row-gap: 6px;
+    }
+
+    .setting-list .form-group:not(.modal *) > label,
+    .setting-list .form-group:not(.modal *) > .form-hint,
+    .setting-list .form-group:not(.modal *) > :not(label):not(.form-hint) {
+        grid-column: 1;
+        grid-row: auto;
+    }
+
+    .setting-list .form-group:not(.modal *) > label {
+        padding-top: 0;
+    }
+
+    .setting-list .form-group:not(.modal *) > .btn {
+        justify-self: start;
+    }
+
+    .setting-list .setting-row:not(.modal *) {
+        grid-template-columns: minmax(0, 1fr) auto;
+    }
+
+    .setting-list .setting-row:not(.modal *) > .setting-row-text {
+        padding-top: 0;
+    }
+
+    .setting-list .setting-row:not(.modal *) > input[type="checkbox"] {
+        margin-top: 0;
+    }
 }
 
 .checkbox-row input[type="checkbox"],
@@ -560,6 +918,19 @@ a.btn-flat-danger:hover { color: var(--red); }
     border: solid var(--bg);
     border-width: 0 2px 2px 0;
     transform: translate(-50%, -58%) rotate(45deg);
+}
+
+/* A setting row's box is the row's whole control, so it is a size up
+   from the boxes in lists, tables and toolbars. (A switch has its own
+   size, above.) */
+.setting-row input[type="checkbox"]:not([hx-post]) {
+    width: 20px;
+    height: 20px;
+}
+
+.setting-row input[type="checkbox"]:not([hx-post]):checked::after {
+    width: 5px;
+    height: 10px;
 }
 
 /* Part-ticked: a "select all" box when some of what it stands for is

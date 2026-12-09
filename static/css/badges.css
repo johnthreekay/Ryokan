@@ -334,6 +334,7 @@
     letter-spacing: 0.5px;
 }
 
+.pill,
 .dc-status-pill,
 .dc-default-pill,
 .indexer-catalog-card-pill,
@@ -349,6 +350,14 @@
     letter-spacing: 0.03em;
     white-space: nowrap;
 }
+
+/* The pill by its own name, for a status on a page that has no pill
+   class of its own (Scheduled Tasks). The older ones above are each
+   named for their page; a new one should be this. */
+.pill-off  { background: rgba(var(--text-dim-rgb), 0.18); color: var(--text-dim); }
+.pill-info { background: rgba(var(--blue-rgb), 0.18); color: var(--blue); }
+.pill-warn { background: rgba(var(--orange-rgb), 0.18); color: var(--orange); }
+.pill-err  { background: rgba(var(--red-rgb), 0.18); color: var(--red); }
 
 .cf-pill,
 .cf-count-pill,

@@ -124,7 +124,7 @@
        (Add or Edit). Initial render is the Add form so a section-
        partial swap (after a successful save) leaves the modal at
        display:none with the right body for the next Add click. #}
-    {% call ui::modal("dc-modal", "Add download client", max_width = "640px") %}
+    {% call ui::modal("dc-modal", "Add download client", box_class = "modal-lg") %}
             <div id="dc-modal-body">
 {%~ include "partials/settings/download_clients/add_form_body.html" ~%}
             </div>

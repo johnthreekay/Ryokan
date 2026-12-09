@@ -263,6 +263,9 @@ enum Seed {
     Group {
         name: String,
     },
+    /// A linked AniList account, so Settings → Connections renders the
+    /// account's import options.
+    ExternalAccount,
     /// The `config` row a fresh install has: `Config::default()` saved.
     ConfigDefault,
     /// A `config` row with a distinct, non-default value in every field
@@ -372,6 +375,22 @@ async fn seed(
             .map_err(internal)?;
             None
         }
+        Seed::ExternalAccount => Some(
+            ryokan::models::external_accounts::link(
+                db,
+                ryokan::models::external_accounts::LinkRequest {
+                    provider: ryokan::models::external_accounts::PROVIDER_ANILIST.to_string(),
+                    provider_user_id: "1".to_string(),
+                    username: "fixture-user".to_string(),
+                    access_token: "fixture-token".to_string(),
+                    refresh_token: String::new(),
+                    access_token_expires_at: None,
+                    score_format: "POINT_10".to_string(),
+                },
+            )
+            .await
+            .map_err(internal)?,
+        ),
         Seed::ConfigDefault => {
             config::save_config(db, &Config::default())
                 .await

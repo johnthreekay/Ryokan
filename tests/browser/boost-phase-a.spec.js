@@ -37,9 +37,10 @@ async function setDesktopViewport(page) {
 
 // Library -> Settings through the boosted sidebar drawer.
 //
-// Marker: `pages/settings.css` is the only sheet with a rule for
-// `.tabbed-page-header`, and it gives the page's heading row a 16px
-// bottom margin. Without that sheet the `<div>` computes to 0px.
+// Marker: `pages/settings.css` is the only sheet that keeps Settings'
+// page toolbar pinned on a phone (`.page-toolbar.settings-toolbar`,
+// `position: sticky`). Without that sheet topbar.css leaves it
+// `static` at this width.
 test('settings_page_css_is_in_force_after_boosted_nav_from_library', async ({ page }) => {
   await setMobileViewport(page);
   await page.goto('/');
@@ -48,18 +49,18 @@ test('settings_page_css_is_in_force_after_boosted_nav_from_library', async ({ pa
   await assertHtmxLoaded(page);
 
   await clickSidebarLink(page, '/settings', '/settings');
-  const header = page.locator('.tabbed-page-header').first();
-  await header.waitFor({ state: 'attached', timeout: 5000 });
+  const toolbar = page.locator('.settings-toolbar').first();
+  await toolbar.waitFor({ state: 'attached', timeout: 5000 });
 
-  const margin = await header.evaluate((el) =>
-    getComputedStyle(el).getPropertyValue('margin-bottom'),
+  const position = await toolbar.evaluate((el) =>
+    getComputedStyle(el).getPropertyValue('position'),
   );
   expect(
-    margin,
-    'pages/settings.css `.tabbed-page-header { margin-bottom: 16px }` must apply after a ' +
-      `boosted nav into Settings; got computed margin-bottom=${margin} (is the sheet still ` +
-      'linked from base.html on every page?)',
-  ).toBe('16px');
+    position,
+    'pages/settings.css `.page-toolbar.settings-toolbar { position: sticky }` must apply ' +
+      `after a boosted nav into Settings; got computed position=${position} (is the sheet ` +
+      'still linked from base.html on every page?)',
+  ).toBe('sticky');
 });
 
 // The other direction: Settings -> Library.

@@ -1,9 +1,5 @@
 /* pages/series.css — auto-split from style.css. */
 
-.remove-series-modal {
-    max-width: 540px;
-}
-
 .remove-series-header {
     align-items: flex-start;
     gap: 12px;
@@ -335,10 +331,6 @@
 }
 
 /* ── Edit series dialog ───────────────────────────────────────── */
-.series-edit-modal {
-    width: min(560px, 100%);
-}
-
 .series-edit-body {
     display: flex;
     flex-direction: column;
@@ -563,21 +555,11 @@ html:not([data-ep-hide]) .ep-col-size {
    them (separate boxes read as separate settings, and this is one),
    with the episodes table's corner.
 
-   The dialog stays one column at every width and grows with the
-   window, which is how Sonarr spends the room on a large screen: 44%
-   of the window, between 480px and 840px (the base `.modal` stops
-   every dialog at 600px), and up to 90% of its height before the list
-   scrolls. Only the size follows Sonarr; the row is ours (the box
-   stays at the right, as on every setting row). The phone's
-   full-screen sheet is the base rule's and is left alone, hence the
-   media query. */
-@media (min-width: 641px) {
-    .table-options-modal {
-        width: min(clamp(480px, 44vw, 840px), 100%);
-        max-width: none;
-        max-height: 90vh;
-    }
-}
+   The dialog stays one column at every width. It grows with the
+   window like every dialog (`modals.css`; this one was the first to,
+   and the rule it had is now the base one). Only the size follows
+   Sonarr; the row is ours (the box stays at the right, as on every
+   setting row). */
 
 .table-options-body .form-hint {
     display: block;

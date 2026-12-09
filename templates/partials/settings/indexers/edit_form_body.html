@@ -65,7 +65,7 @@
         <div class="form-group">
             <label for="indexer-edit-categories-{{ row.id }}">Categories</label>
             <input id="indexer-edit-categories-{{ row.id }}" type="text" name="categories" value="{{ row.categories }}" placeholder="automatic" data-indexer-categories-input>
-            <span class="form-hint">Comma separated ids. Blank asks for what each series needs, from what this indexer offers.</span>
+            <span class="form-hint">Comma separated ids. Blank asks for what each series needs.</span>
             {% if !reported_categories.is_empty() %}
             {# What the cached caps report, folded away; a chip toggles
                its id in the field (static/js/settings.js). #}
@@ -94,14 +94,14 @@
                 <input id="indexer-edit-ratio-{{ row.id }}" type="number" name="seed_ratio" step="0.1" min="0"
                        value="{% if let Some(r) = row.seed_ratio %}{{ r }}{% endif %}"
                        placeholder="(client default)">
-                <span class="form-hint">Per-torrent seed ratio passed to the download client at add time. Blank inherits the client's global default.</span>
+                <span class="form-hint">Blank uses the client's own.</span>
             </div>
             <div class="form-group">
                 <label for="indexer-edit-seed-time-{{ row.id }}">Seed Time (minutes)</label>
                 <input id="indexer-edit-seed-time-{{ row.id }}" type="number" name="seed_time_minutes" min="0"
                        value="{% if let Some(m) = row.seed_time_minutes %}{{ m }}{% endif %}"
                        placeholder="(client default)">
-                <span class="form-hint">Per-torrent minimum seed time. Blank inherits the client's global default.</span>
+                <span class="form-hint">Blank uses the client's own.</span>
             </div>
         </div>
 
@@ -118,7 +118,7 @@
             {% call ui::setting_row("Private tracker", "Each series opts in to upgrades from private trackers on its own page.") %}
                 <input type="checkbox" name="is_private_tracker" {% if row.is_private_tracker %}checked{% endif %}>
             {% endcall %}
-            {% call ui::setting_row("Enable RSS auto-sync", "Poll this indexer's feed on every RSS sync.") %}
+            {% call ui::setting_row("Enable RSS auto-sync") %}
                 <input type="checkbox" name="rss_enabled" {% if row.rss_enabled %}checked{% endif %}>
             {% endcall %}
         </div>
@@ -135,7 +135,7 @@
                 </option>
                 {% endfor %}
             </select>
-            <span class="form-hint">Send this indexer's grabs to one client. Torznab indexers take torrent clients, newznab indexers take usenet clients.</span>
+            <span class="form-hint">Torznab indexers take torrent clients, newznab indexers usenet clients.</span>
         </div>
     </div>
     <div class="modal-footer">

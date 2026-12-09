@@ -41,10 +41,8 @@
                     <input type="text" name="jellyfin_url" id="jellyfin_url" value="{{ config.jellyfin_url }}" placeholder="http://192.168.68.61:8096">
                 {% endcall %}
             </div>
-            {% call ui::field("API Key", for_id = "jellyfin_api_key", field_hint = "Ryokan asks the server to refresh its library after each import. For Plex, paste your X-Plex-Token. A saved key is never shown again. Leave the field blank to keep it.") %}
-                <div style="display: flex; gap: 8px; align-items: center;">
-                    <input type="password" name="jellyfin_api_key" id="jellyfin_api_key" autocomplete="new-password" placeholder="{% if !config.jellyfin_api_key.is_empty() %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% endif %}" style="flex:1">
-                </div>
+            {% call ui::field("API key", for_id = "jellyfin_api_key", field_hint = "Used to refresh the server's library after each import. For Plex, paste your X-Plex-Token.") %}
+                <input type="password" name="jellyfin_api_key" id="jellyfin_api_key" autocomplete="new-password" placeholder="{% if !config.jellyfin_api_key.is_empty() %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% endif %}">
             {% endcall %}
             <div class="settings-inline-actions">
                 <button type="button" class="btn btn-secondary"
@@ -65,16 +63,16 @@
         {% call ui::card("Seerr (Sonarr API Compatibility)") %}
             <p class="form-hint" style="margin-bottom: 12px;">Lets Seerr add anime through Ryokan. In Seerr, add a Sonarr server with this address and the key below.</p>
             <div class="setting-rows">
-                {% call ui::setting_row("Enable Sonarr API", "Answers Sonarr API calls at <code>/api/v3/</code>.") %}
+                {% call ui::setting_row("Enable Sonarr API") %}
                     <input type="checkbox" name="sonarr_enabled" id="sonarr_enabled" {% if config.sonarr_enabled %}checked{% endif %}>
                 {% endcall %}
             </div>
-            {% call ui::field("API Key", for_id = "sonarr_api_key") %}
-                <div style="display: flex; gap: 8px; align-items: center;">
-                    <input type="password" name="sonarr_api_key" id="sonarr_api_key" value="{{ config.sonarr_api_key }}" placeholder="Paste this key into Seerr's Sonarr server config" style="flex:1">
-                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('sonarr_api_key', this)" style="white-space:nowrap">Show</button>
-                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('sonarr_api_key', this)" style="white-space:nowrap">Copy</button>
-                    <button type="button" class="btn btn-secondary" onclick="generateApiKey('sonarr_api_key')" style="white-space:nowrap">Generate</button>
+            {% call ui::field("API key", for_id = "sonarr_api_key") %}
+                <div class="field-with-actions">
+                    <input type="password" name="sonarr_api_key" id="sonarr_api_key" value="{{ config.sonarr_api_key }}" placeholder="Paste this key into Seerr's Sonarr server config">
+                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('sonarr_api_key', this)">Show</button>
+                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('sonarr_api_key', this)">Copy</button>
+                    <button type="button" class="btn btn-secondary" onclick="generateApiKey('sonarr_api_key')">Generate</button>
                 </div>
                 {% if crate::handlers::settings::shim_key_is_short(config.sonarr_api_key) %}
                 <div class="alert alert-warn" role="status" style="margin: 8px 0 0">This key is shorter than {{ crate::handlers::settings::MIN_SHIM_KEY_CHARS }} characters, so it is easy to guess. Press Generate, Save, then paste the new key into Seerr's Sonarr server.</div>
@@ -85,16 +83,16 @@
         {% call ui::card("Seerr (Radarr API Compatibility)") %}
             <p class="form-hint" style="margin-bottom: 12px;">Lets Seerr add anime movies through Ryokan. In Seerr, add a Radarr server with this address, URL base <code>/radarr</code>, and the key below.</p>
             <div class="setting-rows">
-                {% call ui::setting_row("Enable Radarr API", "Answers Radarr API calls at <code>/radarr/api/v3/</code>.") %}
+                {% call ui::setting_row("Enable Radarr API") %}
                     <input type="checkbox" name="radarr_enabled" id="radarr_enabled" {% if config.radarr_enabled %}checked{% endif %}>
                 {% endcall %}
             </div>
-            {% call ui::field("API Key", for_id = "radarr_api_key") %}
-                <div style="display: flex; gap: 8px; align-items: center;">
-                    <input type="password" name="radarr_api_key" id="radarr_api_key" value="{{ config.radarr_api_key }}" placeholder="Paste this key into Seerr's Radarr server config" style="flex:1">
-                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('radarr_api_key', this)" style="white-space:nowrap">Show</button>
-                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('radarr_api_key', this)" style="white-space:nowrap">Copy</button>
-                    <button type="button" class="btn btn-secondary" onclick="generateApiKey('radarr_api_key')" style="white-space:nowrap">Generate</button>
+            {% call ui::field("API key", for_id = "radarr_api_key") %}
+                <div class="field-with-actions">
+                    <input type="password" name="radarr_api_key" id="radarr_api_key" value="{{ config.radarr_api_key }}" placeholder="Paste this key into Seerr's Radarr server config">
+                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('radarr_api_key', this)">Show</button>
+                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('radarr_api_key', this)">Copy</button>
+                    <button type="button" class="btn btn-secondary" onclick="generateApiKey('radarr_api_key')">Generate</button>
                 </div>
                 {% if crate::handlers::settings::shim_key_is_short(config.radarr_api_key) %}
                 <div class="alert alert-warn" role="status" style="margin: 8px 0 0">This key is shorter than {{ crate::handlers::settings::MIN_SHIM_KEY_CHARS }} characters, so it is easy to guess. Press Generate, Save, then paste the new key into Seerr's Radarr server.</div>
@@ -155,35 +153,43 @@
                        query — same physical pattern as the existing
                        checkbox-row primitive, just laid out
                        horizontally inside one form-group. #}
+                    {# The account's options are saved with the form,
+                       like everything else on the page. They used to
+                       save the moment one was ticked, with no word that
+                       they had, beside a sync interval that waited for
+                       Save. An unticked box posts nothing, so this
+                       field is what tells the save the options were on
+                       the page at all. #}
+                    <input type="hidden" name="ext_prefs" value="1">
                     <div class="form-group">
                         <label>Import lists</label>
                         <div class="ext-prefs-row">
                             <label class="checkbox-row">
-                                <input type="checkbox" data-ext-pref="import_watching" {% if acct.import_watching %}checked{% endif %} onchange="saveExternalAccountPrefs()">
+                                <input type="checkbox" name="ext_import_watching" id="ext_import_watching" {% if acct.import_watching %}checked{% endif %}>
                                 <span>Watching</span>
                             </label>
                             <label class="checkbox-row">
-                                <input type="checkbox" data-ext-pref="import_planning" {% if acct.import_planning %}checked{% endif %} onchange="saveExternalAccountPrefs()">
+                                <input type="checkbox" name="ext_import_planning" id="ext_import_planning" {% if acct.import_planning %}checked{% endif %}>
                                 <span>Plan to Watch</span>
                             </label>
                             <label class="checkbox-row">
-                                <input type="checkbox" data-ext-pref="import_paused" {% if acct.import_paused %}checked{% endif %} onchange="saveExternalAccountPrefs()">
+                                <input type="checkbox" name="ext_import_paused" id="ext_import_paused" {% if acct.import_paused %}checked{% endif %}>
                                 <span>Paused</span>
                             </label>
                             <label class="checkbox-row">
-                                <input type="checkbox" data-ext-pref="import_dropped" {% if acct.import_dropped %}checked{% endif %} onchange="saveExternalAccountPrefs()">
+                                <input type="checkbox" name="ext_import_dropped" id="ext_import_dropped" {% if acct.import_dropped %}checked{% endif %}>
                                 <span>Dropped</span>
                             </label>
                             <label class="checkbox-row">
-                                <input type="checkbox" data-ext-pref="import_completed" {% if acct.import_completed %}checked{% endif %} onchange="saveExternalAccountPrefs()">
+                                <input type="checkbox" name="ext_import_completed" id="ext_import_completed" {% if acct.import_completed %}checked{% endif %}>
                                 <span>Completed</span>
                             </label>
                         </div>
                     </div>
 
                     <div class="setting-rows">
-                        {% call ui::setting_row("Skip already-watched episodes", "Only grab episodes past the ones you have already watched on the linked account.") %}
-                            <input type="checkbox" data-ext-pref="skip_already_watched" {% if acct.skip_already_watched %}checked{% endif %} onchange="saveExternalAccountPrefs()">
+                        {% call ui::setting_row("Skip already-watched episodes") %}
+                            <input type="checkbox" name="ext_skip_already_watched" id="ext_skip_already_watched" {% if acct.skip_already_watched %}checked{% endif %}>
                         {% endcall %}
                     </div>
 
@@ -263,9 +269,9 @@
             {% if external_account.is_some() || !sync_exclusions.is_empty() %}
             {% call ui::field("Sync exclusions") %}
                 {% if sync_exclusions.is_empty() %}
-                <span class="form-hint">Nothing yet. Tick the box that keeps a series out when removing it, and it is listed here.</span>
+                <span class="form-hint" id="sync-exclusions">None yet. A series you remove and keep out of the sync is listed here.</span>
                 {% else %}
-                <span class="form-hint">Series kept out when they were removed. Neither a sync nor Future Seasons adds them back until you allow them again.</span>
+                <span class="form-hint" id="sync-exclusions">Removed series that a sync will not add back.</span>
                 <ul class="sync-exclusions">
                     {% for x in sync_exclusions %}
                     {# A button, not a form: this partial sits inside the

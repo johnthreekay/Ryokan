@@ -46,10 +46,11 @@
     - `heading` is the title. Its id is `<dialog_id>-title` unless `heading_id`
       names another (three older dialogs have scripts that write their
       heading by id).
-    - `box_class` adds to the box's classes (`modal-ep`, a page's own
-      sizing class).
-    - `max_width` caps the box narrower or wider than the 600px default,
-      for a dialog with no class of its own.
+    - `box_class` adds to the box's classes. A dialog's width is one of
+      them: none for a form (the middle width), `modal-sm` for a
+      question or a form of a field or two, `modal-lg` for an editor,
+      `modal-ep` for a table of releases. The widths are in
+      `modals.css` and grow with the window; no dialog writes its own.
     - `starts_open` renders it already open, for a dialog whose state is in
       the URL (the custom format editor on `?edit_id=`).
     - `backdrop_attrs` is written onto the backdrop as it is, for an attribute
@@ -59,9 +60,9 @@
     `data-modal` marks the backdrop as one the controller owns. Every
     dialog in the templates is built with this macro or `modal_shell`
     below; do not write a backdrop out by hand. -#}
-{% macro modal(dialog_id, heading, box_class = "", heading_id = "", max_width = "", starts_open = false, backdrop_attrs = "") %}
+{% macro modal(dialog_id, heading, box_class = "", heading_id = "", starts_open = false, backdrop_attrs = "") %}
 <div class="modal-backdrop" id="{{ dialog_id }}" data-modal style="display:{% if starts_open %}flex{% else %}none{% endif %}"{% if !backdrop_attrs.is_empty() %} {{ backdrop_attrs|safe }}{% endif %}>
-    <div class="modal{% if !box_class.is_empty() %} {{ box_class }}{% endif %}" role="dialog" aria-modal="true" aria-labelledby="{% if heading_id.is_empty() %}{{ dialog_id }}-title{% else %}{{ heading_id }}{% endif %}"{% if !max_width.is_empty() %} style="max-width: {{ max_width }}"{% endif %}>
+    <div class="modal{% if !box_class.is_empty() %} {{ box_class }}{% endif %}" role="dialog" aria-modal="true" aria-labelledby="{% if heading_id.is_empty() %}{{ dialog_id }}-title{% else %}{{ heading_id }}{% endif %}">
         <div class="modal-header">
             <h3 id="{% if heading_id.is_empty() %}{{ dialog_id }}-title{% else %}{{ heading_id }}{% endif %}">{{ heading }}</h3>
             {{ close_button() }}
@@ -80,9 +81,9 @@
     outside still dismiss it). `labelled_by` is the id of
     the heading inside that names the dialog. The other arguments are
     `modal`'s. -#}
-{% macro modal_shell(dialog_id, labelled_by, box_class = "", max_width = "", starts_open = false, backdrop_attrs = "") %}
+{% macro modal_shell(dialog_id, labelled_by, box_class = "", starts_open = false, backdrop_attrs = "") %}
 <div class="modal-backdrop" id="{{ dialog_id }}" data-modal style="display:{% if starts_open %}flex{% else %}none{% endif %}"{% if !backdrop_attrs.is_empty() %} {{ backdrop_attrs|safe }}{% endif %}>
-    <div class="modal{% if !box_class.is_empty() %} {{ box_class }}{% endif %}" role="dialog" aria-modal="true" aria-labelledby="{{ labelled_by }}"{% if !max_width.is_empty() %} style="max-width: {{ max_width }}"{% endif %}>
+    <div class="modal{% if !box_class.is_empty() %} {{ box_class }}{% endif %}" role="dialog" aria-modal="true" aria-labelledby="{{ labelled_by }}">
         {{- caller() -}}
     </div>
 </div>

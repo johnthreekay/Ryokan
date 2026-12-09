@@ -682,7 +682,10 @@ function generateApiKey(inputId) {
     crypto.getRandomValues(buf);
     let key = '';
     for (let i = 0; i < 32; i++) key += chars[buf[i] % chars.length];
-    document.getElementById(inputId).value = key;
+    const input = document.getElementById(inputId);
+    input.value = key;
+    // The key is in the field and nowhere else until Save.
+    input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 // API-key inputs render as type="password" so the secret isn't visible
@@ -722,6 +725,16 @@ async function copyApiKey(inputId, btn) {
         input.focus();
         input.select();
         flash('Select & copy', 2500);
+    }
+    // A key that was just generated or typed is in the field and not
+    // yet in Ryokan: pasted into Seerr now, it would be refused.
+    if (input.value !== input.defaultValue && window.ryokanToast) {
+        window.ryokanToast({
+            kind: 'warn',
+            title: 'This key is not saved yet',
+            body: 'Press Save before using it. Until then Ryokan still expects the old key.',
+            log: false,
+        });
     }
 }
 
@@ -856,58 +869,278 @@ if (typeof window.ryokanRegisterPageInit === 'function') {
     bindConnectionHealthBadges();
 }
 
-// Dirty-state guard on the Settings form. Flips a flag on any input
-// change, prompts the user on nav-away (topbar click, browser back, tab
-// close). Clears the flag on submit so the save itself doesn't trigger
-// the prompt.
+// ─── Release Groups: one dialog to add a group or edit a row ────────────
 //
-// Mounted via `ryokanRegisterPageInit` so the form lookup happens
-// AFTER htmx commits the body swap. Pre-fix the bare IIFE could
-// run at script-load before the form was committed under boost
-// (dynamically-injected scripts ignore `defer`, see relations
-// carousel commit), the early-return at the null check fired,
-// and a user editing settings via boost-nav would see no
-// unsaved-changes prompt on accidental nav-away.
-//
-// `dirty` lives at module scope so the beforeunload window
-// listener (registered once via __ryokanSettingsDirtyGuardInit)
-// reads the latest value across re-mounts.
-var __ryokanSettingsDirty = false;
-var bindSettingsDirtyGuard = function () {
-    const form = document.querySelector('form.settings-form[action="/settings"]');
+// The dialog is in the page (`partials/settings/groups.html`). It is
+// filled when it opens: from the row's pencil that opened it
+// (`data-group-*`), or emptied for the toolbar's Add Group. The save is
+// the same post either way, since saving an existing name updates its
+// row; an edit therefore locks the name, which is the row's key.
+window.__ryokanGroupDialogFill = function (modal) {
+    const form = modal.querySelector('#group-edit-form');
     if (!form) return;
-    if (form.dataset.ryokanDirtyBound === '1') return;
-    form.dataset.ryokanDirtyBound = '1';
-    const markDirty = () => { __ryokanSettingsDirty = true; };
-    form.addEventListener('input', markDirty);
-    form.addEventListener('change', markDirty);
-    form.addEventListener('submit', () => { __ryokanSettingsDirty = false; });
+    const from = modal.__ryokanOpener;
+    const row = from && from.dataset && from.dataset.groupName !== undefined ? from.dataset : null;
+    const title = modal.querySelector('.modal-header h3');
+    if (title) title.textContent = row ? 'Edit group' : 'Add group';
+    const name = form.elements.group_name;
+    name.value = row ? row.groupName : '';
+    name.readOnly = !!row;
+    form.elements.source.value = row ? row.groupSource : 'web';
+    form.elements.confidence.value = row ? row.groupConfidence : '0.95';
+    form.elements.notes.value = row ? row.groupNotes : '';
+    // The name is the first thing to type for a new group; an edit
+    // starts on what can be changed.
+    const first = row ? form.elements.source : name;
+    setTimeout(function () { try { first.focus({ preventScroll: true }); } catch (_) {} }, 0);
+};
+if (!window.__ryokanGroupDialogBound) {
+    window.__ryokanGroupDialogBound = true;
+    document.addEventListener('ryokan:modal-open', function (ev) {
+        if (ev.target && ev.target.id === 'group-edit-modal') window.__ryokanGroupDialogFill(ev.target);
+    });
+}
 
-    // Window-scoped beforeunload attaches once per process. Reads
-    // module-scope `__ryokanSettingsDirty` rather than a closure
-    // var so it stays current across boost-nav re-mounts.
-    if (!window.__ryokanSettingsDirtyGuardInit) {
-        window.__ryokanSettingsDirtyGuardInit = true;
-        window.addEventListener('beforeunload', (ev) => {
-            if (!__ryokanSettingsDirty) return;
-            ev.preventDefault();
-            ev.returnValue = '';
+// ─── A section that is one form: General, Quality & Releases, Connections ──
+//
+// Each is one form (`#settings-<tab>-form`) whose Save is in the page
+// toolbar. Three things follow the form's state, all from one refresh:
+//
+//  1. Unsaved changes. The toolbar says "Unsaved changes" while what
+//     the form would post differs from what it held when it arrived,
+//     and leaving the page then asks first (a link in the app, or the
+//     browser's own prompt for a reload or a closed tab). Nothing said
+//     so before, and an edit was dropped without a word on the way to
+//     another section. (The guard that stood here watched
+//     `form[action="/settings"]`, the bulk form the three subforms
+//     replaced, so it had matched nothing since.)
+//  2. What a switch turns off. A setting that has no effect while
+//     another is off is dimmed and says why on hover; it stays
+//     editable, and is still posted, so it can be set up beforehand.
+//  3. Refresh Library is off while the media server's fields differ
+//     from the saved ones: it works on the saved connection, and Test
+//     beside it on what is typed.
+//
+// A save swaps the form for a new one, so "what it held when it
+// arrived" is kept on the form element itself and read the first time
+// a form is seen. This file runs again on every boosted visit: the
+// document's listeners are made once and call the newest functions.
+
+// [the control that switches, by name; what it needs to be to count as
+// on; the names of the settings that need it]
+var RYOKAN_SETTING_NEEDS = [
+    { on: 'post_processing_enabled', needs: ['post_processing_mode', 'import_stall_hours', 'import_extra_files', 'extra_file_extensions'] },
+    { on: 'import_extra_files', needs: ['extra_file_extensions'] },
+    { on: 'rss_master_enabled', needs: ['rss_interval_minutes'] },
+    { on: 'backup_schedule', not: 'disabled', needs: ['backup_retention_count', 'backup_include_artwork'] },
+    { on: 'recycle_bin_path', filled: true, needs: ['recycle_bin_age_days'] },
+    { on: 'sonarr_enabled', needs: ['sonarr_api_key'] },
+    { on: 'radarr_enabled', needs: ['radarr_api_key'] },
+];
+
+var ryokanSettingsForm = function () {
+    return document.querySelector('form.settings-form[id^="settings-"][id$="-form"]');
+};
+
+// What a save would post, as one string.
+var ryokanSettingsSnapshot = function (form) {
+    return new URLSearchParams(new FormData(form)).toString();
+};
+
+var ryokanSettingsIsDirty = function () {
+    const form = ryokanSettingsForm();
+    if (!form || form.__ryokanSaved === undefined) return false;
+    return form.__ryokanSaved === null || ryokanSettingsSnapshot(form) !== form.__ryokanSaved;
+};
+
+var ryokanSettingRow = function (control) {
+    return control ? control.closest('.form-group, .setting-row') : null;
+};
+
+var ryokanSettingName = function (control) {
+    const row = ryokanSettingRow(control);
+    const name = row ? row.querySelector('.setting-row-title, label') : null;
+    return name ? name.textContent.trim() : '';
+};
+
+var ryokanSettingsRefresh = function () {
+    const form = ryokanSettingsForm();
+    const mark = document.getElementById('settings-unsaved');
+    if (!form) {
+        if (mark) mark.hidden = true;
+        return;
+    }
+    if (form.__ryokanSaved === undefined) {
+        // A form the page, or a save's answer, has just brought. What
+        // it holds is what is saved, unless the answer was a refusal:
+        // then what is saved is still what the form before it started
+        // from (kept when it was submitted), and the answer holds what
+        // was typed, or the saved settings again when the server could
+        // not hand that back.
+        const refused = !!(form.parentElement && form.parentElement.querySelector('.alert-error'));
+        const before = window.__ryokanSettingsBefore;
+        if (!refused) {
+            form.__ryokanSaved = ryokanSettingsSnapshot(form);
+        } else if (before && before.id === form.id) {
+            form.__ryokanSaved = before.saved;
+        } else {
+            form.__ryokanSaved = null;
+        }
+    }
+    if (mark) mark.hidden = !ryokanSettingsIsDirty();
+
+    // What a switch turns off.
+    const off = new Map();
+    RYOKAN_SETTING_NEEDS.forEach(function (rule) {
+        const master = form.elements[rule.on];
+        if (!master) return;
+        let on;
+        if (rule.filled) on = master.value.trim() !== '';
+        else if (rule.not !== undefined) on = master.value !== rule.not;
+        else on = !!master.checked;
+        if (on) return;
+        rule.needs.forEach(function (name) {
+            if (!off.has(name)) off.set(name, ryokanSettingName(master));
         });
+    });
+    RYOKAN_SETTING_NEEDS.forEach(function (rule) {
+        rule.needs.forEach(function (name) {
+            const row = ryokanSettingRow(form.elements[name]);
+            if (!row) return;
+            const why = off.get(name);
+            row.classList.toggle('is-off', why !== undefined);
+            if (why !== undefined) {
+                row.title = 'Has no effect while "' + why + '" is off.';
+            } else if (row.title.indexOf('Has no effect while') === 0) {
+                row.removeAttribute('title');
+            }
+        });
+    });
+
+    // Refresh Library works on the saved connection.
+    const refresh = form.querySelector('[hx-post="/api/jellyfin/refresh"]');
+    if (refresh) {
+        const changed = ['media_server_kind', 'jellyfin_url', 'jellyfin_api_key'].some(function (name) {
+            const el = form.elements[name];
+            if (!el) return false;
+            if (el.tagName === 'SELECT') {
+                const saved = Array.from(el.options).find(function (o) { return o.defaultSelected; });
+                return el.value !== (saved ? saved.value : el.options[0].value);
+            }
+            return el.value !== el.defaultValue;
+        });
+        if (changed) {
+            refresh.disabled = true;
+            refresh.dataset.needsSave = '1';
+            refresh.title = 'Save the connection first. Refresh Library uses the saved one.';
+        } else if (refresh.dataset.needsSave === '1') {
+            delete refresh.dataset.needsSave;
+            refresh.disabled = false;
+            refresh.removeAttribute('title');
+        }
     }
 };
 
+// A link in the app, pressed with unsaved changes: ask first. A
+// boosted navigation unloads nothing, so the browser's own prompt
+// never comes for these.
+var ryokanSettingsGuardLeave = function (evt) {
+    if (evt.defaultPrevented || evt.button !== 0) return;
+    if (evt.metaKey || evt.ctrlKey || evt.shiftKey || evt.altKey) return;
+    const link = evt.target instanceof Element ? evt.target.closest('a[href]') : null;
+    if (!link || link.target === '_blank' || link.hasAttribute('download')) return;
+    const href = link.getAttribute('href') || '';
+    if (!href || href.charAt(0) === '#') return;
+    // A link that acts in place is not a way out of the page.
+    if (link.hasAttribute('hx-get') || link.hasAttribute('hx-post')) return;
+    if (!ryokanSettingsIsDirty()) return;
+    evt.preventDefault();
+    evt.stopImmediatePropagation();
+    window.ryokanConfirm({
+        title: 'Leave without saving?',
+        body: 'The changes on this page have not been saved.',
+        yesLabel: 'Leave',
+        noLabel: 'Stay',
+        danger: true,
+    }).then(function (answer) {
+        if (!answer || !answer.ok) return;
+        // The changes are let go: the form counts as saved, so the
+        // click goes through this time.
+        const form = ryokanSettingsForm();
+        if (form) form.__ryokanSaved = ryokanSettingsSnapshot(form);
+        link.click();
+    });
+};
+
+window.__ryokanSettingsRefresh = ryokanSettingsRefresh;
+window.__ryokanSettingsIsDirty = ryokanSettingsIsDirty;
+window.__ryokanSettingsGuardLeave = ryokanSettingsGuardLeave;
+if (!window.__ryokanSettingsFormBound) {
+    window.__ryokanSettingsFormBound = true;
+    const refresh = function () { window.__ryokanSettingsRefresh(); };
+    const later = function () { setTimeout(refresh, 0); };
+    document.addEventListener('input', refresh);
+    document.addEventListener('change', refresh);
+    // What the form started from, kept for the answer to its save,
+    // and where the first setting in view stood: the answer is a new
+    // form, often with a banner over it, and the page is moved so that
+    // setting stays where it was. (The browser's own scroll anchoring
+    // cannot do it: the element it would hold on to is the one being
+    // replaced.)
+    document.addEventListener('submit', function (evt) {
+        const form = evt.target;
+        if (!form || !form.matches || !form.matches('form.settings-form[id^="settings-"][id$="-form"]')) return;
+        const before = { id: form.id, saved: form.__ryokanSaved, anchor: null, top: 0 };
+        const bar = document.querySelector('.settings-toolbar') || document.querySelector('.topbar');
+        const edge = bar ? bar.getBoundingClientRect().bottom : 0;
+        for (const el of form.elements) {
+            if (!el.name || el.type === 'hidden') continue;
+            const top = el.getBoundingClientRect().top;
+            if (top >= edge && top < window.innerHeight) {
+                before.anchor = el.name;
+                before.top = top;
+                break;
+            }
+        }
+        window.__ryokanSettingsBefore = before;
+    }, true);
+    document.addEventListener('htmx:after:swap', function () {
+        const before = window.__ryokanSettingsBefore;
+        if (!before || !before.anchor) return;
+        const form = document.getElementById(before.id);
+        // Only for the form that answers the save, and once.
+        if (!form || form.__ryokanSaved !== undefined) return;
+        const name = before.anchor;
+        before.anchor = null;
+        let el = form.elements[name];
+        if (el && el.length !== undefined && !el.tagName) el = el[0];
+        if (!el || !el.getBoundingClientRect) return;
+        const moved = el.getBoundingClientRect().top - before.top;
+        if (Math.abs(moved) >= 1) window.scrollBy(0, moved);
+    });
+    // A button that fills a field by script (a key's Generate, a
+    // naming template's Reset) sends no input event.
+    document.addEventListener('click', later);
+    document.addEventListener('htmx:after:swap', later);
+    // A save that never got an answer has saved nothing.
+    ['htmx:response:error', 'htmx:error'].forEach(function (name) {
+        document.addEventListener(name, later);
+    });
+    document.addEventListener('click', function (evt) { window.__ryokanSettingsGuardLeave(evt); }, true);
+    window.addEventListener('beforeunload', function (ev) {
+        if (!window.__ryokanSettingsIsDirty()) return;
+        ev.preventDefault();
+        ev.returnValue = '';
+    });
+}
+
 if (typeof window.ryokanRegisterPageInit === 'function') {
-    window.ryokanRegisterPageInit('settings-dirty-guard', {
-        check: function () { return !!document.querySelector('form.settings-form[action="/settings"]'); },
-        mount: bindSettingsDirtyGuard,
-        unmount: function () {
-            // Clear the dirty flag on nav-away — a saved-and-now-stale
-            // form shouldn't carry its dirty state into a future visit.
-            __ryokanSettingsDirty = false;
-        },
+    window.ryokanRegisterPageInit('settings-section-form', {
+        check: function () { return !!ryokanSettingsForm(); },
+        mount: ryokanSettingsRefresh,
     });
 } else {
-    bindSettingsDirtyGuard();
+    ryokanSettingsRefresh();
 }
 
 // ── File naming live preview (issue #124) ────────────────────────
@@ -1013,11 +1246,11 @@ if (!window.__ryokanNamingPreviewSwapListener) {
 //      OAuth authorize page in a new tab via Ryokan's /start endpoint
 //      (which redirects), then shows a paste-modal for the user to
 //      return to once they have a token/code from the broker page.
-//   2. `saveExternalAccountPrefs()` — fires on any checkbox change
-//      in the linked-state panel; POSTs the whole preference set so
-//      the sync task's next tick picks it up without a full form save.
-//   3. `syncWatchListNow()`: starts a sync and follows it in a
+//   2. `syncWatchListNow()`: starts a sync and follows it in a
 //      progress toast.
+//
+// The account's import options are fields of the Connections form and
+// are saved with it. They used to post themselves as they were ticked.
 //
 // Unlink needs no script (a button in the template posts it, behind
 // the shared confirm dialog), and the paste dialog is in the template
@@ -1297,32 +1530,6 @@ function syncWatchListNow() {
         .catch((err) => {
             toast.finalize({ kind: 'error', title: 'Sync request failed', body: String(err) });
         });
-}
-
-var _extPrefsSaveTimer = null;
-function saveExternalAccountPrefs() {
-    // Debounce so the user toggling three checkboxes in a row doesn't
-    // fire three POSTs back-to-back.
-    if (_extPrefsSaveTimer) clearTimeout(_extPrefsSaveTimer);
-    _extPrefsSaveTimer = setTimeout(() => {
-        const read = (key) => {
-            const el = document.querySelector(`[data-ext-pref="${key}"]`);
-            return el ? el.checked : false;
-        };
-        fetch('/settings/oauth/preferences', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                import_watching: read('import_watching'),
-                import_planning: read('import_planning'),
-                import_paused: read('import_paused'),
-                import_dropped: read('import_dropped'),
-                import_completed: read('import_completed'),
-                skip_already_watched: read('skip_already_watched'),
-            }),
-        })
-        .then((r) => { if (!r.ok) console.error('[ext-accounts] prefs save failed:', r.status); });
-    }, 250);
 }
 
 // ─── Issue #114 — scoped API keys ────────────────────────────────

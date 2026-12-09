@@ -5,24 +5,79 @@
 {% block title %} - System{% endblock %}
 
 {% block content %}
-{# One column inside `.content`, the same wrappers as Settings
-   (pages/settings.css). The section list is in the app sidebar: the
+{# The same shape as Settings (settings.html): a page toolbar that
+   names the section and holds its one action where it has one, then
+   one column of cards in the setting list's look (`.setting-list`,
+   forms.css). The section list is in the app sidebar: the
    `nav_system_sub` block at the end of this file includes
    partials/system/sidebar.html. #}
-<div class="tabbed-page">
-<div class="tabbed-page-header">
-    <h2>System</h2>
+<div class="page-toolbar settings-toolbar">
+    <h2>{% if tab == "logs" %}Logs{% else if tab == "rss" %}RSS{% else if tab == "tasks" %}Scheduled Tasks{% else if tab == "backup" %}Backup{% else if tab == "review" %}Needs Review{% else if tab == "misgrabs" %}Misgrabs{% else if tab == "notifications" %}Notifications{% else if tab == "debug" %}Debug{% else %}System{% endif %}</h2>
+    {% if tab == "logs" %}
+    {# The Logs tools, as flat buttons like every page toolbar's. They
+       stood in the content as outlined buttons with a menu of their
+       own. Outside `#logs-panel`, so a filter change or a page jump
+       does not put Live back to its default. #}
+    <div class="page-toolbar-end">
+        <button type="button" class="btn btn-flat btn-sm" id="poll-toggle" aria-pressed="true"
+                onclick="setLogsLive(this.getAttribute('aria-pressed') !== 'true')"
+                title="Show new entries as they arrive (first page only)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <span>Live</span>
+        </button>
+        {# Each row is a server-rendered TSV. Anchors, so the browser
+           handles the Content-Disposition: attachment header itself,
+           and `hx-boost="false"`: a boosted click would fetch the file
+           and swap its bytes into the page. #}
+        <div class="dropdown" data-menu>
+            <button type="button" class="btn btn-flat btn-sm" data-menu-trigger aria-haspopup="true" aria-expanded="false">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span>Download</span>
+            </button>
+            <div class="dropdown-menu dropdown-menu-end" hidden>
+                <a class="dropdown-item" hx-boost="false" href="/api/logs/export?range=today" data-menu-close>Today</a>
+                <a class="dropdown-item" hx-boost="false" href="/api/logs/export?range=7d" data-menu-close>Last 7 days</a>
+                <a class="dropdown-item" hx-boost="false" href="/api/logs/export?range=30d" data-menu-close>Last 30 days</a>
+                <a class="dropdown-item" hx-boost="false" href="/api/logs/export?range=all" data-menu-close>All</a>
+            </div>
+        </div>
+        <button type="button" class="btn btn-flat btn-flat-danger btn-sm" onclick="clearLogs()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+            <span>Clear</span>
+        </button>
+    </div>
+    {% else if tab == "rss" %}
+    <div class="page-toolbar-end">
+        <button type="button" class="btn btn-flat btn-sm" onclick="runRssSync(this)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <span>Sync RSS Now</span>
+        </button>
+    </div>
+    {% else if tab == "debug" %}
+    <div class="page-toolbar-end">
+        <button type="submit" form="debug-settings-form" class="btn btn-flat btn-sm settings-save">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+            <span>Save</span>
+        </button>
+    </div>
+    {% endif %}
 </div>
+
+{# Logs is a results list like the Search page's, so it has that page's
+   shape: `.subpage` drops the centered column (topbar.css) and the
+   table gets the page's width. Scheduled Tasks is one table and
+   nothing else, and has the same. #}
+<div class="tabbed-page{% if tab == "logs" || tab == "tasks" %} subpage{% endif %}">
 
 {% if recycle_unwritable %}
 <div class="alert alert-warn" role="status">
     <strong>Recycle bin is not writable. Deletes are refused until this is fixed.</strong>
-    Check the path and permissions under <a href="/settings">Settings &rarr; General</a>, or clear the path to delete permanently. The refused deletes are listed under System &rarr; Logs.
+    Check the <a href="/settings?tab=general#recycle_bin_path">recycle bin path</a> and its permissions, or clear the path to delete permanently. The refused deletes are listed under <a href="/system?tab=logs">System &rarr; Logs</a>.
 </div>
 {% endif %}
 
 <div class="tabbed-layout">
-<div class="tabbed-content">
+<div class="tabbed-content setting-list">
 
 {# Save / delete redirects from any tab that returns a flash message
    (currently Debug + Notifications) read the same `?message=` /
@@ -31,9 +86,9 @@
    New tabs that need flash messages should add a `tab == "..."`
    branch here. #}
 {% if let Some(msg) = debug_message %}
-    {% if tab == "debug" %}<div class="alert alert-success" data-ryokan-toast="success" data-ryokan-toast-title="Debug action complete">{{ msg }}</div>{% endif %}
-    {% if tab == "notifications" %}<div class="alert alert-success" data-ryokan-toast="success" data-ryokan-toast-title="Notification provider">{{ msg }}</div>{% endif %}
-    {% if tab == "backup" %}<div class="alert alert-success" data-ryokan-toast="success" data-ryokan-toast-title="Backup">{{ msg }}</div>{% endif %}
+    {% if tab == "debug" %}<div data-ryokan-toast="success" data-ryokan-toast-title="Debug" hidden>{{ msg }}</div>{% endif %}
+    {% if tab == "notifications" %}<div data-ryokan-toast="success" data-ryokan-toast-title="Notifications" hidden>{{ msg }}</div>{% endif %}
+    {% if tab == "backup" %}<div data-ryokan-toast="success" data-ryokan-toast-title="Backup" hidden>{{ msg }}</div>{% endif %}
 {% endif %}
 {% if let Some(err) = debug_error %}
     {% if tab == "debug" %}<div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Debug action failed">{{ err }}</div>{% endif %}
@@ -42,72 +97,66 @@
 {% endif %}
 
 {% if tab == "logs" %}
-<!-- Logs Tab -->
-{# `#logs-panel` is what the filter form, the page links, and the jump
-   box swap: each is an hx-get of this same page with the new query,
-   `hx-select` picks the panel out of the full response, and the URL
-   is pushed so reload and back/forward keep the view. `data-page`
-   tells the live poller (system.js) whether this is the newest page;
+{# The Search page's shape (templates/search.html, pages/search.css):
+   a search box with its filters, a line that counts the results, the
+   results table, the pager. `.logs-page` is the container the form
+   measures itself against.
+
+   The form is outside `#logs-panel`, which is what a filter change, a
+   page link and the jump box swap (each an hx-get of this page,
+   `hx-select` picking the panel out of the answer, the URL pushed so
+   reload and Back keep the view). The box filters as it is typed in
+   (`filterLogsSoon`, system.js), and a swap that replaced the box
+   would take the caret with it. There is no button to press: Enter
+   submits the form as well.
+
+   `data-page` tells the live poller whether this is the newest page;
    it only prepends new entries on page 1. `log_filter_qs` is the
-   active filter as an encoded query-string tail so paging never
-   drops the filter (a search like `foo & bar` would otherwise split
-   into a second parameter). #}
-<div id="logs-panel" data-page="{{ log_page }}">
-<div class="logs-toolbar">
-    <form class="logs-filters" id="logs-filter-form" method="get" action="/system"
-          hx-get="/system" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true"
-          hx-on::config:request="dropEmptyLogParams(event)">
-        <input type="hidden" name="tab" value="logs">
-        <select id="filter-level" name="level" class="log-filter-select" onchange="this.form.requestSubmit()">
+   active filter as an encoded query-string tail, so paging never drops
+   it. #}
+<div class="logs-page">
+<form method="get" action="/system" class="search-bar logs-search" id="logs-filter-form"
+      hx-get="/system" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true"
+      hx-on::config:request="dropEmptyLogParams(event)">
+    <input type="hidden" name="tab" value="logs">
+    <input type="text" id="filter-search" name="search" placeholder="Search logs..." aria-label="Search logs" value="{{ filter_search }}" autocomplete="off" oninput="filterLogsSoon()">
+    <div class="logs-search-filters">
+        <select id="filter-level" name="level" aria-label="Lowest level" onchange="this.form.requestSubmit()">
             <option value="trace" {% if filter_level == "trace" %}selected{% endif %}>Trace</option>
             <option value="debug" {% if filter_level == "debug" %}selected{% endif %}>Debug</option>
             <option value="info" {% if filter_level == "info" %}selected{% endif %}>Info</option>
             <option value="warn" {% if filter_level == "warn" %}selected{% endif %}>Warn</option>
             <option value="error" {% if filter_level == "error" %}selected{% endif %}>Error</option>
         </select>
-        <select id="filter-category" name="category" class="log-filter-select" onchange="this.form.requestSubmit()">
-            <option value="">All Categories</option>
+        <select id="filter-category" name="category" aria-label="Category" onchange="this.form.requestSubmit()">
+            <option value="">All categories</option>
             {% for cat in categories %}
             <option value="{{ cat.0 }}" {% if filter_category == cat.0 %}selected{% endif %}>{{ cat.1 }}</option>
             {% endfor %}
         </select>
-        <input type="text" id="filter-search" name="search" class="log-filter-input" placeholder="Filter messages..." value="{{ filter_search }}">
-        <button class="btn btn-ghost btn-sm" type="submit" title="Apply filters">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-        </button>
-    </form>
-    <div class="logs-actions">
-        <span class="log-count">{{ log_count }} entr{% if log_count == 1 %}y{% else %}ies{% endif %}</span>
-        <label class="log-poll-toggle" title="Show new entries as they arrive (first page only)">
-            <input type="checkbox" id="poll-toggle" checked onchange="setLogsLive(this.checked)">
-            <span class="log-poll-label">Live</span>
-        </label>
-        {# Download presets — each link triggers a server-rendered TSV
-           dump. Anchor tags (not buttons) so the browser handles the
-           Content-Disposition: attachment header natively without JS,
-           provided the anchors opt out of the body-wide hx-boost: a boosted
-           click would AJAX the file and swap its bytes into the page. #}
-        <div class="log-download-menu">
-            <button class="btn btn-ghost btn-sm" type="button" onclick="document.getElementById('log-download-options').classList.toggle('open')" title="Download logs">Download ▾</button>
-            <div class="log-download-options" id="log-download-options">
-                <a class="log-download-option" hx-boost="false" href="/api/logs/export?range=today">Today</a>
-                <a class="log-download-option" hx-boost="false" href="/api/logs/export?range=7d">Last 7 days</a>
-                <a class="log-download-option" hx-boost="false" href="/api/logs/export?range=30d">Last 30 days</a>
-                <a class="log-download-option" hx-boost="false" href="/api/logs/export?range=all">All</a>
-            </div>
-        </div>
-        <button class="btn btn-ghost btn-sm" onclick="clearLogs()" title="Clear all logs">Clear</button>
     </div>
+    {# No fields for the time range yet, though `/system` takes one
+       (`from`, `to`; `models::log::time_bound`) and the page links
+       carry it. The two fields that were here read in UTC, the clock
+       the Time column shows, beside a browser control that speaks
+       local time, and the owner found it did not work properly. It
+       comes back once the log's times are shown in local time. #}
+</form>
+
+<div id="logs-panel" data-page="{{ log_page }}">
+<div class="results-bar">
+    <p class="results-count">{{ log_count }} entr{% if log_count == 1 %}y{% else %}ies{% endif %}</p>
 </div>
 
-<div class="logs-container" id="logs-container">
-    <table class="log-table" id="log-table">
+<div id="logs-container">
+    <table class="results-table log-table" id="log-table">
         <thead>
             <tr>
                 <th class="log-col-time">Time</th>
                 <th class="log-col-level">Level</th>
                 <th class="log-col-cat">Category</th>
                 <th class="log-col-msg">Message</th>
+                <th class="log-col-copy"></th>
             </tr>
         </thead>
         <tbody id="log-tbody">
@@ -115,31 +164,25 @@
         </tbody>
     </table>
     {% if logs.is_empty() %}
-    <div class="logs-empty">No log entries matching filters.</div>
+    <div class="empty-state"><p>No log entries match.</p></div>
     {% endif %}
 </div>
 
 {# Numbered pages, 200 entries each, over the active filter. Every
    link and the jump box carry `log_filter_qs`. #}
 {% if log_pages > 1 %}
-<nav class="logs-pagination" aria-label="Log pages">
-    {% if let Some(prev) = log_prev_page %}
-    <a class="btn btn-ghost btn-sm" href="/system?tab=logs&page={{ prev }}{{ log_filter_qs }}" hx-get="/system?tab=logs&page={{ prev }}{{ log_filter_qs }}" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true">&larr; Newer</a>
-    {% endif %}
-    <div class="logs-page-links">
+<nav class="pager logs-pager" aria-label="Log pages">
+    {# The app's pager (base.css `.pager`, as on the Search page): an
+       arrow back, the numbers, an arrow on, and here a box to jump to
+       a page. Page 1 is the newest entries. #}
+    {% if let Some(prev) = log_prev_page %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="/system?tab=logs&page={{ prev }}{{ log_filter_qs }}" hx-get="/system?tab=logs&page={{ prev }}{{ log_filter_qs }}" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true" rel="prev" aria-label="Newer entries" title="Newer entries"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></span>{% endif %}
     {% for link in log_page_links %}
-        {% if link.gap %}
-        <span class="logs-page-gap" aria-hidden="true">&hellip;</span>
-        {% else if link.current %}
-        <span class="btn btn-secondary btn-sm logs-page-current" aria-current="page">{{ link.number }}</span>
-        {% else %}
-        <a class="btn btn-ghost btn-sm" href="/system?tab=logs&page={{ link.number }}{{ log_filter_qs }}" hx-get="/system?tab=logs&page={{ link.number }}{{ log_filter_qs }}" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true">{{ link.number }}</a>
-        {% endif %}
-    {% endfor %}
-    </div>
-    {% if let Some(next) = log_next_page %}
-    <a class="btn btn-ghost btn-sm" href="/system?tab=logs&page={{ next }}{{ log_filter_qs }}" hx-get="/system?tab=logs&page={{ next }}{{ log_filter_qs }}" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true">Older &rarr;</a>
+    {% if link.gap %}<span class="pager-gap" aria-hidden="true">&hellip;</span>
+    {% else if link.current %}<span class="btn btn-secondary btn-sm pager-page" aria-current="page">{{ link.number }}</span>
+    {% else %}<a class="btn btn-ghost btn-sm pager-page" href="/system?tab=logs&page={{ link.number }}{{ log_filter_qs }}" hx-get="/system?tab=logs&page={{ link.number }}{{ log_filter_qs }}" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true">{{ link.number }}</a>
     {% endif %}
+    {% endfor %}
+    {% if let Some(next) = log_next_page %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="/system?tab=logs&page={{ next }}{{ log_filter_qs }}" hx-get="/system?tab=logs&page={{ next }}{{ log_filter_qs }}" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true" rel="next" aria-label="Older entries" title="Older entries"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 17l5-5-5-5"/><path d="M6 17l5-5-5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 17l5-5-5-5"/><path d="M6 17l5-5-5-5"/></svg></span>{% endif %}
     <form class="logs-jump" method="get" action="/system"
           hx-get="/system" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true"
           hx-on::config:request="dropEmptyLogParams(event)">
@@ -147,13 +190,16 @@
         {% if !filter_level.is_empty() %}<input type="hidden" name="level" value="{{ filter_level }}">{% endif %}
         {% if !filter_category.is_empty() %}<input type="hidden" name="category" value="{{ filter_category }}">{% endif %}
         {% if !filter_search.is_empty() %}<input type="hidden" name="search" value="{{ filter_search }}">{% endif %}
+        {% if !filter_from.is_empty() %}<input type="hidden" name="from" value="{{ filter_from }}">{% endif %}
+        {% if !filter_to.is_empty() %}<input type="hidden" name="to" value="{{ filter_to }}">{% endif %}
         <label for="logs-jump-page" class="logs-jump-label">Page</label>
-        <input type="number" id="logs-jump-page" name="page" class="log-filter-input logs-jump-input" min="1" max="{{ log_pages }}" value="{{ log_page }}" onchange="this.form.requestSubmit()">
+        <input type="number" id="logs-jump-page" name="page" class="logs-jump-input" min="1" max="{{ log_pages }}" value="{{ log_page }}" onchange="this.form.requestSubmit()">
         <span class="logs-jump-label">of {{ log_pages }}</span>
     </form>
 </nav>
 {% endif %}
 </div>{# /#logs-panel #}
+</div>{# /.logs-page #}
 
 {% else if tab == "rss" %}
 <div class="rss-panel">
@@ -170,10 +216,6 @@
         {% else %}
         <div class="form-hint">No RSS sync has been recorded yet.</div>
         {% endif %}
-        <div class="settings-inline-actions" style="margin-top:16px;">
-            <button type="button" class="btn btn-primary" onclick="runRssSync(this)">Sync RSS Now</button>
-            <span id="rss-sync-result" class="form-hint"></span>
-        </div>
     </div>
 
     <div class="cf-section">
@@ -225,64 +267,52 @@
            pagination strip only renders when at least one direction
            is reachable. #}
         {% if rss_older_id.is_some() || rss_before_id.is_some() %}
-        <div class="logs-pagination">
-            {% if rss_before_id.is_some() %}
-            <a class="btn btn-ghost btn-sm" href="/system?tab=rss">← Newest</a>
-            {% endif %}
-            {% if let Some(older) = rss_older_id %}
-            <a class="btn btn-ghost btn-sm" href="/system?tab=rss&before_id={{ older }}">Older →</a>
-            {% endif %}
-        </div>
+        <nav class="pager" aria-label="Pages of decisions">
+            {% if rss_before_id.is_some() %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="/system?tab=rss" aria-label="Newest decisions" title="Newest decisions"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></span>{% endif %}
+            {% if let Some(older) = rss_older_id %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="/system?tab=rss&before_id={{ older }}" rel="next" aria-label="Older decisions" title="Older decisions"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 17l5-5-5-5"/><path d="M6 17l5-5-5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 17l5-5-5-5"/><path d="M6 17l5-5-5-5"/></svg></span>{% endif %}
+        </nav>
         {% endif %}
     </div>
 </div>
 
 {% else if tab == "tasks" %}
-<div class="rss-panel">
-    <div class="cf-section">
-        {# The redundant "Scheduled tasks" h3 was dropped — the System
-           tab the user clicked is labeled "Scheduled Tasks" already,
-           and there's nothing else in the section header to anchor.
-           Section gets a one-liner hint instead so the page has a
-           reason to start where it does. #}
-        <p class="form-hint" style="margin:0 0 12px">Background jobs and when they last ran. Run now starts one right away.</p>
+{# The table is the page: the results table's recipe (pages/search.css)
+   at the page's width, as on Logs, under the toolbar that names the
+   section. It sat in a bordered box inside a card, a panel in a
+   panel. #}
         {% if scheduled_tasks.is_empty() %}
-        <div class="logs-empty">No scheduled task definitions registered yet.</div>
+        <div class="empty-state"><p>No scheduled tasks.</p></div>
         {% else %}
-        <div class="rss-table-wrap">
-            <table class="rss-table">
+            <table class="results-table task-table">
                 <thead>
                     <tr>
-                        <th>Task</th>
-                        <th>Schedule</th>
-                        <th>Enabled</th>
-                        <th class="nowrap">Last status</th>
-                        <th class="nowrap">Last run</th>
-                        <th>Detail</th>
-                        <th></th>
+                        <th class="task-name">Task</th>
+                        <th class="task-schedule">Schedule</th>
+                        <th class="task-last">Last run</th>
+                        <th>Result</th>
+                        <th class="task-action"></th>
                     </tr>
                 </thead>
                 <tbody>
+                    {# A mark only for what is not the usual: a task that
+                       is off, and a run that failed, warned or is still
+                       going. The table had an "enabled" and an "ok" tag
+                       on nearly every row. #}
                     {% for task in scheduled_tasks %}
                     <tr>
-                        <td title="{{ task.task_key }}">{{ task.display_name }}</td>
-                        <td>{{ task.schedule_label }}</td>
-                        <td>{% if task.enabled %}<span class="log-badge log-badge-info">enabled</span>{% else %}<span class="log-badge log-badge-warn">disabled</span>{% endif %}</td>
-                        <td>{% if task.last_status == "ok" %}<span class="log-badge log-badge-info">ok</span>{% else if task.last_status == "warn" %}<span class="log-badge log-badge-warn">warn</span>{% else if task.last_status == "error" %}<span class="log-badge log-badge-error">error</span>{% else if task.last_status == "running" %}<span class="log-badge log-badge-debug">running</span>{% else %}<span class="log-badge">{{ task.last_status }}</span>{% endif %}</td>
+                        <td class="task-name" title="{{ task.task_key }}">{{ task.display_name }}{% if !task.enabled %} <span class="pill pill-off">Disabled</span>{% endif %}</td>
+                        <td class="task-schedule">{{ task.schedule_label }}</td>
                         {# One relative time; the exact UTC stamp is the
                            tooltip. A task that has started but not
                            finished shows when it started. #}
-                        <td>{% if let Some(finished) = task.last_finished_at %}<span class="task-time nowrap" title="Finished {{ finished }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(finished) }}</span>{% else if let Some(started) = task.last_started_at %}<span class="task-time nowrap" title="Started {{ started }} UTC">running since {{ crate::services::relative_time::humanize_sqlite_short_now(started) }}</span>{% else %}<span class="task-time">never</span>{% endif %}</td>
-                        <td class="task-detail-cell" title="{{ task.last_detail }}"><div class="task-detail-text">{{ task.last_detail }}</div></td>
-                        <td><button type="button" class="btn btn-secondary btn-sm task-run-btn" onclick="forceRunTask(this, '{{ task.task_key }}')">Run now</button></td>
+                        <td class="task-last">{% if let Some(finished) = task.last_finished_at %}<span class="task-time nowrap" title="Finished {{ finished }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(finished) }}</span>{% else if let Some(started) = task.last_started_at %}<span class="task-time nowrap" title="Started {{ started }} UTC">since {{ crate::services::relative_time::humanize_sqlite_short_now(started) }}</span>{% else %}<span class="task-time">never</span>{% endif %}</td>
+                        <td class="task-detail-cell" title="{{ task.last_detail }}">{% if task.last_status == "error" %}<span class="pill pill-err">Failed</span>{% else if task.last_status == "warn" %}<span class="pill pill-warn">Warning</span>{% else if task.last_status == "running" %}<span class="pill pill-info">Running</span>{% endif %}<div class="task-detail-text">{{ task.last_detail }}</div></td>
+                        <td class="task-action"><button type="button" class="btn btn-secondary btn-sm task-run-btn" onclick="forceRunTask(this, '{{ task.task_key }}')">Run now</button></td>
                     </tr>
                     {% endfor %}
                 </tbody>
             </table>
-        </div>
         {% endif %}
-    </div>
-</div>
 {% else if tab == "review" %}
 <div class="rss-panel">
     <div class="cf-section">
@@ -293,7 +323,7 @@
            the source of truth for the copy. #}
         <div class="logs-empty" id="review-empty-state" {% if !review_entries.is_empty() %}hidden{% endif %}>
             <p>No episodes currently flagged for review.</p>
-            <p class="form-hint">Episodes land here when Ryokan is unsure of a file's source or resolution. Pick the right tag and apply it.</p>
+            <p class="form-hint">Episodes land here when Ryokan is unsure of a file's source or resolution.</p>
         </div>
         {% if !review_entries.is_empty() %}
         {# Bulk bar always visible — rows are pre-selected by default,
@@ -394,130 +424,43 @@
 {%~ include "partials/system/backup.html" ~%}
 {% else if tab == "debug" %}
 <div class="debug-panel">
-    {# The form wraps just the provider-fallback card. Maintenance and RSS
-       cards live outside the form since each of their buttons posts to
-       its own endpoint, and Save sits inside the one card it saves. #}
+    {# The form is the provider-fallback card, saved by the Save in the
+       page toolbar (`form="debug-settings-form"`), as a Settings section
+       is. The maintenance actions are outside it: each button posts to
+       its own endpoint and runs at once. #}
     <form id="debug-settings-form" method="post" action="/system" class="settings-form">
-        <div class="cf-section">
-            <div class="cf-section-header">
-                <h3>Provider fallback</h3>
-            </div>
+        {% call ui::card("Provider fallback") %}
             <p class="cf-section-desc">Skip AniList and use a fallback provider. For testing only.</p>
             <div class="setting-rows">
                 {% call ui::setting_row("Force MAL/Tenrai fallback for search and tracked fallback entries", "Entries without a MAL id stay on AniList.") %}
                     <input type="checkbox" name="force_mal_fallback" id="force_mal_fallback" {% if force_mal_fallback %}checked{% endif %}>
                 {% endcall %}
-                {% call ui::setting_row("Force Kitsu fallback for episode titles and air dates", "Only affects episode titles and air dates on series pages.") %}
+                {% call ui::setting_row("Force Kitsu fallback for episode titles and air dates") %}
                     <input type="checkbox" name="force_kitsu_fallback" id="force_kitsu_fallback" {% if force_kitsu_fallback %}checked{% endif %}>
                 {% endcall %}
             </div>
-            <div class="settings-inline-actions" style="margin-top: 16px">
-                <button type="submit" class="btn btn-primary">Save</button>
-            </div>
-        </div>
+        {% endcall %}
     </form>
 
-    <div class="cf-section">
-        <div class="cf-section-header">
-            <h3>Maintenance actions</h3>
-        </div>
-        <p class="cf-section-desc">Each action runs right away.</p>
-        <div class="debug-actions-group">
-            <div class="debug-action-row">
-                <button type="button" class="btn btn-secondary" onclick="rebuildAniListCache(this)">Rebuild metadata cache</button>
-                <span class="form-hint">Fetch fresh metadata for every series.</span>
-            </div>
-            <div class="debug-action-row">
-                <button type="button" class="btn btn-secondary" onclick="reconcileFallbacks(this)">Reconcile fallback entries</button>
-                <span class="form-hint">Move series added under a MAL or Kitsu id to their AniList entry when one exists.</span>
-            </div>
-            <div class="debug-action-row">
-                <button type="button" class="btn btn-secondary" onclick="classifyLibrary(this)">Classify imported files</button>
-                <span class="form-hint">Tag files that have no source and resolution tag yet. Useful after copying a library in by hand.</span>
-            </div>
-        </div>
-    </div>
-
-    <div class="cf-section">
-        <div class="cf-section-header">
-            <h3>RSS grab history</h3>
-        </div>
-        <p class="cf-section-desc">Forget which episodes the RSS poller already grabbed so it can grab them again.</p>
-        <div class="debug-action-row">
-            <button type="button" class="btn btn-secondary" onclick="clearRssHistory(this)">Clear grab history</button>
-        </div>
-    </div>
-
+    {# Each row's button is the small one a Scheduled Tasks row has
+       (Run now): it runs a job at once. Clear deletes something, so it
+       is the quiet red one. #}
+    {% call ui::card("Maintenance") %}
+        {% call ui::field("Rebuild metadata cache", field_hint = "Fetches fresh metadata for every series.") %}
+            <button type="button" class="btn btn-secondary btn-sm" onclick="rebuildAniListCache(this)">Rebuild</button>
+        {% endcall %}
+        {% call ui::field("Reconcile fallback entries", field_hint = "Moves series added under a MAL or Kitsu id to their AniList entry when one exists.") %}
+            <button type="button" class="btn btn-secondary btn-sm" onclick="reconcileFallbacks(this)">Reconcile</button>
+        {% endcall %}
+        {% call ui::field("Classify imported files", field_hint = "Tags files that have no source and resolution tag yet.") %}
+            <button type="button" class="btn btn-secondary btn-sm" onclick="classifyLibrary(this)">Classify</button>
+        {% endcall %}
+        {% call ui::field("Clear RSS grab history", field_hint = "Lets RSS grab episodes it has already grabbed.") %}
+            <button type="button" class="btn btn-danger-quiet btn-sm" onclick="clearRssHistory(this)">Clear</button>
+        {% endcall %}
+    {% endcall %}
 </div>
 
-{% else if tab == "credits" %}
-<!-- Credits Tab — colophon-style attribution. Prose sections for the
-     single-entry items; a lede + roster hybrid for the metadata
-     section where cramming 4 providers into one paragraph read as
-     dense link-noise. -->
-<div class="credits-content">
-    <section class="credits-section">
-        <h3>Where the titles come from</h3>
-        <p>
-            Series identity, episode counts, airing status, titles in three languages, and the relationship graphs that let Ryokan follow a franchise through its sequels all come from <a href="https://anilist.co" target="_blank" rel="noopener noreferrer">AniList</a>.
-        </p>
-        <p>
-            AniList gets rate-limited or goes down occasionally, and its per-episode titles (sourced from Crunchyroll) are brittle: on multi-season series they usually only surface for season one. Ryokan fills those gaps by calling <a href="https://myanimelist.net" target="_blank" rel="noopener noreferrer">MyAnimeList</a> through <a href="https://tenrai.org" target="_blank" rel="noopener noreferrer">Tenrai</a>, a free community continuation of <a href="https://jikan.moe" target="_blank" rel="noopener noreferrer">Jikan</a>'s unofficial API. <a href="https://kitsu.app" target="_blank" rel="noopener noreferrer">Kitsu</a> is only consulted when MAL also doesn't return titles for a given series.
-        </p>
-    </section>
-
-    <section class="credits-section">
-        <h3>Where the releases come from</h3>
-        <p>
-            Ryokan's built-in search reads <a href="https://nyaa.si" target="_blank" rel="noopener noreferrer">Nyaa</a> directly: a public indexer, no gatekeeping, curated by community tags and the honor system. Private trackers and Usenet arrive through the torznab and newznab indexers you add from <a href="https://prowlarr.com" target="_blank" rel="noopener noreferrer">Prowlarr</a> or <a href="https://github.com/Jackett/Jackett" target="_blank" rel="noopener noreferrer">Jackett</a>, direct RSS feeds such as <a href="https://subsplease.org" target="_blank" rel="noopener noreferrer">SubsPlease</a>'s, and announces pushed by <a href="https://autobrr.com" target="_blank" rel="noopener noreferrer">autobrr</a>. Every source merges into one ranked list.
-        </p>
-    </section>
-
-    <section class="credits-section">
-        <h3>The shortlist</h3>
-        <p>
-            <a href="https://releases.moe" target="_blank" rel="noopener noreferrer">SeaDex</a> is a community-maintained list of best-available anime releases, keyed by AniList ID. Ryokan reads it either as a score boost on matching releases, or as an opinionated "pick this group" rule via the <code>Ryokan.SeaDexBestSpecification</code> Custom Format. Without SeaDex there's no shortcut to good release groups, just scoring heuristics and whatever groups the user already trusts.
-        </p>
-    </section>
-
-    <section class="credits-section">
-        <h3>The mapping problem</h3>
-        <p>
-            Seerr and other *arr-shaped tools hand Ryokan requests keyed by TMDB. AniList doesn't speak TMDB. The bridge is <a href="https://github.com/anibridge/anibridge-mappings" target="_blank" rel="noopener noreferrer">anibridge-mappings</a>, a community-maintained dataset of TMDB ↔ TVDB ↔ AniList IDs that Ryokan caches locally and refreshes daily. MIT-licensed (<a href="/static/licenses/anibridge-mappings-LICENSE.txt" target="_blank" rel="noopener noreferrer">license text</a>).
-        </p>
-    </section>
-
-    <section class="credits-section">
-        <h3>Continuous numbering</h3>
-        <p>
-            Fansub groups often number a sequel as if the show never ended, so episode 105 of "Dragon Ball Kai" is really episode 7 of the 2014 series. Ryokan works that offset out from AniList's sequel chain, and where that chain is missing a link it defers to <a href="https://github.com/erengy/anime-relations" target="_blank" rel="noopener noreferrer">anime-relations</a>, the community-maintained redirect table behind Taiga. A snapshot ships inside Ryokan and is refreshed with each release. Public domain (<a href="/static/licenses/anime-relations-LICENSE.txt" target="_blank" rel="noopener noreferrer">CC0</a>).
-        </p>
-    </section>
-
-    <section class="credits-section">
-        <h3>Custom formats</h3>
-        <p>
-            On a fresh install, Ryokan ships eight Custom Formats already baked in. Their shape and their release-group tiers follow <a href="https://trash-guides.info" target="_blank" rel="noopener noreferrer">TRaSH Guides</a>, the de-facto quality reference for the whole *arr ecosystem, and any TRaSH Custom Format pastes straight in. You can edit them, delete them, or reset to defaults from Settings → Custom Formats. MIT-licensed (<a href="/static/licenses/trash-guides-LICENSE.txt" target="_blank" rel="noopener noreferrer">license text</a>).
-        </p>
-    </section>
-
-    <section class="credits-section">
-        <h3>Under the hood</h3>
-        <p>
-            Every page is driven by <a href="https://htmx.org" target="_blank" rel="noopener noreferrer">htmx</a>, vendored so Ryokan never loads a script from a CDN. Release names are tokenized by <a href="https://github.com/erengy/anitomy" target="_blank" rel="noopener noreferrer">anitomy</a>, compiled in through its Rust bindings under the Mozilla Public License 2.0. Every Rust crate Ryokan ships with is listed, with its license text, in the <a href="https://github.com/johnthreekay/Ryokan/blob/main/licenses/THIRD_PARTY_LICENSES.html" target="_blank" rel="noopener noreferrer">third-party notices</a> in the repository.
-        </p>
-    </section>
-
-    <section class="credits-section">
-        <h3>Fonts used</h3>
-        <p>
-            The brand mark, page headers, and series titles are set in <a href="https://fonts.google.com/specimen/Murecho" target="_blank" rel="noopener noreferrer">Murecho</a>, a variable mincho-adjacent typeface by Positype. Self-hosted under <code>static/fonts/</code>, licensed <a href="/static/fonts/Murecho-OFL.txt" target="_blank" rel="noopener noreferrer">SIL Open Font License 1.1</a>.
-        </p>
-        <p>
-            Everything else is set in <a href="https://fonts.google.com/specimen/Noto+Sans" target="_blank" rel="noopener noreferrer">Noto Sans</a>, with Japanese text from <a href="https://fonts.google.com/specimen/Noto+Sans+JP" target="_blank" rel="noopener noreferrer">Noto Sans JP</a> and tags, numbers, and paths in <a href="https://fonts.google.com/specimen/Noto+Sans+Mono" target="_blank" rel="noopener noreferrer">Noto Sans Mono</a>, all from the Noto project by Google and Adobe. Self-hosted under <code>static/fonts/</code>, licensed under the SIL Open Font License 1.1 (<a href="/static/fonts/NotoSans-OFL.txt" target="_blank" rel="noopener noreferrer">Noto Sans</a>, <a href="/static/fonts/NotoSansJP-OFL.txt" target="_blank" rel="noopener noreferrer">Noto Sans JP</a>, <a href="/static/fonts/NotoSansMono-OFL.txt" target="_blank" rel="noopener noreferrer">Noto Sans Mono</a>).
-        </p>
-    </section>
-</div>
 {% endif %}
 
 </div>{# /.tabbed-content #}
