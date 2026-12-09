@@ -47,6 +47,7 @@ The Nyaa card cannot be removed, but you can click it to:
 - choose between English-translated releases and all anime for automatic grabs
 - send its grabs to a specific torrent client
 - restrict searches to one uploader. A series can set its own under **Restrict to Nyaa uploader** in its **Edit** dialog.
+- choose the order the Search page starts in. **Best score** ranks each page of Nyaa's newest results by Ryokan's score. **Upload date** is Nyaa's own order, newest first. Seeders, leechers, downloads and size are there too. You can pick another order on the Search page at any time.
 
 ### autobrr webhook
 

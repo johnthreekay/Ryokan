@@ -21,17 +21,16 @@ static DUB_RE: LazyLock<Regex> =
 /// "why this score" UI can show users exactly what happened.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ScoreComponent {
-    /// Short label — displayed as the left-column "what" in the UI
-    /// breakdown table (e.g. "Seeders", "Preferred Group",
-    /// "Resolution Match").
+    /// What counted, in sentence case: "Seeders", "Preferred group".
+    /// These are the names `docs/scoring.md` lists.
     pub label: String,
     /// Signed point contribution. Positive = bonus, negative =
     /// penalty. Sum of all `delta`s in a breakdown equals the total
     /// score — invariant pinned by tests.
     pub delta: i32,
-    /// Optional free-text detail for the UI tooltip / secondary row
-    /// ("3 of N preferred", "1000+ seeders", etc.). Keeps the label
-    /// concise while still giving users the full picture.
+    /// The value behind it, when there is one, and nothing the label
+    /// already says: "190" beside Seeders, "1080p" beside Preferred
+    /// resolution. Shown dim at the end of the label's line.
     pub detail: Option<String>,
 }
 
@@ -43,6 +42,48 @@ impl ScoreComponent {
             detail,
         }
     }
+
+    /// The contribution with its sign, as the breakdown prints it:
+    /// "+30", "-15", "0".
+    pub fn signed(&self) -> String {
+        if self.delta > 0 {
+            format!("+{}", self.delta)
+        } else {
+            self.delta.to_string()
+        }
+    }
+
+    /// The breakdown's color class for the contribution.
+    pub fn sign_class(&self) -> &'static str {
+        match self.delta {
+            d if d > 0 => "sc-delta-pos",
+            0 => "sc-delta-zero",
+            _ => "sc-delta-neg",
+        }
+    }
+}
+
+/// A breakdown in the order it is shown: the largest contribution
+/// first, penalties last. The stored order is the order the rules ran
+/// in, which reads as no order at all (+30, +20, +15, +10, +15, +10).
+/// Ties keep the rules' order.
+pub fn breakdown_by_size(parts: &[ScoreComponent]) -> Vec<&ScoreComponent> {
+    let mut sorted: Vec<&ScoreComponent> = parts.iter().collect();
+    sorted.sort_by_key(|c| std::cmp::Reverse(c.delta));
+    sorted
+}
+
+/// A count with thousands separators ("10,562").
+pub(crate) fn group_digits(n: i32) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if n < 0 { format!("-{out}") } else { out }
 }
 
 /// Score a search result based on multiple factors.
@@ -104,15 +145,15 @@ pub fn score_result_with_breakdown(
 
     // Seeders.
     if r.seeders > 100 {
-        add("Seeders", 30, Some(format!("{} seeders (>100)", r.seeders)));
+        add("Seeders", 30, Some(group_digits(r.seeders)));
     } else if r.seeders > 50 {
-        add("Seeders", 25, Some(format!("{} seeders (>50)", r.seeders)));
+        add("Seeders", 25, Some(group_digits(r.seeders)));
     } else if r.seeders > 10 {
-        add("Seeders", 20, Some(format!("{} seeders (>10)", r.seeders)));
+        add("Seeders", 20, Some(group_digits(r.seeders)));
     } else if r.seeders > 0 {
-        add("Seeders", 10, Some(format!("{} seeders", r.seeders)));
+        add("Seeders", 10, Some(group_digits(r.seeders)));
     } else {
-        add("Seeders", -10, Some("zero seeders".to_string()));
+        add("Seeders", -10, Some("none".to_string()));
     }
 
     // Preferred group. Earlier entries are stronger preferences.
@@ -128,23 +169,15 @@ pub fn score_result_with_breakdown(
             if let Some(idx) = matched_index {
                 let delta = 140 - (idx * 20);
                 add(
-                    "Preferred Group",
+                    "Preferred group",
                     delta,
-                    Some(format!("[{}] rank {} of preferred list", r.group, idx + 1)),
+                    Some(format!("{}, number {} on your list", r.group, idx + 1)),
                 );
             } else {
-                add(
-                    "Non-Preferred Group",
-                    -15,
-                    Some(format!("[{}] not in preferred list", r.group)),
-                );
+                add("Non-preferred group", -15, Some(r.group.clone()));
             }
         } else {
-            add(
-                "No Group Tag",
-                -10,
-                Some("release title has no [Group] prefix".to_string()),
-            );
+            add("No group tag", -10, None);
         }
     }
 
@@ -157,25 +190,25 @@ pub fn score_result_with_breakdown(
         && let Some((delta, detail)) =
             revision_bonus(crate::services::media::parse_release_revision(&r.title))
     {
-        add("Release Revision", delta, Some(detail));
+        add("Release revision", delta, Some(detail));
     }
     // Preferred resolution.
     if !opts.preferred_resolution.is_empty() && r.resolution == opts.preferred_resolution {
         add(
-            "Preferred Resolution",
+            "Preferred resolution",
             20,
-            Some(format!("{} matches preferred", r.resolution)),
+            Some(format!("{}p", r.resolution)),
         );
     }
 
     // Batch bonus.
     if r.is_batch {
-        add("Batch Release", 15, None);
+        add("Batch release", 15, None);
     }
 
     // Trusted bonus.
     if r.is_trusted {
-        add("Trusted Uploader", 10, None);
+        add("Trusted uploader", 10, None);
     }
 
     // Encoding/source quality.
@@ -193,9 +226,9 @@ pub fn score_result_with_breakdown(
         || lower.contains("(bd")
     {
         add(
-            "Encoding / Source Quality",
+            "Encoding / source quality",
             5,
-            Some("10bit / x265 / HEVC / BluRay keyword in title".to_string()),
+            Some("10-bit, HEVC or BluRay in the title".to_string()),
         );
     }
 
@@ -222,43 +255,31 @@ pub fn score_result_with_breakdown(
     if prefer_subs {
         if is_dub {
             add(
-                "Dub / Dual Audio Penalty",
+                "Dub / dual audio penalty",
                 -15,
-                Some("user prefers subs; release flagged as dub/dual".to_string()),
+                Some("you prefer subs".to_string()),
             );
         }
     } else if is_dub {
         add(
-            "Dub / Dual Audio Bonus",
+            "Dub / dual audio bonus",
             15,
-            Some("user prefers dubs".to_string()),
+            Some("you prefer dubs".to_string()),
         );
     }
 
     // Downloads popularity.
     if r.downloads > 10000 {
-        add(
-            "Downloads",
-            15,
-            Some(format!("{} downloads (>10k)", r.downloads)),
-        );
+        add("Downloads", 15, Some(group_digits(r.downloads)));
     } else if r.downloads > 5000 {
-        add(
-            "Downloads",
-            10,
-            Some(format!("{} downloads (>5k)", r.downloads)),
-        );
+        add("Downloads", 10, Some(group_digits(r.downloads)));
     } else if r.downloads > 1000 {
-        add(
-            "Downloads",
-            5,
-            Some(format!("{} downloads (>1k)", r.downloads)),
-        );
+        add("Downloads", 5, Some(group_digits(r.downloads)));
     }
 
     // Small batch bonus (under ~25GB).
     if r.is_batch && r.size_bytes > 0 && r.size_bytes < 25 * 1024 * 1024 * 1024 {
-        add("Compact Batch", 10, Some("batch under 25 GiB".to_string()));
+        add("Compact batch", 10, Some("under 25 GiB".to_string()));
     }
 
     (total, parts)
@@ -365,7 +386,7 @@ mod tests {
         assert!(
             parts
                 .iter()
-                .any(|p| p.label == "Release Revision" && p.delta == 10)
+                .any(|p| p.label == "Release revision" && p.delta == 10)
         );
         let opts = SearchOptions {
             prefer_revisions: false,
@@ -374,7 +395,7 @@ mod tests {
         let (plain_score, _) = score_result_with_breakdown(&plain, &opts, true);
         let (v2_score, parts) = score_result_with_breakdown(&v2, &opts, true);
         assert_eq!(v2_score, plain_score);
-        assert!(parts.iter().all(|p| p.label != "Release Revision"));
+        assert!(parts.iter().all(|p| p.label != "Release revision"));
     }
 
     fn result(seeders: i32, title: &str) -> SearchResult {
@@ -592,7 +613,7 @@ mod tests {
         r.size_bytes = size_bytes;
         let (_total, parts) = score_result_with_breakdown(&r, &opts(), true);
         assert_eq!(
-            delta_of(&parts, "Compact Batch"),
+            delta_of(&parts, "Compact batch"),
             expected,
             "is_batch={is_batch} size_bytes={size_bytes} should produce {:?}",
             expected
@@ -638,7 +659,7 @@ mod tests {
         let (_total, parts) = score_result_with_breakdown(&r, &opts(), true);
         let encoding = parts
             .iter()
-            .find(|c| c.label == "Encoding / Source Quality");
+            .find(|c| c.label == "Encoding / source quality");
         assert!(
             encoding.is_some(),
             "title {title:?} must trigger the encoding-quality bonus"
@@ -656,7 +677,7 @@ mod tests {
         let r = result(0, "[G] Show 01 (1080p).mkv");
         let (_total, parts) = score_result_with_breakdown(&r, &opts(), true);
         assert!(
-            parts.iter().all(|c| c.label != "Encoding / Source Quality"),
+            parts.iter().all(|c| c.label != "Encoding / source quality"),
             "no encoding keyword in title — bonus must not fire"
         );
     }
@@ -673,7 +694,7 @@ mod tests {
     fn dual_audio_keyword_each_alone_triggers_dub_penalty(#[case] title: &str) {
         let r = result(0, title);
         let (_total, parts) = score_result_with_breakdown(&r, &opts(), true);
-        let dub = parts.iter().find(|c| c.label == "Dub / Dual Audio Penalty");
+        let dub = parts.iter().find(|c| c.label == "Dub / dual audio penalty");
         assert!(
             dub.is_some(),
             "title {title:?} must trigger the dub/dual penalty"
@@ -693,7 +714,7 @@ mod tests {
         let r = result(0, title);
         let (_total, parts) = score_result_with_breakdown(&r, &opts(), true);
         assert!(
-            parts.iter().any(|c| c.label == "Dub / Dual Audio Penalty"),
+            parts.iter().any(|c| c.label == "Dub / dual audio penalty"),
             "title {title:?} must be detected as dub/dual"
         );
     }
@@ -708,14 +729,14 @@ mod tests {
         let (_, parts_subs) = score_result_with_breakdown(&r, &opts(), true);
         let penalty = parts_subs
             .iter()
-            .find(|c| c.label == "Dub / Dual Audio Penalty")
+            .find(|c| c.label == "Dub / dual audio penalty")
             .expect("penalty present");
         assert_eq!(penalty.delta, -15);
 
         let (_, parts_dubs) = score_result_with_breakdown(&r, &opts(), false);
         let bonus = parts_dubs
             .iter()
-            .find(|c| c.label == "Dub / Dual Audio Bonus")
+            .find(|c| c.label == "Dub / dual audio bonus")
             .expect("bonus present");
         assert_eq!(bonus.delta, 15);
     }
@@ -743,10 +764,10 @@ mod tests {
             ..SearchOptions::default()
         };
         let (_total, parts) = score_result_with_breakdown(&r, &opts_case, true);
-        let pr = parts.iter().find(|c| c.label == "Preferred Resolution");
+        let pr = parts.iter().find(|c| c.label == "Preferred resolution");
         if expect_bonus {
             assert_eq!(
-                pr.expect("Preferred Resolution must be present").delta,
+                pr.expect("Preferred resolution must be present").delta,
                 20,
                 "matching preferred must add exactly +20"
             );
@@ -762,7 +783,7 @@ mod tests {
     fn non_preferred_group_penalty_is_exactly_minus_15() {
         // Pin line 121's `delete -` on -15. The release has a
         // [Group] tag that's NOT in the preferred list, so the
-        // "Non-Preferred Group" branch fires.
+        // "Non-preferred group" branch fires.
         let mut r = result(50, "[OtherGroup] Show - 01.mkv");
         r.group = "OtherGroup".to_string();
         let opts_case = SearchOptions {
@@ -772,15 +793,15 @@ mod tests {
         let (_, parts) = score_result_with_breakdown(&r, &opts_case, true);
         let np = parts
             .iter()
-            .find(|c| c.label == "Non-Preferred Group")
-            .expect("Non-Preferred Group present");
+            .find(|c| c.label == "Non-preferred group")
+            .expect("Non-preferred group present");
         assert_eq!(np.delta, -15, "non-preferred-group penalty must be -15");
     }
 
     #[test]
     fn no_group_tag_penalty_is_exactly_minus_10() {
         // Pin line 128's `delete -` on -10. The release has an empty
-        // group field, so the "No Group Tag" branch fires.
+        // group field, so the "No group tag" branch fires.
         let mut r = result(50, "Show - 01.mkv");
         r.group = String::new();
         let opts_case = SearchOptions {
@@ -790,8 +811,8 @@ mod tests {
         let (_, parts) = score_result_with_breakdown(&r, &opts_case, true);
         let ng = parts
             .iter()
-            .find(|c| c.label == "No Group Tag")
-            .expect("No Group Tag present");
+            .find(|c| c.label == "No group tag")
+            .expect("No group tag present");
         assert_eq!(ng.delta, -10, "no-group-tag penalty must be -10");
     }
 
@@ -883,7 +904,7 @@ mod tests {
         let (_, parts) = score_result_with_breakdown(&r, &opts, true);
         let group_comp = parts
             .iter()
-            .find(|c| c.label == "Preferred Group")
+            .find(|c| c.label == "Preferred group")
             .expect("preferred group component missing");
         assert_eq!(group_comp.delta, 120); // 140 - (1 * 20)
         assert!(
@@ -891,7 +912,7 @@ mod tests {
                 .detail
                 .as_deref()
                 .unwrap_or("")
-                .contains("rank 2")
+                .contains("number 2")
         );
     }
 }

@@ -1,5 +1,11 @@
 //! TTL sweep for stale `pending_grabs` rows (issue #83).
 //!
+//! The picker now cancels a preview itself whenever it is closed
+//! without Confirm, or its page goes away (`POST /api/grab/cancel`),
+//! so the rows this sweep still finds are the ones whose browser
+//! could not say so: it died, or lost the network. What follows is
+//! what happens to those.
+//!
 //! Implements plan decision #3's "auto-commit on walkaway" shape:
 //! when a modal's heartbeat lapses, the torrent is still a user-
 //! intended download (they hit Grab), so we resume it with every

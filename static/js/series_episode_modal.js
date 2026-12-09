@@ -241,7 +241,7 @@ function renderGrabHistory(entries, epNum) {
             <td style="white-space:nowrap;color:var(--text-dim)">${escHtml(e.grabbed_at)}</td>
             <td class="${st.cls}" data-history-id="${e.id}"${st.title ? ` title="${escHtml(st.title)}"` : ''}>${escHtml(st.text)}${st.detail ? `<div class="grab-state-detail">${escHtml(st.detail)}</div>` : ''}</td>
             <td>${canFail ? `
-                <button class="btn-mark-failed" onclick="markEpisodeFailed(${e.id}, ${epNum}, this)">Mark Failed</button>
+                <button class="btn btn-sm btn-flat btn-flat-danger" onclick="markEpisodeFailed(${e.id}, ${epNum}, this)">Mark Failed</button>
             ` : ''}</td>
         </tr>`;
     }

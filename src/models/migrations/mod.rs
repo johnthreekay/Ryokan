@@ -3146,6 +3146,13 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // The Search page's order when its address names none: a
+    // `handlers::search::SearchSort` slug. `score` is what the page
+    // always did.
+    sqlx::query("ALTER TABLE config ADD COLUMN search_default_sort TEXT NOT NULL DEFAULT 'score'")
+        .execute(db)
+        .await
+        .ok();
     // Before the switch, RSS refused every group off a non-empty
     // Preferred Group list. Turn the switch on once for an install that
     // has a list, so RSS goes on filtering; the other automatic paths

@@ -104,7 +104,7 @@ body {
     padding: 6px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-accent);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius);
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
@@ -259,12 +259,6 @@ body {
     color: var(--accent);
 }
 
-/* A toolbar button that destroys something (Recycle Bin's Empty)
-   turns red under the pointer, as the series page's Delete does. */
-.page-toolbar .toolbar-danger:hover:not(:disabled) {
-    color: var(--red);
-}
-
 /* The group held against the right edge: what changes the view or the
    thing itself (the library's Sort and Filter, the series page's
    Episode monitoring, Edit and Delete). What acts on the page's
@@ -301,8 +295,10 @@ body {
        chip. A flat button has no chip, and with that padding the
        library's four no longer fit one row; the 44px floor keeps an
        icon-only one a full touch target (`.btn.btn-flat` to outrank
-       the series page's own 40px floor). */
-    .page-toolbar .btn.btn-flat {
+       the series page's own 40px floor). The file picker's bar is the
+       same kind of bar, and its three controls fit one row this way. */
+    .page-toolbar .btn.btn-flat,
+    .grab-picker-toolbar .btn.btn-flat {
         min-width: 44px;
         padding-left: 10px;
         padding-right: 10px;

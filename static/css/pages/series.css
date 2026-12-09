@@ -126,17 +126,6 @@
     justify-content: flex-end;
 }
 
-.remove-series-modal .btn-danger {
-    background: var(--red);
-    color: var(--bg);
-    border: 1px solid var(--red);
-}
-
-.remove-series-modal .btn-danger:hover {
-    background: var(--red-hover);
-    border-color: var(--red-hover);
-}
-
 .detail-banner {
     position: relative;
     /* Full-bleed across the area beside the sidebar. `--shell-inset`
@@ -186,7 +175,7 @@
 
 .detail-cover img {
     width: 100%;
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-sm);
     box-shadow: 0 8px 32px rgba(0,0,0,0.5);
 }
 
@@ -315,13 +304,8 @@
 .detail-path svg { flex-shrink: 0; }
 
 /* ── Series toolbar ───────────────────────────────────────────────
-   The page toolbar's buttons on this page. Delete is an ordinary
-   toolbar button until it is pointed at, when its label and icon turn
-   red over the same faint block as the others; the confirm dialog it
-   opens is where the weight goes. */
-.series-toolbar .series-toolbar-delete:hover:not(:disabled) {
-    color: var(--red);
-}
+   The page toolbar's buttons on this page. Delete is `.btn-flat-danger`
+   (forms.css): an ordinary toolbar button until it is pointed at. */
 
 /* Below this width the six labelled buttons no longer fit on one row
    beside the sidebar: they keep their icons and tooltips and drop the
@@ -920,7 +904,7 @@ html:not([data-ep-hide]) .ep-col-size {
     overflow: hidden;
     background: var(--bg-elevated);
     border: 1px solid var(--border-accent);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-sm);
     box-shadow: 0 0 0 1px rgba(255,255,255,0.02) inset;
     transition: border-color 0.2s ease-out, box-shadow 0.2s ease-out;
 }
@@ -1234,7 +1218,7 @@ html:not([data-ep-hide]) .ep-col-size {
     overflow-y: auto;
     margin-top: 4px;
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--radius-sm);
 }
 
 .grab-history-table {
@@ -1299,21 +1283,6 @@ html:not([data-ep-hide]) .ep-col-size {
     white-space: nowrap;
 }
 
-.btn-mark-failed {
-    font-size: 11px;
-    padding: 3px 8px;
-    background: rgba(var(--red-rgb), 0.1);
-    color: var(--red);
-    border: 1px solid rgba(var(--red-rgb), 0.3);
-    border-radius: var(--radius);
-    cursor: pointer;
-    transition: background 0.15s;
-}
-
-.btn-mark-failed:hover { background: rgba(var(--red-rgb), 0.2); }
-
-.btn-mark-failed:disabled { opacity: 0.5; cursor: default; }
-
 /* Inline save-status pill returned by the HTMX-aware
    `set_search_overrides` handler. Replaces the JS-driven status text
    that lived at `series_config.js::saveSeriesSearchOverrides`. The OK
@@ -1323,7 +1292,7 @@ html:not([data-ep-hide]) .ep-col-size {
 .save-status-pill {
     display: inline-block;
     padding: 2px 8px;
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-pill);
     font-size: 12px;
     font-weight: 500;
 }
@@ -1343,20 +1312,4 @@ html:not([data-ep-hide]) .ep-col-size {
     0%, 60% { opacity: 1; }
     100% { opacity: 0; }
 }
-
-.btn-delete-file {
-    background: rgba(var(--red-rgb), 0.1);
-    color: var(--red);
-    border: 1px solid rgba(var(--red-rgb), 0.3);
-    padding: 7px 14px;
-    font-size: 13px;
-    border-radius: var(--radius);
-    cursor: pointer;
-    font-weight: 600;
-    transition: background 0.15s;
-}
-
-.btn-delete-file:hover { background: rgba(var(--red-rgb), 0.22); }
-
-.btn-delete-file:disabled { opacity: 0.5; cursor: default; }
 

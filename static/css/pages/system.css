@@ -101,7 +101,7 @@
     min-width: 140px;
     background: var(--bg-elevated);
     border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius);
     box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
     z-index: 10;
 }
@@ -239,7 +239,7 @@
 
 .logs-container {
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--radius-sm);
     overflow: hidden;
     /* Leave room under the box for the page strip (about 50px plus its
        top margin), so the numbered pages are visible without scrolling

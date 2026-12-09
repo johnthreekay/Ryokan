@@ -832,10 +832,7 @@ async fn main() {
             "/series/{anilist_id}",
             get(handlers::library::pages::series_detail),
         )
-        .route(
-            "/search",
-            get(handlers::search::search_page).post(handlers::search::search_submit),
-        )
+        .route("/search", get(handlers::search::search_page))
         .route(
             "/api/anilist/search",
             get(handlers::library::search::anilist_search),
@@ -1021,7 +1018,6 @@ async fn main() {
         .route("/api/search/page", get(handlers::search::search_page_api))
         // The Search page's "Load more": the same search, answered
         // with rendered rows and cards.
-        .route("/search/more", get(handlers::search::search_more))
         .route("/api/torrents", get(handlers::search::get_torrents))
         .route("/downloads", get(handlers::downloads::downloads_page))
         // The queue's rows again, for the page's five-second poll.

@@ -306,7 +306,7 @@
     word-break: break-word;
     background: rgba(var(--red-rgb), 0.06);
     padding: 4px 8px;
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     margin-top: 4px;
 }
 
@@ -771,7 +771,7 @@
     padding: 12px 14px;
     background: rgba(var(--accent-rgb), 0.08);
     border-left: 3px solid var(--accent);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     font-size: 13px;
     color: var(--text);
     line-height: 1.55;

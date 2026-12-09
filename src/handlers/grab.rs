@@ -120,6 +120,99 @@ pub struct PreviewFile {
     /// grab keeps only the missing episodes.
     #[serde(default)]
     pub episodes: Vec<i32>,
+    /// Why the file is not part of the show, or empty when it is
+    /// ([`file_extra_tags`]). Filled when the list is served, like
+    /// `episodes`. The picker's Select and Deselect menus have a row for
+    /// each tag the release holds, and its first selection leaves out
+    /// every file that has a tag other than `folder`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<String>,
+}
+
+/// Why a torrent file is not part of the show, for the picker. A file
+/// can have more than one reason (`Extras/Show - NCOP1.mkv` is an
+/// opening and sits in an extras folder), and each is a tag:
+///
+/// - `file`: not media at all (a readme, an NFO, a picture);
+/// - `sample`: a sample (the word at either end of the name);
+/// - `credits`: the name says opening or ending, creditless or not
+///   (`NCOP1`, `NCED 02`, `OP2`, `Creditless ED`);
+/// - `promo`: the name says another kind of extra by the release-title
+///   parser's reading (a preview, trailer, commercial or menu);
+/// - `folder`: it sits under an extras folder and its name does not
+///   make it a special.
+///
+/// None for an episode, a special, or a file that goes with one
+/// (subtitles, fonts).
+///
+/// The picker decided this itself once, with patterns of its own that
+/// had drifted from the parser's: `\bNC(OP|ED)\b` wants a word break
+/// after the letters, so `NCOP1` was neither left out of the first
+/// selection nor caught by "Uncheck NCOPs/NCEDs".
+pub(crate) fn file_extra_tags(
+    name: &str,
+    anchors: &crate::services::release_title::SeriesAnchors,
+) -> Vec<&'static str> {
+    const NOT_MEDIA: [&str; 7] = ["txt", "nfo", "md", "url", "jpg", "jpeg", "png"];
+    /// The parser's extras words that mean an opening or an ending.
+    const CREDITS: [&str; 12] = [
+        "ncop",
+        "nced",
+        "ncoped",
+        "creditless",
+        "textless",
+        "op",
+        "ed",
+        "oped",
+        "opening",
+        "openings",
+        "ending",
+        "endings",
+    ];
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let lower = base.to_lowercase();
+    let (stem, ext) = lower.rsplit_once('.').unwrap_or((lower.as_str(), ""));
+    let words: Vec<&str> = stem
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut tags = Vec::new();
+    if NOT_MEDIA.contains(&ext) {
+        tags.push("file");
+    } else if words.first() == Some(&"sample") || words.last() == Some(&"sample") {
+        // `sample.mkv`, `show.s01e01.sample.mkv`, `sample-show.mkv`. In
+        // the middle of a name the word is a title's.
+        tags.push("sample");
+    } else {
+        // A creditless name the parser reads as no episode without
+        // flagging it: a version or a letter glued on (`NCOP2v2`,
+        // `NCED01a`).
+        let glued = words.iter().any(|word| {
+            ["ncop", "nced"].iter().any(|mark| {
+                word.strip_prefix(mark)
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            })
+        });
+        if glued || crate::services::release_title::parse(&lower).extra {
+            // Which kind: the parser flags the name, not the word. An
+            // opening or ending word, bare or numbered (`ED01`), wins.
+            let credits = glued
+                || words.iter().any(|word| {
+                    CREDITS.contains(&word.trim_end_matches(|c: char| c.is_ascii_digit()))
+                });
+            tags.push(if credits { "credits" } else { "promo" });
+        }
+    }
+    if crate::services::media::path_names_extras(name) {
+        let special = matches!(
+            crate::services::media::parse_file_path_for(name, anchors),
+            Some(span) if span.special
+        );
+        if !special {
+            tags.push("folder");
+        }
+    }
+    tags
 }
 
 /// The episodes a torrent file name parses to, series-relative: an
@@ -463,6 +556,7 @@ pub async fn grab_preview(
                 name: f.name,
                 size: f.size,
                 episodes: Vec::new(),
+                extra: Vec::new(),
             })
             .collect();
         let json = match serde_json::to_string(&preview_files) {
@@ -607,6 +701,10 @@ pub async fn grab_preview_status(
     let file_list = tokio::task::spawn_blocking(move || {
         for f in &mut file_list {
             f.episodes = file_episodes_for(&f.name, numbering, &anchors);
+            f.extra = file_extra_tags(&f.name, &anchors)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
         }
         file_list
     })
@@ -922,12 +1020,11 @@ pub async fn grab_confirm(
     post,
     path = "/api/grab/cancel",
     tag = "Grab",
-    summary = "Cancel a pending grab (internal/error path)",
-    description = "Deletes the torrent from the download client AND drops \
-        the pending_grabs row. Per plan decision #4 this endpoint is NOT \
-        called by the modal's normal close flow (which falls through to \
-        auto-commit via the sweep); it's reserved for error recovery and \
-        the blocklisted-release keep-blocked path.",
+    summary = "Cancel a pending grab",
+    description = "Deletes the torrent from the download client (when the \
+        preview added it) and drops the pending_grabs row. The file picker \
+        calls it whenever it is closed without Confirm, and when its page \
+        goes away: only Confirm grabs.",
     request_body = GrabCancelForm,
     responses(
         (status = 200, description = "Cancelled", body = serde_json::Value),
@@ -1096,6 +1193,7 @@ mod tests {
             name: "episode_1.mkv".into(),
             size: 8192,
             episodes: Vec::new(),
+            extra: Vec::new(),
         }];
         pending_grabs::set_file_list(&db, "pid-1", &serde_json::to_string(&files).unwrap())
             .await
@@ -2063,6 +2161,47 @@ mod file_episode_tests {
             vec![5, 6]
         );
         assert!(file_episodes("[Group] Show - NCOP1.mkv", 0).is_empty());
+        // And the picker is told why (`PreviewFile.extra`).
+        let tags = |name: &str| crate::handlers::grab::file_extra_tags(name, &Default::default());
+        for name in [
+            "[Group] Show - NCOP1.mkv",
+            "[kikuri] Show 2nd Season - NCED1 (BD 1080p HEVC Opus).mkv",
+            "[Group] Show - NCOP 02.mkv",
+            "[Group] Show - NCED.mkv",
+            "[Group] Show - NCOP2v2 [1080p].mkv",
+            "show-nced01a.mkv",
+            "[Group] Show - Creditless OP.mkv",
+            "[Group] Show - ED02.mkv",
+        ] {
+            assert_eq!(tags(name), ["credits"], "{name}");
+        }
+        for name in ["[Group] Show - Menu.mkv", "[Group] Show - Trailer.mkv"] {
+            assert_eq!(tags(name), ["promo"], "{name}");
+        }
+        // A word that only holds the letters is a title's.
+        assert!(tags("[Group] Syncopation - 03.mkv").is_empty());
+        assert_eq!(tags("Show/sample.mkv"), ["sample"]);
+        assert_eq!(tags("Show/[Group] Show - 01.sample.mkv"), ["sample"]);
+        assert_eq!(tags("Show/readme.txt"), ["file"]);
+        // A file can have two reasons: what it is, and where it sits.
+        assert_eq!(
+            tags("Show/Extras/[Group] Show - NCOP1.mkv"),
+            ["credits", "folder"]
+        );
+        assert_eq!(tags("Show/Extras/cover.jpg"), ["file", "folder"]);
+        assert_eq!(tags("Show/Extras/Interview with the cast.mkv"), ["folder"]);
+        // The show itself, and what goes with it.
+        for name in [
+            "[Group] Show - 01 (1080p).mkv",
+            "Show/[Group] Show - 05 - Opening Night.mkv",
+            "Show/[Group] Show - 01.ass",
+            "Show/Specials/[Group] Show - OVA 01.mkv",
+            "Show/Extras/[Group] Show - OVA 01.mkv",
+            // "Sample" inside a title is a word of the title.
+            "Show/A Sample of Things - 03.mkv",
+        ] {
+            assert!(tags(name).is_empty(), "{name}");
+        }
         assert!(
             file_episodes("[Group] Show - OVA 01.mkv", 0).is_empty(),
             "a special is not an episode slot"

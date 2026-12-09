@@ -289,7 +289,7 @@ async fn find_all_for_target_returns_matching_release_from_nyaa() {
     let confidence = r
         .score_breakdown
         .iter()
-        .find(|c| c.label == "Title Match Confidence")
+        .find(|c| c.label == "Title match confidence")
         .expect("breakdown always lists the confidence line");
     assert_eq!(confidence.delta, 0);
     assert!(
@@ -2611,7 +2611,7 @@ async fn find_all_for_target_labels_a_rival_and_drops_one_its_names_give_away() 
         results[1]
             .score_breakdown
             .iter()
-            .any(|p| p.label == "Franchise Identity" && p.delta < 0),
+            .any(|p| p.label == "Franchise identity" && p.delta < 0),
         "{:?}",
         results[1].score_breakdown
     );

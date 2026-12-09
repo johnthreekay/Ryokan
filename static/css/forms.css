@@ -158,18 +158,53 @@
 
 .btn-primary:hover { background: var(--accent-hover); }
 
-.btn-grab {
+/* The fills. A button is `.btn`, one of these, and `.btn-sm` where it
+   sits in a row or a toolbar field's line. There is one definition of
+   each, here; a page file adds a hook class for its script and never
+   a size or a fill of its own.
+     primary       the one thing the form is for
+     secondary     every other action
+     ghost         the way out: Cancel, Close, Back
+     danger        the last step of something destructive (the button a
+                   confirm dialog ends on; base.js puts it on the
+                   confirm dialog's Yes)
+     danger-quiet  a destructive action sitting among others, where a
+                   solid red block would shout (the episode dialog's
+                   Delete File)
+     success       a state a script puts on a button that worked
+     flat          a tool in a bar of tools; see below */
+.btn-secondary {
     background: var(--bg-elevated);
     color: var(--text);
     border: 1px solid var(--border);
-    padding: 6px 14px;
-    font-size: 13px;
 }
 
-.btn-grab:hover { border-color: var(--accent); color: var(--accent); }
+.btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
 
-.btn-grab:disabled { opacity: 0.6; cursor: default; }
+.btn-ghost {
+    background: transparent;
+    color: var(--text-dim);
+    border: 1px solid var(--border);
+}
 
+.btn-ghost:hover { color: var(--text); border-color: var(--border-accent); }
+
+.btn-danger { background: var(--red); color: var(--bg); }
+
+.btn-danger:hover { background: var(--red-hover); }
+
+.btn-danger-quiet {
+    background: rgba(var(--red-rgb), 0.12);
+    color: var(--red);
+    border: 1px solid rgba(var(--red-rgb), 0.3);
+}
+
+.btn-danger-quiet:hover { background: rgba(var(--red-rgb), 0.22); }
+
+.btn-success { background: var(--green); color: var(--bg); }
+
+/* A Grab button is a small secondary button (`btn btn-sm btn-secondary
+   btn-grab`); these are the states the search scripts put on it. */
 .btn-grab.btn-success { border-color: var(--green); color: var(--green); background: var(--bg-elevated); }
 
 .btn-grab.btn-error { border-color: var(--red); color: var(--red); }
@@ -300,38 +335,22 @@
     display: block;
 }
 
-.btn-secondary {
-    background: var(--bg-elevated);
-    color: var(--text);
-    border: 1px solid var(--border);
-}
-
-.btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
-
-.btn-danger {
-    background: rgba(var(--red-rgb), 0.15);
-    color: var(--red);
-    border: 1px solid rgba(var(--red-rgb), 0.3);
-}
-
-.btn-danger:hover { background: rgba(var(--red-rgb), 0.25); }
-
-.btn-ghost {
-    background: transparent;
-    color: var(--text-dim);
-    border: 1px solid var(--border);
-}
-
-.btn-ghost:hover { color: var(--text); border-color: var(--border-accent); }
-
 /* The quiet variant, for a bar of tools (the page toolbar): no fill
    and no outline at rest, so a row of them reads as labels and not as
    a rack of chips. Pointing at one, or opening its menu, lays a faint
    barely-rounded block under it (the episodes table's corner).
    Keyboard focus draws a ring, since a flat button has no edge of its
    own to light up. Not for a form's actions, where a button has to
-   look like one before it is pointed at. */
+   look like one before it is pointed at.
+   A flat button is an icon and a label, and it lays the two out
+   itself: centered on each other, 6px apart. That used to be the page
+   toolbar's rule alone, so the file picker's bar, which is not a page
+   toolbar, drew its icons on the text baseline: 2px high and too
+   close to the label. */
 .btn-flat {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     background: transparent;
     color: var(--text);
     border-radius: var(--radius-sm);
@@ -351,47 +370,15 @@
     outline-offset: -2px;
 }
 
-.btn-success {
-    background: var(--green);
-    color: var(--bg);
-}
+/* A flat button that destroys something (the series page's Delete,
+   Recycle Bin's Empty, the bulk bar's Delete) turns red under the
+   pointer and is plain at rest, like its neighbors. */
+.btn-flat-danger:hover:not(:disabled) { color: var(--red); }
 
 @media (max-width: 640px) {
     .search-bar { flex-direction: column; }
     .form-row { grid-template-columns: 1fr; }
 }
-
-/* Solid-fill overrides of the muted `.btn-secondary` / `.btn-danger`
-   defined earlier in this file. Source-order wins, so these are the
-   styles that actually render — the earlier rules survive only as
-   the muted-rgba fallback if these are deleted. Don't trim either
-   block thinking it's redundant: the `data-ryokan-confirm-danger`
-   opt in `static/js/base.js` toggles `.btn-danger` on the modal Yes
-   button to render the red destructive treatment, and that depends
-   on the solid-fill version below winning the cascade. The earlier
-   muted-rgba block stays for buttons that want a softer red (e.g.
-   inline-delete `<button class="btn-icon btn-danger">` row actions
-   that shouldn't shout). If consolidating, fold both versions into
-   classed variants (`.btn-danger-solid` vs `.btn-danger-muted`)
-   rather than picking one. */
-.btn-secondary {
-    background: var(--bg-elevated);
-    color: var(--text);
-    border: 1px solid var(--border);
-}
-
-.btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
-
-.btn-success { background: var(--green); color: var(--bg); }
-
-.btn-danger { background: var(--red); color: var(--bg); }
-
-/* Hover for the solid fill above. Without this the muted block's
-   `.btn-danger:hover` (same specificity, earlier in the file) wins and
-   fades the fill to a faint tint under the dark label, so the label
-   disappears while the pointer is on it. Same shade the Remove-series
-   modal uses. */
-.btn-danger:hover { background: var(--red-hover); }
 
 /* Anchors styled as buttons (`<a class="btn btn-primary">`). base.css
    gives every `a:hover` the accent color at (0,1,1), which outranks
@@ -404,12 +391,13 @@ a.btn-primary:hover,
 a.btn-success:hover,
 a.btn-danger:hover { color: var(--bg); }
 
-a.btn-secondary:hover,
-a.btn-grab:hover { color: var(--accent); }
+a.btn-secondary:hover { color: var(--accent); }
 
 a.btn-ghost:hover { color: var(--text); }
 
 a.btn-flat:hover { color: var(--text-bright); }
+
+a.btn-flat-danger:hover { color: var(--red); }
 
 .checkbox-row {
     display: inline-flex;
@@ -516,6 +504,8 @@ a.btn-flat:hover { color: var(--text-bright); }
 .import-files input[type="checkbox"],
 .import-row-check input[type="checkbox"],
 .wanted-row-select input[type="checkbox"],
+.grab-picker-file-list input[type="checkbox"],
+.grab-picker-tree input[type="checkbox"],
 .col-item input[type="checkbox"] {
     width: 16px;
     height: 16px;
@@ -544,6 +534,8 @@ a.btn-flat:hover { color: var(--text-bright); }
 .import-files input[type="checkbox"]:checked,
 .import-row-check input[type="checkbox"]:checked,
 .wanted-row-select input[type="checkbox"]:checked,
+.grab-picker-file-list input[type="checkbox"]:checked,
+.grab-picker-tree input[type="checkbox"]:checked,
 .col-item input[type="checkbox"]:checked {
     background: var(--accent);
     border-color: var(--accent);
@@ -556,6 +548,8 @@ a.btn-flat:hover { color: var(--text-bright); }
 .import-files input[type="checkbox"]:checked::after,
 .import-row-check input[type="checkbox"]:checked::after,
 .wanted-row-select input[type="checkbox"]:checked::after,
+.grab-picker-file-list input[type="checkbox"]:checked::after,
+.grab-picker-tree input[type="checkbox"]:checked::after,
 .col-item input[type="checkbox"]:checked::after {
     content: '';
     position: absolute;
@@ -573,12 +567,14 @@ a.btn-flat:hover { color: var(--text-bright); }
    the tick would be. The server marks it (`data-partial`), because the
    box's own `indeterminate` state is a property only script can set
    and the mark has to survive a swap and a page without script. */
-.checkbox-row input[type="checkbox"][data-partial]:not(:checked) {
+.checkbox-row input[type="checkbox"][data-partial]:not(:checked),
+.grab-picker-tree input[type="checkbox"][data-partial]:not(:checked) {
     background: var(--accent);
     border-color: var(--accent);
 }
 
-.checkbox-row input[type="checkbox"][data-partial]:not(:checked)::after {
+.checkbox-row input[type="checkbox"][data-partial]:not(:checked)::after,
+.grab-picker-tree input[type="checkbox"][data-partial]:not(:checked)::after {
     content: '';
     position: absolute;
     left: 50%;

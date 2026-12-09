@@ -427,6 +427,31 @@ pub async fn get_title_language(db: &SqlitePool) -> String {
         .unwrap_or_else(|| "english".to_string())
 }
 
+/// The Search page's order when its address names none: a
+/// `handlers::search::SearchSort` slug, `score` until the owner picks
+/// another on the built-in Nyaa card. It is outside the [`Config`]
+/// struct on purpose, like the write of `nyaa_download_client_id`: one
+/// reader and one writer, so no tab form has to carry it along.
+pub async fn get_search_default_sort(db: &SqlitePool) -> String {
+    sqlx::query_scalar::<_, String>("SELECT search_default_sort FROM config WHERE id = 1")
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .filter(|slug| !slug.is_empty())
+        .unwrap_or_else(|| "score".to_string())
+}
+
+/// Store the Search page's default order. The config row has to exist:
+/// the one caller saves the rest of the Nyaa card first.
+pub async fn set_search_default_sort(db: &SqlitePool, slug: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE config SET search_default_sort = ? WHERE id = 1")
+        .bind(slug)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// Get the singleton config row.
 /// The two config values the series-folder template needs at add time.
 /// `series::upsert` reads this itself so its fifteen call sites don't

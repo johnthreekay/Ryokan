@@ -196,22 +196,3 @@
     gap: 12px;
 }
 
-.error-actions .btn-primary {
-    background: var(--mauve);
-    color: var(--bg);
-}
-
-.error-actions .btn-primary:hover {
-    filter: brightness(1.1);
-}
-
-.error-actions .btn-secondary {
-    background: var(--bg-card);
-    color: var(--text);
-    border: 1px solid var(--border);
-}
-
-.error-actions .btn-secondary:hover {
-    background: var(--bg-elevated);
-}
-

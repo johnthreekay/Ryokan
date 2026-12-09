@@ -213,12 +213,22 @@
      * at top of this file. */
     --font-display: 'Murecho', system-ui, sans-serif;
     --font-mono: 'Noto Sans Mono', 'JetBrains Mono', 'Fira Code', monospace;
-    /* Radii: sm for tags and badges, the default for inputs and
-       buttons, md for tiles, lg for cards and modals, pill for pills. */
+    /* Corners, named by role and not by size:
+       --radius-sm   small parts: tags, posters, bars, tick boxes, the
+                     block under a hovered flat button or menu row, and
+                     tables;
+       --radius      controls (buttons, fields, the segmented control)
+                     and the boxes that sit inside a surface: a row
+                     that is its own box, a notice, a menu, a toast;
+       --radius-lg   surfaces: cards, panels, dialogs;
+       --radius-pill status pills, chips and switches.
+       The three sizes are one size today, the corner the episodes
+       table and the hover blocks had first, so no two rectangles on a
+       page disagree. The roles stay apart so that a theme can give
+       them different sizes again. */
     --radius-sm: 4px;
-    --radius: 6px;
-    --radius-md: 8px;
-    --radius-lg: 10px;
+    --radius: 4px;
+    --radius-lg: 4px;
     --radius-pill: 999px;
 
     /* Saturated colors for the library card's count bar only, one per
@@ -444,15 +454,6 @@ a:hover {
 
 .col-size { width: 90px; white-space: nowrap; }
 
-.tag {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.5px;
-    padding: 2px 6px;
-    border-radius: var(--radius-sm);
-}
-
 .empty-state {
     text-align: center;
     padding: 60px 20px;
@@ -605,7 +606,7 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
     padding: 3px;
     background: var(--bg-elevated);
     border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius);
 }
 
 .calendar-range-tab,
@@ -614,7 +615,7 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
     align-items: center;
     gap: 6px;
     padding: 3px 12px;
-    border-radius: var(--radius);
+    border-radius: var(--radius-sm);
     color: var(--text-dim);
     text-decoration: none;
     font-size: 13px;
@@ -633,6 +634,46 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
 .wanted-tab.active {
     color: var(--accent);
     background: var(--bg-card);
+}
+
+/* Page links under a list that comes in pages (the Search page's
+   results): an arrow back, the page numbers, an arrow on, as small
+   square buttons. The one for this page is the filled one; an arrow
+   with nowhere to go stays in its place, faded, so the row does not
+   shift from page to page. */
+.pager {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 24px 0 8px;
+}
+
+.pager .pager-page {
+    min-width: 32px;
+    padding-left: 8px;
+    padding-right: 8px;
+    font-variant-numeric: tabular-nums;
+}
+
+.pager .pager-arrow {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding-left: 6px;
+    padding-right: 6px;
+}
+
+.pager .pager-off {
+    opacity: 0.4;
+    cursor: default;
+    pointer-events: none;
+}
+
+.pager-gap {
+    padding: 0 4px;
+    color: var(--text-dim);
 }
 
 .cf-section {
@@ -812,7 +853,7 @@ input[type="file"]::file-selector-button:hover {
     max-height: 680px;
     overflow: auto;
     border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-sm);
 }
 
 /* The whole header row sticks, like the Logs table, so the band spans

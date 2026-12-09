@@ -1,12 +1,12 @@
 /* badges.css — auto-split from style.css. */
 
+/* The score is a tag (the recipe further down: 20px tall, 11px), the
+   size of the tags beside it in a result. Its own 23px box at 12px
+   was a second label size in one row. One width for two and three
+   digits, so a column of them is a column. */
 .score-badge {
-    display: inline-block;
-    font-family: var(--font-mono);
-    font-size: 12px;
-    font-weight: 600;
-    padding: 2px 8px;
-    border-radius: var(--radius-sm);
+    min-width: 32px;
+    text-align: center;
 }
 
 .score-high { background: rgba(var(--green-rgb), 0.15); color: var(--green); }
@@ -67,23 +67,23 @@
     text-align: left;
     font-size: 12px;
 }
-.score-components-title {
-    font-weight: 600;
+.score-components-empty {
+    margin: 0;
     color: var(--text-dim);
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    margin-bottom: 6px;
 }
 .score-components ul {
     list-style: none;
     padding: 0;
     margin: 0;
 }
+/* One line per thing that counted: the points, then its name with the
+   value behind it at the far end of the same line. A value too long
+   for the line (the automatic search's notes on how a title matched)
+   wraps under the name. */
 .score-components li {
     display: grid;
-    grid-template-columns: 44px 1fr;
-    column-gap: 8px;
+    grid-template-columns: 40px 1fr;
+    column-gap: 10px;
     align-items: baseline;
     padding: 3px 0;
 }
@@ -94,12 +94,19 @@
 }
 .sc-delta-pos { color: var(--green); }
 .sc-delta-neg { color: var(--red); }
+.sc-delta-zero { color: var(--text-dim); }
+.sc-what {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    column-gap: 12px;
+    min-width: 0;
+}
 .sc-label { color: var(--text); }
 .sc-detail {
-    grid-column: 2;
     color: var(--text-dim);
     font-size: 11px;
-    margin-top: 1px;
 }
 
 .tag-batch { background: var(--blue-bg); color: var(--blue); }
@@ -116,6 +123,12 @@
 .tag-adult { background: rgba(var(--red-rgb), 0.15); color: var(--red); }
 
 .tag-res { background: var(--bg-elevated); color: var(--text-dim); }
+
+/* A search result the library already has a grab for (Grabbed,
+   Imported): the accent, as for anything that is the user's own. One
+   on the blocklist is red. */
+.tag-yours { background: rgba(var(--accent-rgb), 0.12); color: var(--accent); }
+.tag-blocklisted { background: var(--red-bg); color: var(--red); }
 
 .seed-count { color: var(--green); font-family: var(--font-mono); font-weight: 600; }
 
@@ -301,6 +314,7 @@
    All three are 20px tall (22px with the chip's border) at 11px.
    Colors stay with each page's modifiers. */
 .tag,
+.score-badge,
 .log-badge,
 .season-badge {
     display: inline-block;
@@ -310,6 +324,14 @@
     font-weight: 600;
     line-height: 16px;
     white-space: nowrap;
+}
+
+/* A tag's face. This was a second `.tag` rule in base.css, which also
+   set a 10px size the rule above always overrode. */
+.tag,
+.score-badge {
+    font-family: var(--font-mono);
+    letter-spacing: 0.5px;
 }
 
 .dc-status-pill,

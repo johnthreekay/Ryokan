@@ -58,8 +58,7 @@ Press **Grab** on the release you want.
 
 Grabbing a batch opens the file picker with only the files for your missing episodes ticked. A twelve-episode pack for two missing episodes downloads two files, unless you tick more.
 
-!!! warning "Closing the picker does not cancel the grab"
-    If you close the picker without confirming, the ticked files are grabbed a couple of minutes later. To cancel, untick everything and then close it.
+Nothing is grabbed until you press **Confirm**. Closing the picker or leaving the page cancels the grab.
 
 When a series is missing a large number of episodes, search for a batch. The **Episodes** search runs a separate query for each of the first twelve wanted episodes only.
 

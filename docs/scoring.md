@@ -11,15 +11,15 @@ These apply to every search.
 | Part | Points |
 |---|---|
 | Seeders | +30 over 100, +25 over 50, +20 over 10, +10 for any, -10 for none |
-| Preferred Group | +140 for the first group on your preferred list, 20 less for each place further down |
-| Non-Preferred Group | -15 for a group that is not on your list |
-| No Group Tag | -10 for a release that names no group, when you have a preferred list |
-| Preferred Resolution | +20 when the release is the resolution you prefer |
-| Batch Release | +15 |
-| Compact Batch | +10 more for a batch under 25 GiB |
-| Trusted Uploader | +10 for a Nyaa release from a trusted uploader |
-| Encoding / Source Quality | +5 for 10-bit, x265, HEVC, or BluRay in the title |
-| Dub / Dual Audio | -15 for a dub or dual-audio release when you prefer subs, +15 when you prefer dubs |
+| Preferred group | +140 for the first group on your preferred list, 20 less for each place further down |
+| Non-preferred group | -15 for a group that is not on your list |
+| No group tag | -10 for a release that names no group, when you have a preferred list |
+| Preferred resolution | +20 when the release is the resolution you prefer |
+| Batch release | +15 |
+| Compact batch | +10 more for a batch under 25 GiB |
+| Trusted uploader | +10 for a Nyaa release from a trusted uploader |
+| Encoding / source quality | +5 for 10-bit, x265, HEVC, or BluRay in the title |
+| Dub / dual audio | -15 for a dub or dual-audio release when you prefer subs, +15 when you prefer dubs |
 | Downloads | +15 over 10,000, +10 over 5,000, +5 over 1,000 |
 
 ## Fit for the episode
@@ -28,20 +28,20 @@ Automatic search adds these. They measure how well the release matches the serie
 
 | Part | Points |
 |---|---|
-| Title Alias Match | up to +40, by how much of the series title, or one of its other names, the release title contains |
-| Title Match Confidence | 0 for an exact title, -25 for a partial one, and another -10 when the match came through an alternate title or a related series |
-| Season Mismatch | -100 when the release names a different season |
-| Episode Number Match | +40 when the release covers the episode |
-| Wrong Episode Number | -1000 for a release found through a related series that names a different episode |
-| Unparseable Episode Number | -500 for such a release with no episode number Ryokan can read |
-| Single-Episode Target | +10 for a single-episode release when one episode is wanted |
-| Batch Penalty | -20 for a batch when one episode is wanted, -5 for a batch when the whole title is one episode (a movie or an OVA) |
-| Movie / Special / OVA | +8 when the title is one episode and the release says movie, special, or OVA |
-| Preferred Group (auto) | +180 for the first group on your preferred list and 30 less per place, -40 for a group not on the list, -15 for no group. Only when you have a list |
-| Source / Resolution Fit | See below |
-| Finished Series BD Bonus | +35 for a BluRay release of a finished series when **Finished series** is set to prefer BD |
+| Title alias match | up to +40, by how much of the series title, or one of its other names, the release title contains |
+| Title match confidence | 0 for an exact title, -25 for a partial one, and another -10 when the match came through an alternate title or a related series |
+| Season mismatch | -100 when the release names a different season |
+| Episode number match | +40 when the release covers the episode |
+| Wrong episode number | -1000 for a release found through a related series that names a different episode |
+| Unparseable episode number | -500 for such a release with no episode number Ryokan can read |
+| Single-episode target | +10 for a single-episode release when one episode is wanted |
+| Batch penalty | -20 for a batch when one episode is wanted, -5 for a batch when the whole title is one episode (a movie or an OVA) |
+| Movie / special / OVA | +8 when the title is one episode and the release says movie, special, or OVA |
+| Preferred group (auto) | +180 for the first group on your preferred list and 30 less per place, -40 for a group not on the list, -15 for no group. Only when you have a list |
+| Source / resolution fit | See below |
+| Finished series BD bonus | +35 for a BluRay release of a finished series when **Finished series** is set to prefer BD |
 
-**Source / Resolution Fit** is made up of:
+**Source / resolution fit** is made up of:
 
 | | Resolution | Source |
 |---|---|---|
@@ -124,5 +124,4 @@ Click **Grab** next to a release to send it to your download client. When the do
 
 A torrent with several files opens the file picker first, so you can leave out samples and extras. Turn the picker off with **Interactive file picker** under **Settings → General**.
 
-!!! warning "Closing the picker does not cancel the grab"
-    If you close the picker, the tab or the page without confirming, the release is grabbed a couple of minutes later with the files that were ticked. To cancel, untick everything and then close it.
+Nothing is grabbed until you press **Confirm**. Closing the picker or leaving the page cancels the grab.

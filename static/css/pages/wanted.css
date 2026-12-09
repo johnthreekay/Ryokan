@@ -46,7 +46,7 @@
     padding: 12px 14px;
     background: var(--bg-card);
     border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius);
     transition: border-color 0.15s;
 }
 

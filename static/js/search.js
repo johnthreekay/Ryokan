@@ -38,12 +38,22 @@ var bindSearchOptionsPersistence = function () {
         delete saved['search-user'];
         localStorage.setItem(KEY, JSON.stringify(saved));
     }
-    for (const id of fields) {
-        if (saved[id] !== undefined && saved[id] !== '') {
-            const el = document.getElementById(id);
-            if (el) el.value = saved[id];
+    // Only on the page before a search. A results page's form states
+    // the search in its address (the server renders it), and a link
+    // someone was sent must not show their own saved filters over it.
+    const searched = !!(window.searchState && window.searchState.searched);
+    if (!searched) {
+        for (const id of fields) {
+            if (saved[id] !== undefined && saved[id] !== '') {
+                const el = document.getElementById(id);
+                if (el) el.value = saved[id];
+            }
         }
     }
+    // An empty uploader box stays out of the address.
+    form.addEventListener('formdata', function (e) {
+        if (!e.formData.get('uploader')) e.formData.delete('uploader');
+    });
     form.addEventListener('submit', function () {
         const opts = {};
         for (const id of fields) {
@@ -63,126 +73,12 @@ if (typeof window.ryokanRegisterPageInit === 'function') {
     bindSearchOptionsPersistence();
 }
 
-// ── Results-present block (load-more + grab) ────────────────────────────
+// ── Grab ────────────────────────────────────────────────────────────────
 //
-// The original template rendered this block only when {% if searched %},
-// and initialized `hasMore` / `totalResults` via Askama-templated number
-// literals. The extracted version is always loaded; it reads the same
-// server state from `window.searchState` (set inline in the template
-// right before this file loads) and gates execution on the presence of
-// the `#results-body` element.
-
-var searchState = window.searchState || { hasMore: false, totalResults: 0, searched: false };
-var nextPage = 2;
-var hasMore = !!searchState.hasMore;
-var totalResults = Number(searchState.totalResults) || 0;
-
-// Handle prefill from library "Search Nyaa" button. Mounted via
-// `ryokanRegisterPageInit` so the form lookup happens after htmx
-// commits the swap. Pre-fix a deep link with `?prefill=Q` would
-// silently no-op on boost-nav (the IIFE ran before `search-form`
-// was in DOM), and only F5 fired the auto-search.
-var bindSearchPrefill = function () {
-    const params = new URLSearchParams(window.location.search);
-    const prefill = params.get('prefill');
-    if (!prefill) return;
-    const form = document.getElementById('search-form');
-    if (!form) return;
-    if (form.dataset.ryokanPrefillBound === '1') return;
-    form.dataset.ryokanPrefillBound = '1';
-    const input = document.getElementById('search-query');
-    if (input) input.value = prefill;
-    if (!searchState.searched) {
-        // Auto-submit so results load immediately.
-        form.submit();
-    }
-};
-
-if (typeof window.ryokanRegisterPageInit === 'function') {
-    window.ryokanRegisterPageInit('search-prefill', {
-        check: function () { return !!document.getElementById('search-form'); },
-        mount: bindSearchPrefill,
-    });
-} else {
-    bindSearchPrefill();
-}
-
-function getSearchParams() {
-    return new URLSearchParams({
-        query: document.getElementById('search-query').value,
-        category: document.getElementById('search-category').value,
-        filter: document.getElementById('search-filter').value,
-        // Form field name is `uploader` (NOT `user`) to dodge
-        // browser autofill heuristics that pool `name="user"`
-        // across sites. The Rust `SearchForm` deserializes
-        // `uploader`; Nyaa's URL param `?u=` is built server-side.
-        uploader: document.getElementById('search-user').value,
-    });
-}
-
-// "Load more": the next page of results, already rendered. The server
-// answers with the rows for the table and the cards for the phone
-// layout, built by the same partials as the first page
-// (`handlers::search::search_more`), and this appends them. It used to
-// fetch JSON and build both in here.
-function loadMore() {
-    if (!hasMore) return;
-
-    const btn = document.getElementById('load-more-btn');
-    const status = document.getElementById('load-more-status');
-    btn.disabled = true;
-    btn.textContent = `Loading page ${nextPage}...`;
-
-    const params = getSearchParams();
-    params.set('p', nextPage);
-
-    fetch(`/search/more?${params}`)
-        .then(r => {
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            return r.json();
-        })
-        .then(data => {
-            hasMore = data.has_next;
-
-            if (data.count === 0) {
-                hasMore = false;
-                document.getElementById('load-more-area').style.display = 'none';
-                status.textContent = `All ${totalResults} results loaded`;
-                return;
-            }
-
-            // The table and the card list are two layouts of one list
-            // (pages/search.css shows one or the other by width), so a
-            // page goes into both.
-            document.getElementById('results-body').insertAdjacentHTML('beforeend', data.rows);
-            const cards = document.getElementById('results-cards');
-            if (cards) cards.insertAdjacentHTML('beforeend', data.cards);
-            // The new rows go where the column sort in force puts
-            // them, not under the rows already there.
-            if (typeof window.__ryokanSearchResort === 'function') window.__ryokanSearchResort();
-
-            totalResults += data.count;
-            nextPage++;
-            document.getElementById('results-count').textContent = `${totalResults} results`;
-            status.textContent = `${totalResults} results total`;
-
-            if (hasMore) {
-                btn.disabled = false;
-                btn.textContent = `Load page ${nextPage}`;
-            } else {
-                document.getElementById('load-more-area').style.display = 'none';
-                status.textContent = `All ${totalResults} results loaded`;
-            }
-        })
-        .catch(err => {
-            btn.disabled = false;
-            btn.textContent = `Load page ${nextPage}`;
-            // Say so: the button going back to its label alone looked
-            // like nothing had been pressed.
-            status.textContent = 'The next page could not be loaded. Try again.';
-            console.error('Load more failed:', err);
-        });
-}
+// The results themselves need no script: the order and the pages are
+// links and a form (`GET /search`, with the search in its address),
+// which is why "Load more" and the click-to-sort headings that used to
+// live here are gone.
 
 function grabRelease(url, btn) {
     // Pull the row's data-* attributes so the backend can link the
@@ -423,6 +319,13 @@ function cancelGrabbedRelease(hash, btn) {
             btn.classList.remove('btn-cancel', 'btn-success', 'btn-error');
             btn.onclick = function () { grabRelease(grabUrl, btn); };
             delete btn.dataset.cancelHash;
+            // The row no longer has a grab on its way: drop the mark
+            // the server drew, from the table row and from its card.
+            document.querySelectorAll('[data-grab-state][data-info-hash="' + CSS.escape(hash) + '"]').forEach(function (el) {
+                el.removeAttribute('data-grab-state');
+                const mark = el.querySelector('[data-grab-mark]');
+                if (mark) mark.remove();
+            });
             if (window.ryokanToast) {
                 window.ryokanToast({
                     kind: 'success',
@@ -470,123 +373,28 @@ function cancelGrabbedRelease(hash, btn) {
 // Escape, fixed positioning inside an overflow-clipping ancestor)
 // lives in base.js; it used to be duplicated here.
 
-// #6a — click-to-sort columns on the results table. Each row carries
-// data-* attributes populated server-side (data-score, data-name,
-// data-size, data-date, data-seeders, data-leechers, data-downloads).
-// Clicking a sortable header toggles between asc/desc and re-orders
-// the tbody rows in place. State is purely client-side — no URL
-// params, no server round-trip.
-(function () {
-    function parseValue(raw, key) {
-        if (raw == null) return null;
-        // Numeric columns.
-        if (key === 'score' || key === 'size' || key === 'seeders' || key === 'leechers' || key === 'downloads') {
-            const n = parseFloat(raw);
-            return isNaN(n) ? 0 : n;
-        }
-        // Date is sortable as a string in "YYYY-MM-DD HH:MM" shape;
-        // empty → sort last.
-        if (key === 'date') {
-            return raw || '';
-        }
-        // Name — case-insensitive string compare.
-        return String(raw).toLowerCase();
-    }
 
-    function sortRows(tbody, key, dir) {
-        const rows = Array.from(tbody.children);
-        const sign = dir === 'asc' ? 1 : -1;
-        rows.sort(function (a, b) {
-            const av = parseValue(a.dataset[key], key);
-            const bv = parseValue(b.dataset[key], key);
-            // Empty-date rows sort to the end regardless of direction.
-            if (key === 'date') {
-                if (!av && !bv) return 0;
-                if (!av) return 1;
-                if (!bv) return -1;
-            }
-            if (av < bv) return -1 * sign;
-            if (av > bv) return 1 * sign;
-            return 0;
-        });
-        const frag = document.createDocumentFragment();
-        rows.forEach(function (r) { frag.appendChild(r); });
-        tbody.appendChild(frag);
-    }
+// A result the library already has a grab on its way for (the server
+// marks its row and card `data-grab-state="pending"`) gets its button
+// as Cancel, the state the button is left in right after a grab. Before
+// this a reload, or coming back from another page of results, showed a
+// plain Grab on a release that was already downloading.
+var markPendingGrabs = function () {
+    document.querySelectorAll('[data-grab-state="pending"]').forEach(function (el) {
+        const btn = el.querySelector('.btn-grab');
+        const hash = el.dataset.infoHash;
+        if (!btn || !hash || btn.dataset.cancelHash) return;
+        flipGrabButtonToCancel(btn, hash, btn.dataset.grabUrl || '');
+    });
+};
 
-    function bindSortHandlers() {
-        const table = document.getElementById('results-table');
-        if (!table) return;
-        const tbody = document.getElementById('results-body');
-        if (!tbody) return;
-        table.querySelectorAll('th.sortable').forEach(function (th) {
-            // Per-th `dataset.bound` guard: under hx-boost the IIFE
-            // re-runs and we'd otherwise add another click listener
-            // every visit.
-            if (th.dataset.sortBound === '1') return;
-            th.dataset.sortBound = '1';
-            th.addEventListener('click', function () {
-                const key = th.dataset.sortKey;
-                const wasAsc = th.classList.contains('sort-asc');
-                const wasDesc = th.classList.contains('sort-desc');
-                // Clear other headers.
-                table.querySelectorAll('th.sortable').forEach(function (other) {
-                    other.classList.remove('sort-asc', 'sort-desc');
-                });
-                // Flip direction: no current sort → desc for numeric
-                // columns (more is usually better), asc for name/date.
-                let dir;
-                if (wasAsc) dir = 'desc';
-                else if (wasDesc) dir = 'asc';
-                else dir = (key === 'name' || key === 'date') ? 'asc' : 'desc';
-                th.classList.add(dir === 'asc' ? 'sort-asc' : 'sort-desc');
-                sortRows(tbody, key, dir);
-            });
-        });
-
-        // Template ships `sort-desc` on the Score column as the default
-        // visual state, but the server hands us rows in Nyaa's natural
-        // order (upload date descending) — not sorted by score. Without
-        // this initial sort the arrow lies about the column state,
-        // which read as "sort-by-score gives weird results" on page
-        // load. Run the same sort the click handler would so the
-        // rendered rows match whatever initial class the server set.
-        const initial = table.querySelector('th.sortable.sort-asc, th.sortable.sort-desc');
-        if (initial) {
-            const key = initial.dataset.sortKey;
-            const dir = initial.classList.contains('sort-asc') ? 'asc' : 'desc';
-            sortRows(tbody, key, dir);
-        }
-    }
-    // The sort in force, run again: for rows "Load more" has added.
-    window.__ryokanSearchResort = function () {
-        const table = document.getElementById('results-table');
-        const tbody = document.getElementById('results-body');
-        const current = table && table.querySelector('th.sortable.sort-asc, th.sortable.sort-desc');
-        if (!tbody || !current) return;
-        sortRows(tbody, current.dataset.sortKey, current.classList.contains('sort-asc') ? 'asc' : 'desc');
-    };
-
-    // Use the page-lifecycle helper so the bind fires AFTER htmx
-    // settles each body swap. Direct script-execution-time binding
-    // was racy under boost: the script tag runs as part of htmx's
-    // swap evaluation and the table elements aren't always queryable
-    // yet by the time the script reaches the binding code. The
-    // lifecycle helper wires through `htmx.onLoad`, which fires
-    // *after* the swap completes and the DOM is settled.
-    //
-    // `dataset.sortBound` per-th guard inside `bindSortHandlers`
-    // makes the mount idempotent, so re-firing on every htmx.onLoad
-    // (including on this same page if the user does an in-place
-    // refresh of just the results table) doesn't accumulate listeners.
-    if (typeof window.ryokanRegisterPageInit === 'function') {
-        window.ryokanRegisterPageInit('search-sort', {
-            check: function () { return !!document.getElementById('results-table'); },
-            mount: bindSortHandlers,
-        });
-    } else if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', bindSortHandlers);
-    } else {
-        bindSortHandlers();
-    }
-})();
+if (typeof window.ryokanRegisterPageInit === 'function') {
+    window.ryokanRegisterPageInit('search-pending-grabs', {
+        check: function () { return !!document.getElementById('results-body'); },
+        mount: markPendingGrabs,
+    });
+} else if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', markPendingGrabs);
+} else {
+    markPendingGrabs();
+}

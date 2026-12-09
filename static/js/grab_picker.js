@@ -8,22 +8,29 @@
 // /api/grab/confirm) to drive the lifecycle.
 //
 // Scope notes:
-//   * Heuristic pre-uncheck runs client-side from filename patterns —
-//     cheap, no server round-trip, and matches the plan's
-//     `pick_unwanted_file_indices` inversion (decision #5). The
-//     heuristic stays conservative (NCOP/NCED/sample/readme/nfo) so
-//     it never pre-unchecks something the user clearly wanted.
+//   * What a file is (an episode, or which kind of extra) is the
+//     server's answer, `PreviewFile.extra`, read from the file's name
+//     by the parser the import uses. The first selection leaves out
+//     what is plainly not the show (an opening or ending, a preview,
+//     a sample, a readme or NFO), never a file that is an extra only
+//     by its folder.
 //   * No "Wait another 30s" / "Grab with defaults" dialog on metadata
 //     timeout — deferred (needs a retry endpoint + a
 //     commit-with-empty-file-list path). Error state surfaces the
 //     message and a Close button; the TTL sweep handles cleanup if
 //     metadata never arrives.
-//   * No Cancel button (plan decision #4). X-in-corner, a tab close,
-//     or a boosted navigation stops the heartbeat; the sweep
-//     auto-commits within ~2 minutes of walkaway with the last
-//     selection the modal posted (POST /api/grab/selection/{id}:
-//     when the list arrives, after every change, on close, from
-//     pagehide, and on unmount), or every file when none was posted.
+//   * Only Confirm grabs. Closing the dialog any other way (the X,
+//     Escape, a click outside), closing the tab or leaving the
+//     page cancels the preview (POST /api/grab/cancel): the paused
+//     torrent is removed when the preview added it and nothing is
+//     grabbed. It used to be the other way round (plan decision #4):
+//     a closed picker was grabbed about two minutes later, and the
+//     docs carried a warning box to say so.
+//   * The tick state is still posted as it changes (POST
+//     /api/grab/selection/{id}), for the one case left where the
+//     server hears nothing: a browser that died or lost the network
+//     with the picker open. The sweep then commits that selection,
+//     or every file when none was posted.
 //   * Same-hash dedup's "show current priorities" path (decision #6)
 //     is deferred — the dedup only covers the Tab 1 / Tab 2
 //     concurrency case via the server-side pre-flight check.
@@ -48,10 +55,12 @@
     // values). This is its name in this file.
     const escHtml = window.ryokanEscapeHtml;
 
+    // Counted in 1024s, so named that way (GiB, as Nyaa's own size in
+    // the header is), not GB.
     function formatBytes(bytes) {
         const n = Number(bytes) || 0;
         if (n <= 0) return '0 B';
-        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
         let i = 0;
         let v = n;
         while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
@@ -70,27 +79,42 @@
         return m ? m[1].toLowerCase() : '';
     }
 
-    // Filename-heuristic pre-uncheck patterns. Case-insensitive match
-    // against the last path segment. Kept conservative — only fires
-    // on unambiguously non-episode files (creditless OP/ED, samples,
-    // trailers, text notes, NFOs). See plan decision #5 for rationale.
-    const UNWANTED_PATTERNS = [
-        /\bNC(OP|ED)\b/i,                  // NCOP / NCED — creditless OP/ED
-        /\b(OP|ED)\d*v?\d*\.(?:mkv|mp4|avi|flac|m4a|wav)$/i, // "OP01.mkv" / "ED.mkv"
-        /\bsample\b/i,                      // "sample.mkv", ".sample."
-        /\btrailer\b/i,                     // "Trailer.mkv"
-        /\.(txt|nfo|md|url|jpg|jpeg|png)$/i, // Readmes / scene NFOs / artwork junk
+    // What a file is comes from the server (`PreviewFile.extra`,
+    // `handlers::grab::file_extra_tags`): no tags for the show's own
+    // files, else one or more of the kinds below. This file used to
+    // decide with patterns of its own, and `\bNC(OP|ED)\b` never
+    // matched `NCOP1`: a numbered creditless file was ticked at first
+    // and "Uncheck NCOPs/NCEDs" left it ticked.
+    //
+    // The kinds of extra, in the order the Select and Deselect menus
+    // list them, each with its row's label.
+    const EXTRA_KINDS = [
+        ['credits', 'Openings and endings'],
+        ['promo', 'Previews, trailers and menus'],
+        ['sample', 'Samples'],
+        ['folder', 'Extras folder'],
+        ['file', 'Text and pictures'],
     ];
 
-    function looksUnwanted(name) {
-        const base = name.split('/').pop() || name;
-        return UNWANTED_PATTERNS.some(re => re.test(base));
+    function extraTags(file) {
+        return file && Array.isArray(file.extra) ? file.extra : [];
+    }
+
+    function isExtra(file) {
+        return extraTags(file).length > 0;
+    }
+
+    // Left out of the first selection: what is plainly not the show.
+    // A file that is an extra only by its folder stays ticked, as
+    // before; Deselect takes those out too.
+    function looksUnwanted(file) {
+        return extraTags(file).some(tag => tag !== 'folder');
     }
 
     function computeDefaultUnwanted(files) {
         const out = new Set();
         for (let i = 0; i < files.length; i++) {
-            if (looksUnwanted(files[i].name)) out.add(i);
+            if (looksUnwanted(files[i])) out.add(i);
         }
         return out;
     }
@@ -124,7 +148,7 @@
                 + '. Every file is selected; untick what you do not want.';
             return;
         }
-        session.wanted = new Set(matching.filter(i => !looksUnwanted(session.files[i].name)));
+        session.wanted = new Set(matching.filter(i => !looksUnwanted(session.files[i])));
         if (session.wanted.size === 0) {
             // Every match looks like an extra (a sample, an NCOP).
             // Nothing is ticked, Confirm is off, and a walkaway
@@ -147,28 +171,52 @@
         session = null;
     }
 
+    // Tell the server a preview is off: it removes the paused torrent
+    // (when the preview added it) and drops the row, so nothing is
+    // grabbed. A beacon when the page itself is going away, since a
+    // fetch would be cancelled with it.
+    function cancelPreview(previewId, useBeacon) {
+        if (!previewId) return;
+        const body = JSON.stringify({ preview_id: previewId });
+        if (useBeacon && navigator.sendBeacon) {
+            try {
+                if (navigator.sendBeacon('/api/grab/cancel', new Blob([body], { type: 'application/json' }))) return;
+            } catch (_) { /* fall through to fetch */ }
+        }
+        fetch('/api/grab/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+            keepalive: true,
+        }).catch(() => {/* the sweep clears a row the server still holds */});
+    }
+
+    // The session ends without a Confirm: cancel it, unless Confirm was
+    // pressed and its answer is still on the way (`confirmGrab` then
+    // settles it) or has already come.
+    function abandonSession(useBeacon) {
+        if (session && !session.confirming && !session.confirmed) {
+            cancelPreview(session.previewId, useBeacon);
+        }
+    }
+
     // A boosted navigation away from a page that holds the picker: the
-    // modal's markup is gone, so the session ends the way a close does
-    // (selection posted, heartbeat stopped) and the sweep commits it.
-    // Left running, the heartbeat kept the row alive for as long as
-    // the tab lived and the torrent sat paused with nothing wanted.
+    // modal's markup is gone, so the session ends the way a close does.
     function unmountGrabPicker() {
         opening = null;
-        flushSelectionSync(false);
+        abandonSession(false);
         resetSession();
     }
 
     // What closing means for the session, however the dialog was
-    // closed (the X, Escape, a click outside, or `closeModal` below):
-    // bound to the dialog's close event in `bindGrabPickerHandlers`.
+    // closed (the X, Escape, a click outside, or `closeModal`
+    // below): bound to the dialog's close event in
+    // `bindGrabPickerHandlers`.
     function onPickerClosed() {
-        // A preview still on its way has nothing to open into.
+        // A preview still on its way has nothing to open into; its
+        // answer cancels it (`openGrabPicker`).
         opening = null;
-        // The last tick state goes out before the session is dropped:
-        // the sweep commits it once the heartbeat lapses.
-        flushSelectionSync(false);
-        // Heartbeat-loop teardown is what makes walkaway equivalent to
-        // "abandoned"; the TTL sweep then auto-commits per decision #3.
+        abandonSession(false);
         resetSession();
     }
 
@@ -282,13 +330,15 @@
         }
     }
 
+    // The default view: every file under its own name, one line each.
+    // Where a file sits is the Tree view's to show. A line with the
+    // file's folder used to stand under each name here, and for most
+    // releases it was the release's own folder on every row.
     function renderFlatView() {
         const rows = session.files.map((f, idx) => {
             const checked = session.wanted.has(idx) ? 'checked' : '';
             const rowCls = session.wanted.has(idx) ? '' : ' grab-picker-row-unwanted';
             const base = f.name.split('/').pop() || f.name;
-            const dir = f.name.substring(0, f.name.length - base.length).replace(/\/$/, '');
-            const pathLine = dir ? `<div class="grab-picker-file-path">${escHtml(dir)}</div>` : '';
             const ep = episodeLabel(f.episodes);
             const epTag = ep ? `<span class="tag grab-picker-file-ep">${escHtml(ep)}</span>` : '';
             return `
@@ -296,7 +346,6 @@
                     <td class="col-check"><input type="checkbox" data-role="file-check" data-idx="${idx}" ${checked}></td>
                     <td>
                         <div class="grab-picker-file-name">${escHtml(base)}${epTag}</div>
-                        ${pathLine}
                     </td>
                     <td class="col-size">${escHtml(formatBytes(f.size))}</td>
                 </tr>
@@ -311,11 +360,15 @@
         `;
     }
 
+    // The Tree view: the release's folders as they are. Every row has
+    // the same three columns (an arrow for a folder, a box, the name),
+    // a folder's contents sit one column further in with a line down
+    // their left edge, and a folder's own files come before its
+    // subfolders, so what follows a folder's row is what is in it.
+    // A folder's box stands for every file under it. <details> does
+    // the folding; `session.collapsed` remembers which folders are
+    // shut, since the menus and the box above redraw the list.
     function renderTreeView() {
-        // Build a tree keyed by directory segments. Each node has
-        // { subdirs: Map, files: [{idx, name}] }. The recursive render
-        // emits <details> per directory so the native toggle chevron
-        // handles expand/collapse — no extra JS needed.
         const root = { subdirs: new Map(), files: [] };
         session.files.forEach((f, idx) => {
             const segs = f.name.split('/');
@@ -335,20 +388,10 @@
             return total;
         }
 
-        function renderNode(node) {
+        const chevron = '<svg class="grab-picker-tree-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
+
+        function renderNode(node, path) {
             let html = '';
-            const dirNames = Array.from(node.subdirs.keys()).sort();
-            for (const name of dirNames) {
-                const sub = node.subdirs.get(name);
-                const size = sumNode(sub);
-                html += `<details open>
-                    <summary>
-                        <span>${escHtml(name)}/</span>
-                        <span class="grab-picker-tree-meta">${escHtml(formatBytes(size))}</span>
-                    </summary>
-                    ${renderNode(sub)}
-                </details>`;
-            }
             for (const f of node.files) {
                 const idx = f.idx;
                 const checked = session.wanted.has(idx) ? 'checked' : '';
@@ -356,41 +399,109 @@
                 const size = session.files[idx].size;
                 const ep = episodeLabel(session.files[idx].episodes);
                 const epTag = ep ? `<span class="tag grab-picker-file-ep">${escHtml(ep)}</span>` : '';
-                html += `<div class="grab-picker-tree-file${rowCls}" data-idx="${idx}">
+                html += `<div class="grab-picker-tree-row grab-picker-tree-file${rowCls}" data-idx="${idx}">
+                    <span class="grab-picker-tree-arrow"></span>
                     <input type="checkbox" data-role="file-check" data-idx="${idx}" ${checked}>
                     <span class="grab-picker-file-name">${escHtml(f.name)}${epTag}</span>
                     <span class="col-size">${escHtml(formatBytes(size))}</span>
                 </div>`;
             }
+            const dirNames = Array.from(node.subdirs.keys()).sort();
+            for (const name of dirNames) {
+                const sub = node.subdirs.get(name);
+                const dir = path + name + '/';
+                const open = session.collapsed.has(dir) ? '' : ' open';
+                html += `<details class="grab-picker-tree-dir" data-dir="${escHtml(dir)}"${open}>
+                    <summary class="grab-picker-tree-row">
+                        ${chevron}
+                        <input type="checkbox" data-role="dir-check" aria-label="Everything in ${escHtml(name)}">
+                        <span class="grab-picker-file-name">${escHtml(name)}</span>
+                        <span class="col-size">${escHtml(formatBytes(sumNode(sub)))}</span>
+                    </summary>
+                    <div class="grab-picker-tree-children">${renderNode(sub, dir)}</div>
+                </details>`;
+            }
             return html;
         }
 
-        return `<div class="grab-picker-file-list"><div class="grab-picker-tree">${renderNode(root)}</div></div>`;
+        return `<div class="grab-picker-file-list"><div class="grab-picker-tree">${renderNode(root, '')}</div></div>`;
+    }
+
+    // A folder's box from its files' boxes: ticked with all of them,
+    // part-ticked (the dash, forms.css `[data-partial]`) with some.
+    function syncFolderBoxes() {
+        const body = $('grab-picker-body');
+        if (!body) return;
+        body.querySelectorAll('input[data-role="dir-check"]').forEach(box => {
+            const files = box.closest('details').querySelectorAll('input[data-role="file-check"]');
+            let ticked = 0;
+            files.forEach(f => { if (f.checked) ticked++; });
+            const some = ticked > 0 && ticked < files.length;
+            box.checked = files.length > 0 && ticked === files.length;
+            box.indeterminate = some;
+            box.toggleAttribute('data-partial', some);
+        });
+    }
+
+    // The selection changed by hand: the preselect note describes one
+    // the user has now left, and its count would be stale.
+    function selectionChangedByHand() {
+        const body = $('grab-picker-body');
+        if (session.preselectNote) {
+            session.preselectNote = '';
+            const note = body && body.querySelector('.grab-picker-preselect');
+            if (note) note.remove();
+        }
+        syncFolderBoxes();
+        updateSelectionTotal();
+        queueSelectionSync();
     }
 
     function attachRowHandlers() {
         const body = $('grab-picker-body');
         if (!body) return;
+        // A file's box. The row's strike-through follows in place, with
+        // no redraw, so the list stays scrolled where it is.
+        const setFile = (cb, on) => {
+            const idx = Number(cb.dataset.idx);
+            cb.checked = on;
+            if (on) session.wanted.add(idx);
+            else session.wanted.delete(idx);
+            const row = cb.closest('tr, .grab-picker-tree-file');
+            if (row) row.classList.toggle('grab-picker-row-unwanted', !on);
+        };
         body.querySelectorAll('input[data-role="file-check"]').forEach(cb => {
             cb.addEventListener('change', () => {
-                const idx = Number(cb.dataset.idx);
-                if (cb.checked) session.wanted.add(idx);
-                else session.wanted.delete(idx);
-                // Toggle the row strikethrough class without a full
-                // re-render so the user's scroll position stays put.
-                const row = cb.closest('tr, .grab-picker-tree-file');
-                if (row) row.classList.toggle('grab-picker-row-unwanted', !cb.checked);
-                // The preselect note describes a selection the user
-                // has now changed by hand; its count would be stale.
-                if (session.preselectNote) {
-                    session.preselectNote = '';
-                    const note = body.querySelector('.grab-picker-preselect');
-                    if (note) note.remove();
-                }
-                updateSelectionTotal();
-                queueSelectionSync();
+                setFile(cb, cb.checked);
+                selectionChangedByHand();
+            });
+            // The whole row is the target, not the 16px box alone.
+            const row = cb.closest('tr, .grab-picker-tree-file');
+            if (row) {
+                row.addEventListener('click', evt => {
+                    if (evt.target instanceof Element && evt.target.closest('input, a, button')) return;
+                    cb.click();
+                });
+            }
+        });
+        // A folder's box: every file under it, subfolders included.
+        body.querySelectorAll('input[data-role="dir-check"]').forEach(box => {
+            box.addEventListener('change', () => {
+                const on = box.checked;
+                box.closest('details')
+                    .querySelectorAll('input[data-role="file-check"]')
+                    .forEach(cb => setFile(cb, on));
+                selectionChangedByHand();
             });
         });
+        body.querySelectorAll('details.grab-picker-tree-dir').forEach(dir => {
+            dir.addEventListener('toggle', () => {
+                if (!session) return;
+                if (dir.open) session.collapsed.delete(dir.dataset.dir);
+                else session.collapsed.add(dir.dataset.dir);
+            });
+        });
+        syncFolderBoxes();
     }
 
     function updateSelectionTotal() {
@@ -414,58 +525,117 @@
             confirmBtn.disabled = none;
             confirmBtn.title = none ? 'Tick at least one file' : '';
         }
+        updateToolbar();
+    }
+
+    // Whether a file is of a menu row's kind: `episodes` is the show's
+    // own files (no tag), `extras` every file with one, anything else
+    // a tag. A file with two tags (a creditless opening in an extras
+    // folder) is of both kinds.
+    function isOfKind(file, kind) {
+        const tags = extraTags(file);
+        if (kind === 'episodes') return tags.length === 0;
+        if (kind === 'extras') return tags.length > 0;
+        return tags.includes(kind);
+    }
+
+    // The bar follows the selection. The box is ticked with every file
+    // and part-ticked (a dash, forms.css `[data-partial]`) with some.
+    // Select and Deselect are there only for a release that has
+    // extras: with none, every row would be "every file", which the
+    // box already is. A row is off when it would change nothing
+    // (Select: all of its files are ticked; Deselect: none is), and a
+    // button once all of its rows are.
+    function updateToolbar() {
+        if (!session) return;
+        const all = $('grab-picker-all');
+        if (all) {
+            const n = session.wanted.size;
+            const some = n > 0 && n < session.files.length;
+            all.checked = n > 0 && !some;
+            all.indeterminate = some;
+            all.toggleAttribute('data-partial', some);
+        }
+        const kinds = EXTRA_KINDS.filter(([tag]) => session.files.some(f => isOfKind(f, tag)));
+        // Episodes first, then every extra at once (the same as the
+        // one kind when there is only one), then each kind.
+        const rows = [['episodes', 'Episodes']];
+        if (kinds.length > 1) rows.push(['extras', 'All extras']);
+        const counts = new Map();
+        rows.concat(kinds).forEach(([kind]) => {
+            let total = 0;
+            let ticked = 0;
+            session.files.forEach((f, i) => {
+                if (!isOfKind(f, kind)) return;
+                total++;
+                if (session.wanted.has(i)) ticked++;
+            });
+            counts.set(kind, { total, ticked });
+        });
+        const signature = kinds.map(([tag]) => tag).join(' ');
+        document.querySelectorAll('[data-grab-picker-kinds]').forEach(menu => {
+            const panel = menu.querySelector('.dropdown-menu');
+            const trigger = menu.querySelector('[data-menu-trigger]');
+            if (!panel || !trigger) return;
+            menu.hidden = kinds.length === 0;
+            // The rows are written once per file list and only switched
+            // on and off after that, so a click's own row is still in
+            // the page when base.js closes the menu and hands the focus
+            // back.
+            if (panel.dataset.kinds !== signature) {
+                panel.dataset.kinds = signature;
+                const row = ([kind, label]) => `<button type="button" class="dropdown-item" data-grab-picker-kind="${kind}" data-menu-close>${escHtml(label)}</button>`;
+                panel.innerHTML = rows.map(row).join('')
+                    + '<div class="dropdown-sep" role="separator"></div>'
+                    + kinds.map(row).join('');
+            }
+            const selecting = menu.dataset.grabPickerKinds === 'select';
+            let any = false;
+            panel.querySelectorAll('[data-grab-picker-kind]').forEach(btn => {
+                const c = counts.get(btn.dataset.grabPickerKind) || { total: 0, ticked: 0 };
+                btn.disabled = selecting ? c.ticked === c.total : c.ticked === 0;
+                if (!btn.disabled) any = true;
+            });
+            trigger.disabled = !any;
+        });
     }
 
     function updateViewToggle() {
-        const btnFlat = $('grab-picker-view-flat');
-        const btnTree = $('grab-picker-view-tree');
-        if (!btnFlat || !btnTree || !session) return;
-        const flatActive = session.view === 'flat';
-        btnFlat.classList.toggle('active', flatActive);
-        btnTree.classList.toggle('active', !flatActive);
-        btnFlat.setAttribute('aria-selected', flatActive ? 'true' : 'false');
-        btnTree.setAttribute('aria-selected', flatActive ? 'false' : 'true');
+        if (!session) return;
+        document.querySelectorAll('[data-grab-picker-view]').forEach(row => {
+            const on = row.dataset.grabPickerView === session.view;
+            row.classList.toggle('active', on);
+            row.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
     }
 
-    // ─── Toolbar actions (Level A convenience buttons, decision #11) ─
+    // ─── Toolbar actions ───────────────────────────────────────────
 
+    // "Select all": every file, or none.
     function applyFilter(action) {
-        if (session) session.preselectNote = '';
         if (!session) return;
-        switch (action) {
-            case 'check-all':
-                session.wanted = new Set(session.files.map((_, i) => i));
-                break;
-            case 'uncheck-all':
-                session.wanted = new Set();
-                break;
-            case 'uncheck-ncops':
-                for (let i = 0; i < session.files.length; i++) {
-                    const base = session.files[i].name.split('/').pop();
-                    if (/\bNC(OP|ED)\b/i.test(base) || /\b(OP|ED)\d*v?\d*\.(?:mkv|mp4|avi)$/i.test(base)) {
-                        session.wanted.delete(i);
-                    }
-                }
-                break;
-            case 'uncheck-samples':
-                for (let i = 0; i < session.files.length; i++) {
-                    if (/\bsample\b/i.test(session.files[i].name.split('/').pop())) {
-                        session.wanted.delete(i);
-                    }
-                }
-                break;
-            case 'uncheck-extras': {
-                // "Extras" folder match. Case-insensitive on any path
-                // segment. "Specials" is intentionally NOT matched —
-                // anime specials are episodes and users want them.
-                for (let i = 0; i < session.files.length; i++) {
-                    if (/(^|\/)extras\//i.test(session.files[i].name)) {
-                        session.wanted.delete(i);
-                    }
-                }
-                break;
-            }
+        session.preselectNote = '';
+        if (action === 'check-all') {
+            session.wanted = new Set(session.files.map((_, i) => i));
+        } else if (action === 'uncheck-all') {
+            session.wanted = new Set();
+        } else {
+            return;
         }
+        renderFileList();
+        queueSelectionSync();
+    }
+
+    // A row of Select or Deselect: tick or untick every file of that
+    // kind, and leave the rest of the selection as it is.
+    function pickKind(kind, select) {
+        if (!session) return;
+        session.preselectNote = '';
+        session.files.forEach((f, i) => {
+            if (!isOfKind(f, kind)) return;
+            if (select) session.wanted.add(i);
+            else session.wanted.delete(i);
+        });
         renderFileList();
         queueSelectionSync();
     }
@@ -599,7 +769,15 @@
     // always reaches the instance that owns `session`
     // (`window.openGrabPicker` is reassigned the same way) rather
     // than the first visit's stale closure.
-    window.__ryokanGrabPickerFlush = function () { flushSelectionSync(true); };
+    window.__ryokanGrabPickerFlush = function () {
+        if (!session) return;
+        abandonSession(true);
+        resetSession();
+        // A page the browser brings back from its cache must not show
+        // the picker of a preview that is gone.
+        const modal = $('grab-picker-modal');
+        if (modal) window.ryokanModal.close(modal);
+    };
     if (!window.__ryokanGrabPickerPageHideBound) {
         window.__ryokanGrabPickerPageHideBound = true;
         window.addEventListener('pagehide', () => {
@@ -618,6 +796,10 @@
         // reported and handed to the page that asked.
         const fileCount = session.files.length;
         const onConfirm = session.onConfirm;
+        const previewId = session.previewId;
+        // Closing the dialog from here on is not a cancel: the grab
+        // was asked for.
+        session.confirming = true;
         fetch('/api/grab/confirm', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
@@ -658,6 +840,7 @@
                     body: `${wantedIndices.length} of ${fileCount} files queued`,
                 });
             }
+            if (session && session.previewId === previewId) session.confirmed = true;
             closeModal();
             if (typeof onConfirm === 'function') {
                 try { onConfirm(data); } catch (e) { console.error('[grab-picker] onConfirm threw:', e); }
@@ -665,6 +848,16 @@
         })
         .catch(err => {
             if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.textContent = 'Confirm'; }
+            if (session && session.previewId === previewId) {
+                // Still open: Confirm can be pressed again, and a
+                // close is a cancel again.
+                session.confirming = false;
+            } else {
+                // The dialog was closed while this was being sent.
+                // The message below says the grab failed, so the
+                // preview must not be left for the sweep to commit.
+                cancelPreview(previewId, false);
+            }
             window.ryokanToast && window.ryokanToast({
                 kind: 'error',
                 title: 'Grab confirm failed',
@@ -738,16 +931,20 @@
             return data;
         })
         .then(data => {
-            // Closed meanwhile: no session, so no heartbeat, and the
-            // pending grab runs out like any other that was walked
-            // away from.
-            if (opening !== attempt) return;
+            // Closed meanwhile: the preview that has just been made
+            // is cancelled like one closed a moment later.
+            if (opening !== attempt) {
+                cancelPreview(data && data.preview_id, false);
+                return;
+            }
             opening = null;
             session = {
                 previewId: data.preview_id,
                 files: [],
                 wanted: new Set(),
                 view: 'flat',
+                // Folders shut in the Tree view, by path.
+                collapsed: new Set(),
                 pollTimer: null,
                 heartbeatTimer: null,
                 selectionTimer: null,
@@ -791,8 +988,7 @@
     function bindGrabPickerHandlers() {
         const backdrop = $('grab-picker-modal');
         const confirm = $('grab-picker-confirm');
-        const flatBtn = $('grab-picker-view-flat');
-        const treeBtn = $('grab-picker-view-tree');
+        const selectAll = $('grab-picker-all');
 
         function bindOnce(el, ev, handler) {
             if (!el || el.dataset.gpBound === '1') return;
@@ -805,22 +1001,31 @@
         // bound here belong to the instance that owns `session`.
         bindOnce(backdrop, 'ryokan:modal-close', onPickerClosed);
         bindOnce(confirm, 'click', confirmGrab);
-        bindOnce(flatBtn, 'click', () => {
-            if (session) { session.view = 'flat'; renderFileList(); }
+        // A part-ticked box turns ticked when clicked, so some files
+        // becomes every file, and a second click none.
+        bindOnce(selectAll, 'change', () => {
+            applyFilter(selectAll.checked ? 'check-all' : 'uncheck-all');
         });
-        bindOnce(treeBtn, 'click', () => {
-            if (session) { session.view = 'tree'; renderFileList(); }
+        // The rows of Select and Deselect come and go with the file
+        // list, so each panel listens for its own.
+        document.querySelectorAll('[data-grab-picker-kinds]').forEach(menu => {
+            const select = menu.dataset.grabPickerKinds === 'select';
+            bindOnce(menu.querySelector('.dropdown-menu'), 'click', evt => {
+                const row = evt.target instanceof Element
+                    ? evt.target.closest('[data-grab-picker-kind]')
+                    : null;
+                if (row && !row.disabled) pickKind(row.dataset.grabPickerKind, select);
+            });
         });
-
-        // Toolbar filter buttons. The buttons themselves are part of
-        // the grab-picker modal markup so they're fresh elements on
-        // each page render; per-element guards here prevent N×M
-        // accumulation if the modal is re-rendered without the page
-        // navigating.
-        document.querySelectorAll('[data-grab-picker-action]').forEach(btn => {
-            if (btn.dataset.gpBound === '1') return;
-            btn.dataset.gpBound = '1';
-            btn.addEventListener('click', () => applyFilter(btn.dataset.grabPickerAction));
+        // The View menu's rows. base.js closes the menu
+        // (`data-menu-close`); the per-element guard keeps a second
+        // mount from binding a row twice.
+        document.querySelectorAll('[data-grab-picker-view]').forEach(row => {
+            bindOnce(row, 'click', () => {
+                if (!session) return;
+                session.view = row.dataset.grabPickerView === 'tree' ? 'tree' : 'flat';
+                renderFileList();
+            });
         });
     }
     // Wire through the page-lifecycle helper so the bind fires

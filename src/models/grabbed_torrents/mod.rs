@@ -964,6 +964,44 @@ pub async fn is_known_hash(db: &SqlitePool, info_hash: &str) -> bool {
     .is_some()
 }
 
+/// The state of the newest grab of each of `hashes`: `pending`,
+/// `imported` or `failed` (the blocklist), keyed by the hash in lower
+/// case. A hash the table has never held is left out, and so is one
+/// whose newest grab is `removed` or `replaced`: the Search page marks
+/// its results from this, and those two leave nothing to say.
+pub async fn states_for_hashes(
+    db: &SqlitePool,
+    hashes: &[String],
+) -> std::collections::HashMap<String, String> {
+    let wanted: Vec<String> = hashes
+        .iter()
+        .filter(|h| !h.is_empty())
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    if wanted.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let placeholders = vec!["?"; wanted.len()].join(",");
+    let sql = format!(
+        "SELECT lower(hash), state FROM grabbed_torrents \
+         WHERE lower(hash) IN ({placeholders}) ORDER BY id"
+    );
+    let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+    for hash in &wanted {
+        query = query.bind(hash);
+    }
+    let mut states = std::collections::HashMap::new();
+    // Oldest first, so the newest grab of a hash is the one kept.
+    for (hash, state) in query.fetch_all(db).await.unwrap_or_default() {
+        if matches!(state.as_str(), "pending" | "imported" | "failed") {
+            states.insert(hash, state);
+        } else {
+            states.remove(&hash);
+        }
+    }
+    states
+}
+
 /// Resolve a grab's `download_client_id` by hash. Used by the
 /// queue-action endpoints (pause/resume/delete) so a SAB job's
 /// nzo_id routes to the SAB client and a qBit hash routes to qBit

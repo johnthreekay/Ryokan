@@ -47,6 +47,14 @@
         {% call ui::field("Restrict to Uploader", for_id = "nyaa-uploader", field_hint = "Only take releases from this Nyaa account. A series can override this on its own page.") %}
             <input id="nyaa-uploader" type="text" name="default_restrict_to_uploader" value="{{ config.default_restrict_to_uploader }}" placeholder="SubsPlease" autocomplete="off">
         {% endcall %}
+
+        {% call ui::field("Search page order", for_id = "nyaa-search-sort", field_hint = "How the Search page orders its results until you pick another order there. Best score ranks each page of Nyaa's newest results. The others are sorted by Nyaa across every result.") %}
+            <select id="nyaa-search-sort" name="search_default_sort">
+                {% for c in search_sorts %}
+                <option value="{{ c.slug }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>
+                {% endfor %}
+            </select>
+        {% endcall %}
     </div>
     <div class="modal-footer">
         <span style="margin-right:auto"></span>

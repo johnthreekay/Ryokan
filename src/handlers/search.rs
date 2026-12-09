@@ -1,14 +1,459 @@
 use askama::Template;
 use axum::{
-    Form,
     extract::{Query, State},
     response::{Html, IntoResponse, Json, Response},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::services::{logger, nyaa, scoring};
+
+/// The orders the Search page offers. `Score` is Ryokan's own: Nyaa's
+/// newest results, each page of them ranked by score, which is what the
+/// page always did. The rest are Nyaa's, sorted across the whole result
+/// set before it is cut into pages (`nyaa::ListingSort`), so "Seeders"
+/// is the most seeded release there is and not the most seeded of one
+/// page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchSort {
+    Score,
+    Date,
+    Seeders,
+    Leechers,
+    Downloads,
+    Size,
+}
+
+/// One row of a Sort list: the Search page's, and the default-order
+/// setting's on the built-in Nyaa card.
+pub struct SortChoice {
+    pub slug: &'static str,
+    pub label: &'static str,
+    pub selected: bool,
+}
+
+impl SearchSort {
+    /// In the order the lists show them, the two staples first.
+    pub const ALL: [SearchSort; 6] = [
+        SearchSort::Score,
+        SearchSort::Date,
+        SearchSort::Seeders,
+        SearchSort::Leechers,
+        SearchSort::Downloads,
+        SearchSort::Size,
+    ];
+
+    /// The name in an address and in `config.search_default_sort`.
+    pub fn slug(self) -> &'static str {
+        match self {
+            SearchSort::Score => "score",
+            SearchSort::Date => "date",
+            SearchSort::Seeders => "seeders",
+            SearchSort::Leechers => "leechers",
+            SearchSort::Downloads => "downloads",
+            SearchSort::Size => "size",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|sort| sort.slug() == slug)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchSort::Score => "Best score",
+            SearchSort::Date => "Upload date",
+            SearchSort::Seeders => "Seeders",
+            SearchSort::Leechers => "Leechers",
+            SearchSort::Downloads => "Downloads",
+            SearchSort::Size => "Size",
+        }
+    }
+
+    /// The list's rows, with `selected` marked.
+    pub fn choices(selected: SearchSort) -> Vec<SortChoice> {
+        Self::ALL
+            .into_iter()
+            .map(|sort| SortChoice {
+                slug: sort.slug(),
+                label: sort.label(),
+                selected: sort == selected,
+            })
+            .collect()
+    }
+
+    /// The direction an order starts in when it is picked while
+    /// another is in force, from a column heading or the Sort menu:
+    /// the end a release is better for (the owner's choice). The
+    /// highest score, the newest upload, the most seeders and the most
+    /// downloads come first, so those start descending; the fewest
+    /// leechers and the smallest size come first, so those two start
+    /// ascending. Picking the order in force turns it around.
+    fn first_pick_ascending(self) -> bool {
+        matches!(self, SearchSort::Leechers | SearchSort::Size)
+    }
+
+    /// What Nyaa is asked for. A score is not Nyaa's to sort by: it
+    /// ranks the page of Nyaa's newest results once they are read
+    /// (`SearchTemplate::results`), in either direction, so Nyaa's own
+    /// order stays newest first under it.
+    fn order(self, ascending: bool) -> nyaa::ListingOrder {
+        let sort = match self {
+            SearchSort::Score | SearchSort::Date => nyaa::ListingSort::Date,
+            SearchSort::Seeders => nyaa::ListingSort::Seeders,
+            SearchSort::Leechers => nyaa::ListingSort::Leechers,
+            SearchSort::Downloads => nyaa::ListingSort::Downloads,
+            SearchSort::Size => nyaa::ListingSort::Size,
+        };
+        nyaa::ListingOrder {
+            sort,
+            ascending: ascending && self != SearchSort::Score,
+            by_score: self == SearchSort::Score,
+        }
+    }
+}
+
+/// The furthest page a link is made for. Nyaa stops at 100.
+const MAX_PAGE: i32 = 100;
+
+/// `GET /search`'s query string. Every part is optional and read
+/// leniently, so an odd value is the default and never a 400: these
+/// addresses get bookmarked and passed around.
+#[derive(Deserialize, Default)]
+pub struct SearchQuery {
+    /// The text searched for. Absent is the empty page; present and
+    /// empty is a search for everything (an uploader's latest, say).
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    filter: String,
+    #[serde(default)]
+    uploader: String,
+    /// A [`SearchSort`] slug. Absent is the owner's default.
+    #[serde(default)]
+    sort: String,
+    /// `asc` for smallest or oldest first.
+    #[serde(default)]
+    dir: String,
+    #[serde(default)]
+    p: String,
+}
+
+/// One search as its address states it: what `SearchQuery` reads into,
+/// and what every link on the results page is built from.
+struct SearchRequest {
+    query: String,
+    category: String,
+    filter: String,
+    uploader: String,
+    sort: SearchSort,
+    ascending: bool,
+    page: i32,
+}
+
+impl SearchRequest {
+    /// `None` when the address asks for no search.
+    fn from_query(q: SearchQuery, default_sort: SearchSort) -> Option<Self> {
+        let query = q.query?.trim().to_string();
+        // Nyaa's own values, or its defaults. Both go into the request
+        // to Nyaa and back into the form.
+        let category = match q.category.as_str() {
+            "1_0" | "1_2" | "1_4" => q.category,
+            _ => "1_0".to_string(),
+        };
+        let filter = match q.filter.as_str() {
+            "0" | "1" | "2" => q.filter,
+            _ => "0".to_string(),
+        };
+        // A search for nothing is Nyaa's front page for the category:
+        // the newest uploads. Ranking those by score would order
+        // unrelated releases against each other, so with no order named
+        // it is the upload date whatever the owner's default.
+        let default_sort = if query.is_empty() {
+            SearchSort::Date
+        } else {
+            default_sort
+        };
+        let sort = SearchSort::from_slug(&q.sort).unwrap_or(default_sort);
+        Some(Self {
+            query,
+            category,
+            filter,
+            uploader: q.uploader.trim().to_string(),
+            sort,
+            ascending: q.dir == "asc",
+            page: q.p.trim().parse::<i32>().unwrap_or(1).clamp(1, MAX_PAGE),
+        })
+    }
+
+    /// The address of this search in another order or on another page.
+    /// The order is always named, so a link keeps meaning what it meant
+    /// when the default changes.
+    fn url(&self, sort: SearchSort, ascending: bool, page: i32) -> String {
+        let mut url = format!(
+            "/search?query={}&category={}&filter={}",
+            urlencoding::encode(&self.query),
+            urlencoding::encode(&self.category),
+            urlencoding::encode(&self.filter),
+        );
+        if !self.uploader.is_empty() {
+            url.push_str(&format!(
+                "&uploader={}",
+                urlencoding::encode(&self.uploader)
+            ));
+        }
+        url.push_str(&format!("&sort={}", sort.slug()));
+        if ascending {
+            url.push_str("&dir=asc");
+        }
+        if page > 1 {
+            url.push_str(&format!("&p={page}"));
+        }
+        url
+    }
+}
+
+/// A column heading that sorts: where a click goes, the class that
+/// draws its arrow (empty when the column is not the order in force)
+/// and what `aria-sort` says.
+struct SortColumn {
+    url: String,
+    class: &'static str,
+    aria: &'static str,
+}
+
+impl SortColumn {
+    /// A click on the column in force turns it around; on another,
+    /// sorts by that one from its better end
+    /// ([`SearchSort::first_pick_ascending`]).
+    fn new(req: &SearchRequest, column: SearchSort) -> Self {
+        if column != req.sort {
+            return Self {
+                url: req.url(column, column.first_pick_ascending(), 1),
+                class: "",
+                aria: "none",
+            };
+        }
+        Self {
+            url: req.url(column, !req.ascending, 1),
+            class: if req.ascending {
+                " sort-asc"
+            } else {
+                " sort-desc"
+            },
+            aria: if req.ascending {
+                "ascending"
+            } else {
+                "descending"
+            },
+        }
+    }
+
+    fn inert() -> Self {
+        Self {
+            url: String::new(),
+            class: "",
+            aria: "none",
+        }
+    }
+}
+
+struct SortColumns {
+    score: SortColumn,
+    size: SortColumn,
+    date: SortColumn,
+    seeders: SortColumn,
+    leechers: SortColumn,
+    downloads: SortColumn,
+}
+
+/// A row of the Sort menu, which does what the headings do for a page
+/// too narrow to show them: a pick sorts by it, and picking the one in
+/// force turns it around. `hint` says which way that one runs now, in
+/// Nyaa's own words for its `o=` (`Asc`, `Desc`).
+struct SortLink {
+    label: &'static str,
+    href: String,
+    active: bool,
+    hint: &'static str,
+    /// Best score's tooltip: it ranks one page at a time.
+    title: &'static str,
+}
+
+impl SortLink {
+    fn new(req: &SearchRequest, sort: SearchSort) -> Self {
+        let column = SortColumn::new(req, sort);
+        let active = sort == req.sort;
+        Self {
+            label: sort.label(),
+            href: column.url,
+            active,
+            hint: match (active, req.ascending) {
+                (false, _) => "",
+                (true, true) => "Asc",
+                (true, false) => "Desc",
+            },
+            title: if sort == SearchSort::Score {
+                "Ranks each page of Nyaa's newest results by score"
+            } else {
+                ""
+            },
+        }
+    }
+}
+
+/// One entry of the page links: a page, or the gap between two runs.
+struct PageLink {
+    number: i32,
+    url: String,
+    current: bool,
+    gap: bool,
+}
+
+struct Pager {
+    prev: Option<String>,
+    next: Option<String>,
+    links: Vec<PageLink>,
+}
+
+impl Pager {
+    /// The links under a results page, or `None` when the search fits
+    /// on one. The numbers are the ones Nyaa's own page links show
+    /// (read off nyaa.si, December 2026), so a page is where a Nyaa
+    /// user looks for it:
+    ///
+    /// - a search, whose total Nyaa gives: the first two pages, the
+    ///   last two, and five around this one (two either side; at
+    ///   either end of the search, the first or last five), with a gap
+    ///   wherever a page is left out, even one;
+    /// - a listing with no total (Nyaa's front page): the first two,
+    ///   then from six before this page to five after it, which is as
+    ///   far as Nyaa itself offers, and no last page.
+    fn new(req: &SearchRequest, has_next: bool, total: Option<i32>) -> Option<Self> {
+        let page = req.page;
+        let last = total
+            .filter(|t| *t > 0)
+            .map(|t| ((t + nyaa::PAGE_SIZE - 1) / nyaa::PAGE_SIZE).min(MAX_PAGE));
+        let has_next = match last {
+            Some(last) => page < last,
+            None => has_next && page < MAX_PAGE,
+        };
+        if page == 1 && !has_next {
+            return None;
+        }
+        let mut numbers: Vec<i32> = match last {
+            Some(last) => {
+                let start = (page - 2).clamp(1, (last - 4).max(1));
+                [1, 2, last - 1, last]
+                    .into_iter()
+                    .chain(start..=start + 4)
+                    .filter(|n| (1..=last).contains(n))
+                    .collect()
+            }
+            None => {
+                let end = if has_next {
+                    (page + 5).min(MAX_PAGE)
+                } else {
+                    page
+                };
+                [1, 2]
+                    .into_iter()
+                    .chain(page - 6..=end)
+                    .filter(|n| (1..=end).contains(n))
+                    .collect()
+            }
+        };
+        numbers.sort_unstable();
+        numbers.dedup();
+
+        let at = |n: i32| req.url(req.sort, req.ascending, n);
+        let mut links = Vec::with_capacity(numbers.len() + 2);
+        let mut before = 0;
+        for n in numbers {
+            if n - before > 1 {
+                links.push(PageLink {
+                    number: 0,
+                    url: String::new(),
+                    current: false,
+                    gap: true,
+                });
+            }
+            links.push(PageLink {
+                number: n,
+                url: at(n),
+                current: n == page,
+                gap: false,
+            });
+            before = n;
+        }
+        Some(Self {
+            prev: (page > 1).then(|| at(page - 1)),
+            next: has_next.then(|| at(page + 1)),
+            links,
+        })
+    }
+}
+
+/// What the library has already done with a release in the results:
+/// the tag its row carries. The row of one still on its way also gets
+/// its Grab button as Cancel (`search.js`), as it is right after a
+/// grab, so a reload or another page does not make it look untouched.
+struct GrabMark {
+    /// `grabbed_torrents.state`: `pending`, `imported` or `failed`.
+    state: &'static str,
+    label: &'static str,
+    class: &'static str,
+}
+
+impl GrabMark {
+    fn for_state(state: &str) -> Option<Self> {
+        match state {
+            "pending" => Some(Self {
+                state: "pending",
+                label: "GRABBED",
+                class: "tag-yours",
+            }),
+            "imported" => Some(Self {
+                state: "imported",
+                label: "IMPORTED",
+                class: "tag-yours",
+            }),
+            "failed" => Some(Self {
+                state: "failed",
+                label: "BLOCKLISTED",
+                class: "tag-blocklisted",
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// "Results 76 to 150 of 1,000", or as much of that as is known. A
+/// page that is one of several with no total on it (Nyaa's front page
+/// gives none) says which results it holds and stops there: "75
+/// results" would read as the whole search.
+fn range_label(page: i32, count: usize, total: Option<i32>, has_next: bool) -> String {
+    let digits = scoring::group_digits;
+    let count = count as i32;
+    let first = (page - 1) * nyaa::PAGE_SIZE + 1;
+    let last = first + count - 1;
+    match total {
+        Some(total) if total >= last && total > count => format!(
+            "Results {} to {} of {}",
+            digits(first),
+            digits(last),
+            digits(total)
+        ),
+        _ if count > 0 && (page > 1 || has_next) => {
+            format!("Results {} to {}", digits(first), digits(last))
+        }
+        _ if count == 1 => "1 result".to_string(),
+        _ => format!("{} results", digits(count)),
+    }
+}
 
 #[derive(Template)]
 #[template(path = "search.html")]
@@ -17,7 +462,6 @@ struct SearchTemplate {
     results: Vec<nyaa::SearchResult>,
     query: String,
     searched: bool,
-    has_next: bool,
     /// Issue #83 — `batches_only` (default) or `never`. Threaded
     /// through to search.js via window.searchState so the Grab button
     /// can bypass the modal when the user's set it to `never`.
@@ -27,13 +471,132 @@ struct SearchTemplate {
     /// page says so instead of "No results". Empty otherwise.
     search_error: String,
     /// The search's own category, filter and uploader, rendered back
-    /// into the form. "Load more" reads the form for the next page, and
-    /// a form that had gone back to its defaults fetched page 2 of a
-    /// different search (every uploader's releases under one
-    /// uploader's first page).
+    /// into the form, so the form on a results page states the search
+    /// the results are for.
     category: String,
     filter: String,
     uploader: String,
+    /// The Sort menu's rows, the order in force marked.
+    sort_links: Vec<SortLink>,
+    /// The order in force, for the form's hidden fields: a new search
+    /// keeps it. Empty before any search, where the default applies.
+    sort_slug: &'static str,
+    ascending: bool,
+    columns: SortColumns,
+    /// "Results 76 to 150 of 1,000".
+    range: String,
+    pager: Option<Pager>,
+    /// The results the library has already taken, by info hash in
+    /// lower case (`grabbed_torrents::states_for_hashes`).
+    grab_marks: std::collections::HashMap<String, GrabMark>,
+}
+
+impl SearchTemplate {
+    /// The mark for a result's row and card, when it has one.
+    fn grab_mark(&self, result: &nyaa::SearchResult) -> Option<&GrabMark> {
+        if result.info_hash.is_empty() {
+            return None;
+        }
+        self.grab_marks.get(&result.info_hash.to_ascii_lowercase())
+    }
+
+    /// The page before any search.
+    fn blank(grab_preview_mode: String, title_language: String) -> Self {
+        Self {
+            page: "search".to_string(),
+            results: Vec::new(),
+            query: String::new(),
+            searched: false,
+            grab_preview_mode,
+            title_language,
+            search_error: String::new(),
+            category: String::new(),
+            filter: String::new(),
+            uploader: String::new(),
+            sort_links: Vec::new(),
+            sort_slug: "",
+            ascending: false,
+            columns: SortColumns {
+                score: SortColumn::inert(),
+                size: SortColumn::inert(),
+                date: SortColumn::inert(),
+                seeders: SortColumn::inert(),
+                leechers: SortColumn::inert(),
+                downloads: SortColumn::inert(),
+            },
+            range: String::new(),
+            pager: None,
+            grab_marks: std::collections::HashMap::new(),
+        }
+    }
+
+    /// A results page for `req`, from what Nyaa answered.
+    fn results(
+        req: &SearchRequest,
+        outcome: Result<nyaa::SearchResponse, String>,
+        grab_states: std::collections::HashMap<String, String>,
+        grab_preview_mode: String,
+        title_language: String,
+    ) -> Self {
+        let (mut response, search_error) = match outcome {
+            Ok(response) => (response, String::new()),
+            Err(error) => (
+                nyaa::SearchResponse {
+                    results: Vec::new(),
+                    page: req.page,
+                    has_next: false,
+                    total: None,
+                },
+                error,
+            ),
+        };
+        // A score order ranks the page by the score shown, which the
+        // Custom Formats have been added to since Nyaa's rows were read.
+        if req.sort == SearchSort::Score {
+            if req.ascending {
+                response.results.sort_by_key(|r| r.score);
+            } else {
+                response.results.sort_by_key(|r| std::cmp::Reverse(r.score));
+            }
+        }
+        Self {
+            page: "search".to_string(),
+            grab_marks: grab_states
+                .into_iter()
+                .filter_map(|(hash, state)| Some((hash, GrabMark::for_state(&state)?)))
+                .collect(),
+            range: range_label(
+                req.page,
+                response.results.len(),
+                response.total,
+                response.has_next,
+            ),
+            pager: Pager::new(req, response.has_next, response.total),
+            results: response.results,
+            query: req.query.clone(),
+            searched: true,
+            grab_preview_mode,
+            title_language,
+            search_error,
+            category: req.category.clone(),
+            filter: req.filter.clone(),
+            uploader: req.uploader.clone(),
+            sort_links: SearchSort::ALL
+                .into_iter()
+                .map(|sort| SortLink::new(req, sort))
+                .collect(),
+            sort_slug: req.sort.slug(),
+            ascending: req.ascending,
+            columns: SortColumns {
+                score: SortColumn::new(req, SearchSort::Score),
+                size: SortColumn::new(req, SearchSort::Size),
+                date: SortColumn::new(req, SearchSort::Date),
+                seeders: SortColumn::new(req, SearchSort::Seeders),
+                leechers: SortColumn::new(req, SearchSort::Leechers),
+                downloads: SortColumn::new(req, SearchSort::Downloads),
+            },
+        }
+    }
 }
 
 async fn load_grab_preview_mode(state: &AppState) -> String {
@@ -43,17 +606,6 @@ async fn load_grab_preview_mode(state: &AppState) -> String {
         .flatten()
         .map(|c| c.grab_preview_mode)
         .unwrap_or_else(|| "batches_only".to_string())
-}
-
-#[derive(Deserialize)]
-pub struct SearchForm {
-    query: String,
-    #[serde(default)]
-    category: String,
-    #[serde(default)]
-    filter: String,
-    #[serde(default)]
-    uploader: String,
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -164,103 +716,107 @@ async fn build_opts(
     }
 }
 
-pub async fn search_page(State(state): State<AppState>) -> Html<String> {
-    let (grab_preview_mode, title_language) = tokio::join!(
+/// `GET /search`: the page, and with a `query` in the address the
+/// results of that search. The search used to be a form post: a
+/// refresh asked to send it again, Back lost the results, and nothing
+/// could be linked. Everything a results page shows is in its address
+/// now (the text, the filters, the order, the page), and the order
+/// falls back to the owner's default (`config::get_search_default_sort`)
+/// when the address names none.
+pub async fn search_page(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> Html<String> {
+    let (grab_preview_mode, title_language, default_sort) = tokio::join!(
         load_grab_preview_mode(&state),
         crate::models::config::get_title_language(&state.db),
+        crate::models::config::get_search_default_sort(&state.db),
     );
-    let template = SearchTemplate {
-        page: "search".to_string(),
-        results: Vec::new(),
-        query: String::new(),
-        searched: false,
-        has_next: false,
-        grab_preview_mode,
-        title_language,
-        search_error: String::new(),
-        category: String::new(),
-        filter: String::new(),
-        uploader: String::new(),
+    let default_sort = SearchSort::from_slug(&default_sort).unwrap_or(SearchSort::Score);
+    let Some(req) = SearchRequest::from_query(query, default_sort) else {
+        return Html(
+            SearchTemplate::blank(grab_preview_mode, title_language)
+                .render()
+                .unwrap_or_default(),
+        );
     };
-    Html(template.render().unwrap_or_default())
-}
 
-pub async fn search_submit(
-    State(state): State<AppState>,
-    Form(form): Form<SearchForm>,
-) -> Html<String> {
     let opts = build_opts(
         &state,
-        form.query.clone(),
-        form.category.clone(),
-        form.filter.clone(),
-        form.uploader.clone(),
+        req.query.clone(),
+        req.category.clone(),
+        req.filter.clone(),
+        req.uploader.clone(),
     )
     .await;
 
-    let mut search_error = String::new();
-    let mut response = match nyaa::search(&opts, 1).await {
-        Ok(resp) => {
+    let outcome = match nyaa::search_ordered(&opts, req.page, req.sort.order(req.ascending)).await {
+        Ok(mut response) => {
             logger::debug(
                 &state.db,
                 LogCategory::Search,
-                &format!("Search: '{}' — {} results", form.query, resp.results.len()),
+                &format!(
+                    "Search: '{}' by {}, page {}: {} results",
+                    req.query,
+                    req.sort.slug(),
+                    req.page,
+                    response.results.len()
+                ),
                 "",
             )
             .await;
-            resp
+            // v1.3.0 — augment the base-score breakdown with Custom Format
+            // contributions so the search-page expander shows both the base
+            // rules and the CF deltas. SeaDex specs never fire here (no
+            // series context = empty hash set), which is deliberate: the
+            // manual search page is a generic Nyaa search surface, not a
+            // per-series auto-grab path.
+            let cfs = state.custom_formats.read().await.clone();
+            scoring::apply_cf_breakdown(
+                &mut response.results,
+                &cfs,
+                &std::collections::HashSet::new(),
+            );
+            Ok(response)
         }
         Err(e) => {
             logger::error(
                 &state.db,
                 LogCategory::Nyaa,
-                &format!("Search failed: '{}'", form.query),
+                &format!("Search failed: '{}'", req.query),
                 &e,
             )
             .await;
-            search_error = e;
-            nyaa::SearchResponse {
-                results: Vec::new(),
-                page: 1,
-                has_next: false,
-            }
+            Err(e)
         }
     };
 
-    // v1.3.0 — augment the base-score breakdown with Custom Format
-    // contributions so the search-page expander shows both the base
-    // rules and the CF deltas. SeaDex specs never fire here (no
-    // series context = empty hash set), which is deliberate: the
-    // manual search page is a generic Nyaa search surface, not a
-    // per-series auto-grab path.
-    let cfs = state.custom_formats.read().await.clone();
-    scoring::apply_cf_breakdown(
-        &mut response.results,
-        &cfs,
-        &std::collections::HashSet::new(),
-    );
-
-    let (grab_preview_mode, title_language) = tokio::join!(
-        load_grab_preview_mode(&state),
-        crate::models::config::get_title_language(&state.db),
-    );
-    let template = SearchTemplate {
-        page: "search".to_string(),
-        results: response.results,
-        query: form.query,
-        searched: true,
-        has_next: response.has_next,
-        grab_preview_mode,
-        title_language,
-        search_error,
-        category: form.category,
-        filter: form.filter,
-        uploader: form.uploader,
+    // Which of these the library already has a grab for.
+    let grab_states = match &outcome {
+        Ok(response) => {
+            let hashes: Vec<String> = response
+                .results
+                .iter()
+                .map(|r| r.info_hash.clone())
+                .collect();
+            crate::models::grabbed_torrents::states_for_hashes(&state.db, &hashes).await
+        }
+        Err(_) => std::collections::HashMap::new(),
     };
-    Html(template.render().unwrap_or_default())
+
+    Html(
+        SearchTemplate::results(
+            &req,
+            outcome,
+            grab_states,
+            grab_preview_mode,
+            title_language,
+        )
+        .render()
+        .unwrap_or_default(),
+    )
 }
 
-/// JSON API endpoint for loading additional pages.
 #[utoipa::path(
     get,
     path = "/api/search/page",
@@ -301,55 +857,6 @@ pub async fn search_page_api(
     );
 
     Ok(Json(response))
-}
-
-/// The rows of one results page, as the Search page's table renders
-/// them.
-#[derive(Template)]
-#[template(path = "partials/search/rows.html")]
-struct SearchRowsPartial<'a> {
-    results: &'a [nyaa::SearchResult],
-}
-
-/// The same results as the phone layout's cards.
-#[derive(Template)]
-#[template(path = "partials/search/cards.html")]
-struct SearchCardsPartial<'a> {
-    results: &'a [nyaa::SearchResult],
-}
-
-/// What "Load more" on the Search page gets back: the next page of
-/// results already rendered, to append to the table and to the card
-/// list, with what the button needs to know.
-#[derive(Serialize)]
-pub struct SearchMore {
-    rows: String,
-    cards: String,
-    count: usize,
-    has_next: bool,
-}
-
-/// `GET /search/more`: the next page of results for the Search page,
-/// rendered by the same two partials as the first page. The page
-/// used to fetch [`search_page_api`]'s JSON and build each row and
-/// card in script, a second copy of the template that had drifted
-/// from it (the script's cards had a score breakdown, the template's
-/// did not). The JSON endpoint is unchanged for other callers.
-pub async fn search_more(
-    State(state): State<AppState>,
-    Query(params): Query<PageQuery>,
-) -> Result<Json<SearchMore>, (axum::http::StatusCode, String)> {
-    let Json(response) = search_page_api(State(state), Query(params)).await?;
-    Ok(Json(render_more(&response.results, response.has_next)))
-}
-
-fn render_more(results: &[nyaa::SearchResult], has_next: bool) -> SearchMore {
-    SearchMore {
-        rows: SearchRowsPartial { results }.render().unwrap_or_default(),
-        cards: SearchCardsPartial { results }.render().unwrap_or_default(),
-        count: results.len(),
-        has_next,
-    }
 }
 
 #[utoipa::path(
@@ -863,45 +1370,13 @@ mod tests {
 }
 
 #[cfg(test)]
-mod form_tests {
-    //! The results page renders the search's own options back into the
-    //! form, because "Load more" reads the form for the next page.
-    use super::*;
-
-    #[test]
-    fn the_results_page_keeps_the_search_s_category_filter_and_uploader() {
-        let html = SearchTemplate {
-            page: "search".to_string(),
-            results: Vec::new(),
-            query: "frieren".to_string(),
-            searched: true,
-            has_next: false,
-            grab_preview_mode: "batches_only".to_string(),
-            title_language: "english".to_string(),
-            search_error: String::new(),
-            category: "1_2".to_string(),
-            filter: "2".to_string(),
-            uploader: "Subs\"Please".to_string(),
-        }
-        .render()
-        .expect("search page renders");
-        assert!(html.contains(r#"<option value="1_2" selected>"#), "{html}");
-        assert!(html.contains(r#"<option value="2" selected>"#), "{html}");
-        assert!(!html.contains(r#"<option value="1_0" selected>"#), "{html}");
-        // Escaped: an uploader name is typed text.
-        assert!(html.contains(r#"value="Subs&#34;Please""#), "{html}");
-    }
-}
-
-#[cfg(test)]
-mod more_tests {
-    //! "Load more" answers with the next page already rendered, by the
-    //! partials the first page uses. These pin what the page's script
-    //! and stylesheet rely on in that markup.
+mod page_tests {
+    //! The results page, built from an address and an answer of Nyaa's
+    //! with no request made.
     use super::*;
     use crate::services::scoring::ScoreComponent;
 
-    fn result(title: &str) -> nyaa::SearchResult {
+    fn result(title: &str, score: i32) -> nyaa::SearchResult {
         nyaa::SearchResult {
             match_provenance: None,
             title: title.to_string(),
@@ -922,7 +1397,7 @@ mod more_tests {
             is_bdmv: false,
             is_batch: true,
             is_trusted: false,
-            score: 72,
+            score,
             info_hash: "abc".to_string(),
             score_breakdown: vec![ScoreComponent {
                 label: "Seeders".to_string(),
@@ -935,59 +1410,588 @@ mod more_tests {
         }
     }
 
-    #[test]
-    fn a_page_comes_back_as_rows_and_cards_for_the_same_results() {
-        let results = vec![
-            result("[SubsPlease] Show - 01"),
-            result("[SubsPlease] Show - 02"),
-        ];
-        let more = render_more(&results, true);
-        assert_eq!(more.count, 2);
-        assert!(more.has_next);
-        assert_eq!(more.rows.matches("<tr").count(), 2);
-        assert_eq!(more.cards.matches("class=\"result-card ").count(), 2);
+    fn request(pairs: &[(&str, &str)]) -> SearchRequest {
+        let mut q = SearchQuery {
+            query: Some("frieren".to_string()),
+            ..SearchQuery::default()
+        };
+        for (key, value) in pairs {
+            let value = value.to_string();
+            match *key {
+                "category" => q.category = value,
+                "filter" => q.filter = value,
+                "uploader" => q.uploader = value,
+                "sort" => q.sort = value,
+                "dir" => q.dir = value,
+                "p" => q.p = value,
+                other => panic!("no such part: {other}"),
+            }
+        }
+        SearchRequest::from_query(q, SearchSort::Score).expect("a search")
+    }
 
-        // What the column sort reads off a row.
+    fn page(
+        req: &SearchRequest,
+        results: Vec<nyaa::SearchResult>,
+        has_next: bool,
+        total: Option<i32>,
+    ) -> String {
+        SearchTemplate::results(
+            req,
+            Ok(nyaa::SearchResponse {
+                results,
+                page: req.page,
+                has_next,
+                total,
+            }),
+            std::collections::HashMap::new(),
+            "batches_only".to_string(),
+            "english".to_string(),
+        )
+        .render()
+        .expect("search page renders")
+    }
+
+    #[test]
+    fn an_address_with_no_query_is_the_empty_page_and_an_empty_query_is_a_search() {
+        assert!(SearchRequest::from_query(SearchQuery::default(), SearchSort::Score).is_none());
+        let everything = SearchRequest::from_query(
+            SearchQuery {
+                query: Some("  ".to_string()),
+                ..SearchQuery::default()
+            },
+            SearchSort::Score,
+        )
+        .expect("an empty query still searches");
+        assert_eq!(everything.query, "");
+    }
+
+    #[test]
+    fn the_order_is_the_address_s_or_else_the_owner_s_default() {
+        let q = |sort: &str| SearchQuery {
+            query: Some("x".to_string()),
+            sort: sort.to_string(),
+            ..SearchQuery::default()
+        };
+        let read = |sort: &str, default| SearchRequest::from_query(q(sort), default).unwrap().sort;
+        assert_eq!(read("", SearchSort::Score), SearchSort::Score);
+        assert_eq!(read("", SearchSort::Date), SearchSort::Date);
+        assert_eq!(read("seeders", SearchSort::Date), SearchSort::Seeders);
+        // An order nobody offers is the default, not an error.
+        assert_eq!(read("comments", SearchSort::Date), SearchSort::Date);
+    }
+
+    #[test]
+    fn odd_values_read_as_defaults() {
+        let req = request(&[
+            ("category", "9_9&u=someone"),
+            ("filter", "7"),
+            ("p", "-3"),
+            ("dir", "sideways"),
+        ]);
+        assert_eq!(req.category, "1_0");
+        assert_eq!(req.filter, "0");
+        assert_eq!(req.page, 1);
+        assert!(!req.ascending);
+        assert_eq!(request(&[("p", "5000")]).page, MAX_PAGE);
+        // Every order runs both ways, the score included.
+        assert!(request(&[("sort", "score"), ("dir", "asc")]).ascending);
+        assert!(request(&[("sort", "size"), ("dir", "asc")]).ascending);
+    }
+
+    #[test]
+    fn each_order_asks_nyaa_for_its_own_column() {
+        let order = |sort: SearchSort, ascending| sort.order(ascending);
+        assert_eq!(
+            order(SearchSort::Score, false),
+            nyaa::ListingOrder::BEST_SCORE
+        );
+        // A score's direction is the page's to apply: Nyaa is asked for
+        // its newest results either way.
+        assert_eq!(
+            order(SearchSort::Score, true),
+            nyaa::ListingOrder::BEST_SCORE
+        );
+        let date = order(SearchSort::Date, false);
+        assert_eq!(date.sort, nyaa::ListingSort::Date);
+        assert!(!date.by_score, "Upload date keeps Nyaa's order");
+        let seeders = order(SearchSort::Seeders, true);
+        assert_eq!(seeders.sort, nyaa::ListingSort::Seeders);
+        assert!(seeders.ascending && !seeders.by_score);
+        // Every order has a slug that reads back.
+        for sort in SearchSort::ALL {
+            assert_eq!(SearchSort::from_slug(sort.slug()), Some(sort));
+        }
+    }
+
+    #[test]
+    fn an_address_names_the_search_the_order_and_the_page() {
+        let req = request(&[("uploader", "Subs Please"), ("category", "1_2")]);
+        assert_eq!(
+            req.url(SearchSort::Seeders, false, 1),
+            "/search?query=frieren&category=1_2&filter=0&uploader=Subs%20Please&sort=seeders"
+        );
+        assert_eq!(
+            req.url(SearchSort::Size, true, 3),
+            "/search?query=frieren&category=1_2&filter=0&uploader=Subs%20Please&sort=size&dir=asc&p=3"
+        );
+        // No uploader when there is none; a score has a direction too.
+        assert_eq!(
+            request(&[]).url(SearchSort::Score, true, 2),
+            "/search?query=frieren&category=1_0&filter=0&sort=score&dir=asc&p=2"
+        );
+        assert_eq!(
+            request(&[]).url(SearchSort::Score, false, 1),
+            "/search?query=frieren&category=1_0&filter=0&sort=score"
+        );
+    }
+
+    #[test]
+    fn the_results_page_keeps_the_search_s_category_filter_and_uploader() {
+        let req = request(&[
+            ("category", "1_2"),
+            ("filter", "2"),
+            ("uploader", "Subs\"Please"),
+        ]);
+        let html = page(&req, Vec::new(), false, None);
+        assert!(html.contains(r#"<option value="1_2" selected>"#), "{html}");
+        assert!(html.contains(r#"<option value="2" selected>"#), "{html}");
+        assert!(!html.contains(r#"<option value="1_0" selected>"#), "{html}");
+        // Escaped: an uploader name is typed text.
+        assert!(html.contains(r#"value="Subs&#34;Please""#), "{html}");
+        // The form is a GET, so the address states the search.
+        assert!(
+            html.contains(r#"<form method="get" action="/search""#),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn best_score_ranks_the_page_and_the_other_orders_keep_nyaa_s() {
+        let rows = || vec![result("low", 10), result("high", 90), result("mid", 50)];
+        let order_of = |html: &str| {
+            let at = |name: &str| html.find(&format!("data-name=\"{name}\"")).expect(name);
+            let mut names = vec!["low", "high", "mid"];
+            names.sort_by_key(|n| at(n));
+            names
+        };
+        let by_score = page(&request(&[("sort", "score")]), rows(), false, None);
+        assert_eq!(order_of(&by_score), ["high", "mid", "low"]);
+        let worst_first = page(
+            &request(&[("sort", "score"), ("dir", "asc")]),
+            rows(),
+            false,
+            None,
+        );
+        assert_eq!(order_of(&worst_first), ["low", "mid", "high"]);
+        let by_date = page(&request(&[("sort", "date")]), rows(), false, None);
+        assert_eq!(order_of(&by_date), ["low", "high", "mid"]);
+    }
+
+    #[test]
+    fn the_sort_menu_marks_the_order_in_force_and_a_second_pick_turns_it() {
+        let html = page(
+            &request(&[("sort", "seeders")]),
+            vec![result("a", 1)],
+            false,
+            None,
+        )
+        .replace("&#38;", "&amp;");
+        let base = "/search?query=frieren&amp;category=1_0&amp;filter=0";
+        // The order in force: marked, says which way it runs, and a
+        // pick of it turns it around.
+        assert!(
+            html.contains(&format!(
+                r#"<a class="dropdown-item active" href="{base}&amp;sort=seeders&amp;dir=asc" aria-current="true">Seeders<span class="dropdown-item-hint">Desc</span></a>"#
+            )),
+            "{html}"
+        );
+        // Another order starts at its better end: the newest upload,
+        // the best score and the most downloads first (descending)...
+        assert!(
+            html.contains(&format!(
+                r#"<a class="dropdown-item" href="{base}&amp;sort=date">Upload date</a>"#
+            )),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(
+                r#"<a class="dropdown-item" href="{base}&amp;sort=downloads">Downloads</a>"#
+            )),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(
+                r#"<a class="dropdown-item" href="{base}&amp;sort=score" title="Ranks each page of Nyaa's newest results by score">Best score</a>"#
+            )) || html.contains(&format!(
+                r#"<a class="dropdown-item" href="{base}&amp;sort=score" title="Ranks each page of Nyaa&#39;s newest results by score">Best score</a>"#
+            )),
+            "{html}"
+        );
+        // ...and the fewest leechers and the smallest size first
+        // (ascending).
+        assert!(
+            html.contains(&format!(
+                r#"<a class="dropdown-item" href="{base}&amp;sort=leechers&amp;dir=asc">Leechers</a>"#
+            )),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(
+                r#"<a class="dropdown-item" href="{base}&amp;sort=size&amp;dir=asc">Size</a>"#
+            )),
+            "{html}"
+        );
+        // From another order, seeders start with the most.
+        let from_date = page(
+            &request(&[("sort", "date")]),
+            vec![result("a", 1)],
+            false,
+            None,
+        )
+        .replace("&#38;", "&amp;");
+        assert!(
+            from_date.contains(&format!(
+                r#"<a class="dropdown-item" href="{base}&amp;sort=seeders">Seeders</a>"#
+            )),
+            "{from_date}"
+        );
+        // Ascending, it says so and a pick goes back.
+        let ascending = page(
+            &request(&[("sort", "seeders"), ("dir", "asc")]),
+            vec![result("a", 1)],
+            false,
+            None,
+        )
+        .replace("&#38;", "&amp;");
+        assert!(
+            ascending.contains(&format!(
+                r#"href="{base}&amp;sort=seeders" aria-current="true">Seeders<span class="dropdown-item-hint">Asc</span>"#
+            )),
+            "{ascending}"
+        );
+        // A new search keeps the order: it is in the form.
+        assert!(
+            ascending.contains(
+                r#"<input type="hidden" name="sort" value="seeders"><input type="hidden" name="dir" value="asc">"#
+            ),
+            "{ascending}"
+        );
+        assert!(
+            html.contains(r#"<input type="hidden" name="sort" value="seeders">"#)
+                && !html.contains(r#"name="dir""#),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn a_column_heading_sorts_by_its_column_and_a_second_click_flips_it() {
+        let html = page(
+            &request(&[("sort", "seeders")]),
+            vec![result("a", 1)],
+            false,
+            None,
+        )
+        .replace("&#38;", "&amp;");
+        let base = "/search?query=frieren&amp;category=1_0&amp;filter=0";
+        // The column in force: its arrow, and a link that flips it.
+        assert!(
+            html.contains(&format!(
+                r#"class="col-seed sortable sort-desc" aria-sort="descending"><a href="{base}&amp;sort=seeders&amp;dir=asc""#
+            )),
+            "{html}"
+        );
+        // Another column: no arrow, and a first click starts at its
+        // better end: the smallest size, the newest date.
+        assert!(
+            html.contains(&format!(
+                r#"class="col-size sortable" aria-sort="none"><a href="{base}&amp;sort=size&amp;dir=asc""#
+            )),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(
+                r#"class="col-date sortable" aria-sort="none"><a href="{base}&amp;sort=date"><"#
+            )),
+            "{html}"
+        );
+        // The score is a heading like the rest, and turns around too.
+        let by_score = page(
+            &request(&[("sort", "score")]),
+            vec![result("a", 1)],
+            false,
+            None,
+        )
+        .replace("&#38;", "&amp;");
+        assert!(
+            by_score.contains(&format!(
+                r#"class="col-score sortable sort-desc" aria-sort="descending"><a href="{base}&amp;sort=score&amp;dir=asc""#
+            )),
+            "{by_score}"
+        );
+        // The name is not a thing Nyaa sorts by.
+        assert!(html.contains(r#"<th class="col-name">Name</th>"#), "{html}");
+    }
+
+    #[test]
+    fn the_range_line_says_which_results_these_are() {
+        assert_eq!(
+            range_label(1, 75, Some(1000), true),
+            "Results 1 to 75 of 1,000"
+        );
+        assert_eq!(
+            range_label(2, 75, Some(1000), true),
+            "Results 76 to 150 of 1,000"
+        );
+        assert_eq!(
+            range_label(14, 25, Some(1000), false),
+            "Results 976 to 1,000 of 1,000"
+        );
+        // The whole search on one page: no "of".
+        assert_eq!(range_label(1, 12, Some(12), false), "12 results");
+        assert_eq!(range_label(1, 1, None, false), "1 result");
+        // No total on Nyaa's page (its front page gives none): a page
+        // with more after it does not pass itself off as the lot.
+        assert_eq!(range_label(1, 75, None, true), "Results 1 to 75");
+        assert_eq!(range_label(3, 75, None, false), "Results 151 to 225");
+        assert_eq!(range_label(1, 40, None, false), "40 results");
+    }
+
+    fn pager_numbers(pager: &Pager) -> String {
+        pager
+            .links
+            .iter()
+            .map(|l| {
+                if l.gap {
+                    "..".to_string()
+                } else if l.current {
+                    format!("[{}]", l.number)
+                } else {
+                    l.number.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn page_links_are_the_ones_nyaa_shows() {
+        let at = |p: &str, has_next, total| {
+            Pager::new(&request(&[("p", p)]), has_next, total).map(|p| pager_numbers(&p))
+        };
+        // A search of 1,000 results, 14 pages. Each line is what
+        // nyaa.si shows on that page of the same search.
+        let search = |p: &str| at(p, true, Some(1000)).expect("a pager");
+        assert_eq!(search("1"), "[1] 2 3 4 5 .. 13 14");
+        assert_eq!(search("2"), "1 [2] 3 4 5 .. 13 14");
+        assert_eq!(search("4"), "1 2 3 [4] 5 6 .. 13 14");
+        // A gap of one page is still a gap.
+        assert_eq!(search("6"), "1 2 .. 4 5 [6] 7 8 .. 13 14");
+        assert_eq!(search("7"), "1 2 .. 5 6 [7] 8 9 .. 13 14");
+        assert_eq!(search("9"), "1 2 .. 7 8 [9] 10 11 .. 13 14");
+        assert_eq!(search("11"), "1 2 .. 9 10 [11] 12 13 14");
+        assert_eq!(search("14"), "1 2 .. 10 11 12 13 [14]");
+        // A short search: every page.
+        assert_eq!(at("2", true, Some(200)).as_deref(), Some("1 [2] 3"));
+        // One page of results: nothing to link.
+        assert_eq!(at("1", false, Some(40)), None);
+        assert_eq!(at("1", false, None), None);
+        // No total (Nyaa's front page): the first two, six before this
+        // page and five after it, as on nyaa.si.
+        let listing = |p: &str| at(p, true, None).expect("a pager");
+        assert_eq!(listing("1"), "[1] 2 3 4 5 6");
+        assert_eq!(listing("2"), "1 [2] 3 4 5 6 7");
+        assert_eq!(listing("5"), "1 2 3 4 [5] 6 7 8 9 10");
+        assert_eq!(listing("12"), "1 2 .. 6 7 8 9 10 11 [12] 13 14 15 16 17");
+        assert_eq!(
+            listing("50"),
+            "1 2 .. 44 45 46 47 48 49 [50] 51 52 53 54 55"
+        );
+        // Nyaa stops at page 100.
+        assert_eq!(listing("100"), "1 2 .. 94 95 96 97 98 99 [100]");
+        assert_eq!(listing("97"), "1 2 .. 91 92 93 94 95 96 [97] 98 99 100");
+        // The last page of a listing with no total: nothing after it.
+        assert_eq!(at("3", false, None).as_deref(), Some("1 2 [3]"));
+    }
+
+    #[test]
+    fn previous_and_next_keep_the_order_and_stop_at_the_ends() {
+        let req = request(&[("sort", "size"), ("dir", "asc"), ("p", "2")]);
+        let pager = Pager::new(&req, true, Some(1000)).expect("a pager");
+        assert_eq!(
+            pager.prev.as_deref(),
+            Some("/search?query=frieren&category=1_0&filter=0&sort=size&dir=asc")
+        );
+        assert_eq!(
+            pager.next.as_deref(),
+            Some("/search?query=frieren&category=1_0&filter=0&sort=size&dir=asc&p=3")
+        );
+        let last = Pager::new(&request(&[("p", "14")]), true, Some(1000)).expect("a pager");
+        assert!(
+            last.next.is_none(),
+            "the total outranks the page's own Next link"
+        );
+        let first = Pager::new(&request(&[]), true, Some(1000)).expect("a pager");
+        assert!(first.prev.is_none());
+    }
+
+    #[test]
+    fn a_row_and_its_card_carry_what_the_grab_and_the_stylesheet_read() {
+        let html = page(
+            &request(&[]),
+            vec![
+                result("[SubsPlease] Show - 01", 72),
+                result("[SubsPlease] Show - 02", 72),
+            ],
+            false,
+            None,
+        );
+        assert_eq!(html.matches("<tr class=").count(), 2);
+        assert_eq!(html.matches("class=\"result-card ").count(), 2);
+        // What the Grab button reads off its row.
         for attr in [
             "data-score=\"72\"",
-            "data-size=\"1503238553\"",
             "data-seeders=\"12\"",
-            "data-date=\"2026-11-30 12:34\"",
+            "data-info-hash=\"abc\"",
         ] {
-            assert!(more.rows.contains(attr), "row lacks {attr}");
+            assert!(html.contains(attr), "row lacks {attr}");
         }
         // The date alone in the cell, the full time on hover.
-        assert!(
-            more.rows
-                .contains("title=\"2026-11-30 12:34 UTC\">2026-11-30<")
-        );
+        assert!(html.contains("title=\"2026-11-30 12:34 UTC\">2026-11-30<"));
         // The score with its breakdown, and the batch tag.
-        assert!(more.rows.contains("score-badge score-high"));
-        assert!(more.rows.contains("sc-delta-pos"));
-        assert!(more.rows.contains("tag-batch"));
+        assert!(html.contains("score-badge score-high"));
+        assert!(html.contains("sc-delta-pos"));
+        assert!(html.contains("tag-batch"));
         // A Grab button carrying the magnet, in the row and in the card.
-        let grab = "data-grab-url=\"magnet:?xt=urn:btih:abc\"";
-        assert!(more.rows.contains(grab));
-        assert!(more.cards.contains(grab));
+        assert_eq!(
+            html.matches("data-grab-url=\"magnet:?xt=urn:btih:abc\"")
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn a_search_for_nothing_is_the_newest_uploads_whatever_the_default() {
+        let empty = |sort: &str, default| {
+            SearchRequest::from_query(
+                SearchQuery {
+                    query: Some(String::new()),
+                    sort: sort.to_string(),
+                    ..SearchQuery::default()
+                },
+                default,
+            )
+            .unwrap()
+            .sort
+        };
+        // Nyaa's front page: by upload date, not ranked by score.
+        assert_eq!(empty("", SearchSort::Score), SearchSort::Date);
+        assert_eq!(empty("", SearchSort::Seeders), SearchSort::Date);
+        // An order named in the address still wins.
+        assert_eq!(empty("seeders", SearchSort::Score), SearchSort::Seeders);
+        assert_eq!(empty("score", SearchSort::Date), SearchSort::Score);
+    }
+
+    #[test]
+    fn a_result_shows_its_group_resolution_and_source_as_plain_tags() {
+        let mut bd = result("[Group] Show (BD 1080p)", 50);
+        bd.source = "BluRay".to_string();
+        let html = page(&request(&[]), vec![bd], false, None);
+        for tag in ["SubsPlease", "1080p", "BD"] {
+            assert!(
+                html.contains(&format!("<span class=\"tag tag-res\">{tag}</span>")),
+                "no plain {tag} tag: {html}"
+            );
+        }
+        // The group no longer has a color of its own.
+        assert!(!html.contains("tag-group\""), "{html}");
+    }
+
+    #[test]
+    fn the_source_tag_names_a_remux_and_a_disc_image() {
+        let tag = |source: &str, remux, bdmv| {
+            let mut r = result("x", 1);
+            r.source = source.to_string();
+            r.is_remux = remux;
+            r.is_bdmv = bdmv;
+            r.source_tag()
+        };
+        assert_eq!(tag("BluRay", false, false), "BD");
+        assert_eq!(tag("BluRay", true, false), "BD Remux");
+        assert_eq!(tag("BluRay", false, true), "BDMV");
+        assert_eq!(tag("Web", false, false), "WEB");
+        assert_eq!(tag("", false, false), "");
+    }
+
+    #[test]
+    fn a_release_the_library_already_took_says_so_on_its_row_and_card() {
+        let mut taken = result("taken", 50);
+        taken.info_hash = "ABCDEF".to_string();
+        let mut fresh = result("fresh", 40);
+        fresh.info_hash = "123456".to_string();
+        let req = request(&[]);
+        let render = |state: &str| {
+            SearchTemplate::results(
+                &req,
+                Ok(nyaa::SearchResponse {
+                    results: vec![taken.clone(), fresh.clone()],
+                    page: 1,
+                    has_next: false,
+                    total: None,
+                }),
+                // Keyed in lower case, as `states_for_hashes` answers.
+                std::collections::HashMap::from([("abcdef".to_string(), state.to_string())]),
+                "batches_only".to_string(),
+                "english".to_string(),
+            )
+            .render()
+            .expect("search page renders")
+        };
+        // On its way: the tag, and the state search.js turns into Cancel.
+        let pending = render("pending");
+        assert_eq!(pending.matches("data-grab-state=\"pending\"").count(), 2);
+        assert_eq!(pending.matches("data-grab-mark>GRABBED</span>").count(), 2);
+        assert!(pending.contains("class=\"tag tag-yours\""), "{pending}");
+        // In the library, and on the blocklist.
+        assert_eq!(
+            render("imported")
+                .matches("data-grab-mark>IMPORTED</span>")
+                .count(),
+            2
+        );
+        let blocked = render("failed");
+        assert_eq!(
+            blocked.matches("data-grab-mark>BLOCKLISTED</span>").count(),
+            2
+        );
+        assert!(blocked.contains("tag-blocklisted"), "{blocked}");
+        // A state the page has no word for marks nothing.
+        assert!(!render("removed").contains("data-grab-mark"));
     }
 
     #[test]
     fn a_release_title_is_escaped_and_a_script_link_is_dropped() {
-        let mut bad = result("<img src=x onerror=alert(1)>");
+        let mut bad = result("<img src=x onerror=alert(1)>", 1);
         bad.link = "javascript:alert(1)".to_string();
-        let more = render_more(&[bad], false);
-        assert!(!more.rows.contains("<img src=x"));
-        assert!(more.rows.contains("&#60;img") || more.rows.contains("&lt;img"));
-        assert!(!more.rows.contains("javascript:"));
-        assert!(!more.cards.contains("javascript:"));
-        assert!(!more.cards.contains("<img src=x"));
+        let html = page(&request(&[]), vec![bad], false, None);
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&#60;img") || html.contains("&lt;img"));
+        assert!(!html.contains("javascript:"));
     }
 
     #[test]
-    fn an_empty_page_is_empty_markup() {
-        let more = render_more(&[], false);
-        assert_eq!(more.count, 0);
-        assert!(!more.rows.contains("<tr"));
-        assert!(!more.cards.contains("result-card"));
+    fn a_search_nyaa_did_not_answer_says_so_and_offers_no_pages() {
+        let req = request(&[("p", "2")]);
+        let html = SearchTemplate::results(
+            &req,
+            Err("Nyaa request failed: HTTP 429".to_string()),
+            std::collections::HashMap::new(),
+            "batches_only".to_string(),
+            "english".to_string(),
+        )
+        .render()
+        .expect("search page renders");
+        assert!(html.contains("Nyaa could not be searched"), "{html}");
+        assert!(!html.contains("results-table"), "{html}");
     }
 }
