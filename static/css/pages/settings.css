@@ -17,10 +17,6 @@
    so the page itself is one column inside `.content`. The wrapper
    class names are kept from the in-page sidebar layout this
    replaced; only the two rules below still do anything. */
-.tabbed-page-header {
-    margin-bottom: 16px;
-}
-
 /* Beside the toolbar's Save while the form holds an unsaved change. */
 .settings-unsaved {
     margin-right: 8px;
@@ -148,10 +144,6 @@
     border-color: var(--border);
 }
 
-.cf-count-pill {
-    display: inline-block;
-}
-
 .cf-defaults-subtitle {
     font-size: 13px;
     font-weight: 600;
@@ -256,35 +248,19 @@
 }
 
 .cf-import-status-badge {
-    display: inline-block;
     text-align: center;
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-    padding: 2px 8px;
-    border-radius: var(--radius-pill);
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text-dim);
 }
 
 .cf-import-status-badge.cf-import-status-new {
-    background: rgba(var(--green-rgb), 0.12);
-    color: var(--green);
-    border-color: rgba(var(--green-rgb), 0.3);
+    --tag-rgb: var(--green-rgb);
 }
 
 .cf-import-status-badge.cf-import-status-collision {
-    background: rgba(var(--yellow-rgb), 0.14);
-    color: var(--yellow);
-    border-color: rgba(var(--yellow-rgb), 0.35);
+    --tag-rgb: var(--yellow-rgb);
 }
 
 .cf-import-status-badge.cf-import-status-invalid {
-    background: rgba(var(--red-rgb), 0.12);
-    color: var(--red);
-    border-color: rgba(var(--red-rgb), 0.3);
+    --tag-rgb: var(--red-rgb);
 }
 
 .cf-import-name {
@@ -409,29 +385,22 @@
 }
 
 .cf-pill {
-    display: inline-block;
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
+    vertical-align: top;
 }
 
 .cf-pill-required {
-    background: rgba(var(--green-rgb), 0.12);
-    color: var(--green);
-    border-color: rgba(var(--green-rgb), 0.3);
+    --tag-rgb: var(--green-rgb);
 }
 
 .cf-pill-negate {
-    background: rgba(var(--red-rgb), 0.12);
-    color: var(--red);
-    border-color: rgba(var(--red-rgb), 0.3);
+    --tag-rgb: var(--red-rgb);
 }
 
 .cf-pill-error {
-    background: rgba(var(--red-rgb), 0.2);
-    color: var(--red);
-    border-color: rgba(var(--red-rgb), 0.4);
+    --tag-rgb: var(--red-rgb);
 }
 
 .cf-pill-muted {
@@ -692,13 +661,11 @@
 }
 
 .indexer-catalog-card-pill-private {
-    background: rgba(var(--red-rgb), 0.16);
-    color: var(--red);
+    --tag-rgb: var(--red-rgb);
 }
 
 .indexer-catalog-card-pill-public {
-    background: rgba(var(--green-rgb), 0.16);
-    color: var(--green);
+    --tag-rgb: var(--green-rgb);
 }
 
 .indexer-catalog-card-blurb {
@@ -873,9 +840,7 @@
 /* Default-flag pill alongside the name. Small green tag — a config
    flag that belongs with the identity, not the connection state. */
 .dc-default-pill {
-    text-transform: uppercase;
-    background: rgba(var(--green-rgb), 0.18);
-    color: var(--green);
+    --tag-rgb: var(--green-rgb);
     flex-shrink: 0;
 }
 
@@ -889,10 +854,19 @@
     white-space: nowrap;
 }
 
-.dc-status-pill-loading  { background: rgba(var(--text-dim-rgb), 0.16); color: var(--text-dim); }
-.dc-status-pill-ok       { background: rgba(var(--green-rgb), 0.18); color: var(--green); }
-.dc-status-pill-err      { background: rgba(var(--red-rgb), 0.18); color: var(--red); cursor: help; }
-.dc-status-pill-disabled { background: rgba(var(--text-dim-rgb), 0.18); color: var(--text-dim); }
+.dc-status-pill-loading {
+    --tag-rgb: var(--text-dim-rgb);
+}
+.dc-status-pill-ok {
+    --tag-rgb: var(--green-rgb);
+}
+.dc-status-pill-err {
+    --tag-rgb: var(--red-rgb);
+    cursor: help;
+}
+.dc-status-pill-disabled {
+    --tag-rgb: var(--text-dim-rgb);
+}
 
 .dc-card-meta {
     display: flex;
@@ -962,8 +936,7 @@
 /* Nyaa switched off: the built-in pill goes red so the card reads as
    off at a glance, not only from the dim status pill. */
 .dc-default-pill-off {
-    background: rgba(var(--red-rgb), 0.18);
-    color: var(--red);
+    --tag-rgb: var(--red-rgb);
 }
 
 /* Empty-state spans the grid so it doesn't sit awkwardly in a
@@ -1036,36 +1009,22 @@
 
 /* ── Multi-RSS status pills ───────────────────────────────────────
    Surfaces per-indexer + per-direct-feed RSS poll state on the
-   Indexers tab (Off / Idle / ✓ N items / ✗ Error). Same neutral
-   palette as the .badge family but pill-shaped + smaller so the
-   table rows don't grow taller. */
-.rss-pill {
-    display: inline-block;
-    font-size: 11px;
-    font-weight: 600;
-    padding: 2px 8px;
-    border-radius: var(--radius-pill);
-    white-space: nowrap;
-}
-
+   Indexers tab (Off / Idle / ✓ N items / ✗ Error). The label recipe
+   (badges.css); these are its colors. */
 .rss-pill-off {
-    background: rgba(var(--text-dim-rgb), 0.18);
-    color: var(--text-dim);
+    --tag-rgb: var(--text-dim-rgb);
 }
 
 .rss-pill-idle {
-    background: rgba(var(--blue-rgb), 0.16);
-    color: var(--blue);
+    --tag-rgb: var(--blue-rgb);
 }
 
 .rss-pill-ok {
-    background: rgba(var(--green-rgb), 0.16);
-    color: var(--green);
+    --tag-rgb: var(--green-rgb);
 }
 
 .rss-pill-error {
-    background: rgba(var(--red-rgb), 0.16);
-    color: var(--red);
+    --tag-rgb: var(--red-rgb);
 }
 
 /* ─── API Keys (issue #114) ──────────────────────────────────────
@@ -1140,26 +1099,17 @@
 
 .api-key-status-pill {
     flex-shrink: 0;
-    padding: 2px 8px;
-    border-radius: var(--radius-pill);
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    line-height: 1.4;
 }
 
 /* Match the notif/dc/indexer status pill palette so the page reads
    as one family of cards. the palette green on
    a 0.18-alpha tint, with the dim variant for disabled. */
 .api-key-status-pill-on {
-    color: var(--green);
-    background: rgba(var(--green-rgb), 0.18);
+    --tag-rgb: var(--green-rgb);
 }
 
 .api-key-status-pill-off {
-    color: var(--text-dim);
-    background: rgba(var(--text-dim-rgb), 0.18);
+    --tag-rgb: var(--text-dim-rgb);
 }
 
 .api-key-card-scopes {
@@ -1169,13 +1119,7 @@
 }
 
 .api-key-scope-chip {
-    padding: 2px 8px;
-    border-radius: var(--radius-sm);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.1);
-    border: 1px solid rgba(var(--accent-rgb), 0.2);
+    --tag-rgb: var(--accent-rgb);
 }
 
 .api-key-card-meta {
@@ -1293,7 +1237,7 @@
     height: 18px;
     background: var(--bg-elevated);
     border: 1px solid var(--border);
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-sm);
     transition: background 0.15s, border-color 0.15s;
 }
 
@@ -1304,7 +1248,7 @@
     width: 14px;
     height: 14px;
     background: var(--text-dim);
-    border-radius: var(--radius-pill);
+    border-radius: calc(var(--radius-sm) - 2px);
     transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.15s;
 }
 
@@ -1580,21 +1524,10 @@
 
 .api-keys-scope-tile-tag {
     margin-left: auto;
-    padding: 2px 7px;
-    border-radius: var(--radius-pill);
-    font-size: 10px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-dim);
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid var(--border);
 }
 
 .api-keys-scope-tile-tag-warn {
-    color: var(--yellow);
-    background: rgba(var(--yellow-rgb), 0.1);
-    border-color: rgba(var(--yellow-rgb), 0.3);
+    --tag-rgb: var(--yellow-rgb);
 }
 
 .api-keys-scope-tile-desc {
@@ -1750,5 +1683,15 @@
 
 /* First-run library step (/setup/library): one column of settings
    cards, read top to bottom. */
-.setup-library { max-width: 760px; margin-inline: auto; }
+.setup-library { max-width: 760px; }
 .setup-library > .cf-section-desc { margin-bottom: 20px; }
+
+/* Settings → General → About: each kind of bundled thing (fonts, data,
+   libraries) on a line of its own in the Licenses row. */
+.license-line {
+    display: block;
+}
+
+.license-line + .license-line {
+    margin-top: 2px;
+}

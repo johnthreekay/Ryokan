@@ -227,12 +227,13 @@ body {
     white-space: nowrap;
 }
 
-/* A sub-page of Library (Add New, Library Import, Recycle Bin) is the
-   page toolbar with the page's name in it, then `.subpage`. Its
-   content starts at the library grid's left edge, not in the centered
-   column the other pages read in, so moving between Library and its
-   sub-pages does not shift the page sideways. `.subpage-narrow` keeps
-   a form or a table to the reading width that column had. */
+/* A page that is not the library grid, the series page or a tabbed
+   section (Library's sub-pages, Search, Calendar, Wanted, Activity) is
+   the page toolbar with the page's name in it, then `.subpage`. Its
+   content starts at the toolbar's left edge, which is the library
+   grid's, not in a centered column, so moving between pages does not
+   shift the content sideways. `.subpage-narrow` keeps a form or a
+   table to the reading width the centered column had. */
 .content:has(> .subpage) {
     max-width: none;
 }
@@ -452,7 +453,7 @@ body {
 .side-count {
     margin-left: auto;
     padding: 0 7px;
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-sm);
     background: var(--bg-elevated);
     color: var(--text-dim);
     font-size: 11px;

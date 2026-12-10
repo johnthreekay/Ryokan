@@ -432,7 +432,8 @@ document.body.addEventListener('ryokan-dc-test-result', function (ev) {
 <body hx-boost:inherited="true">
 <div id="fixture-page" data-fixture-progress="{{ progress_id }}"></div>
 <a id="fixture-nav" href="/__test/progress-toast-fixture?progress_id={{ progress_id }}-hop">Boosted hop</a>
-<div id="ryokan-toast-stack"></div>
+{# As in base.html: htmx carries the stack itself across the swap. #}
+<div id="ryokan-toast-stack" hx-preserve="true"></div>
 {# Same shape as base.html: the scripts sit at the end of the body,
    so a boosted swap re-executes them with the new body. #}
 <script src="/static/vendor/htmx-4.0.2.min.js" defer></script>

@@ -16,11 +16,13 @@
     border-radius: var(--radius-lg);
 }
 
-/* The forgotten password page: the sign-in card, wide enough for a
-   line of steps. */
+/* The forgotten password page: the sign-in card, wide enough that a
+   step and its command each keep to one line. It was 520px while the
+   page held one short list; with a section for Docker and one without
+   it, that width wrapped most steps. */
 .recovery-container {
     width: 100%;
-    max-width: 520px;
+    max-width: 720px;
     min-width: 0;
     padding: 40px;
     background: var(--bg-card);
@@ -35,8 +37,45 @@
     color: var(--text);
 }
 
+/* One way of doing it, whole: its name, its steps, and where the
+   docs go into it. A line parts it from what is above. */
+.recovery-section {
+    margin-top: 24px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border);
+}
+
+/* The last one is closed off too, so the way back to the sign-in page
+   does not read as its final step. The same 24px a section leaves
+   over the line that follows it. */
+.recovery-section:last-of-type {
+    padding-bottom: 24px;
+    border-bottom: 1px solid var(--border);
+}
+
+/* The section's name, and at the end of its line the icon that opens
+   the same steps in the docs. */
+.recovery-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 8px;
+}
+
+/* A card's title (forms.css): the display face at 16px. */
+.recovery-section h2 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.005em;
+    line-height: 22px;
+    color: var(--text-bright);
+}
+
 .recovery-steps {
-    margin: 16px 0;
+    margin: 0;
     padding-left: 22px;
 }
 
@@ -44,9 +83,9 @@
     margin-top: 10px;
 }
 
-/* The one command, on a line of its own so it can be copied whole. */
+/* A command, on a line of its own so it can be copied whole. */
 .recovery-steps .code-block {
-    margin: 8px 0;
+    margin: 6px 0;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
@@ -138,8 +177,9 @@
 /* The error page's text is on the app's sizes. It was sized in rem
    (16px, not the page's 15px), which put every line between two
    steps: the title at 25.6px, the message at 16px, the details at
-   13.6px and 12.8px. The title is a page heading (`.page-header h2`:
-   the display face, 22px), the message is the page's own text, as an
+   13.6px and 12.8px. The title is a page heading (the display face at
+   22px, the size the pages' own headings had before the page toolbar
+   took them over), the message is the page's own text, as an
    empty state's is, and the technical detail is the size a log
    entry's detail is. */
 .error-title {

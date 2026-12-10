@@ -217,29 +217,74 @@
 .btn-grab.btn-cancel { border-color: var(--red); color: var(--red); }
 .btn-grab.btn-cancel:hover { background: rgba(var(--red-rgb), 0.15); }
 
+/* A notice on a page: something is off, wrong or worth knowing, and
+   stays so until it is dealt with (RSS is off, a client did not
+   answer, a save was refused). A plain box in the app's own colors,
+   a step lighter than a card so it shows inside one too, with the
+   words in the page's text color. Only the icon at its left says
+   which kind it is, in the kind's color. The whole sentence used to
+   be yellow or red on a tint of the same, which is hard to read past
+   a few words, and a tinted box was tried after that (the owner: "what
+   if you just made the warning banners normal-colored?"). The icon is
+   drawn by the rule, so a notice is still one element holding its
+   sentence, links and all. */
 .alert {
-    padding: 12px 16px;
-    border-radius: var(--radius);
-    font-size: 14px;
+    position: relative;
     margin-bottom: 20px;
+    padding: 12px 16px 12px 44px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
 }
 
-.alert-error {
-    background: rgba(var(--red-rgb), 0.1);
-    border: 1px solid rgba(var(--red-rgb), 0.3);
-    color: var(--red);
+.alert::before {
+    content: '';
+    position: absolute;
+    left: 14px;
+    top: 13px;
+    width: 18px;
+    height: 18px;
+    background: var(--text-dim);
+    -webkit-mask: var(--icon-info) center / contain no-repeat;
+    mask: var(--icon-info) center / contain no-repeat;
 }
 
-.alert-success {
-    background: rgba(var(--green-rgb), 0.1);
-    border: 1px solid rgba(var(--green-rgb), 0.3);
-    color: var(--green);
+.alert strong {
+    color: var(--text-bright);
 }
 
-.alert-warn {
-    background: rgba(var(--yellow-rgb), 0.1);
-    border: 1px solid rgba(var(--yellow-rgb), 0.3);
-    color: var(--yellow);
+/* A link in a notice is where to fix what it says: underlined, in the
+   bright text color. */
+.alert a {
+    color: var(--text-bright);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+.alert a:hover {
+    color: var(--accent);
+}
+
+.alert-error::before {
+    background: var(--red);
+    -webkit-mask-image: var(--icon-error);
+    mask-image: var(--icon-error);
+}
+
+.alert-success::before {
+    background: var(--green);
+    -webkit-mask-image: var(--icon-success);
+    mask-image: var(--icon-success);
+}
+
+.alert-warn::before {
+    background: var(--yellow);
+    -webkit-mask-image: var(--icon-warn);
+    mask-image: var(--icon-warn);
 }
 
 .search-bar {
@@ -536,7 +581,7 @@ a.btn-flat-danger:hover { color: var(--red); }
     margin-top: 1px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-accent);
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-sm);
 }
 
 .setting-row input[type="checkbox"][hx-post]::after {
@@ -548,7 +593,7 @@ a.btn-flat-danger:hover { color: var(--red); }
     height: 14px;
     border: 0;
     background: var(--text-dim);
-    border-radius: var(--radius-pill);
+    border-radius: calc(var(--radius-sm) - 2px);
     transform: none;
     transition: transform 0.15s, background 0.15s;
 }
@@ -558,7 +603,12 @@ a.btn-flat-danger:hover { color: var(--red); }
     border-color: var(--accent);
 }
 
+/* `top` and `left` again: the tick's rule further down is as specific
+   as the thumb's own above and comes later, so its `50%` put a switched
+   on thumb outside the track, low and to the right. */
 .setting-row input[type="checkbox"][hx-post]:checked::after {
+    top: 1px;
+    left: 1px;
     width: 14px;
     height: 14px;
     border: 0;
@@ -614,9 +664,10 @@ a.btn-flat-danger:hover { color: var(--red); }
  * The rows are the same two macros' output (`ui::field`,
  * `ui::setting_row`), placed on a grid, so no template changes for it.
  * A card with less than 760px inside stacks: the name, the control,
- * the description; an on/off keeps its control beside the name. Under
- * that width the text column was a third of the card and a description
- * ran to five lines beside its field.
+ * the description. Under that width the text column was a third of
+ * the card and a description ran to five lines beside its field. A
+ * row whose control is small (a tick box, a button) never stacks and
+ * never reserves the field column: its rules are further down.
  *
  * A dialog's form is not a setting list, and the dialogs sit inside
  * the sections' markup: every rule that reaches a row is
@@ -801,17 +852,61 @@ a.btn-flat-danger:hover { color: var(--red); }
    small button, the one a Scheduled Tasks row runs its task with; the
    form size is for a button beside a field. A floor on its width, so
    a column of one-word buttons has one left edge (they were 77px to
-   107px, each as wide as its word). */
-.setting-list .form-group:not(.modal *) > .btn {
-    justify-self: end;
-}
-
-/* The floor is a rule of its own, with the class doubled: the control
+   107px, each as wide as its word). The class is doubled: the control
    rule above (`min-width: 0`, so a field can shrink) is the more
-   specific of the two otherwise. The edge above stays as it is, so
-   the narrow card's rule further down still moves the button left. */
+   specific of the two otherwise. */
 .setting-list .form-group.form-group:not(.modal *) > .btn {
     min-width: 88px;
+}
+
+/* A phone's small button has 4px more at each side, and the longest
+   word (Reconcile) came to 95px beside 88px ones. */
+@media (max-width: 640px) {
+    .setting-list .form-group.form-group:not(.modal *) > .btn {
+        min-width: 96px;
+    }
+}
+
+/* A row whose control is small, a tick box or a button, has one shape
+   at every width: the control takes the room it needs at the card's
+   right edge, on the name's line, and the name and description have
+   the rest. The 380px column is for a field. A tick box in it left its
+   name 427px of a 900px card, so a long name wrapped beside 360px of
+   nothing, and under 760px a button row stacked as name, button,
+   description while the tick boxes over it stayed at the right. Each
+   came and went more than once as a window narrowed, since the card
+   widens again where the sidebar becomes a drawer.
+
+   A button row is a label with a button straight after it, which is
+   what `ui::field` writes around one (`:has(> label + .btn)`). Its
+   parts are placed here whatever the card's width, so these rules
+   have to outrank the narrow card's further down, and do. */
+.setting-list .setting-row:not(.modal *),
+.setting-list .form-group:not(.modal *):has(> label + .btn) {
+    grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.setting-list .form-group:not(.modal *):has(> label + .btn) > label {
+    grid-column: 1;
+    grid-row: 1;
+}
+
+.setting-list .form-group:not(.modal *):has(> label + .btn) > .form-hint {
+    grid-column: 1;
+    grid-row: 2;
+}
+
+/* Centered on the name's line whatever its own height (32px, and 40px
+   on a phone): its top is put at the line's middle, 20px down, and it
+   is drawn half its height higher. The bottom margin gives back the
+   room that leaves under it. At the row's top it stood 4px over the
+   name. */
+.setting-list .form-group:not(.modal *):has(> label + .btn) > .btn {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    justify-self: end;
+    margin-block: 20px -20px;
+    translate: 0 -50%;
 }
 
 /* A group with no name is not a row among rows either: no rule over
@@ -838,12 +933,11 @@ a.btn-flat-danger:hover { color: var(--red); }
         padding-top: 0;
     }
 
-    .setting-list .form-group:not(.modal *) > .btn {
-        justify-self: start;
-    }
-
-    .setting-list .setting-row:not(.modal *) {
-        grid-template-columns: minmax(0, 1fr) auto;
+    /* A row with a small control stays side by side (the rule further
+       up), a little closer together: 40px is the gap to a field. */
+    .setting-list .setting-row:not(.modal *),
+    .setting-list .form-group:not(.modal *):has(> label + .btn) {
+        column-gap: 24px;
     }
 
     .setting-list .setting-row:not(.modal *) > .setting-row-text {
@@ -852,6 +946,12 @@ a.btn-flat-danger:hover { color: var(--red); }
 
     .setting-list .setting-row:not(.modal *) > input[type="checkbox"] {
         margin-top: 0;
+    }
+
+    /* The name's line starts at the row's top here, so its middle is
+       10px down. */
+    .setting-list .form-group:not(.modal *):has(> label + .btn) > .btn {
+        margin-block: 10px -10px;
     }
 }
 

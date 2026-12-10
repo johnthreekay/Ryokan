@@ -1,6 +1,6 @@
 [package]
 name = "ryokan"
-version = "2.4.1"
+version = "2.5.0"
 edition = "2024"
 authors = ["John K"]
 license = "GPL-3.0-or-later"
@@ -303,7 +303,7 @@ regex-lite = "0.1"
 # do not support — fancy-regex adds PCRE-style backtracking. We keep
 # regex-lite as the default for Ryokan's own internal regexes because
 # they don't need look-around and we want the linear-time guarantee.
-fancy-regex = "0.20"
+fancy-regex = "0.21"
 sha2 = "0.11"
 # SHA-1 for a .torrent's v1 infohash (its bencoded `info` dict): an
 # autobrr push without a hash (`services::torrent_file`), and the
@@ -326,7 +326,7 @@ ammonia = "4"
 # import walker needs its depth cap, follow-links toggle, sorted
 # traversal, and per-entry error reporting — a hand-rolled `read_dir`
 # recursion loses all four.
-walkdir = "2"
+walkdir = "3"
 
 # Backup / restore (#126). `tar` + `flate2` (miniz_oxide backend, pure
 # Rust) build and read the `.tar.gz` backups; `nix` gives a safe
@@ -363,7 +363,7 @@ insta = { version = "1", features = ["json"] }
 # rstest: parameterized tests via #[case] attributes, flattening the
 # existing one-fn-per-case pattern in the classification pipeline
 # into tabular data. Equivalent to C#'s [TestCase].
-rstest = "0.28"
+rstest = "0.29"
 # proptest: property-based testing. Generates randomized inputs against
 # invariant assertions. Used for fuzzing pure-function invariants like
 # scoring's sum-of-deltas property and the source classifier's

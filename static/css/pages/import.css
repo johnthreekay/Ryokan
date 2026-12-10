@@ -453,29 +453,12 @@
     font-size: 14px;
 }
 
-.import-kind-badge {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.5px;
-    text-transform: uppercase;
-    padding: 2px 7px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-accent);
-    color: var(--text-dim);
-    white-space: nowrap;
-}
-
 .import-kind-new {
-    color: var(--green);
-    border-color: rgba(var(--green-rgb), 0.4);
-    background: var(--green-bg);
+    --tag-rgb: var(--green-rgb);
 }
 
 .import-kind-merge {
-    color: var(--blue);
-    border-color: rgba(var(--blue-rgb), 0.4);
-    background: var(--blue-bg);
+    --tag-rgb: var(--blue-rgb);
 }
 
 .import-action-error {
@@ -537,12 +520,7 @@
 }
 
 .import-tag-merge {
-    color: var(--blue);
-    background: var(--blue-bg);
-    text-transform: none;
-    letter-spacing: 0;
-    font-family: var(--font-body);
-    font-size: 11px;
+    --tag-rgb: var(--blue-rgb);
 }
 
 .import-tag-merge a {
@@ -551,12 +529,7 @@
 }
 
 .import-tag-warn {
-    color: var(--yellow);
-    background: rgba(var(--yellow-rgb), 0.12);
-    text-transform: none;
-    letter-spacing: 0;
-    font-family: var(--font-body);
-    font-size: 11px;
+    --tag-rgb: var(--yellow-rgb);
 }
 
 /* Override pickers: alternatives row + re-search box. */
@@ -842,22 +815,24 @@
     white-space: nowrap;
 }
 
-.import-status {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    font-weight: 600;
-    padding: 2px 6px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-elevated);
-    color: var(--text-dim);
+.import-status-import {
+    --tag-rgb: var(--green-rgb);
 }
-
-.import-status-import { color: var(--green); background: var(--green-bg); }
-.import-status-replace { color: var(--accent); background: var(--purple-bg); }
-.import-status-present { color: var(--blue); background: var(--blue-bg); }
-.import-status-downloading { color: var(--blue); background: var(--blue-bg); }
-.import-status-pinned { color: var(--orange); }
-.import-status-no-episode { color: var(--yellow); }
+.import-status-replace {
+    --tag-rgb: var(--accent-rgb);
+}
+.import-status-present {
+    --tag-rgb: var(--blue-rgb);
+}
+.import-status-downloading {
+    --tag-rgb: var(--blue-rgb);
+}
+.import-status-pinned {
+    --tag-rgb: var(--orange-rgb);
+}
+.import-status-no-episode {
+    --tag-rgb: var(--yellow-rgb);
+}
 
 .import-have {
     margin-left: 6px;

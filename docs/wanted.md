@@ -1,6 +1,6 @@
 # Wanted
 
-The Wanted page lists the episodes Ryokan still needs. It has two tabs.
+Wanted lists the episodes Ryokan still needs. It has two pages, listed under **Wanted** in the sidebar: **Missing** and **Quality Cutoff Unmet**.
 
 ## Missing
 
@@ -33,18 +33,18 @@ On AniList a new season is a separate entry, linked to the one before it as its 
 - If you remove an added sequel, tick the box that keeps it out when you remove it. Otherwise it is added again at the next check. You can undo that under Settings → Connections, in **Sync exclusions**.
 - It needs AniList. A series that was added from MyAnimeList while AniList was unreachable is not checked.
 
-## Quality cutoff unmet
+## Quality Cutoff Unmet
 
 Episodes you have whose quality is below your cutoff (Settings → Quality & Releases), with the quality of the current file. Only series that allow upgrades are listed. The daily upgrade search works through this same list.
 
 ## Searching
 
-Each row has two buttons:
+Each row ends with two icon buttons, the same pair as on a series page's episode rows:
 
-- **Auto search** grabs the best release for every episode listed in the row.
-- **Interactive** opens a list of releases for you to choose from.
+- **Auto search** (the magnifier) grabs the best release for every episode listed in the row.
+- **Interactive search** (the list with a magnifier) opens a list of releases for you to choose from.
 
-To search several series at once, tick their rows and press **Search selected**, or press **Search all**. Both run automatic searches, one series at a time. A toast shows the progress and how many releases were grabbed. A second run cannot start while one is going.
+To search every series on the page, press **Search all** in the toolbar. Tick some rows first and the button reads **Search selected** and searches only those. **Select all** beside it ticks every row. Either way the searches are automatic and run one series at a time. A toast shows the progress and how many releases were grabbed. A second run cannot start while one is going.
 
 ### Interactive search
 

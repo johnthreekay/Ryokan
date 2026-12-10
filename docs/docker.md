@@ -146,6 +146,8 @@ If you forget your password, you can delete the account and create a new one. Yo
 
 Both the variable and the file are required, so that a variable left in the compose file cannot delete your account on every restart.
 
+Not running in Docker? See [Reset auth](from-source.md#reset-auth) on the Build from source page.
+
 ## Host check
 
 The host check makes the web UI answer only when it is opened by an IP address, by `localhost`, or by a name you have listed. It is off by default.

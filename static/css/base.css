@@ -2,7 +2,7 @@
 
 /* ─── Murecho display font ──────────────────────────────────────────
  * Self-hosted from static/fonts/ (OFL 1.1 — see Murecho-OFL.txt).
- * Used on the brand mark, page-header h2, and series detail-title;
+ * Used on the brand mark, page and card headings, and the series title;
  * body / card / UI-chrome text stays on the Segoe UI stack. Four
  * weights × two subsets (Japanese + Latin) — browsers pick the right
  * file via unicode-range. The Japanese subset carries the full kanji
@@ -208,28 +208,29 @@
        rest of the stack only covers the swap window and glyphs the
        subsets lack (Cyrillic, Greek, rare kanji). */
     --font-body: 'Noto Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
-    /* Murecho is used for the three display surfaces: nav-brand,
-     * page-header h2, and series detail-title. See @font-face block
-     * at top of this file. */
+    /* Murecho is the display face: the wordmark, the page toolbar's
+     * title, card titles, the series title and the error page's
+     * heading. See @font-face block at top of this file. */
     --font-display: 'Murecho', system-ui, sans-serif;
     --font-mono: 'Noto Sans Mono', 'JetBrains Mono', 'Fira Code', monospace;
     /* Corners, named by role and not by size:
-       --radius-sm   small parts: tags, posters, bars, tick boxes, the
-                     block under a hovered flat button or menu row, and
-                     tables;
+       --radius-sm   small parts: labels, posters, bars, tick boxes,
+                     switches, the block under a hovered flat button or
+                     menu row, and tables;
        --radius      controls (buttons, fields, the segmented control)
                      and the boxes that sit inside a surface: a row
                      that is its own box, a notice, a menu, a toast;
-       --radius-lg   surfaces: cards, panels, dialogs;
-       --radius-pill status pills, chips and switches.
+       --radius-lg   surfaces: cards, panels, dialogs.
        The three sizes are one size today, the corner the episodes
        table and the hover blocks had first, so no two rectangles on a
        page disagree. The roles stay apart so that a theme can give
-       them different sizes again. */
+       them different sizes again. There is no round end any more
+       (`--radius-pill` is gone): status pills, chips and switches
+       took the same corner, the owner's call. A circle (a spinner, a
+       radio dot) is still a circle. */
     --radius-sm: 4px;
     --radius: 4px;
     --radius-lg: 4px;
-    --radius-pill: 999px;
 
     /* Saturated colors for the library card's count bar only, one per
        state of Sonarr's key (CardProgress). The pastel palette is tuned
@@ -250,9 +251,16 @@
        sidebar's width, and how far the docked sidebar pushes the
        page in from the left. topbar.css sets the inset to 0 at
        and below 900px, where the sidebar is a drawer. */
+    /* The mark of each kind of message, as a mask: a notice on a page
+       and a toast draw it in the kind's own color. Black is the mask's
+       ink, not a color anyone sees. */
+    --icon-info: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='12' y1='16' x2='12' y2='12'/%3E%3Cline x1='12' y1='8' x2='12.01' y2='8'/%3E%3C/svg%3E");
+    --icon-success: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 11.08V12a10 10 0 1 1-5.93-9.14'/%3E%3Cpolyline points='22 4 12 14.01 9 11.01'/%3E%3C/svg%3E");
+    --icon-warn: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z'/%3E%3Cline x1='12' y1='9' x2='12' y2='13'/%3E%3Cline x1='12' y1='17' x2='12.01' y2='17'/%3E%3C/svg%3E");
+    --icon-error: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='12' y1='8' x2='12' y2='12'/%3E%3Cline x1='12' y1='16' x2='12.01' y2='16'/%3E%3C/svg%3E");
     --topbar-h: 56px;
     --page-toolbar-h: 52px;
-    --sidebar-w: 220px;
+    --sidebar-w: 240px;
     --shell-inset: var(--sidebar-w);
 }
 
@@ -438,18 +446,6 @@ a:hover {
     color: var(--accent);
 }
 
-.page-header { margin-bottom: 28px; }
-
-.tabbed-page-header h2,
-.page-header h2 {
-    font-family: var(--font-display);
-    font-weight: 700;
-    font-size: 22px;
-    letter-spacing: -0.005em;
-    color: var(--text-bright);
-    margin-bottom: 4px;
-}
-
 .col-score { width: 55px; text-align: center; }
 
 .col-size { width: 90px; white-space: nowrap; }
@@ -484,14 +480,17 @@ a:hover {
     opacity: 1;
 }
 
+/* A toast comes in from the edge its stack is on and leaves the same
+   way: up from the bottom on a desktop, down from under the top bar on
+   a phone (`--toast-shift`, set on the stack in modals.css). */
 @keyframes ryokan-toast-enter {
-    from { opacity: 0; transform: translateX(16px); }
-    to   { opacity: 1; transform: translateX(0); }
+    from { opacity: 0; transform: translateY(var(--toast-shift, 10px)); }
+    to   { opacity: 1; transform: translateY(0); }
 }
 
 @keyframes ryokan-toast-leave {
-    from { opacity: 1; transform: translateX(0); }
-    to   { opacity: 0; transform: translateX(16px); }
+    from { opacity: 1; transform: translateY(0); }
+    to   { opacity: 0; transform: translateY(var(--toast-shift, 10px)); }
 }
 
 .episode-info {
@@ -573,23 +572,43 @@ pre {
     
 }
 
-/* What a link jumped to (base.js, "Jump to what a link names"): tinted
-   for a moment. The shadow is the same tint carried 8px past the row,
-   so the color does not stop hard against the text. */
+/* What a link jumped to (base.js, "Jump to what a link names"): a
+   faint tint behind the row for a moment, then gone. It is a layer of
+   its own behind the row's content, a little larger than the row so
+   the tint does not stop hard against the text, with the corner every
+   box in the app has. It used to be a stronger tint
+   on the row itself with a shadow of the same color spread 8px around
+   it, and a spread shadow rounds its corners by its own width: the
+   result was a 12px-cornered blob (the owner: "a super rounded
+   rectangle thing"). */
+/* Held for about 0.8s, then gone in 0.4s. The fade used to take 1.3s
+   of a 2.2s run, which read as the tint lingering. */
 @keyframes jump-target {
-    0%, 35% {
-        background-color: rgba(var(--accent-rgb), 0.16);
-        box-shadow: 0 0 0 8px rgba(var(--accent-rgb), 0.16);
-    }
-    100% {
-        background-color: transparent;
-        box-shadow: 0 0 0 8px transparent;
-    }
+    0%, 65% { opacity: 1; }
+    100% { opacity: 0; }
 }
 
 .is-jump-target {
+    position: relative;
+    /* Its own layer order, so the tint sits over the card's fill and
+       under the row's words. */
+    isolation: isolate;
+}
+
+.is-jump-target::after {
+    content: '';
+    position: absolute;
+    /* A row keeps its space under itself and none over, so the tint
+       starts 8px above it: the name would otherwise sit on its edge. */
+    inset: -8px -12px 0;
+    z-index: -1;
     border-radius: var(--radius-sm);
-    animation: jump-target 2.6s ease-out;
+    /* The lift a results row has under the pointer (`.results-table
+       tbody tr:hover`, pages/search.css): the app's one way of saying
+       "this row". It was a tint of the accent color. */
+    background: rgba(var(--text-bright-rgb), 0.04);
+    pointer-events: none;
+    animation: jump-target 1.2s ease-out forwards;
 }
 
 /* A target scrolled to its start stops under the pinned bars. */
@@ -642,11 +661,11 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
     to { transform: rotate(360deg); }
 }
 
-/* Horizontal tabs are one segmented control (Downloads, Calendar);
-   the many-tab pages keep the sidebar. 32px items, same size as a
-   toolbar field or a small button. */
-.calendar-range-tabs,
-.wanted-tabs {
+/* Horizontal tabs are one segmented control (the Calendar's range);
+   a page with sections lists them in the sidebar instead (Settings,
+   System, Wanted). 32px items, same size as a toolbar field or a
+   small button. */
+.calendar-range-tabs {
     display: inline-flex;
     gap: 2px;
     padding: 3px;
@@ -655,8 +674,7 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
     border-radius: var(--radius);
 }
 
-.calendar-range-tab,
-.wanted-tab {
+.calendar-range-tab {
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -671,13 +689,11 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
     transition: color 0.15s, background 0.15s;
 }
 
-.calendar-range-tab:hover,
-.wanted-tab:hover {
+.calendar-range-tab:hover {
     color: var(--text);
 }
 
-.calendar-range-tab.active,
-.wanted-tab.active {
+.calendar-range-tab.active {
     color: var(--accent);
     background: var(--bg-card);
 }

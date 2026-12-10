@@ -20,6 +20,11 @@
 // (window-flag guard): hx-boost re-executes this file on every visit
 // and replaces #wanted-page, so listeners on the page node would be
 // lost or doubled. Each handler re-finds the live nodes when it fires.
+// On every visit (the listeners below are attached once, but the page
+// is new each time): a browser that restored the ticks of a page it
+// came back to gets the button that goes with them.
+if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
+
 (function () {
     if (window.__ryokanWantedDocListeners) return;
     window.__ryokanWantedDocListeners = true;
@@ -30,12 +35,33 @@
             .filter(function (n) { return n > 0; });
     }
 
+    // Which of the two pages this is (Missing, or Quality Cutoff
+    // Unmet). The page says so itself: the rows did, but an empty list
+    // has none.
     function activeTab() {
-        var list = document.querySelector('.wanted-rows[data-tab]');
-        if (list) return list.getAttribute('data-tab');
-        var tab = document.querySelector('.wanted-tab.active');
-        return tab ? tab.getAttribute('data-tab') : 'missing';
+        var page = document.getElementById('wanted-page');
+        return (page && page.getAttribute('data-tab')) || 'missing';
     }
+
+    // The toolbar's one search: every series on the page, or only the
+    // ticked ones once any is ticked. Its label and tooltip say which,
+    // as the library's Refresh all does. There were two buttons.
+    function syncSearchButton() {
+        var btn = document.getElementById('wanted-search-btn');
+        var label = document.getElementById('wanted-search-label');
+        if (!btn || !label) return;
+        var boxes = document.querySelectorAll('.wanted-select').length;
+        var ticked = document.querySelectorAll('.wanted-select:checked').length;
+        label.textContent = ticked ? 'Search selected' : 'Search all';
+        btn.title = ticked ? 'Search for the ticked series' : 'Search for every series on this page';
+        // Select all, beside it: gone while there is nothing to tick,
+        // and worded for what its next click does.
+        var all = document.getElementById('wanted-select-all');
+        var allLabel = document.getElementById('wanted-select-all-label');
+        if (all) all.hidden = boxes === 0;
+        if (allLabel) allLabel.textContent = boxes > 0 && ticked === boxes ? 'Unselect all' : 'Select all';
+    }
+    window.__ryokanWantedSyncSearch = syncSearchButton;
 
     function startSearch(ids, title, body, emptyMessage) {
         if (!ids.length) {
@@ -160,7 +186,7 @@
                 var html = await resp.text();
                 if (req.seq !== menuReq.seq) return;
                 if (!resp.ok) {
-                    var why = html && html.trim() ? escapeText(html.trim()) : 'Nothing is wanted for this series on this tab.';
+                    var why = html && html.trim() ? escapeText(html.trim()) : 'Nothing is wanted for this series on this page.';
                     body.innerHTML = emptyHtml(why, 'Reload the page to refresh the list.');
                     return;
                 }
@@ -182,7 +208,7 @@
         if (def) {
             pickWantedChoice(def);
         } else {
-            body.innerHTML = emptyHtml('Nothing is wanted for this series on this tab.', 'Reload the page to refresh the list.');
+            body.innerHTML = emptyHtml('Nothing is wanted for this series on this page.', 'Reload the page to refresh the list.');
         }
     }
 
@@ -440,15 +466,25 @@
         if (grab) { grabWantedResult(grab, parseInt(grab.getAttribute('data-wanted-grab'), 10)); return; }
         var grabBatch = ev.target.closest('[data-wanted-grab-batch]');
         if (grabBatch) { grabWantedResult(grabBatch, null); return; }
+        if (ev.target.closest('#wanted-select-all')) {
+            // Every row, or none once every row is ticked.
+            var rowBoxes = document.querySelectorAll('.wanted-select');
+            var allOn = rowBoxes.length > 0 && !document.querySelector('.wanted-select:not(:checked)');
+            rowBoxes.forEach(function (cb) { cb.checked = !allOn; });
+            syncSearchButton();
+            return;
+        }
         var bulk = ev.target.closest('[data-wanted-search]');
         if (bulk) {
-            var mode = bulk.getAttribute('data-wanted-search');
-            var ids = mode === 'all' ? idsFrom('.wanted-select') : idsFrom('.wanted-select:checked');
+            // The ticked series when there are any, every one otherwise:
+            // what the button's label says at that moment.
+            var picked = idsFrom('.wanted-select:checked');
+            var ids = picked.length ? picked : idsFrom('.wanted-select');
             startSearch(
                 ids,
-                mode === 'all' ? 'Searching all wanted series' : 'Searching selected series',
+                picked.length ? 'Searching selected series' : 'Searching all wanted series',
                 ids.length + ' series',
-                mode === 'all' ? 'Nothing to search on this tab.' : 'Tick the series to search, or use Search all.'
+                'Nothing to search on this page.'
             );
             return;
         }
@@ -462,12 +498,8 @@
     document.addEventListener('change', function (ev) {
         if (!document.getElementById('wanted-page')) return;
         var target = ev.target;
-        if (target && target.id === 'wanted-select-all') {
-            var on = target.checked;
-            document.querySelectorAll('.wanted-select').forEach(function (cb) { cb.checked = on; });
-        } else if (target && target.classList && target.classList.contains('wanted-select') && !target.checked) {
-            var master = document.getElementById('wanted-select-all');
-            if (master) master.checked = false;
+        if (target && target.classList && target.classList.contains('wanted-select')) {
+            syncSearchButton();
         }
     });
 
@@ -484,25 +516,13 @@
         }
     });
 
-    // A tab click swaps #wanted-list only; htmx does not move
-    // `.active`, so follow the clicked tab (or the URL) here and reset
-    // the select-all box the fresh rows no longer match.
+    // The rows are fetched again after a grab (`refreshWantedList`).
+    // They arrive unticked, so both toolbar buttons go back to
+    // "Select all" and "Search all".
     document.body.addEventListener('htmx:after:swap', function (ev) {
         if (window.ryokanSwapTargetId(ev) !== 'wanted-list') return;
-        try {
-            var src = ev.detail && ev.detail.ctx && ev.detail.ctx.sourceElement;
-            var tab = src && src.dataset && src.dataset.tab;
-            if (!tab) {
-                var url = new URL(window.location.href);
-                tab = url.searchParams.get('tab') || 'missing';
-            }
-            document.querySelectorAll('.wanted-tab').forEach(function (a) {
-                var on = a.dataset.tab === tab;
-                a.classList.toggle('active', on);
-                a.setAttribute('aria-selected', on ? 'true' : 'false');
-            });
-            var master = document.getElementById('wanted-select-all');
-            if (master) master.checked = false;
-        } catch (_) {}
+        syncSearchButton();
     });
+
+    syncSearchButton();
 })();

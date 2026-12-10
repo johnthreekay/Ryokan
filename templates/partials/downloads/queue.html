@@ -4,39 +4,41 @@
     downloads.js) is answered with the same file, so the two cannot
     differ. The notice sits beside the rows, not in their place: with
     one client down the others' queues are still listed (the notice
-    says so). -#}
+    says so). The table is the Activity pages' (`.results-table
+    activity-table`, set on the page with no panel around it); a row's
+    actions are icon buttons, found by `data-dl-action`. -#}
 <div id="queue-alert" class="alert alert-warn" role="status"{% if queue_error.is_empty() %} style="display:none"{% endif %}>{{ queue_error }}{% if queue_pointer == "add" %} <a href="/settings?tab=downloads">Add one</a> to see its queue here.{% else if queue_pointer == "check" %} Check its details under <a href="/settings?tab=downloads">Download Clients</a>. The full error is in <a href="/system?tab=logs">System &rarr; Logs</a>.{% endif %}</div>
 <div id="queue-container">
     {% if queue.is_empty() && !queue_error.is_empty() %}
     {# Nothing could be read: not the same as nothing queued. #}
     {% else if queue.is_empty() %}
-    <div class="logs-empty">
+    <div class="empty-state">
         <p>No active downloads.</p>
         <p class="form-hint">New grabs land here by themselves, from RSS, auto-search, or a manual grab on the Search page.</p>
     </div>
     {% else %}
-    <div class="rss-table-wrap"><table class="rss-table"><thead><tr>
-        <th>Name</th><th>Size</th><th>Progress</th><th>Speed</th><th>ETA</th><th>Status</th><th>Actions</th>
+    <table class="results-table activity-table queue-table"><thead><tr>
+        <th class="act-col-release">Name</th><th class="act-col-size">Size</th><th class="act-col-progress">Progress</th><th class="act-col-speed">Speed</th><th class="act-col-eta">ETA</th><th class="act-col-status">Status</th><th class="act-col-actions"><span class="visually-hidden">Actions</span></th>
     </tr></thead><tbody>
     {% for t in queue %}
     <tr data-hash="{{ t.hash }}">
-        <td><div class="dl-torrent-name" title="{{ t.name }}">{{ t.name }}</div></td>
-        <td>{{ t.size_display }}</td>
-        <td><div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:{{ t.progress_pct }}%"></div></div><span class="dl-progress-text">{{ t.progress_pct }}%</span></div></td>
-        <td>{{ t.speed_display }}</td>
-        <td>{{ t.eta_display }}</td>
-        <td><span class="log-badge {{ t.state_badge_class }}">{{ t.state_label }}</span></td>
-        <td class="dl-actions">
+        <td class="act-col-release"><div class="dl-torrent-name" title="{{ t.name }}">{{ t.name }}</div></td>
+        <td class="act-col-size">{{ t.size_display }}</td>
+        <td class="act-col-progress"><div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:{{ t.progress_pct }}%"></div></div><span class="dl-progress-text">{{ t.progress_pct }}%</span></div></td>
+        <td class="act-col-speed">{{ t.speed_display }}</td>
+        <td class="act-col-eta">{{ t.eta_display }}</td>
+        <td class="act-col-status"><span class="log-badge {{ t.state_badge_class }}">{{ t.state_label }}</span></td>
+        <td class="act-col-actions"><div class="dl-actions">
             {% if t.is_paused %}
-            <button class="btn btn-ghost btn-sm" data-dl-action="resume" title="Resume"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg></button>
+            <button type="button" class="icon-btn" data-dl-action="resume" title="Resume" aria-label="Resume"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg></button>
             {% else %}
-            <button class="btn btn-ghost btn-sm" data-dl-action="pause" title="Pause"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg></button>
+            <button type="button" class="icon-btn" data-dl-action="pause" title="Pause" aria-label="Pause"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg></button>
             {% endif %}
-            <button class="btn btn-ghost btn-sm" data-dl-action="copy" title="Copy infohash"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg></button>
-            <button class="btn btn-ghost btn-sm" data-dl-action="delete" title="Remove"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg></button>
-        </td>
+            <button type="button" class="icon-btn" data-dl-action="copy" title="Copy infohash" aria-label="Copy infohash"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg></button>
+            <button type="button" class="btn-icon-danger" data-dl-action="delete" title="Remove" aria-label="Remove"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg></button>
+        </div></td>
     </tr>
     {% endfor %}
-    </tbody></table></div>
+    </tbody></table>
     {% endif %}
 </div>

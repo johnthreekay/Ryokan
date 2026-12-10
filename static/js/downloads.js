@@ -54,17 +54,12 @@ function loadQueue() {
             next.innerHTML = html;
             if (next.innerHTML.trim() === panel.innerHTML.trim()) return;
 
-            // The table scrolls inside `.rss-table-wrap`, and a new
-            // wrap starts at the top. The window's own position is
-            // kept too: a panel that is briefly shorter can pull the
-            // page up.
-            const wrap = panel.querySelector('.rss-table-wrap');
-            const wrapTop = wrap ? wrap.scrollTop : 0;
+            // The page is what scrolls (the table is set on it, with
+            // no box of its own), and its position is kept: a queue
+            // that is briefly shorter can pull the page up.
             const pageX = window.scrollX;
             const pageY = window.scrollY;
             panel.innerHTML = html;
-            const newWrap = panel.querySelector('.rss-table-wrap');
-            if (newWrap) newWrap.scrollTop = wrapTop;
             window.scrollTo({left: pageX, top: pageY, behavior: 'instant'});
         })
         .catch(err => {
@@ -170,17 +165,34 @@ window.ryokanRegisterPageInit('downloads-queue', {
 
 // ── History tab ─────────────────────────────────────────────────────────
 
+// Every grab is in the page, so the box and the list filter the rows
+// in place. The count over the table follows ("3 of 28 grabs"), and
+// when nothing matches the table gives way to the line that says so.
 function filterHistory() {
     const search = (document.getElementById('history-filter')?.value || '').toLowerCase().trim();
     const state = document.getElementById('history-state-filter')?.value || 'all';
-    const rows = document.querySelectorAll('#history-table tbody tr');
+    const table = document.getElementById('history-table');
+    if (!table) return;
+    const rows = table.querySelectorAll('tbody tr');
+    let shown = 0;
     rows.forEach(row => {
         const text = (row.dataset.text || '').toLowerCase();
         const rowState = row.dataset.state || '';
         const matchesState = state === 'all' || rowState === state;
         const matchesSearch = !search || text.includes(search);
-        row.style.display = (matchesState && matchesSearch) ? '' : 'none';
+        const show = matchesState && matchesSearch;
+        row.style.display = show ? '' : 'none';
+        if (show) shown += 1;
     });
+    const total = rows.length;
+    const count = document.getElementById('history-count');
+    if (count) {
+        const noun = total === 1 ? ' grab' : ' grabs';
+        count.textContent = shown === total ? total + noun : shown + ' of ' + total + noun;
+    }
+    table.hidden = shown === 0;
+    const none = document.getElementById('history-none');
+    if (none) none.hidden = shown !== 0;
 }
 
 // ── Blocklist tab ───────────────────────────────────────────────────────

@@ -1,19 +1,103 @@
-/* badges.css — auto-split from style.css. */
+/* badges.css — the app's small labels. */
 
-/* The score is a tag (the recipe further down: 20px tall, 11px), the
-   size of the tags beside it in a result. Its own 23px box at 12px
-   was a second label size in one row. One width for two and three
-   digits, so a column of them is a column. */
+/* ── Label ────────────────────────────────────────────────────────
+   One shape for every small label in the app: a 20px box with the
+   app's 4px corner, 11px mono at weight 600, on a 15% tint of its own
+   color. A state on one page is the same object as a state on
+   another.
+
+   There were three shapes (a square tag, a round filled pill, a round
+   outlined chip) in two faces, at 9px to 12px, on tints from 10% to
+   20%, and each page's pills had a shape rule of their own. The owner
+   wanted no round ends, and at 4px nothing told a pill from a tag but
+   its padding.
+
+   The classes are hooks. `.tag` is the label by its own name; the
+   rest are named for the page that uses them and kept so that no
+   template or script changes. A new label is `.tag`.
+
+   Color: a modifier sets `--tag-rgb` to one of the palette's channel
+   triples and nothing else. The fill and the text both come from it
+   here, so the tint's strength is written once. With no modifier a
+   label is the plain one, dim text on a dim tint, which shows on the
+   page, on a card and on a card's header band alike (`.tag-res` is
+   that one by name). This rule stands before every modifier, in this
+   file and in the page files, which is what lets a one-class modifier
+   replace the default. */
+.tag,
+.score-badge,
+.log-badge,
+.season-badge,
+.pill,
+.dc-status-pill,
+.dc-default-pill,
+.indexer-catalog-card-pill,
+.notif-status-pill,
+.notif-kind-pill,
+.rss-pill,
+.calendar-episode-badge,
+.cf-pill,
+.cf-count-pill,
+.cf-import-status-badge,
+.api-key-status-pill,
+.api-key-scope-chip,
+.api-keys-scope-tile-tag,
+.save-status-pill,
+.import-status,
+.import-kind-badge {
+    --tag-rgb: var(--text-dim-rgb);
+    display: inline-block;
+    padding: 2px 6px;
+    border-radius: var(--radius-sm);
+    background: rgba(var(--tag-rgb), 0.15);
+    color: rgb(var(--tag-rgb));
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 16px;
+    letter-spacing: 0.5px;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+/* A state or a kind is in capitals, like the ones the templates write
+   that way (BATCH, FINISHED). A name keeps its case: a release group,
+   a custom format's condition, a list. */
+.pill,
+.log-badge,
+.dc-status-pill,
+.dc-default-pill,
+.indexer-catalog-card-pill,
+.notif-status-pill,
+.notif-kind-pill,
+.rss-pill,
+.calendar-episode-badge,
+.cf-import-status-badge,
+.api-key-status-pill,
+.api-keys-scope-tile-tag,
+.import-kind-badge {
+    text-transform: uppercase;
+}
+
+/* The label by its own name, for a state on a page that has no hook
+   class of its own (Scheduled Tasks). */
+.pill-off  { --tag-rgb: var(--text-dim-rgb); }
+.pill-info { --tag-rgb: var(--blue-rgb); }
+.pill-warn { --tag-rgb: var(--yellow-rgb); }
+.pill-err  { --tag-rgb: var(--red-rgb); }
+
+/* The score is a label of one width for two and three digits, so a
+   column of them is a column. */
 .score-badge {
     min-width: 32px;
     text-align: center;
 }
 
-.score-high { background: rgba(var(--green-rgb), 0.15); color: var(--green); }
+.score-high { --tag-rgb: var(--green-rgb); }
 
-.score-mid { background: rgba(var(--accent-rgb), 0.12); color: var(--accent); }
+.score-mid { --tag-rgb: var(--accent-rgb); }
 
-.score-low { background: rgba(var(--red-rgb), 0.12); color: var(--red); }
+.score-low { --tag-rgb: var(--red-rgb); }
 
 /* v1.3.0 — score breakdown expander. Used by both the manual Nyaa
    search page and the per-series interactive search picker, so the
@@ -109,26 +193,24 @@
     font-size: 11px;
 }
 
-.tag-batch { background: var(--blue-bg); color: var(--blue); }
+.tag-batch { --tag-rgb: var(--blue-rgb); }
 
-.tag-trusted { background: var(--green-bg); color: var(--green); }
+.tag-trusted { --tag-rgb: var(--green-rgb); }
 
 /* A pack whose title names no episodes: check its files in the picker. */
-.tag-unnumbered { background: var(--yellow-bg); color: var(--yellow); }
+.tag-unnumbered { --tag-rgb: var(--yellow-rgb); }
 /* Another franchise entry fits the release better (services::identify). */
-.tag-looks-like { background: var(--orange-bg); color: var(--orange); }
+.tag-looks-like { --tag-rgb: var(--orange-rgb); }
 /* #330: the series' group filter turns the release away on automatic paths. */
-.tag-group-filter { background: var(--red-bg); color: var(--red); }
+.tag-group-filter { --tag-rgb: var(--red-rgb); }
 /* Issue #219: AniList isAdult. Sits beside the status tag on the series page. */
-.tag-adult { background: rgba(var(--red-rgb), 0.15); color: var(--red); }
-
-.tag-res { background: var(--bg-elevated); color: var(--text-dim); }
+.tag-adult { --tag-rgb: var(--red-rgb); }
 
 /* A search result the library already has a grab for (Grabbed,
    Imported): the accent, as for anything that is the user's own. One
    on the blocklist is red. */
-.tag-yours { background: rgba(var(--accent-rgb), 0.12); color: var(--accent); }
-.tag-blocklisted { background: var(--red-bg); color: var(--red); }
+.tag-yours { --tag-rgb: var(--accent-rgb); }
+.tag-blocklisted { --tag-rgb: var(--red-rgb); }
 
 .seed-count { color: var(--green); font-family: var(--font-mono); font-weight: 600; }
 
@@ -136,35 +218,19 @@
 
 .peer-sep { color: var(--text-dim); font-family: var(--font-mono); }
 
-.tag-score-green {
-    background: rgba(var(--green-rgb), 0.15);
-    color: var(--green);
-}
+.tag-score-green { --tag-rgb: var(--green-rgb); }
 
-.tag-score-purple {
-    background: var(--purple-bg);
-    color: var(--purple);
-}
+.tag-score-purple { --tag-rgb: var(--accent-rgb); }
 
-.tag-score-yellow {
-    background: rgba(var(--orange-rgb), 0.15);
-    color: var(--orange);
-}
+.tag-score-yellow { --tag-rgb: var(--yellow-rgb); }
 
-.tag-score-red {
-    background: rgba(var(--red-rgb), 0.12);
-    color: var(--red);
-}
+.tag-score-red { --tag-rgb: var(--red-rgb); }
 
-/* #62 — user's personal AL/MAL score badge. Distinct from the
-   community-score `.tag-score-*` colors so the user can tell their
-   own rating apart at a glance. The accent tint pulls from the same
-   --accent token Ryokan uses for active-state highlights, so it
-   reads as "this is yours" without competing with the community
-   badge's score-bucket coloring. */
+/* #62 — the user's own AL/MAL score. The accent, as for anything that
+   is the user's own, so it reads apart from the community score's
+   bucket color beside it. */
 .tag-user-score {
-    background: rgba(var(--accent-rgb), 0.16);
-    color: var(--accent);
+    --tag-rgb: var(--accent-rgb);
     font-variant-numeric: tabular-nums;
     display: inline-flex;
     align-items: center;
@@ -180,196 +246,26 @@
     transform: translateY(-1px);
 }
 
-/* #62 — AL custom-list membership badge. Pill-shaped to match
-   the genre row's visual rhythm but with an accent-tinted surface
-   so it reads as "the user's own curation" rather than "metadata
-   from AL." `display: inline-block` is mandatory: the element is
-   an `<a>` (so each badge can click through to the filtered library)
-   and inline anchors don't render padding visually. The explicit
-   text-decoration override beats the browser-default underline.
-   Doesn't piggyback on the small `.tag` shape — that's mono-9px
-   eyebrow text used for status pills, not a row of clickable badges. */
-.tag-custom-list {
-    display: inline-block;
-    font-size: 11px;
-    font-weight: 500;
-    padding: 3px 10px;
-    border-radius: var(--radius-pill);
-    background: rgba(var(--accent-rgb), 0.12);
-    color: var(--accent);
-    border: 1px solid rgba(var(--accent-rgb), 0.30);
-    text-decoration: none;
-    line-height: 1.4;
-    transition: background 0.15s, border-color 0.15s, color 0.15s;
-}
+/* A file's quality, and the same for a grab still downloading. */
+.tag-quality,
+.tag-quality-grabbed { --tag-rgb: var(--accent-rgb); }
 
-.tag-custom-list:hover,
-.tag-custom-list:focus-visible {
-    background: rgba(var(--accent-rgb), 0.20);
-    border-color: rgba(var(--accent-rgb), 0.55);
-    color: var(--accent);
-    text-decoration: none;
-}
+.log-badge-debug { --tag-rgb: var(--blue-rgb); }
 
-.detail-custom-lists {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 4px;
-    margin-bottom: 14px;
-    font-size: 13px;
-}
+.log-badge-info { --tag-rgb: var(--green-rgb); }
 
-.detail-custom-lists-label {
-    color: var(--text-dim);
-    margin-right: 4px;
-    font-size: 12px;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-    font-weight: 600;
-}
+.log-badge-warn { --tag-rgb: var(--yellow-rgb); }
 
-.tag-status-releasing,
-.tag-status-not_yet_released,
-.tag-status-currently_airing,
-.tag-status-not_yet_aired,
-.tag-status-finished,
-.tag-status-finished_airing,
-.tag-status-cancelled,
-.tag-status-hiatus {
-    background: var(--bg-elevated);
-    color: var(--text-dim);
-}
+.log-badge-error { --tag-rgb: var(--red-rgb); }
 
-.tag-quality {
-    background: var(--mauve-bg);
-    color: var(--accent);
-    font-size: 10px;
-    padding: 2px 8px;
-}
+/* Source kinds in the Release Group Source Map, in the colors the rest
+   of the app uses for a source (BD the accent, WEB green, DVD orange,
+   HDTV blue; TV and unknown are the plain label). */
+.tag-src-bluray { --tag-rgb: var(--accent-rgb); }
+.tag-src-web    { --tag-rgb: var(--green-rgb); }
+.tag-src-dvd    { --tag-rgb: var(--orange-rgb); }
+.tag-src-hdtv   { --tag-rgb: var(--blue-rgb); }
 
-@media (max-width: 640px) {
-    .tag-quality { padding: 1px 5px; font-size: 9px; }
-}
-
-.log-badge {
-    display: inline-block;
-    font-family: var(--font-body);
-    text-transform: uppercase;
-}
-
-.log-badge-debug { background: rgba(var(--blue-rgb), 0.15); color: var(--blue); }
-
-.log-badge-info { background: rgba(var(--green-rgb), 0.15); color: var(--green); }
-
-.log-badge-warn { background: rgba(var(--orange-rgb), 0.15); color: var(--orange); }
-
-.log-badge-error { background: rgba(var(--red-rgb), 0.2);  color: var(--red); }
-
-.tag-quality-grabbed {
-    background: var(--mauve-bg);
-    color: var(--accent);
-    font-size: 10px;
-    padding: 2px 8px;
-}
-
-/* source kind badges for the Release Group Source Map.
- * Re-uses the .log-badge typography (uppercase, monospace-y) but tints
- * each source kind with the same palette the rest of the app uses for
- * source signals (BD = mauve / accent, WEB = green, DVD = orange,
- * HDTV = blue, TV = neutral). Single source of truth for source-color
- * affordance — if you add another source variant, add it here and
- * the groups + suggestions tables pick it up automatically. */
-.tag-src-bluray { background: var(--mauve-bg); color: var(--accent); }
-.tag-src-web    { background: rgba(var(--green-rgb), 0.15); color: var(--green); }
-.tag-src-dvd    { background: rgba(var(--orange-rgb), 0.15); color: var(--orange); }
-.tag-src-hdtv   { background: rgba(var(--blue-rgb), 0.15); color: var(--blue); }
-.tag-src-tv,
-.tag-src-unknown {
-    background: rgba(var(--text-dim-rgb), 0.15);
-    color: var(--text-dim);
-}
-
-/* User-vs-Seed indicator for the same table. User rows get the
- * accent treatment so the user can scan at a glance for what
- * they've personally edited; seed rows fade into the background
- * with the dim color. */
-.tag-origin-user { background: var(--mauve-bg); color: var(--accent); }
-.tag-origin-seed {
-    background: rgba(var(--text-dim-rgb), 0.15);
-    color: var(--text-dim);
-}
-
-/* ── Tag, pill, chip ──────────────────────────────────────────────
-   Three shapes for every small label in the app, so a status on one
-   page matches a status on another:
-   - tag: square corners, for classifier and format labels on cards
-     and in tables (`.tag`, log levels, the season badge);
-   - pill: round, filled with a tint, for statuses and kinds
-     (client status, notification kind, indexer privacy, calendar);
-   - chip: round, outlined, for neutral descriptors and toggles
-     (custom-format specs and counts, genres, the episode monitor
-     toggle).
-   All three are 20px tall (22px with the chip's border) at 11px.
-   Colors stay with each page's modifiers. */
-.tag,
-.score-badge,
-.log-badge,
-.season-badge {
-    display: inline-block;
-    padding: 2px 6px;
-    border-radius: var(--radius-sm);
-    font-size: 11px;
-    font-weight: 600;
-    line-height: 16px;
-    white-space: nowrap;
-}
-
-/* A tag's face. This was a second `.tag` rule in base.css, which also
-   set a 10px size the rule above always overrode. */
-.tag,
-.score-badge {
-    font-family: var(--font-mono);
-    letter-spacing: 0.5px;
-}
-
-.pill,
-.dc-status-pill,
-.dc-default-pill,
-.indexer-catalog-card-pill,
-.notif-status-pill,
-.notif-kind-pill,
-.calendar-episode-badge {
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: var(--radius-pill);
-    font-size: 11px;
-    font-weight: 600;
-    line-height: 16px;
-    letter-spacing: 0.03em;
-    white-space: nowrap;
-}
-
-/* The pill by its own name, for a status on a page that has no pill
-   class of its own (Scheduled Tasks). The older ones above are each
-   named for their page; a new one should be this. */
-.pill-off  { background: rgba(var(--text-dim-rgb), 0.18); color: var(--text-dim); }
-.pill-info { background: rgba(var(--blue-rgb), 0.18); color: var(--blue); }
-.pill-warn { background: rgba(var(--orange-rgb), 0.18); color: var(--orange); }
-.pill-err  { background: rgba(var(--red-rgb), 0.18); color: var(--red); }
-
-.cf-pill,
-.cf-count-pill,
-.genre-tag {
-    display: inline-block;
-    padding: 2px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-pill);
-    background: transparent;
-    color: var(--text-dim);
-    font-size: 11px;
-    font-weight: 500;
-    line-height: 16px;
-    white-space: nowrap;
-}
+/* A row the user edited in the same table; a seed row is the plain
+   label. */
+.tag-origin-user { --tag-rgb: var(--accent-rgb); }

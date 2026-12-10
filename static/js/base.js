@@ -366,15 +366,23 @@ function bindModalKeys(kind, handler) {
         save();
     }
 
-    function dismiss(entry) {
-        if (!entry || entry.dismissed) return;
+    // `instant` takes it away with no leaving animation: for a toast
+    // that is being replaced by its own successor (a page re-attaching
+    // to a job that already has one). Says whether one was on screen.
+    function dismiss(entry, instant) {
+        if (!entry || entry.dismissed) return false;
         entry.dismissed = true;
         if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
         forget(entry);
+        if (instant) {
+            if (entry.el.parentNode) entry.el.parentNode.removeChild(entry.el);
+            return true;
+        }
         entry.el.classList.add('ryokan-toast-leaving');
         setTimeout(function () {
             if (entry.el.parentNode) entry.el.parentNode.removeChild(entry.el);
         }, 200);
+        return true;
     }
 
     function setKind(entry, kind) {
@@ -388,6 +396,7 @@ function bindModalKeys(kind, handler) {
     function setBusy(entry, busy) {
         entry.busy = !!busy;
         entry.spinner.style.display = entry.busy ? '' : 'none';
+        entry.el.classList.toggle('is-busy', entry.busy);
     }
 
     function applyPatch(entry, patch) {
@@ -442,20 +451,31 @@ function bindModalKeys(kind, handler) {
 
         const toast = document.createElement('div');
         toast.className = 'ryokan-toast ryokan-toast-' + kind;
+        // It comes in once. The class goes when the animation is done,
+        // so putting the element back in a page later (`carryOver`)
+        // does not play it again; a toast rebuilt after a full page
+        // load was already on screen and gets none (`opts.restored`).
+        if (!opts.restored) {
+            toast.classList.add('ryokan-toast-entering');
+            setTimeout(function () { toast.classList.remove('ryokan-toast-entering'); }, 260);
+        }
         toast.setAttribute('role', kind === 'error' || kind === 'warn' ? 'alert' : 'status');
 
+        // The kind's icon (drawn by the stylesheet), and beside it the
+        // ring that stands in its place while a job runs (`setBusy`).
         const accent = document.createElement('span');
         accent.className = 'ryokan-toast-accent';
+        accent.setAttribute('aria-hidden', 'true');
         toast.appendChild(accent);
+        const spinner = document.createElement('span');
+        spinner.className = 'ryokan-toast-spinner';
+        spinner.setAttribute('aria-hidden', 'true');
+        toast.appendChild(spinner);
 
         const content = document.createElement('div');
         content.className = 'ryokan-toast-content';
         const titleRow = document.createElement('div');
         titleRow.className = 'ryokan-toast-title-row';
-        const spinner = document.createElement('span');
-        spinner.className = 'ryokan-toast-spinner';
-        spinner.setAttribute('aria-hidden', 'true');
-        titleRow.appendChild(spinner);
         const titleEl = document.createElement('div');
         titleEl.className = 'ryokan-toast-title';
         titleEl.textContent = opts.title || '';
@@ -526,7 +546,12 @@ function bindModalKeys(kind, handler) {
 
         runtime.live.push(entry);
         const stack = getStack();
-        if (stack) stack.appendChild(toast);
+        if (stack) {
+            stack.appendChild(toast);
+            // The newest is the lowest. A stack long enough to scroll
+            // shows it, not the oldest.
+            stack.scrollTop = stack.scrollHeight;
+        }
 
         toast.addEventListener('mouseenter', function () { pauseTimer(entry); });
         toast.addEventListener('mouseleave', function () { armTimer(entry); });
@@ -534,7 +559,7 @@ function bindModalKeys(kind, handler) {
         save();
 
         return {
-            dismiss: function () { dismiss(entry); },
+            dismiss: function (instant) { return dismiss(entry, instant === true); },
             // Mutate the live toast in place. Used by ryokanProgressToast
             // to repaint title/body/kind as stage events arrive. Does not
             // re-arm the auto-dismiss timer — a sticky toast that's been
@@ -574,7 +599,11 @@ function bindModalKeys(kind, handler) {
         const stack = getStack();
         if (!stack) return;
         runtime.live.forEach(function (e) {
-            if (!e.dismissed && e.el.parentNode !== stack) stack.appendChild(e.el);
+            if (e.dismissed || e.el.parentNode === stack) return;
+            // Already on screen a moment ago: it is put back as it was,
+            // not brought in again.
+            e.el.classList.remove('ryokan-toast-entering');
+            stack.appendChild(e.el);
         });
     }
     carryOver();
@@ -614,6 +643,7 @@ function bindModalKeys(kind, handler) {
                 body: r.body || '',
                 category: r.category || undefined,
                 log: false,
+                restored: true,
             };
             if (r.sticky && r.progressId && window.ryokanProgressToast) {
                 base.progressId = r.progressId;
@@ -702,8 +732,12 @@ window.ryokanProgressToast = function (opts) {
     // The newer call wins, since it carries the page's `onTerminal`.
     const followers = window.__ryokanProgressFollowers = window.__ryokanProgressFollowers || {};
     const previous = followers[opts.progressId];
+    // A page that comes back to a running job (Library Import's scan)
+    // asks for its toast again. The one already on screen is swapped
+    // for the new one in place of being sent off and brought in again.
+    let replaced = false;
     if (previous) {
-        try { previous.dismiss(); } catch (_) {}
+        try { replaced = previous.dismiss(true) === true; } catch (_) {}
     }
     const toast = window.ryokanToast({
         id: opts.id,
@@ -719,6 +753,7 @@ window.ryokanProgressToast = function (opts) {
         // stream replays the buffer from the start (`poll` is
         // non-destructive), so a resumed toast repaints every event.
         progressId: opts.progressId,
+        restored: !!opts.restored || replaced,
         // The terminal event will persist to logs via `finalize()`.
         // Skipping the initial log write avoids a "Working…" row in
         // System → Logs that gets immediately superseded.
@@ -914,7 +949,10 @@ if (typeof window.__ryokanRestoreToasts === 'function') {
         row.classList.remove('is-jump-target');
         void row.offsetWidth; // so the tint starts over
         row.classList.add('is-jump-target');
-        setTimeout(function () { row.classList.remove('is-jump-target'); }, 2600);
+        // One timer per row: a second jump to the same row inside the
+        // window used to be cut short by the first jump's timer.
+        clearTimeout(row.__ryokanJumpTimer);
+        row.__ryokanJumpTimer = setTimeout(function () { row.classList.remove('is-jump-target'); }, 1400);
         return true;
     };
     if (window.__ryokanJumpBound) return;

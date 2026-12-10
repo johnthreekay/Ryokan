@@ -974,6 +974,10 @@ pub async fn series_detail(
     // Issue #219 — the read lock releases before the template renders.
     let adult_without_indexers =
         super::adult_needs_indexer(detail.is_adult, state.indexers.read().await.len());
+    // The synopsis is on the page now, not folded away: a description
+    // cached before the sanitizer collapsed its breaks would show three
+    // empty lines over the source credit.
+    detail.description = crate::services::html::collapse_breaks(&detail.description);
     let template = SeriesTemplate {
         page: "library".to_string(),
         route_id: db_id.unwrap_or(provider_id),

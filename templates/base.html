@@ -327,7 +327,8 @@
             <a href="/library/recycle" class="side-link side-sub{% if page == "library_recycle" %} active{% endif %}"{% if page == "library_recycle" %} aria-current="page"{% endif %}>Recycle Bin{% block nav_recycle_count %}{% endblock %}</a>
             {% endif %}
             <a href="/calendar" class="side-link{% if page == "calendar" %} active{% endif %}"{% if page == "calendar" %} aria-current="page"{% endif %}>Calendar</a>
-            <a href="/wanted" class="side-link{% if page == "wanted" %} active{% endif %}"{% if page == "wanted" %} aria-current="page"{% endif %}>Wanted</a>
+            <a href="/wanted" class="side-link{% if page == "wanted" %} active-parent{% endif %}">Wanted</a>
+            {% block nav_wanted_sub %}{% endblock %}
             <a href="/search" class="side-link{% if page == "search" %} active{% endif %}"{% if page == "search" %} aria-current="page"{% endif %}>Search</a>
         </div>
         <div class="side-group">
@@ -405,9 +406,16 @@
             </div>
     {% endcall %}
 
-    <!-- Toast stack — transient top-right notifications populated by
-         window.ryokanToast({kind, title, body, duration}). -->
-    <div class="ryokan-toast-stack" id="ryokan-toast-stack" aria-live="polite" aria-atomic="false"></div>
+    {# The toast stack, filled by window.ryokanToast (base.js; where it
+       sits is modals.css). `hx-preserve` has htmx carry this very
+       element, toasts and all, from one page's body into the next's
+       during a boosted navigation. Without it the old body took the
+       stack with it and base.js put each toast back into the new one a
+       moment later: a frame was painted in between with no toasts in
+       it, which showed as a flash on every navigation and a flicker on
+       quick ones. base.js still puts back any toast it finds outside
+       the stack (`carryOver`), for a page that has no such attribute. #}
+    <div class="ryokan-toast-stack" id="ryokan-toast-stack" hx-preserve="true" aria-live="polite" aria-atomic="false"></div>
 
     {# Vendored htmx 4.0.2 core (no extensions: the progress toast
        streams over native EventSource, and the head needs no merge)

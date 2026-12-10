@@ -243,6 +243,43 @@ var initRelationsCarousel = function (section) {
     updateButtons();
 };
 
+// The synopsis is cut to four lines by the stylesheet. This shows the
+// More button only when there is more to show, and measures again when
+// the column changes width, since a wider column may hold all of it.
+// Nothing here writes to an element that has an id: htmx puts such an
+// element's attributes back to the response's after a navigation from
+// one series page to another (templates/AGENTS.md).
+var initSynopsis = function () {
+    var box = document.querySelector('.detail-synopsis');
+    if (!box) return;
+    var body = box.querySelector('.synopsis-body');
+    var btn = box.querySelector('.synopsis-toggle');
+    if (!body || !btn) return;
+    var measure = function () {
+        if (box.classList.contains('is-open')) return;
+        btn.hidden = body.scrollHeight <= body.clientHeight + 1;
+    };
+    btn.addEventListener('click', function () {
+        var open = box.classList.toggle('is-open');
+        btn.textContent = open ? 'Less' : 'More';
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    if (typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(measure).observe(body);
+    }
+    measure();
+};
+
+if (typeof window.ryokanRegisterPageInit === 'function') {
+    window.ryokanRegisterPageInit('series-synopsis', {
+        check: () => !!document.querySelector('.detail-synopsis'),
+        mount: () => initSynopsis(),
+        unmount: () => {
+            // The observer goes with the element it watches.
+        },
+    });
+}
+
 if (typeof window.ryokanRegisterPageInit === 'function') {
     window.ryokanRegisterPageInit('series-relations-carousel', {
         check: () => !!document.querySelector('.relations-section'),

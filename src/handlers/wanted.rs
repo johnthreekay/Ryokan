@@ -1,4 +1,4 @@
-//! The Wanted page: Sonarr's Wanted → Missing / Quality cutoff unmet across
+//! The Wanted page: Sonarr's Wanted → Missing / Quality Cutoff Unmet across
 //! the whole library, with "search selected" / "search all".
 //!
 //! **Missing** is every monitored episode of a monitored series that
@@ -393,7 +393,7 @@ pub async fn search_menu(
     let Some(row) = rows.into_iter().next() else {
         return Err((
             StatusCode::NOT_FOUND,
-            "Nothing is wanted for this series on this tab.".to_string(),
+            "Nothing is wanted for this series on this page.".to_string(),
         ));
     };
     let episodes: Vec<i32> = row.slots.iter().map(|s| s.episode).collect();
@@ -768,7 +768,7 @@ mod tests {
         .await
         .0;
         assert!(html.contains("id=\"wanted-page\""), "full page rendered");
-        assert!(html.contains("Quality cutoff unmet"), "{html}");
+        assert!(html.contains("Quality Cutoff Unmet"), "{html}");
         assert!(
             html.contains("id=\"wanted-isearch-modal\""),
             "the interactive search modal ships with the page"
@@ -819,8 +819,10 @@ mod tests {
             "{partial}"
         );
         assert!(partial.contains("data-wanted-isearch=\"1\""), "{partial}");
+        // They are icon buttons, named by their tooltips.
         assert!(
-            partial.contains(">Auto search<") && partial.contains(">Interactive<"),
+            partial.contains("title=\"Auto search\"")
+                && partial.contains("title=\"Interactive search\""),
             "{partial}"
         );
         let cutoff = page(

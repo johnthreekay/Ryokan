@@ -1,25 +1,7 @@
 /* /calendar page (issue #116). Day-grouped episode list with
    sticky day headers; range tabs + monitored-only filter at
-   the top; "iCal Link" button in the page header that opens a
+   the top; "iCal Link" button in the page toolbar that opens a
    subscription-URL modal (Sonarr-style, no inline section). */
-
-.calendar-page-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-}
-
-.calendar-ical-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-}
-
-.calendar-ical-btn svg {
-    flex-shrink: 0;
-}
 
 .calendar-toolbar {
     display: flex;
@@ -236,18 +218,12 @@
     font-variant-numeric: tabular-nums;
 }
 
-.calendar-episode-badge {
-    text-transform: uppercase;
-}
-
 .calendar-episode-badge-monitored {
-    color: var(--green);
-    background: rgba(var(--green-rgb), 0.18);
+    --tag-rgb: var(--green-rgb);
 }
 
 .calendar-episode-badge-unmon {
-    color: var(--text-dim);
-    background: rgba(var(--text-dim-rgb), 0.18);
+    --tag-rgb: var(--text-dim-rgb);
 }
 
 /* "Premiere" — first episode of a Ryokan series. Each anime
@@ -256,8 +232,7 @@
    the eye but not louder than monitored/unmon since premieres
    are common. */
 .calendar-episode-badge-premiere {
-    color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.16);
+    --tag-rgb: var(--accent-rgb);
 }
 
 .calendar-empty {

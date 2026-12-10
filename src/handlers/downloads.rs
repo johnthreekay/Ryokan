@@ -702,7 +702,7 @@ mod tests {
 
     /// What sits inside the page's `#queue-panel`.
     fn panel_of(page: &str) -> &str {
-        let open = r#"<div class="rss-panel" id="queue-panel">"#;
+        let open = r#"<div id="queue-panel">"#;
         let start = page.find(open).expect("the page has the queue panel") + open.len();
         let end = page[start..]
             .find("</div>\n\n")

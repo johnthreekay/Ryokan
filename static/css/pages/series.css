@@ -203,53 +203,99 @@
     margin-bottom: 10px;
 }
 
-.tag-score {
-    font-weight: 700;
+/* What the series is about, then what there is to look up about it,
+   one under the other. Side by side was tried and taken out: the
+   page's column leaves the header's text under 900px, and a path in
+   the 200px that left the list wrapped onto three lines. */
+.detail-info > .alert {
+    max-width: 700px;
+    margin: 4px 0 16px;
 }
 
-.detail-genres {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 14px;
-}
-
-.detail-meta-refresh {
-    margin-bottom: 16px;
-    margin-top: -8px;
+.detail-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    margin-top: 6px;
 }
 
 .detail-synopsis {
-    font-size: 14px;
-    line-height: 1.7;
-    color: var(--text);
     max-width: 700px;
-    margin-top: 4px;
+    min-width: 0;
 }
 
-.detail-synopsis summary {
-    cursor: pointer;
-    color: var(--text-dim);
-    font-size: 14px;
-    font-weight: 500;
-}
-
-.detail-synopsis summary:hover {
-    color: var(--text);
-}
-
+/* Four lines until it is opened. Cut here and not by the script, so
+   the header does not start tall and jump: `series.js` only shows the
+   More button when the text is longer than what shows. */
 .synopsis-body {
     font-size: 14px;
-    line-height: 1.7;
+    line-height: 24px;
     color: var(--text);
-    max-width: 700px;
-    margin-top: 8px;
 }
 
-.synopsis-body br {
-    display: block;
-    margin-bottom: 4px;
-    content: "";
+.detail-synopsis:not(.is-open) .synopsis-body {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 4;
+    line-clamp: 4;
+    overflow: hidden;
+}
+
+/* A link in the text's own size, not a button: it sits under a
+   paragraph, and a 32px block there read as an action on the series. */
+.synopsis-toggle {
+    margin-top: 2px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: 13px;
+    line-height: 20px;
+    cursor: pointer;
+}
+
+.synopsis-toggle:hover {
+    color: var(--accent-hover);
+    text-decoration: underline;
+}
+
+.synopsis-toggle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: var(--radius-sm);
+}
+
+/* Name and value, one fact a line: the names in one dim column as
+   wide as the longest, the values in the rest. */
+.detail-facts {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    column-gap: 20px;
+    row-gap: 4px;
+    margin: 0;
+    font-size: 13px;
+    line-height: 20px;
+}
+
+.detail-facts:not(:has(dt)) {
+    display: none;
+}
+
+.detail-facts dt {
+    color: var(--text-dim);
+}
+
+.detail-facts dd {
+    margin: 0;
+    min-width: 0;
+    color: var(--text);
+    overflow-wrap: anywhere;
+}
+
+/* The path is long and has no spaces: it wraps where it must. */
+.detail-facts .folder-path {
+    white-space: normal;
 }
 
 .relation-card {
@@ -268,36 +314,6 @@
     border-color: var(--accent);
     transform: translateY(-1px);
 }
-
-/* The provider links, where the header's action row used to be. Flat
-   buttons (`.btn-flat`): plain words until one is pointed at. The row
-   is pulled left by a button's padding so the first word starts on
-   the header's text edge. */
-.detail-links {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    margin: 0 0 14px -11px;
-}
-
-@media (max-width: 640px) {
-    .detail-links .btn-flat {
-        padding-left: 10px;
-        padding-right: 10px;
-    }
-}
-
-/* The series' folder, a line of its own in the header. */
-.detail-path {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 16px;
-    min-width: 0;
-    color: var(--text-dim);
-}
-
-.detail-path svg { flex-shrink: 0; }
 
 /* ── Series toolbar ───────────────────────────────────────────────
    The page toolbar's buttons on this page. Delete is `.btn-flat-danger`
@@ -403,23 +419,16 @@
     color: var(--text-bright);
 }
 
-.season-badge {
-    font-family: var(--font-mono);
-}
-
 .season-badge-complete {
-    background: rgba(var(--green-rgb), 0.2);
-    color: var(--green);
+    --tag-rgb: var(--green-rgb);
 }
 
 .season-badge-partial {
-    background: rgba(var(--orange-rgb), 0.15);
-    color: var(--orange);
+    --tag-rgb: var(--orange-rgb);
 }
 
 .season-badge-missing {
-    background: rgba(var(--red-rgb), 0.12);
-    color: var(--red);
+    --tag-rgb: var(--red-rgb);
 }
 
 .season-size {
@@ -1178,10 +1187,7 @@ html:not([data-ep-hide]) .ep-col-size {
 }
 
 .tag-quality-failed {
-    background: var(--mauve-bg);
-    color: var(--accent);
-    font-size: 10px;
-    padding: 2px 8px;
+    --tag-rgb: var(--accent-rgb);
 }
 
 .ep-detail-two-col {
@@ -1271,23 +1277,13 @@ html:not([data-ep-hide]) .ep-col-size {
    variant auto-fades after a beat so a stale "Saved" doesn't sit on
    the page indefinitely; the error variant stays visible until the
    user retries (the next swap replaces it). */
-.save-status-pill {
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: var(--radius-pill);
-    font-size: 12px;
-    font-weight: 500;
-}
-
 .save-status-pill-ok {
-    background: rgba(var(--green-rgb), 0.15);
-    color: var(--green);
+    --tag-rgb: var(--green-rgb);
     animation: save-status-pill-fade 2.5s linear forwards;
 }
 
 .save-status-pill-err {
-    background: rgba(var(--red-rgb), 0.15);
-    color: var(--red);
+    --tag-rgb: var(--red-rgb);
 }
 
 @keyframes save-status-pill-fade {

@@ -11,7 +11,7 @@
 //      same partial with the new query string, keeping the URL
 //      bar honest via the `push` option (hx-push-url semantics).
 //
-//   3. iCal subscribe modal opens on the page-header button and
+//   3. iCal subscribe modal opens on the page toolbar's button and
 //      composes the subscription URL by fetching the picked
 //      key's plaintext via /api/api-keys/{id}/reveal (cookie-auth
 //      gated same as Settings).

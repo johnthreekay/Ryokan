@@ -134,53 +134,11 @@
             {% if detail.is_adult %}<span class="tag tag-adult" title="Adult title. Nyaa keeps these on sukebei, which Ryokan does not search.">18+</span>{% endif %}
         </div>
 
-        <div class="detail-genres">
-            {% for g in detail.genres %}
-            <span class="genre-tag">{{ g }}</span>
-            {% endfor %}
-        </div>
-
-        {# #62 — AL custom-list membership badges. Hidden when
-           the series isn't on any of the user's custom lists (or
-           no account is linked). Each badge links back to the
-           library filtered to that list so the user can quickly
-           pivot from "what's in this list" to "the list itself." #}
-        {% if !custom_list_memberships.is_empty() %}
-        <div class="detail-custom-lists">
-            <span class="detail-custom-lists-label">Lists:</span>
-            {% for list_name in custom_list_memberships %}
-            <a href="/?list={{ list_name|urlencode }}" class="tag-custom-list">{{ list_name }}</a>
-            {% endfor %}
-        </div>
-        {% endif %}
-
-        {% if !anilist_url.is_empty() || !mal_url.is_empty() %}
-        <div class="detail-links">
-            {% if !anilist_url.is_empty() %}<a href="{{ anilist_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-flat btn-sm">AniList</a>{% endif %}
-            {% if !mal_url.is_empty() %}<a href="{{ mal_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-flat btn-sm">MyAnimeList</a>{% endif %}
-        </div>
-        {% endif %}
-        {# Where the series lives on disk. It was a card of its own
-           under the header; Sonarr shows it in the header too. #}
-        {% if is_tracked %}
-        <div class="detail-path">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/></svg>
-            {% if folder_name.is_empty() %}
-            <span class="folder-path folder-unmapped">Will be created on first import</span>
-            {% else %}
-            <span class="folder-path">{{ media_root }}/{{ folder_name }}</span>
-            {% endif %}
-        </div>
-        {% endif %}
         {% if metadata_is_stale %}
         <div class="alert alert-warn metadata-stale-banner" role="status">
             <strong>Metadata may be out of date.</strong>
             Last successful refresh was <span data-ts="{{ metadata_refreshed_at }}" data-ts-rendered="1" title="{{ metadata_refreshed_at }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(metadata_refreshed_at) }}</span>.
             The metadata providers may be down, or Ryokan was not running. Check <a href="/system?tab=logs">System &rarr; Logs</a> for fetch errors.
-        </div>
-        {% else if !metadata_refreshed_at.is_empty() %}
-        <div class="detail-meta-refresh">
-            <span class="form-hint">Metadata last refreshed <span data-ts="{{ metadata_refreshed_at }}" data-ts-rendered="1" title="{{ metadata_refreshed_at }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(metadata_refreshed_at) }}</span></span>
         </div>
         {% endif %}
         {# Issue #219 — adult titles are unsearchable without an
@@ -192,12 +150,51 @@
         </div>
         {% endif %}
 
-        {% if !detail.description.is_empty() %}
-        <details class="detail-synopsis">
-            <summary>Synopsis:</summary>
-            <div class="synopsis-body">{{ detail.description|safe }}</div>
-        </details>
-        {% endif %}
+        {# What the series is about, then what there is to look up
+           about it. The synopsis is on the page, cut to four lines by
+           the stylesheet, with a More button `series.js` shows when
+           there is more (it was folded away behind "Synopsis:"). The
+           rest is one list of name and value (`.detail-facts`): it was
+           a row of round genre chips, a row of list chips after a
+           "Lists:" caption, two bare words for the provider links, a
+           folder icon with the path, and a hint line for the refresh
+           time, each in a look of its own. Genres are words here, not
+           labels: a label is for a state or a kind (static/AGENTS.md). #}
+        <div class="detail-body">
+            {% if !detail.description.is_empty() %}
+            <div class="detail-synopsis">
+                <div class="synopsis-body" id="synopsis-body">{{ detail.description|safe }}</div>
+                <button type="button" class="synopsis-toggle" aria-controls="synopsis-body" aria-expanded="false" hidden>More</button>
+            </div>
+            {% endif %}
+            <dl class="detail-facts">
+                {% if !detail.genres.is_empty() %}
+                <dt>Genres</dt>
+                <dd>{% for g in detail.genres %}{{ g }}{% if !loop.last %}, {% endif %}{% endfor %}</dd>
+                {% endif %}
+                {# #62 — the user's AL custom lists this series is on,
+                   each a link to the library filtered to that list.
+                   Absent with no linked account or no membership. #}
+                {% if !custom_list_memberships.is_empty() %}
+                <dt>Lists</dt>
+                <dd>{% for list_name in custom_list_memberships %}<a href="/?list={{ list_name|urlencode }}">{{ list_name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}</dd>
+                {% endif %}
+                {% if !anilist_url.is_empty() || !mal_url.is_empty() %}
+                <dt>Links</dt>
+                <dd>{% if !anilist_url.is_empty() %}<a href="{{ anilist_url }}" target="_blank" rel="noopener noreferrer">AniList</a>{% endif %}{% if !anilist_url.is_empty() && !mal_url.is_empty() %}, {% endif %}{% if !mal_url.is_empty() %}<a href="{{ mal_url }}" target="_blank" rel="noopener noreferrer">MyAnimeList</a>{% endif %}</dd>
+                {% endif %}
+                {# Where the series lives on disk. Sonarr shows it in
+                   the header too. #}
+                {% if is_tracked %}
+                <dt>Path</dt>
+                <dd>{% if folder_name.is_empty() %}<span class="folder-path folder-unmapped">Will be created on first import</span>{% else %}<span class="folder-path">{{ media_root }}/{{ folder_name }}</span>{% endif %}</dd>
+                {% endif %}
+                {% if !metadata_is_stale && !metadata_refreshed_at.is_empty() %}
+                <dt>Metadata</dt>
+                <dd>Refreshed <span data-ts="{{ metadata_refreshed_at }}" data-ts-rendered="1" title="{{ metadata_refreshed_at }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(metadata_refreshed_at) }}</span></dd>
+                {% endif %}
+            </dl>
+        </div>
     </div>
 </div>
 

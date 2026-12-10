@@ -7,10 +7,11 @@
 {# First-run step after /setup (handlers::settings::setup_library).
    Saving turns post-processing on; Skip leaves it off. The media server
    Test button is the Integrations tab's, against the same endpoint. #}
-<div class="setup-library">
-    <div class="page-header">
-        <h2>Set up your library</h2>
-    </div>
+<div class="page-toolbar">
+    <h2>Set up your library</h2>
+</div>
+
+<div class="subpage setup-library">
     <p class="cf-section-desc">Ryokan renames finished downloads and places them in your media library, the folder your media server reads. If you don't have a media library yet, skip this step and set it up later in Settings → General.</p>
     {% if let Some(err) = error %}
         <div class="alert alert-error" role="alert">{{ err }}</div>
