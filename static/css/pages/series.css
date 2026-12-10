@@ -791,13 +791,21 @@ html:not([data-ep-hide]) .ep-col-size {
     gap: 8px;
 }
 
+/* A row that scrolls sideways clips up and down as well (`overflow-x:
+   auto` makes the other axis `auto` too), so the padding is the room a
+   hovered card has: it lifts 4px and its poster gains a 1px ring. With
+   2px on top the ring's upper edge was cut off. That went unseen while
+   a leftover rule padded every card by 12px, which is also what kept
+   the posters at 112px. The negative margin gives the extra 4px back,
+   so the row sits where it did. */
 .relation-cards {
     flex: 1 1 auto;
     min-width: 0;
     display: flex;
     gap: 16px;
     overflow-x: auto;
-    padding: 2px 2px 10px;
+    padding: 6px 2px 10px;
+    margin-top: -4px;
     scrollbar-width: thin;
     scrollbar-color: var(--border) transparent;
     scroll-behavior: smooth;
