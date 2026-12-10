@@ -6,22 +6,34 @@
 // against globals (function declarations hoist), so the split is
 // behavior-preserving.
 
-// The "(N monitored)" count beside the Monitoring dropdown. Only the
-// count span changes; the parentheses and the "pinned" note around it
-// are the server's.
+// The "N monitored" line at the top of the toolbar's Episode monitoring
+// menu. Only the count span changes; the "pinned" note beside it is
+// the server's.
 function setMonitoredCount(text) {
     const count = document.getElementById('monitor-count') || document.getElementById('monitor-summary');
     if (count) count.textContent = text;
 }
 
-// One episode's Yes / No pill: text, color, tooltip, and the payload
+// The bookmark path every monitor control on the page draws: filled
+// while monitored, an outline while not.
+var MONITOR_BOOKMARK_PATH = 'M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z';
+
+function monitorBookmarkSvg(filled) {
+    return filled
+        ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><path d="${MONITOR_BOOKMARK_PATH}"/></svg>`
+        : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="${MONITOR_BOOKMARK_PATH}"/></svg>`;
+}
+
+// One episode's monitor bookmark: icon, state, tooltip, and the payload
 // its next click sends (the partial bakes the *opposite* state into
 // `hx-vals`, so an in-place update that left it alone made the next
-// click a no-op).
+// click a no-op). Same markup as
+// templates/partials/series/episode_monitor_button.html.
 function setEpisodePill(btn, monitored) {
-    btn.textContent = monitored ? 'Yes' : 'No';
+    btn.innerHTML = monitorBookmarkSvg(monitored);
     btn.className = 'ep-mon-btn ' + (monitored ? 'ep-mon-yes' : 'ep-mon-no');
-    btn.title = monitored ? 'Unmonitor' : 'Monitor';
+    btn.setAttribute('aria-pressed', monitored ? 'true' : 'false');
+    btn.title = monitored ? 'Monitored. Click to stop monitoring.' : 'Not monitored. Click to monitor.';
     const row = btn.closest('tr');
     const numCell = row && row.querySelector('.ep-col-num');
     const epNum = numCell ? parseInt(numCell.textContent.trim(), 10) : NaN;
@@ -30,10 +42,62 @@ function setEpisodePill(btn, monitored) {
     }
 }
 
+// Which mode the Episode monitoring menu shows as chosen. The menu
+// (`#monitor-mode`) keeps the value in `data-value`, and its rows carry
+// `data-monitor-mode`.
+function setMonitorModeValue(value) {
+    const menu = document.getElementById('monitor-mode');
+    if (!menu || !value) return;
+    menu.dataset.value = value;
+    menu.querySelectorAll('[data-monitor-mode]').forEach(function (row) {
+        row.classList.toggle('active', row.dataset.monitorMode === value);
+    });
+    nameMonitorMode(menu);
+}
+
+// The mode in force, in the menu button's tooltip: the mode itself is
+// only shown inside the menu, so this is how to see it without opening
+// one on every series.
+function nameMonitorMode(menu) {
+    const trigger = menu.querySelector('[data-menu-trigger]');
+    const active = menu.querySelector('[data-monitor-mode].active');
+    if (trigger && active) trigger.title = 'Episode monitoring: ' + active.textContent.trim();
+}
+(function () {
+    const menu = document.getElementById('monitor-mode');
+    if (menu) nameMonitorMode(menu);
+})();
+
+// True when the menu's "Sync from" row can be picked: an account is
+// linked. With none the row is there but disabled.
+// While the Sync row is the chosen one, the row of the mode the series
+// has at this moment says "in force": following a list does not say
+// which episodes are monitored now, and a series the list does not
+// hold keeps the mode it had. The server draws the same mark
+// (templates/series.html).
+function showModeInForce(mode, chosen) {
+    const menu = document.getElementById('monitor-mode');
+    if (!menu) return;
+    menu.querySelectorAll('[data-in-force]').forEach(function (el) { el.remove(); });
+    if (chosen !== 'sync' || !mode) return;
+    const row = menu.querySelector('[data-monitor-mode="' + mode + '"]');
+    if (!row) return;
+    const hint = document.createElement('span');
+    hint.className = 'dropdown-item-hint';
+    hint.setAttribute('data-in-force', '');
+    hint.textContent = 'in force';
+    row.appendChild(hint);
+}
+
+function monitorModeCanSync() {
+    return !!document.querySelector('#monitor-mode [data-monitor-mode="sync"]:not([disabled])');
+}
+
 // Apply the server's view of a whole series after a mode change: every
-// pill from the monitored list, the count, the bookmark button, the
-// "pinned" note (only meaningful when the series can follow a linked
-// list, i.e. the dropdown offers "Sync from"), and the dropdown itself.
+// bookmark from the monitored list, the count, the Monitor-all button,
+// the "pinned" note (only meaningful when the series can follow a
+// linked list, i.e. the "Sync from" row can be picked), and the menu
+// itself.
 function applyMonitoringState(detail) {
     if (Array.isArray(detail.monitored_episodes)) {
         const monitored = new Set(detail.monitored_episodes.map(Number));
@@ -46,14 +110,16 @@ function applyMonitoringState(detail) {
     }
     if (typeof detail.monitored_count === 'number') setMonitoredCount(`${detail.monitored_count} monitored`);
     if (typeof detail.all_monitored === 'boolean' && typeof SD !== 'undefined') setMonitorAllButton(SD.dbId, detail.all_monitored);
-    const select = document.getElementById('monitor-mode');
     if (typeof detail.monitor_mode_manual_override === 'boolean') {
         const pinned = document.getElementById('monitor-pinned');
-        const canSync = !!(select && select.querySelector('option[value="sync"]'));
+        const canSync = monitorModeCanSync();
         if (pinned) pinned.hidden = !(detail.monitor_mode_manual_override && canSync);
-        // A cleared override means "follow the linked list": the dropdown
-        // shows Sync, not the mode the list last derived.
-        if (select) select.value = detail.monitor_mode_manual_override ? (detail.monitor_mode || select.value) : 'sync';
+        // A cleared override means "follow the linked list": the menu
+        // shows Sync, not the mode the list last derived. With no
+        // account linked there is no list, and the mode is shown.
+        const chosen = detail.monitor_mode_manual_override || !canSync ? detail.monitor_mode : 'sync';
+        setMonitorModeValue(chosen);
+        showModeInForce(detail.monitor_mode, chosen);
     }
 }
 
@@ -66,9 +132,7 @@ function setMonitorAllButton(dbId, allMonitored) {
     btn.classList.toggle('is-active', allMonitored);
     btn.onclick = function() { toggleMonitorAll(dbId, allMonitored); };
     btn.title = allMonitored ? 'Unmonitor all' : 'Monitor all';
-    btn.innerHTML = allMonitored
-        ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg>'
-        : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg>';
+    btn.innerHTML = monitorBookmarkSvg(allMonitored);
 }
 
 function toggleMonitorAll(dbId, currentlyAllMonitored) {
@@ -98,10 +162,13 @@ function toggleMonitorAll(dbId, currentlyAllMonitored) {
         document.querySelectorAll('.ep-mon-btn').forEach(monBtn => setEpisodePill(monBtn, newState));
         setMonitorAllButton(dbId, newState);
         setMonitoredCount(`${data.monitored_count || 0} monitored`);
-        const select = document.getElementById('monitor-mode');
-        if (select) select.value = newMode;
+        setMonitorModeValue(newMode);
+        // The menu's "in force" hint belongs to the sync choice. This
+        // is a mode chosen by hand, so it goes: it used to stay on its
+        // old row beside the newly active one.
+        showModeInForce(newMode, newMode);
         const pinned = document.getElementById('monitor-pinned');
-        if (pinned && select) pinned.hidden = !select.querySelector('option[value="sync"]');
+        if (pinned) pinned.hidden = !monitorModeCanSync();
     })
     .catch(err => {
         setMonitoredCount(err.message || 'Failed to update monitoring');

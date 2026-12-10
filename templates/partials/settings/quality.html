@@ -1,54 +1,40 @@
-        <div class="cf-section">
-            <h3>Group preferences</h3>
+{% import "ui.html" as ui %}
+        {% call ui::card("Group preferences") %}
             <div class="form-row">
-                <div class="form-group">
-                    <label for="preferred_groups">Preferred Groups</label>
+                {% call ui::field("Preferred groups", for_id = "preferred_groups", field_hint = "Comma separated. The first scores highest.") %}
                     <input type="text" name="preferred_groups" id="preferred_groups" value="{{ config.preferred_groups }}" placeholder="SubsPlease, Erai-raws, Judas">
-                    <span class="form-hint">Groups to prefer, comma separated. The first scores highest.</span>
-                </div>
-                <div class="form-group">
-                    <label for="blocked_groups">Blocked Groups</label>
+                {% endcall %}
+                {% call ui::field("Blocked groups", for_id = "blocked_groups", field_hint = "Comma separated. Never grabbed automatically, still listed in interactive search.") %}
                     <input type="text" name="blocked_groups" id="blocked_groups" value="{{ config.blocked_groups }}" placeholder="EMBER, ASW, randomgroup">
-                    <span class="form-hint">Groups never grabbed automatically, comma separated. They still show in manual search, and interactive search on a series page lists them last.</span>
-                </div>
+                {% endcall %}
             </div>
             <div class="setting-rows">
-                <label class="setting-row">
-                    <span class="setting-row-text">
-                        <span class="setting-row-title">Only grab from preferred groups</span>
-                        <span class="setting-row-desc">RSS, automatic search, upgrades, batches and autobrr take a release only when it comes from a preferred group. Interactive search on a series page still lists the others, last. A series can list its own groups on its page.</span>
-                    </span>
-                    <input type="checkbox" name="strict_preferred_groups" value="1" {% if config.strict_preferred_groups %}checked{% endif %}>
-                </label>
+                {% call ui::setting_row("Only grab from preferred groups", "For every automatic grab. Interactive search still lists the other groups.") %}
+                    <input type="checkbox" name="strict_preferred_groups" id="strict_preferred_groups" value="1" {% if config.strict_preferred_groups %}checked{% endif %}>
+                {% endcall %}
             </div>
-        </div>
+        {% endcall %}
 
-        <div class="cf-section">
-            <h3>Quality targets</h3>
+        {% call ui::card("Quality targets") %}
             <div class="form-row">
-                <div class="form-group">
-                    <label for="preferred_source">Preferred Source</label>
+                {% call ui::field("Preferred source", for_id = "preferred_source", field_hint = "Other sources still match, with a lower score.") %}
                     <select name="preferred_source" id="preferred_source">
                         <option value="web" {% if config.preferred_source == "web" %}selected{% endif %}>WEB</option>
                         <option value="bluray" {% if config.preferred_source == "bluray" %}selected{% endif %}>BD</option>
                         <option value="dvd" {% if config.preferred_source == "dvd" %}selected{% endif %}>DVD</option>
                     </select>
-                    <span class="form-hint">The source auto-search ranks highest. Others still match but score lower.</span>
-                </div>
-                <div class="form-group">
-                    <label for="preferred_resolution">Preferred Resolution</label>
+                {% endcall %}
+                {% call ui::field("Preferred resolution", for_id = "preferred_resolution", field_hint = "Resolution outweighs source.") %}
                     <select name="preferred_resolution" id="preferred_resolution">
                         <option value="2160" {% if config.preferred_resolution == "2160" %}selected{% endif %}>2160p</option>
                         <option value="1080" {% if config.preferred_resolution == "1080" %}selected{% endif %}>1080p</option>
                         <option value="720" {% if config.preferred_resolution == "720" %}selected{% endif %}>720p</option>
                         <option value="480" {% if config.preferred_resolution == "480" %}selected{% endif %}>480p</option>
                     </select>
-                    <span class="form-hint">The resolution that scores highest. Resolution outweighs source.</span>
-                </div>
+                {% endcall %}
             </div>
             <div class="form-row">
-                <div class="form-group">
-                    <label for="cutoff_source">Cutoff Source</label>
+                {% call ui::field("Cutoff source", for_id = "cutoff_source", field_hint = "Upgrades stop once a file has this source at the cutoff resolution.") %}
                     <select name="cutoff_source" id="cutoff_source">
                         <option value="web" {% if config.cutoff_source == "web" %}selected{% endif %}>WEB</option>
                         <option value="bluray" {% if config.cutoff_source == "bluray" %}selected{% endif %}>BD</option>
@@ -56,89 +42,79 @@
                         <option value="bluray_bdmv" {% if config.cutoff_source == "bluray_bdmv" %}selected{% endif %}>BD-RAW</option>
                         <option value="dvd" {% if config.cutoff_source == "dvd" %}selected{% endif %}>DVD</option>
                     </select>
-                    <span class="form-hint">Upgrades stop once a file reaches this source at the cutoff resolution.</span>
-                </div>
-                <div class="form-group">
-                    <label for="cutoff_resolution">Cutoff Resolution</label>
+                {% endcall %}
+                {% call ui::field("Cutoff resolution", for_id = "cutoff_resolution") %}
                     <select name="cutoff_resolution" id="cutoff_resolution">
                         <option value="2160" {% if config.cutoff_resolution == "2160" %}selected{% endif %}>2160p</option>
                         <option value="1080" {% if config.cutoff_resolution == "1080" %}selected{% endif %}>1080p</option>
                         <option value="720" {% if config.cutoff_resolution == "720" %}selected{% endif %}>720p</option>
                         <option value="480" {% if config.cutoff_resolution == "480" %}selected{% endif %}>480p</option>
                     </select>
-                    <span class="form-hint">Files below this resolution stay eligible for upgrades.</span>
-                </div>
+                {% endcall %}
             </div>
-            <div class="form-group">
-                <label for="proper_policy">Propers and Repacks</label>
+            {% call ui::field("Propers and repacks", for_id = "proper_policy", field_hint = "A v2, PROPER or REPACK from the same group replaces the file.") %}
                 <select name="proper_policy" id="proper_policy">
                     <option value="prefer_and_upgrade" {% if config.proper_policy == "prefer_and_upgrade" %}selected{% endif %}>Prefer and upgrade</option>
                     <option value="do_not_upgrade" {% if config.proper_policy == "do_not_upgrade" %}selected{% endif %}>Prefer, do not upgrade</option>
                     <option value="do_not_prefer" {% if config.proper_policy == "do_not_prefer" %}selected{% endif %}>Do not prefer</option>
                 </select>
-                <span class="form-hint">A v2, PROPER or REPACK from the group that made the file replaces it. Through RSS only while the file is under a week old.</span>
-            </div>
+            {% endcall %}
+            {# The floor automatic search applies. It sat on the Custom
+               Formats section with a form and a Save of its own. #}
+            {% call ui::field("Minimum Custom Format score", for_id = "custom_format_minimum_score", field_hint = "Automatic search skips releases that score below this.") %}
+                <input type="number" name="custom_format_minimum_score" id="custom_format_minimum_score" value="{{ custom_format_min_score_display }}" step="1" placeholder="No minimum">
+            {% endcall %}
             <div class="form-row">
-                <div class="form-group">
-                    <label for="custom_format_cutoff_score">Upgrade Until Custom Format Score</label>
+                {% call ui::field("Upgrade until Custom Format score", for_id = "custom_format_cutoff_score", field_hint = "A file at the quality cutoff is still upgraded for a higher score until it scores this.") %}
                     <input type="number" name="custom_format_cutoff_score" id="custom_format_cutoff_score" value="{{ config.custom_format_cutoff_score }}" step="1">
-                    <span class="form-hint">A file at the quality cutoff is still replaced by a same-quality release with a higher Custom Format score until its score reaches this. The default of 0 means no score upgrades for a file scoring 0 or better.</span>
-                </div>
-                <div class="form-group">
-                    <label for="custom_format_upgrade_increment">Minimum Custom Format Score Increment</label>
+                {% endcall %}
+                {% call ui::field("Minimum Custom Format score increment", for_id = "custom_format_upgrade_increment", field_hint = "The least a score-only upgrade has to gain.") %}
                     <input type="number" name="custom_format_upgrade_increment" id="custom_format_upgrade_increment" value="{{ config.custom_format_upgrade_increment }}" min="1" step="1">
-                    <span class="form-hint">The least a score-only upgrade has to gain.</span>
-                </div>
+                {% endcall %}
             </div>
-            <div class="form-group">
-                <label for="finished_series_quality">Finished Series</label>
+            {% call ui::field("Finished series", for_id = "finished_series_quality", field_hint = "What to take once a series has finished airing.") %}
                 <select name="finished_series_quality" id="finished_series_quality">
                     <option value="same" {% if config.finished_series_quality == "same" %}selected{% endif %}>Same as airing</option>
                     <option value="prefer_bd" {% if config.finished_series_quality == "prefer_bd" %}selected{% endif %}>Prefer BD (fall back to WEB)</option>
                     <option value="bd_only" {% if config.finished_series_quality == "bd_only" %}selected{% endif %}>BD only (skip WEB)</option>
                 </select>
-                <span class="form-hint">For finished series. Prefer BD falls back to WEB when no BD release exists. BD only never takes WEB.</span>
-            </div>
-        </div>
+            {% endcall %}
+        {% endcall %}
 
-        <div class="cf-section">
-            <h3>Scoring &amp; boosts</h3>
-            <div class="form-group">
-                <label for="prefer_subs">Audio Preference</label>
+        {% call ui::card("Scoring &amp; boosts") %}
+            {% call ui::field("Audio preference", for_id = "prefer_subs") %}
                 <select name="prefer_subs" id="prefer_subs">
                     <option value="1" {% if config.prefer_subs %}selected{% endif %}>Prefer Subs (penalize dual audio/dub)</option>
                     <option value="0" {% if !config.prefer_subs %}selected{% endif %}>Prefer Dubs (boost dual audio/dub)</option>
                 </select>
-            </div>
+            {% endcall %}
             <div class="setting-rows">
-                <label class="setting-row">
-                    <span class="setting-row-text">
-                        <span class="setting-row-title">Automatic Upgrade Search</span>
-                        <span class="setting-row-desc">Look for better releases of downloaded episodes once a day. RSS upgrades happen regardless.</span>
-                    </span>
-                    <input type="checkbox" name="upgrade_search_enabled" value="1" {% if config.upgrade_search_enabled %}checked{% endif %}>
-                </label>
-                <label class="setting-row">
-                    <span class="setting-row-text">
-                        <span class="setting-row-title">Enable SeaDex release boost</span>
-                        <span class="setting-row-desc">Boost releases <a href="https://releases.moe" target="_blank" rel="noopener noreferrer">releases.moe</a> lists as best. Ignored when a SeaDex Custom Format exists.</span>
-                    </span>
-                    <input type="checkbox" name="seadex_enabled" value="1" {% if config.seadex_enabled %}checked{% endif %}>
-                </label>
+                {% call ui::setting_row("Automatic upgrade search", "Looks for better releases of downloaded episodes once a day.") %}
+                    <input type="checkbox" name="upgrade_search_enabled" id="upgrade_search_enabled" value="1" {% if config.upgrade_search_enabled %}checked{% endif %}>
+                {% endcall %}
+                {% call ui::setting_row("Enable SeaDex release boost", "Boost releases <a href=\"https://releases.moe\" target=\"_blank\" rel=\"noopener noreferrer\">releases.moe</a> lists as best. Ignored when a SeaDex Custom Format exists.") %}
+                    <input type="checkbox" name="seadex_enabled" id="seadex_enabled" value="1" {% if config.seadex_enabled %}checked{% endif %}>
+                {% endcall %}
             </div>
-        </div>
+        {% endcall %}
 
-        <div class="cf-section">
-            <h3>Search defaults</h3>
+        {% call ui::card("Search defaults") %}
             {# #23 — Global search defaults. Per-series overrides on the
                series detail page take precedence when set. The token field
                reaches every configured indexer (Nyaa + torznab / newznab)
                via the shared query-build path. The Nyaa-only uploader
                restriction lives on the Nyaa card (Indexers tab). #}
-            <div class="form-group">
-                <label for="default_custom_query_tokens">Default Custom Query Tokens</label>
+            {% call ui::field("Default custom query tokens", for_id = "default_custom_query_tokens", field_hint = "Added to every search. A series can set its own.") %}
                 <input type="text" name="default_custom_query_tokens" id="default_custom_query_tokens" value="{{ config.default_custom_query_tokens }}" placeholder="bd 1080p">
-                <span class="form-hint">Keywords added to every search, such as <code>bd 1080p</code>. A series can override this on its own page.</span>
-            </div>
-        </div>
+            {% endcall %}
+            {# `config.search_default_sort`. It was on the Nyaa card, a
+               dialog two sections away from every other search default. #}
+            {% call ui::field("Search page order", for_id = "search_default_sort") %}
+                <select name="search_default_sort" id="search_default_sort">
+                    {% for c in search_sorts %}
+                    <option value="{{ c.slug }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>
+                    {% endfor %}
+                </select>
+            {% endcall %}
+        {% endcall %}
 

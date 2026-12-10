@@ -20,6 +20,11 @@
 // (window-flag guard): hx-boost re-executes this file on every visit
 // and replaces #wanted-page, so listeners on the page node would be
 // lost or doubled. Each handler re-finds the live nodes when it fires.
+// On every visit (the listeners below are attached once, but the page
+// is new each time): a browser that restored the ticks of a page it
+// came back to gets the button that goes with them.
+if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
+
 (function () {
     if (window.__ryokanWantedDocListeners) return;
     window.__ryokanWantedDocListeners = true;
@@ -30,12 +35,33 @@
             .filter(function (n) { return n > 0; });
     }
 
+    // Which of the two pages this is (Missing, or Quality Cutoff
+    // Unmet). The page says so itself: the rows did, but an empty list
+    // has none.
     function activeTab() {
-        var list = document.querySelector('.wanted-rows[data-tab]');
-        if (list) return list.getAttribute('data-tab');
-        var tab = document.querySelector('.wanted-tab.active');
-        return tab ? tab.getAttribute('data-tab') : 'missing';
+        var page = document.getElementById('wanted-page');
+        return (page && page.getAttribute('data-tab')) || 'missing';
     }
+
+    // The toolbar's one search: every series on the page, or only the
+    // ticked ones once any is ticked. Its label and tooltip say which,
+    // as the library's Refresh all does. There were two buttons.
+    function syncSearchButton() {
+        var btn = document.getElementById('wanted-search-btn');
+        var label = document.getElementById('wanted-search-label');
+        if (!btn || !label) return;
+        var boxes = document.querySelectorAll('.wanted-select').length;
+        var ticked = document.querySelectorAll('.wanted-select:checked').length;
+        label.textContent = ticked ? 'Search selected' : 'Search all';
+        btn.title = ticked ? 'Search for the ticked series' : 'Search for every series on this page';
+        // Select all, beside it: gone while there is nothing to tick,
+        // and worded for what its next click does.
+        var all = document.getElementById('wanted-select-all');
+        var allLabel = document.getElementById('wanted-select-all-label');
+        if (all) all.hidden = boxes === 0;
+        if (allLabel) allLabel.textContent = boxes > 0 && ticked === boxes ? 'Unselect all' : 'Select all';
+    }
+    window.__ryokanWantedSyncSearch = syncSearchButton;
 
     function startSearch(ids, title, body, emptyMessage) {
         if (!ids.length) {
@@ -137,17 +163,30 @@
         var req = supersede(menuReq);
         pick.innerHTML = '';
         body.innerHTML = loadingHtml('Loading');
-        modal.style.display = 'flex';
+        // Closing is the dialog controller's (base.js). What has to
+        // stop when it closes is bound to the element, which is new on
+        // every visit.
+        if (modal.dataset.wantedCloseBound !== '1') {
+            modal.dataset.wantedCloseBound = '1';
+            modal.addEventListener('ryokan:modal-close', function () {
+                closeDropdowns();
+                // Stop whatever is in flight; nothing may land in a closed modal.
+                supersede(menuReq);
+                supersede(searchReq);
+            });
+        }
+        window.ryokanModal.open(modal);
         var url = '/wanted/search-menu?series_id=' + encodeURIComponent(isearch.seriesId || 0)
             + '&tab=' + encodeURIComponent(activeTab());
         // The menu is server-rendered; its default item names the first
         // search to run (the whole wanted set, or the one episode).
         fetch(url, { headers: { 'HX-Request': 'true' }, signal: req.signal })
             .then(async function (resp) {
+                if (sessionEnded(resp)) return;
                 var html = await resp.text();
                 if (req.seq !== menuReq.seq) return;
                 if (!resp.ok) {
-                    var why = html && html.trim() ? escapeText(html.trim()) : 'Nothing is wanted for this series on this tab.';
+                    var why = html && html.trim() ? escapeText(html.trim()) : 'Nothing is wanted for this series on this page.';
                     body.innerHTML = emptyHtml(why, 'Reload the page to refresh the list.');
                     return;
                 }
@@ -156,7 +195,7 @@
             })
             .catch(function (err) {
                 if (req.seq !== menuReq.seq || (err && err.name === 'AbortError')) return;
-                body.innerHTML = emptyHtml('Could not load the search menu.', 'Check System &rarr; Logs, then try again.');
+                body.innerHTML = emptyHtml('Could not load the search menu.', 'Check <a href="/system?tab=logs">System &rarr; Logs</a>, then try again.');
             });
     }
 
@@ -169,7 +208,7 @@
         if (def) {
             pickWantedChoice(def);
         } else {
-            body.innerHTML = emptyHtml('Nothing is wanted for this series on this tab.', 'Reload the page to refresh the list.');
+            body.innerHTML = emptyHtml('Nothing is wanted for this series on this page.', 'Reload the page to refresh the list.');
         }
     }
 
@@ -212,10 +251,11 @@
         // `supersede`.
         fetch(url, { headers: { 'HX-Request': 'true' }, signal: req.signal })
             .then(async function (resp) {
+                if (sessionEnded(resp)) return;
                 var html = await resp.text();
                 if (req.seq !== searchReq.seq) return;
                 if (!resp.ok) {
-                    body.innerHTML = emptyHtml('Search failed.', html && html.trim() ? escapeText(html.trim()) : 'Check System &rarr; Logs for the indexer error.');
+                    body.innerHTML = emptyHtml('Search failed.', html && html.trim() ? escapeText(html.trim()) : 'Check <a href="/system?tab=logs">System &rarr; Logs</a> for the indexer error.');
                     return;
                 }
                 body.innerHTML = html;
@@ -223,7 +263,7 @@
             })
             .catch(function (err) {
                 if (req.seq !== searchReq.seq || (err && err.name === 'AbortError')) return;
-                body.innerHTML = emptyHtml('Search failed.', 'Check System &rarr; Logs for the indexer error.');
+                body.innerHTML = emptyHtml('Search failed.', 'Check <a href="/system?tab=logs">System &rarr; Logs</a> for the indexer error.');
             });
     }
 
@@ -236,8 +276,15 @@
     var MENU_GAP = 4;
     var MENU_MARGIN = 8;
 
+    // Only the menus this script opened (`openDropdown` marks them with
+    // their home). It used to shut every open `.dropdown-menu` on the
+    // page, and the click handler below runs after base.js's menu
+    // handler: on this page the file picker's Select, Deselect and
+    // View menus were opened by base.js and shut again here in the same
+    // click, so they never showed.
     function closeDropdowns() {
         document.querySelectorAll('.dropdown-menu:not([hidden])').forEach(function (menu) {
+            if (!menu.__dropdownHome) return;
             menu.hidden = true;
             ['position', 'top', 'left', 'maxHeight', 'minWidth', 'zIndex'].forEach(function (k) { menu.style[k] = ''; });
             var home = menu.__dropdownHome;
@@ -295,13 +342,21 @@
         closeDropdowns();
     }, true);
 
+    // These fetches are marked as htmx requests (the handlers answer
+    // them with the partial), so when the session has ended they get
+    // the htmx answer too: an empty 200 with `HX-Redirect`, which
+    // `fetch` does nothing with. Read as content it was an empty menu
+    // ("Nothing is wanted for this series") or a blank results area.
+    // Go where it points.
+    function sessionEnded(resp) {
+        var to = resp.headers.get('HX-Redirect');
+        if (!to) return false;
+        window.location.assign(to);
+        return true;
+    }
+
     function closeWantedInteractive() {
-        closeDropdowns();
-        // Stop whatever is in flight; nothing may land in a closed modal.
-        supersede(menuReq);
-        supersede(searchReq);
-        var modal = isearchModal();
-        if (modal) modal.style.display = 'none';
+        window.ryokanModal.close(isearchModal());
     }
 
     // Re-fetch the current tab's rows: a grabbed episode is
@@ -385,7 +440,7 @@
                 kind: 'success',
                 category: 'grab',
                 title: epNum === null ? 'Batch queued' : 'Episode ' + epNum + ' queued',
-                body: result.title + (result.group ? ' · ' + result.group : ''),
+                body: result.title + (result.group ? ' (' + result.group + ')' : ''),
             });
             setTimeout(function () {
                 closeWantedInteractive();
@@ -409,7 +464,6 @@
         if (!document.getElementById('wanted-page')) return;
         var isearchBtn = ev.target.closest('[data-wanted-isearch]');
         if (isearchBtn) { openWantedInteractive(isearchBtn); return; }
-        if (ev.target.closest('[data-wanted-isearch-close]')) { closeWantedInteractive(); return; }
         var trigger = ev.target.closest('[data-dropdown-trigger]');
         if (trigger) { toggleDropdown(trigger.closest('[data-dropdown]')); return; }
         var item = ev.target.closest('.dropdown-item[data-isearch-choice]');
@@ -419,15 +473,25 @@
         if (grab) { grabWantedResult(grab, parseInt(grab.getAttribute('data-wanted-grab'), 10)); return; }
         var grabBatch = ev.target.closest('[data-wanted-grab-batch]');
         if (grabBatch) { grabWantedResult(grabBatch, null); return; }
+        if (ev.target.closest('#wanted-select-all')) {
+            // Every row, or none once every row is ticked.
+            var rowBoxes = document.querySelectorAll('.wanted-select');
+            var allOn = rowBoxes.length > 0 && !document.querySelector('.wanted-select:not(:checked)');
+            rowBoxes.forEach(function (cb) { cb.checked = !allOn; });
+            syncSearchButton();
+            return;
+        }
         var bulk = ev.target.closest('[data-wanted-search]');
         if (bulk) {
-            var mode = bulk.getAttribute('data-wanted-search');
-            var ids = mode === 'all' ? idsFrom('.wanted-select') : idsFrom('.wanted-select:checked');
+            // The ticked series when there are any, every one otherwise:
+            // what the button's label says at that moment.
+            var picked = idsFrom('.wanted-select:checked');
+            var ids = picked.length ? picked : idsFrom('.wanted-select');
             startSearch(
                 ids,
-                mode === 'all' ? 'Searching all wanted series' : 'Searching selected series',
+                picked.length ? 'Searching selected series' : 'Searching all wanted series',
                 ids.length + ' series',
-                mode === 'all' ? 'Nothing to search on this tab.' : 'Tick the series to search, or use Search all.'
+                'Nothing to search on this page.'
             );
             return;
         }
@@ -441,54 +505,31 @@
     document.addEventListener('change', function (ev) {
         if (!document.getElementById('wanted-page')) return;
         var target = ev.target;
-        if (target && target.id === 'wanted-select-all') {
-            var on = target.checked;
-            document.querySelectorAll('.wanted-select').forEach(function (cb) { cb.checked = on; });
-        } else if (target && target.classList && target.classList.contains('wanted-select') && !target.checked) {
-            var master = document.getElementById('wanted-select-all');
-            if (master) master.checked = false;
+        if (target && target.classList && target.classList.contains('wanted-select')) {
+            syncSearchButton();
         }
     });
 
-    // Escape closes the interactive search modal, unless the file
-    // picker is open on top of it: grab_picker.js closes that one and
-    // marks the event handled (`defaultPrevented`), which covers
-    // either listener order; the display check covers a picker whose
-    // listener runs after this one.
+    // Escape closes an open dropdown and claims the key, so the dialog
+    // controller (base.js), which closes the dialog on top, leaves the
+    // search dialog open for that keypress. With no dropdown open the
+    // key is the controller's: the file picker first if it is open
+    // over the search, then the search.
     document.addEventListener('keydown', function (ev) {
         if (ev.key !== 'Escape' || ev.defaultPrevented) return;
         if (document.querySelector('.dropdown-menu:not([hidden])')) {
             closeDropdowns();
             ev.preventDefault();
-            return;
         }
-        var modal = isearchModal();
-        if (!modal || modal.style.display === 'none') return;
-        var picker = document.getElementById('grab-picker-modal');
-        if (picker && picker.style.display !== 'none') return;
-        closeWantedInteractive();
-        ev.preventDefault();
     });
 
-    // A tab click swaps #wanted-list only; htmx does not move
-    // `.active`, so follow the clicked tab (or the URL) here and reset
-    // the select-all box the fresh rows no longer match.
+    // The rows are fetched again after a grab (`refreshWantedList`).
+    // They arrive unticked, so both toolbar buttons go back to
+    // "Select all" and "Search all".
     document.body.addEventListener('htmx:after:swap', function (ev) {
         if (window.ryokanSwapTargetId(ev) !== 'wanted-list') return;
-        try {
-            var src = ev.detail && ev.detail.ctx && ev.detail.ctx.sourceElement;
-            var tab = src && src.dataset && src.dataset.tab;
-            if (!tab) {
-                var url = new URL(window.location.href);
-                tab = url.searchParams.get('tab') || 'missing';
-            }
-            document.querySelectorAll('.wanted-tab').forEach(function (a) {
-                var on = a.dataset.tab === tab;
-                a.classList.toggle('active', on);
-                a.setAttribute('aria-selected', on ? 'true' : 'false');
-            });
-            var master = document.getElementById('wanted-select-all');
-            if (master) master.checked = false;
-        } catch (_) {}
+        syncSearchButton();
     });
+
+    syncSearchButton();
 })();

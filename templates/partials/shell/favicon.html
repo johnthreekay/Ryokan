@@ -1,0 +1,5 @@
+{#- The tab icon, for every page's <head>. The PNG comes first and names
+    its size, so a browser that can use the SVG picks the SVG. -#}
+<link rel="icon" href="/static/icons/favicon-32.png?v={{ crate::asset_version() }}" type="image/png" sizes="32x32">
+    <link rel="icon" href="/static/icons/favicon.svg?v={{ crate::asset_version() }}" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v={{ crate::asset_version() }}">

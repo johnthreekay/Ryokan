@@ -1,0 +1,147 @@
+{#- Shared components, as Askama macros. A template that uses one
+    imports this file once, at its top:
+
+        {% import "ui.html" as ui %}
+
+    and then calls a component either as an expression, when it has no
+    content of its own:
+
+        {{ ui::close_button() }}
+
+    or as a block, when it wraps content:
+
+        {% call ui::modal("thing-modal", "Thing") %}
+            <div class="modal-body">...</div>
+        {% endcall %}
+
+    An import is per file: a partial pulled in with `include` needs its
+    own. A macro is expanded where it is called, so the content of a
+    block call sees the calling template's variables as usual.
+
+    The point of this file is that a piece of interface is written
+    once. Before it, every dialog was its own copy of the same twelve
+    lines with its own way of closing, and the copies had drifted (five
+    ways to close, three of them without a label for a screen reader).
+    A new dialog, close button or other repeated piece goes here, not
+    into a page. -#}
+
+{#- The X at the top right of a dialog. `data-modal-close` is all it
+    needs: the dialog controller in base.js closes the dialog it sits
+    in. -#}
+{% macro close_button() -%}
+<button class="btn-icon" type="button" data-modal-close aria-label="Close">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+{%- endmacro %}
+
+{#- A dialog: the dimmed backdrop, the box, and its header (title and
+    close button). The block's content is everything under the header:
+    usually a `.modal-body`, and a `.modal-footer` if the dialog has
+    actions.
+
+    - `dialog_id` is the backdrop's id, the one scripts open and close:
+      `ryokanModal.open(id)`, or `data-modal-open="id"` on a button.
+      Anything inside with `data-modal-close` closes it, as do Escape
+      and a click on the backdrop.
+    - `heading` is the title. Its id is `<dialog_id>-title` unless `heading_id`
+      names another (three older dialogs have scripts that write their
+      heading by id).
+    - `box_class` adds to the box's classes. A dialog's width is one of
+      them: none for a form (the middle width), `modal-sm` for a
+      question or a form of a field or two, `modal-lg` for an editor,
+      `modal-ep` for a table of releases. The widths are in
+      `modals.css` and grow with the window; no dialog writes its own.
+    - `starts_open` renders it already open, for a dialog whose state is in
+      the URL (the custom format editor on `?edit_id=`).
+    - `backdrop_attrs` is written onto the backdrop as it is, for an attribute
+      this macro has no name for (`hx-ignore`, a `data-` value). It is
+      not escaped: a literal from the template, never a value.
+
+    `data-modal` marks the backdrop as one the controller owns. Every
+    dialog in the templates is built with this macro or `modal_shell`
+    below; do not write a backdrop out by hand. -#}
+{% macro modal(dialog_id, heading, box_class = "", heading_id = "", starts_open = false, backdrop_attrs = "") %}
+<div class="modal-backdrop" id="{{ dialog_id }}" data-modal style="display:{% if starts_open %}flex{% else %}none{% endif %}"{% if !backdrop_attrs.is_empty() %} {{ backdrop_attrs|safe }}{% endif %}>
+    <div class="modal{% if !box_class.is_empty() %} {{ box_class }}{% endif %}" role="dialog" aria-modal="true" aria-labelledby="{% if heading_id.is_empty() %}{{ dialog_id }}-title{% else %}{{ heading_id }}{% endif %}">
+        <div class="modal-header">
+            <h3 id="{% if heading_id.is_empty() %}{{ dialog_id }}-title{% else %}{{ heading_id }}{% endif %}">{{ heading }}</h3>
+            {{ close_button() }}
+        </div>
+        {{- caller() -}}
+    </div>
+</div>
+{% endmacro %}
+
+{#- The same dialog for one whose header is its own: the series
+    page's remove dialog (a warning icon and subtitle), the Wanted
+    search dialog's "Search for" picker, the file picker. The block's
+    content is everything inside the box, starting with its
+    `.modal-header`; put `{{ ui::close_button() }}` at the end of that
+    header. `labelled_by` is the id of
+    the heading inside that names the dialog. The other arguments are
+    `modal`'s. -#}
+{% macro modal_shell(dialog_id, labelled_by, box_class = "", starts_open = false, backdrop_attrs = "") %}
+<div class="modal-backdrop" id="{{ dialog_id }}" data-modal style="display:{% if starts_open %}flex{% else %}none{% endif %}"{% if !backdrop_attrs.is_empty() %} {{ backdrop_attrs|safe }}{% endif %}>
+    <div class="modal{% if !box_class.is_empty() %} {{ box_class }}{% endif %}" role="dialog" aria-modal="true" aria-labelledby="{{ labelled_by }}">
+        {{- caller() -}}
+    </div>
+</div>
+{% endmacro %}
+
+{#- The three macros below take text that is written out as HTML
+    (`row_title`, `row_desc`, `field_label`, `field_hint`,
+    `card_title`), so that a hint can hold a
+    `<code>` or a link. That text is the template's own: pass a string
+    literal, or, when the text has a value in it, a block `let`, whose
+    content Askama has already escaped:
+
+        {% let keep_hint %}Keeps the last {{ count }} backups.{% endlet %}
+        {% call ui::field("Retention", field_hint = keep_hint) %}...{% endcall %}
+
+    Never pass a value from data straight in: it would not be escaped.
+
+    A block's content is expanded inside the macro, so it sees the
+    macro's parameters, and one named like a value the template uses
+    hides that value there without a word (a `hint` parameter once
+    replaced the series page's own `hint` inside a field). So every
+    parameter in this file has a name no template would use for its
+    own data: `dialog_id`, not `id`; `field_hint`, not `hint`.
+    `tests/ui_macro_audit.rs` fails if a template starts using one. -#}
+
+{#- A boolean setting: its title and one-line description at the left,
+    the control at the right, the whole row the control's label. The
+    block's content is the control, usually one checkbox. -#}
+{% macro setting_row(row_title, row_desc = "") %}
+<label class="setting-row">
+    <span class="setting-row-text">
+        <span class="setting-row-title">{{ row_title|safe }}</span>
+        {%- if !row_desc.is_empty() %}
+        <span class="setting-row-desc">{{ row_desc|safe }}</span>
+        {%- endif %}
+    </span>
+    {{- caller() -}}
+</label>
+{% endmacro %}
+
+{#- A form field: its label, the control, and an optional hint under
+    it. The block's content is the control (an input, a select, or an
+    input with buttons beside it). `for_id` is the control's id, for
+    the label's `for`. -#}
+{% macro field(field_label, for_id = "", field_hint = "") %}
+<div class="form-group">
+    <label{% if !for_id.is_empty() %} for="{{ for_id }}"{% endif %}>{{ field_label|safe }}</label>
+    {{- caller() -}}
+    {%- if !field_hint.is_empty() %}
+    <span class="form-hint">{{ field_hint|safe }}</span>
+    {%- endif %}
+</div>
+{% endmacro %}
+
+{#- A titled card: the box Settings and System content sits in, with
+    its heading. The block's content is everything under the heading. -#}
+{% macro card(card_title) %}
+<div class="cf-section">
+    <h3>{{ card_title|safe }}</h3>
+    {{- caller() -}}
+</div>
+{% endmacro %}

@@ -303,6 +303,107 @@ async fn migrate_is_idempotent_on_second_invocation() {
         .expect("second migrate must also succeed");
 }
 
+/// A task's stored summary is rewritten in the wording a run writes
+/// today, so a task that has not run since stops showing the old line:
+/// the RSS summary becomes the pipe list, from its dot form and from
+/// its comma form, and another task's dot list becomes a comma list.
+#[tokio::test]
+async fn migrate_rewrites_old_separators_in_stored_task_summaries() {
+    let db = fresh_migrated_pool().await;
+    for (key, detail) in [
+        (
+            "rss_sync",
+            "Processed 75 items • matched 0 • grabbed 0 • skipped 75",
+        ),
+        (
+            "rss_sync_commas",
+            "Processed 8 items, matched 3, grabbed 1, skipped 5",
+        ),
+        ("upgrade_search", "Checked 4 series · 12 episodes"),
+        ("cleanup", "Cleanup completed"),
+    ] {
+        sqlx::query(
+            "INSERT OR REPLACE INTO scheduled_task_runs (task_key, last_detail) VALUES (?, ?)",
+        )
+        .bind(key)
+        .bind(detail)
+        .execute(&db)
+        .await
+        .expect("seed task row");
+    }
+
+    // The RSS page reads the newest run's own copy of the summary.
+    sqlx::query("INSERT INTO rss_runs (status, detail) VALUES ('ok', ?)")
+        .bind("Processed 75 items • matched 0 • grabbed 0 • skipped 75")
+        .execute(&db)
+        .await
+        .expect("seed rss run");
+
+    // Twice: the second pass finds nothing left to rewrite, and writes
+    // nothing. The trigger counts every row an UPDATE touches from
+    // here on: the rewrite once matched its own output (a LIKE that
+    // does not tell "matched" from "Matched") and wrote every row
+    // again on each start.
+    migrate(&db).await.expect("second migrate");
+    sqlx::query("CREATE TABLE rewrite_count (n INTEGER NOT NULL)")
+        .execute(&db)
+        .await
+        .expect("counter table");
+    for table in ["rss_runs", "scheduled_task_runs"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER count_{table}_rewrites AFTER UPDATE ON {table} \
+             BEGIN INSERT INTO rewrite_count (n) VALUES (1); END"
+        )))
+        .execute(&db)
+        .await
+        .expect("counter trigger");
+    }
+    migrate(&db).await.expect("third migrate");
+    let rewritten: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rewrite_count")
+        .fetch_one(&db)
+        .await
+        .expect("rewrite count");
+    assert_eq!(
+        rewritten, 0,
+        "a start with nothing to rewrite writes no row"
+    );
+
+    let run: String = sqlx::query_scalar("SELECT detail FROM rss_runs ORDER BY id DESC LIMIT 1")
+        .fetch_one(&db)
+        .await
+        .expect("rss run");
+    assert_eq!(
+        run,
+        "Processed 75 items | Matched 0 | Grabbed 0 | Skipped 75"
+    );
+
+    let detail = |key: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT last_detail FROM scheduled_task_runs WHERE task_key = ?",
+            )
+            .bind(key)
+            .fetch_one(&db)
+            .await
+            .expect("task row")
+        }
+    };
+    assert_eq!(
+        detail("rss_sync").await,
+        "Processed 75 items | Matched 0 | Grabbed 0 | Skipped 75"
+    );
+    assert_eq!(
+        detail("rss_sync_commas").await,
+        "Processed 8 items | Matched 3 | Grabbed 1 | Skipped 5"
+    );
+    assert_eq!(
+        detail("upgrade_search").await,
+        "Checked 4 series, 12 episodes"
+    );
+    assert_eq!(detail("cleanup").await, "Cleanup completed");
+}
+
 #[tokio::test]
 async fn migrate_creates_core_tables() {
     // Spot-check the load-bearing tables — adding a new one is

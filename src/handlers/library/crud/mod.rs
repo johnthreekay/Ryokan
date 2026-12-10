@@ -19,7 +19,9 @@ use axum_htmx::HxRequest;
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents, monitoring, series};
-use crate::services::{logger, media, metadata_sync, monitoring as monitoring_service};
+use crate::services::{
+    future_seasons, library_add, logger, media, metadata_sync, monitoring as monitoring_service,
+};
 
 /// Per-episode monitor button — used as both an in-loop include in
 /// `templates/series.html` (the parent loop provides `id` and `ep`)
@@ -63,9 +65,9 @@ struct NumberingHintPartial {
 use super::reconcile::reconcile_all_fallback_entries;
 use super::search::{AutoSearchQuery, auto_search_series};
 use super::{
-    AddSeriesForm, BulkManualOverrideForm, ReclassifyEpisodeForm, RemoveSeriesForm,
-    SetAllowPtUpgradesForm, SetAllowUpgradesForm, SetEpisodeMonitoringForm, SetFolderForm,
-    SetManualOverrideForm, SetMonitoringForm, SetSearchOverridesForm,
+    AddSeriesForm, BulkManualOverrideForm, ReclassifyEpisodeForm, RefreshSeriesForm,
+    RemoveSeriesForm, SetAllowPtUpgradesForm, SetAllowUpgradesForm, SetEpisodeMonitoringForm,
+    SetFolderForm, SetManualOverrideForm, SetMonitoringForm, SetSearchOverridesForm,
 };
 
 #[utoipa::path(
@@ -73,7 +75,7 @@ use super::{
     path = "/api/library/add",
     tag = "Library",
     summary = "Add series to library",
-    description = "Add an anime series to the tracked library. If it already exists, updates the existing entry.",
+    description = "Add an anime series to the tracked library. If it already exists, updates the existing entry. `monitor_mode` takes what a monitor picker sends (`all`, `future`, `missing`, `existing`, `sync`, `future_seasons`, `none`) and applies it in the same request; left out, a new series gets the default for its airing status.",
     request_body = AddSeriesForm,
     responses(
         (status = 200, description = "Series added/updated", body = serde_json::Value),
@@ -84,8 +86,37 @@ pub async fn add_series(
     State(state): State<AppState>,
     Json(form): Json<AddSeriesForm>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let (id, created) = series::upsert(
-        &state.db,
+    // The monitor choice is checked before anything is written. A
+    // misspelled mode used to be read as Future Episodes and pinned,
+    // and "sync" with no account linked (the pickers disable that row,
+    // but the account can be unlinked after the page was drawn) left a
+    // new series at `none` for good with nothing said.
+    if let Some(choice) = form
+        .monitor_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        if !monitoring::picker_choices(None)
+            .iter()
+            .any(|c| c.value == choice)
+        {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                "Unknown monitor mode.".to_string(),
+            ));
+        }
+        if choice == MONITOR_MODE_SYNC_SENTINEL
+            && !crate::services::external_sync::has_linked_account(&state.db).await
+        {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                "Link an AniList or MyAnimeList account before choosing Sync.".to_string(),
+            ));
+        }
+    }
+    let added = library_add::upsert_row(
+        &state,
         series::SeriesCore {
             anilist_id: form.anilist_id,
             mal_id: form.mal_id,
@@ -106,7 +137,8 @@ pub async fn add_series(
         },
     )
     .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let id = added.id;
     // A series added back by hand is wanted again: drop any sync
     // exclusion recorded when it was removed.
     if let Ok(Some(row)) = series::get_by_id(&state.db, id).await {
@@ -115,144 +147,67 @@ pub async fn add_series(
                 .await;
     }
 
-    logger::info(
-        &state.db,
-        LogCategory::Library,
-        &format!(
-            "{} library entry: {}",
-            if created { "Added" } else { "Updated" },
-            form.title
-        ),
-        &format!(
-            "id={}, anilist_id={}, mal_id={:?}, format={}, episodes={:?}",
-            id, form.anilist_id, form.mal_id, form.format, form.episodes
-        ),
-    )
-    .await;
+    // The Add New dialog's monitor choice, in the request that adds
+    // the series: the page used to add first and ask afterwards, which
+    // left a series in the library, in a mode nobody chose, whenever
+    // the dialog was abandoned. It is written before the hydration
+    // starts, because the metadata task reads the mode when it is done
+    // (`library_add::start_hydration`). A failure here is reported
+    // after the hydration has started: the row exists either way.
+    let choice = form
+        .monitor_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    let chosen = match choice {
+        Some(choice) => {
+            let origin = if added.created {
+                ChoiceOrigin::NewSeries
+            } else {
+                ChoiceOrigin::Change { auto_grab: true }
+            };
+            Some(apply_monitor_choice(&state, id, choice, origin).await)
+        }
+        None => None,
+    };
 
     if let Ok(Some(tracked)) = series::get_by_id(&state.db, id).await {
-        let db_clone = state.db.clone();
-        let tracked_clone = tracked.clone();
-        tokio::spawn(async move {
-            let force_fallback = crate::models::config::get_config(&db_clone)
-                .await
-                .ok()
-                .flatten()
-                .map(|c| c.force_mal_fallback)
-                .unwrap_or(false);
-            match metadata_sync::refresh_series_metadata(&db_clone, &tracked_clone, force_fallback)
-                .await
-            {
-                Ok(detail) => {
-                    logger::info(
-                        &db_clone,
-                        LogCategory::AniList,
-                        &format!("Hydrated local metadata for {}", tracked_clone.title),
-                        &format!(
-                            "provider_id={}, mal_id={:?}, episodes={:?}",
-                            detail.id, detail.id_mal, detail.episodes
-                        ),
-                    )
-                    .await;
-                    // Re-derive monitoring now that the episode map (with
-                    // aired dates) is populated. `load_episode_info` is
-                    // cache-only by design (no blocking Jikan walk inside
-                    // the request handlers), so the synchronous
-                    // `recompute_series_monitoring` in `add_series` above
-                    // ran against an empty map and the aired-date-aware
-                    // modes (Missing / Future) used the degraded heuristic.
-                    // This catch-up pass — off the request path — picks up
-                    // the real aired dates. Quiet on failure; the next
-                    // monitor-mode change or series-page render recomputes.
-                    let _ = monitoring_service::recompute_series_monitoring(
-                        &db_clone,
-                        tracked_clone.id,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    logger::warn(
-                        &db_clone,
-                        LogCategory::AniList,
-                        &format!(
-                            "Failed to hydrate local metadata for {}",
-                            tracked_clone.title
-                        ),
-                        &err,
-                    )
-                    .await;
-                }
-            }
-        });
-
-        // Stamp upcoming episode air dates inline so the
-        // calendar's local-DB read returns this series on the very
-        // next request rather than waiting for the next 12h
-        // `airing_refresh` tick. One AL roundtrip (single
-        // mediaId_in element) — negligible against the 30/min
-        // budget. Quiet on failure; the supervised task will pick
-        // it up later.
-        let airing_db = state.db.clone();
-        let airing_title = tracked.title.clone();
-        let airing_id = id;
-        tokio::spawn(async move {
-            if let Err(err) =
-                crate::services::airing_refresh::refresh_for_series(&airing_db, airing_id).await
-            {
-                logger::warn(
-                    &airing_db,
-                    LogCategory::AniList,
-                    &format!("Failed to stamp airings for {}", airing_title),
-                    &err,
-                )
-                .await;
-            }
-        });
-
-        // Issue #53: kick off a one-shot classification scan for just
-        // this series. If the user's media root already has files for
-        // this show (pre-existing rip, manual drop, migration from
-        // another PVR), they otherwise sit as UNKNOWN until the next
-        // 6-hour `library_classify` sweep. The per-series scan reuses
-        // the same enumeration + classify pipeline as the periodic
-        // task, just scoped to the new id, and `stamp_classification_attempted`
-        // ensures a row that classifies as UNKNOWN doesn't get
-        // re-attempted on every future sweep.
-        let scan_state = state.clone();
-        let scan_title = tracked.title.clone();
-        let scan_id = id;
-        tokio::spawn(async move {
-            let report = crate::services::post_processing::scan_series_for_unclassified(
-                &scan_state,
-                scan_id,
-            )
-            .await;
-            // Only log when the scan actually did work — a typical add
-            // (no pre-existing files) returns zeros and would just spam
-            // the log with "Scanned 0 files for X" on every import.
-            if report.files_scanned > 0 {
-                logger::info(
-                    &scan_state.db,
-                    LogCategory::Library,
-                    &format!("Initial classify scan for {}", scan_title),
-                    &format!(
-                        "files_scanned={}, classified={}, needs_review={}",
-                        report.files_scanned, report.files_classified, report.files_needing_review,
-                    ),
-                )
-                .await;
-            }
-        });
+        let hydrated = library_add::start_hydration_tracked(&state, &tracked);
+        // The add's search (and for the sync choice the list pass
+        // before it) waits for the hydration: what is monitored is
+        // only known once the episode count and the air dates are.
+        if added.created && matches!(chosen, Some(Ok(_))) {
+            follow_new_series(
+                &state,
+                id,
+                choice == Some(MONITOR_MODE_SYNC_SENTINEL),
+                hydrated,
+            );
+        }
     }
 
-    let monitor = monitoring_service::recompute_series_monitoring(&state.db, id)
-        .await
-        .ok();
+    // The row exists by now, so a mode that could not be saved is a
+    // warning on an add that happened, not a failed add: answered as
+    // an error it read "Series not added" over a series that was.
+    let mut warning: Option<String> = None;
+    let monitor = match chosen {
+        Some(Ok(outcome)) => Some(outcome.summary),
+        Some(Err((_, message))) => {
+            warning = Some(format!("Its monitor mode could not be saved: {message}"));
+            monitoring_service::recompute_series_monitoring(&state.db, id)
+                .await
+                .ok()
+        }
+        None => monitoring_service::recompute_series_monitoring(&state.db, id)
+            .await
+            .ok(),
+    };
 
     Ok(Json(serde_json::json!({
         "ok": true,
         "id": id,
-        "created": created,
+        "created": added.created,
+        "warning": warning,
         "monitor_mode": monitor.as_ref().map(|m| m.mode.as_str()).unwrap_or("future"),
         "monitored_count": monitor.as_ref().map(|m| m.monitored_count).unwrap_or(0),
         "total_count": monitor.as_ref().map(|m| m.total_count).unwrap_or(0),
@@ -520,14 +475,393 @@ pub async fn set_folder(
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
-/// Sentinel value the dropdown sends for "Sync from AL/MAL". Clears
-/// the manual-override flag without touching `monitor_mode` — the
-/// next sync tick (manual via "Sync now" or the supervised cadence)
-/// computes the AL-derived mode and applies it. Doesn't immediately
-/// flip the mode here because we don't want a stale value briefly
-/// visible while we wait for the network fetch; the dropdown UI
-/// tells the user "Will follow your AL/MAL list" until that happens.
-pub(crate) const MONITOR_MODE_SYNC_SENTINEL: &str = "sync";
+/// Refresh and scan, from the series page's toolbar (Sonarr's "Refresh &
+/// Scan"): everything the periodic tasks would do for this one series,
+/// now. Its metadata is fetched again instead of waiting for the 12-hour
+/// sweep, its upcoming air dates are stamped, and any file in its folder
+/// with no quality tag yet is classified. The page reloads afterwards,
+/// and that reload is what reads the folder itself again.
+///
+/// The answer covers the metadata and the air dates, which is what the
+/// reload shows. The classify scan is started and left to finish by
+/// itself: it waits its turn behind post-processing (`POST_PROC_LOCK`,
+/// held for a whole import, multi-gigabyte copies and all), and a
+/// request that waited with it outlasted a reverse proxy's read timeout,
+/// so a refresh that had worked reached the browser as a 504.
+///
+/// The metadata and air dates run in their own task that the handler
+/// waits for, so a tab closed mid-refresh does not cut the metadata
+/// write between its steps. A failed metadata fetch is the answer's
+/// error (502, the providers' own message); the scan runs either way,
+/// since the two halves do not depend on each other.
+#[utoipa::path(
+    post,
+    path = "/api/library/refresh",
+    tag = "Library",
+    summary = "Refresh and scan one series",
+    description = "Fetch a tracked series' metadata and air dates again, and start classifying any untagged file in its folder (that part finishes in the background).",
+    request_body = RefreshSeriesForm,
+    responses(
+        (status = 200, description = "Refreshed", body = serde_json::Value),
+        (status = 404, description = "Series not found"),
+        (status = 502, description = "Metadata providers could not be reached"),
+    ),
+)]
+pub async fn refresh_series(
+    State(state): State<AppState>,
+    Form(form): Form<RefreshSeriesForm>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tracked = series::get_by_id(&state.db, form.series_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "Series not found".to_string()))?;
+
+    refresh_one_series(&state, tracked).await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// One series refreshed, for [`refresh_series`] and for the library's
+/// Refresh selected (`bulk::bulk_refresh`): the classify scan started,
+/// the metadata and air dates fetched and waited for. The error is the
+/// status and message `refresh_series` answers with.
+pub(super) async fn refresh_one_series(
+    state: &AppState,
+    tracked: series::Series,
+) -> Result<(), (StatusCode, String)> {
+    // The scan, on its own: see the doc comment.
+    let scan_state = state.clone();
+    let scan_series_id = tracked.id;
+    let scan_title = tracked.title.clone();
+    tokio::spawn(async move {
+        let report = crate::services::post_processing::scan_series_for_unclassified(
+            &scan_state,
+            scan_series_id,
+        )
+        .await;
+        if report.files_scanned > 0 {
+            logger::info(
+                &scan_state.db,
+                LogCategory::Library,
+                &format!("Classify scan for {scan_title}"),
+                &format!(
+                    "files_scanned={}, classified={}, needs_review={}",
+                    report.files_scanned, report.files_classified, report.files_needing_review,
+                ),
+            )
+            .await;
+        }
+    });
+
+    let task_state = state.clone();
+    let metadata = tokio::spawn(async move {
+        let db = &task_state.db;
+        let force_fallback = super::reconcile::force_mal_fallback_enabled(db).await;
+        let metadata = metadata_sync::refresh_series_metadata(db, &tracked, force_fallback).await;
+        match &metadata {
+            Ok(detail) => {
+                // Filed under the provider that answered, as the
+                // periodic sweep files it: a refresh served by the MAL
+                // fallback is not an AniList line.
+                logger::info(
+                    db,
+                    metadata_sync::provider_category_for_detail(&tracked, detail),
+                    &format!("Refreshed metadata for {}", tracked.title),
+                    &format!(
+                        "provider_id={}, mal_id={:?}, episodes={:?}",
+                        detail.id, detail.id_mal, detail.episodes
+                    ),
+                )
+                .await;
+                // The relations were just read again: a Future Seasons
+                // series may have a sequel listed now. A no-op for
+                // every other mode. Not waited for: the check takes
+                // `CHAIN_REFRESH_LOCK` and asks AniList about each
+                // stale chain entry, and while the 12-hour sweep holds
+                // that lock for every series this request sat behind
+                // it for minutes (the classify scan below is started
+                // and not awaited for the same reason).
+                let check_state = task_state.clone();
+                let checked_id = tracked.id;
+                tokio::spawn(async move {
+                    future_seasons::check_series(&check_state, checked_id).await;
+                });
+            }
+            Err(err) => {
+                logger::warn(
+                    db,
+                    LogCategory::AniList,
+                    &format!("Failed to refresh metadata for {}", tracked.title),
+                    err,
+                )
+                .await;
+            }
+        }
+        // Air dates are AniList's alone; a series added through the MAL
+        // fallback has none to stamp, and a failure here only delays
+        // the calendar until the next `airing_refresh` tick. Not while
+        // AniList has asked for a pause: the metadata step above then
+        // sent nothing, and a request here would be the one that
+        // extends the pause for every other caller.
+        if crate::services::anilist::anilist_cooldown_active() {
+            return metadata.map(|_| ());
+        }
+        if let Err(err) = crate::services::airing_refresh::refresh_for_series(db, tracked.id).await
+        {
+            logger::warn(
+                db,
+                LogCategory::AniList,
+                &format!("Failed to stamp airings for {}", tracked.title),
+                &err,
+            )
+            .await;
+        }
+        metadata.map(|_| ())
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Refresh task failed: {e}"),
+        )
+    })?;
+
+    if let Err(err) = metadata {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("Metadata refresh failed: {err}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Sentinel value a monitor picker sends for "Sync from AL/MAL"
+/// (`models::monitoring::SYNC_CHOICE`). Clears the manual-override
+/// flag without touching `monitor_mode`, then a full watch-list pass
+/// is started in the background (`external_sync::sync_after_choice`)
+/// and writes the mode the list's status maps to. The mode is not
+/// flipped here because the status is only known once the list has
+/// been fetched.
+pub(crate) const MONITOR_MODE_SYNC_SENTINEL: &str = monitoring::SYNC_CHOICE;
+
+/// Where a monitor choice came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChoiceOrigin {
+    /// A picker on a series that was already in the library.
+    /// `auto_grab` asks for a search of the monitored episodes
+    /// afterwards (`SetMonitoringForm.auto_grab`).
+    Change { auto_grab: bool },
+    /// The Add New dialog, for a row this request created.
+    NewSeries,
+}
+
+/// What `apply_monitor_choice` left behind.
+pub(crate) struct ChoiceOutcome {
+    pub summary: monitoring_service::MonitoringSummary,
+    /// `series.monitor_mode_manual_override` after the write: false
+    /// for the sync choice, true for a mode.
+    pub manual_override: bool,
+}
+
+/// True when a search may follow a monitor choice: a download client
+/// exists, and either the caller asked for one and "auto-grab on add"
+/// is on, or "search on monitoring change" is.
+async fn search_follows_choice(state: &AppState, auto_grab: bool) -> bool {
+    if state.default_download_client().await.is_none() {
+        return false;
+    }
+    let cfg = config::get_config(&state.db).await.ok().flatten();
+    let auto_grab_on_add = cfg.as_ref().map(|c| c.auto_grab_on_add).unwrap_or(true);
+    let search_on_change = cfg
+        .as_ref()
+        .map(|c| c.search_on_monitoring_change)
+        .unwrap_or(false);
+    (auto_grab && auto_grab_on_add) || search_on_change
+}
+
+/// One monitor picker choice applied to one series, with everything
+/// that follows from it. Shared by `set_monitoring` (the series page's
+/// menu) and `add_series` (the Add New dialog), so the two cannot
+/// drift. The bulk dialog goes through `apply_monitor_mode` below,
+/// which writes the same rows and never searches.
+///
+/// - `sync`: the override is cleared and a full watch-list pass
+///   starts in the background. On a series already in the library the
+///   mode stays what it was until the list answers. On a new series it
+///   starts at `none` (the mode a series that is not on the list ends
+///   up with, as `detect_removals` leaves one that left it), and once
+///   the list has been applied a search runs if it left anything
+///   monitored.
+/// - a mode: written with the override set in one UPDATE, so a
+///   partial failure can't leave "new mode without pin", which the
+///   next sync tick would overwrite. Then the search (see below), and
+///   for Future Seasons on a series that was already here the sequel
+///   check. A new series gets that check from its hydration task,
+///   once its relations are cached.
+pub(crate) async fn apply_monitor_choice(
+    state: &AppState,
+    series_id: i64,
+    choice: &str,
+    origin: ChoiceOrigin,
+) -> Result<ChoiceOutcome, (StatusCode, String)> {
+    let db_error = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let new_series = origin == ChoiceOrigin::NewSeries;
+
+    if choice == MONITOR_MODE_SYNC_SENTINEL {
+        if new_series {
+            series::update_monitor_mode_with_override(
+                &state.db,
+                series_id,
+                monitoring::MonitorMode::None.as_str(),
+                false,
+            )
+            .await
+            .map_err(db_error)?;
+        } else {
+            series::update_monitor_mode_manual_override(&state.db, series_id, false)
+                .await
+                .map_err(db_error)?;
+        }
+        let summary = monitoring_service::recompute_series_monitoring(&state.db, series_id)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        logger::info(
+            &state.db,
+            LogCategory::Library,
+            &format!("Cleared monitor_mode override for series {}", series_id),
+            "a watch-list sync is starting to apply the AL/MAL-derived monitor_mode",
+        )
+        .await;
+        // A new series' list pass, and the search after it, belong to
+        // `follow_new_series`, which waits for the hydration first.
+        if !new_series {
+            let sync_state = state.clone();
+            tokio::spawn(async move {
+                crate::services::external_sync::sync_after_choice(&sync_state).await;
+            });
+        }
+        return Ok(ChoiceOutcome {
+            summary,
+            manual_override: false,
+        });
+    }
+
+    let mode = monitoring::MonitorMode::from_str(choice);
+    series::update_monitor_mode_with_override(&state.db, series_id, mode.as_str(), true)
+        .await
+        .map_err(db_error)?;
+    // Idempotent on `episode_monitor_state`; running it twice is
+    // harmless.
+    let summary = monitoring_service::recompute_series_monitoring(&state.db, series_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    logger::info(
+        &state.db,
+        LogCategory::Library,
+        &format!("Updated monitoring for series {}", series_id),
+        &format!(
+            "mode={}, monitored={}/{}",
+            summary.mode.as_str(),
+            summary.monitored_count,
+            summary.total_count
+        ),
+    )
+    .await;
+
+    // Auto-grab monitored episodes when either:
+    //   1. The caller asked for it (the add flow does this once to
+    //      seed the library), gated on `config.auto_grab_on_add`; or
+    //   2. `config.search_on_monitoring_change` is on (v1.3.0 opt-in
+    //      flag). This fires on every monitoring change so users who
+    //      flip `none → all` get an immediate delta-search without
+    //      needing to click an extra button.
+    //
+    // Either trigger bails when nothing is monitored (`none`, Future
+    // Seasons) or when no download client is configured.
+    // `auto_search_series` internally walks only monitored-and-missing
+    // episodes, so narrowing transitions (`all → missing`) are a
+    // natural no-op.
+    //
+    // Not for a new series: its count and air dates are not here yet
+    // (this runs before the hydration starts), so `monitored_count`
+    // is whatever the search result's card happened to carry. An
+    // airing show's card has no episode count, and Missing Episodes
+    // needs air dates: both came to zero and the add's search never
+    // ran. `follow_new_series` runs it once the hydration is done.
+    let auto_grab = match origin {
+        ChoiceOrigin::NewSeries => false,
+        ChoiceOrigin::Change { auto_grab } => auto_grab,
+    };
+    if !new_series && summary.monitored_count > 0 && search_follows_choice(state, auto_grab).await {
+        // Only the add flow has metadata hydration in flight, and it
+        // is the caller that passes `auto_grab`. A pure monitoring
+        // toggle on a series already tracked has nothing to wait for,
+        // so it skips the 3s delay and searches at once. Reduces the
+        // "user flips monitoring then closes the tab" race window and
+        // makes the interactive case feel instant.
+        let needs_hydration_delay = auto_grab;
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            if needs_hydration_delay {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+            let _ = auto_search_series(
+                axum::extract::State(state_clone),
+                axum::extract::Path(series_id),
+                axum::extract::Query(AutoSearchQuery::default()),
+            )
+            .await;
+        });
+    }
+
+    if mode == monitoring::MonitorMode::FutureSeasons && !new_series {
+        let check_state = state.clone();
+        tokio::spawn(async move {
+            future_seasons::check_series(&check_state, series_id).await;
+        });
+    }
+
+    Ok(ChoiceOutcome {
+        summary,
+        manual_override: true,
+    })
+}
+
+/// What follows the Add New dialog's choice on a series the request
+/// created, once its hydration has finished (`hydrated` is the
+/// metadata task, which ends on a monitoring recompute with the
+/// episode count and air dates in hand): for the sync choice the
+/// watch-list pass that gives the series its mode, then the add's
+/// search of whatever is monitored. It used to be decided at request
+/// time, before any of that was known, which for an airing show under
+/// All Episodes or Missing Episodes meant no search at all. On `dev`
+/// the choice was a second request made seconds after the add, so the
+/// hydration had usually finished first.
+fn follow_new_series(
+    state: &AppState,
+    series_id: i64,
+    sync: bool,
+    hydrated: tokio::task::JoinHandle<()>,
+) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        // A hydration that panicked or failed leaves the request-time
+        // monitoring in place; the search still runs on that.
+        let _ = hydrated.await;
+        if sync {
+            crate::services::external_sync::sync_after_choice(&state).await;
+        }
+        let monitored = monitoring::get_monitored_episode_numbers(&state.db, series_id).await;
+        if monitored.is_ok_and(|eps| !eps.is_empty()) && search_follows_choice(&state, true).await {
+            let _ = auto_search_series(
+                axum::extract::State(state),
+                axum::extract::Path(series_id),
+                axum::extract::Query(AutoSearchQuery::default()),
+            )
+            .await;
+        }
+    });
+}
 
 /// Apply a monitor-mode change to one series + recompute the per-episode
 /// monitoring rows that depend on it. Extracted from `set_monitoring`
@@ -582,7 +916,7 @@ pub(crate) async fn apply_monitor_mode(
     path = "/api/library/monitoring",
     tag = "Library",
     summary = "Set series monitoring mode",
-    description = "Update the monitoring mode (all, future, none, etc.) for a tracked series.",
+    description = "Update the monitoring mode for a tracked series: `all`, `future`, `missing`, `existing`, `future_seasons` or `none`, or `sync` to follow the linked AniList / MyAnimeList list.",
     request_body = SetMonitoringForm,
     responses(
         (status = 200, description = "Monitoring updated", body = serde_json::Value),
@@ -595,120 +929,16 @@ pub async fn set_monitoring(
     Form(form): Form<SetMonitoringForm>,
 ) -> Result<Response, (StatusCode, String)> {
     let series_id = form.series_id;
-
-    // "sync" sentinel: clear the manual-override flag, leave the
-    // monitor_mode + monitoring rows in place. Next sync tick will
-    // fix them. Returns the existing summary unchanged so the UI
-    // reads the current state until the next sync.
-    if form.monitor_mode == MONITOR_MODE_SYNC_SENTINEL {
-        series::update_monitor_mode_manual_override(&state.db, series_id, false)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let summary = monitoring_service::recompute_series_monitoring(&state.db, series_id)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        logger::info(
-            &state.db,
-            LogCategory::Library,
-            &format!("Cleared monitor_mode override for series {}", series_id),
-            "next sync tick will apply the AL/MAL-derived monitor_mode",
-        )
-        .await;
-        let monitored_episodes = monitoring::get_monitored_episode_numbers(&state.db, series_id)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        return Ok(monitoring_response(
-            is_htmx,
-            serde_json::json!({
-                "ok": true,
-                "monitor_mode": summary.mode.as_str(),
-                "monitor_mode_label": summary.mode.label(),
-                "monitor_mode_manual_override": false,
-                "monitored_count": summary.monitored_count,
-                "total_count": summary.total_count,
-                "all_monitored": summary.total_count > 0 && summary.monitored_count >= summary.total_count,
-                "monitored_episodes": monitored_episodes,
-            }),
-        ));
-    }
-
-    let mode = monitoring::MonitorMode::from_str(&form.monitor_mode);
-    // Atomic write of monitor_mode + the manual-override flag in a
-    // single UPDATE so a partial failure can't leave the row in the
-    // "new mode without pin" surprise state — which would silently
-    // let the next sync tick overwrite the user's choice. The
-    // monitoring-rows recompute that follows is idempotent on
-    // episode_monitor_state; running it twice is harmless.
-    series::update_monitor_mode_with_override(&state.db, series_id, mode.as_str(), true)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let summary = monitoring_service::recompute_series_monitoring(&state.db, series_id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-    logger::info(
-        &state.db,
-        LogCategory::Library,
-        &format!("Updated monitoring for series {}", series_id),
-        &format!(
-            "mode={}, monitored={}/{}",
-            summary.mode.as_str(),
-            summary.monitored_count,
-            summary.total_count
-        ),
+    let outcome = apply_monitor_choice(
+        &state,
+        series_id,
+        &form.monitor_mode,
+        ChoiceOrigin::Change {
+            auto_grab: form.auto_grab.unwrap_or(false),
+        },
     )
-    .await;
-
-    // Auto-grab monitored episodes when either:
-    //   1. The caller explicitly asked for it via `form.auto_grab`
-    //      (e.g. the add-series flow does this once to seed the
-    //      library), gated on `config.auto_grab_on_add`; or
-    //   2. `config.search_on_monitoring_change` is on (v1.3.0 opt-in
-    //      flag). This fires on every monitoring change so users who
-    //      flip `none → all` get an immediate delta-search without
-    //      needing to click an extra button.
-    //
-    // Either trigger bails when the mode is `None` (nothing to search
-    // for) or when no download client is configured. `auto_search_
-    // series` internally walks only monitored-and-missing episodes,
-    // so narrowing transitions (`all → missing`) are a natural no-op.
-    if mode != monitoring::MonitorMode::None
-        && summary.monitored_count > 0
-        && state.default_download_client().await.is_some()
-    {
-        let cfg = config::get_config(&state.db).await.ok().flatten();
-        let auto_grab_on_add = cfg.as_ref().map(|c| c.auto_grab_on_add).unwrap_or(true);
-        let search_on_change = cfg
-            .as_ref()
-            .map(|c| c.search_on_monitoring_change)
-            .unwrap_or(false);
-
-        let should_search =
-            (form.auto_grab.unwrap_or(false) && auto_grab_on_add) || search_on_change;
-
-        if should_search {
-            // Only the add-series flow has metadata hydration in
-            // flight — that path passes `form.auto_grab = true`. A
-            // pure monitoring-toggle (flipped by the user on an
-            // already-tracked series) has nothing to wait for, so
-            // skip the 3s delay and kick off the search immediately.
-            // Reduces the "user flips monitoring then closes the tab"
-            // race window and makes the interactive case feel instant.
-            let needs_hydration_delay = form.auto_grab.unwrap_or(false);
-            let state_clone = state.clone();
-            tokio::spawn(async move {
-                if needs_hydration_delay {
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                }
-                let _ = auto_search_series(
-                    axum::extract::State(state_clone),
-                    axum::extract::Path(series_id),
-                    axum::extract::Query(AutoSearchQuery::default()),
-                )
-                .await;
-            });
-        }
-    }
+    .await?;
+    let summary = outcome.summary;
 
     let monitored_episodes = monitoring::get_monitored_episode_numbers(&state.db, series_id)
         .await
@@ -719,7 +949,7 @@ pub async fn set_monitoring(
             "ok": true,
             "monitor_mode": summary.mode.as_str(),
             "monitor_mode_label": summary.mode.label(),
-            "monitor_mode_manual_override": true,
+            "monitor_mode_manual_override": outcome.manual_override,
             "monitored_count": summary.monitored_count,
             "total_count": summary.total_count,
             "all_monitored": summary.total_count > 0 && summary.monitored_count >= summary.total_count,

@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
         {# Hidden inputs preserve the legacy single-slot config columns
            through the bulk Settings POST so the parser doesn't drop the
            values. Multi-client routing reads from `download_clients` /
@@ -29,26 +30,20 @@
                which server the URL and key belong to. #}
             <h3>Media Server <span id="jellyfin-health" class="form-hint"></span></h3>
             <div class="form-row">
-                <div class="form-group">
-                    <label for="media_server_kind">Type</label>
+                {% call ui::field("Type", for_id = "media_server_kind") %}
                     <select name="media_server_kind" id="media_server_kind">
                         {% for kind in crate::services::jellyfin::MediaServerKind::ALL %}
                         <option value="{{ kind.as_str() }}" {% if config.media_server_kind == kind.as_str() %}selected{% endif %}>{{ kind.label() }}</option>
                         {% endfor %}
                     </select>
-                </div>
-                <div class="form-group">
-                    <label for="jellyfin_url">URL</label>
+                {% endcall %}
+                {% call ui::field("URL", for_id = "jellyfin_url") %}
                     <input type="text" name="jellyfin_url" id="jellyfin_url" value="{{ config.jellyfin_url }}" placeholder="http://192.168.68.61:8096">
-                </div>
+                {% endcall %}
             </div>
-            <div class="form-group">
-                <label for="jellyfin_api_key">API Key</label>
-                <div style="display: flex; gap: 8px; align-items: center;">
-                    <input type="password" name="jellyfin_api_key" id="jellyfin_api_key" autocomplete="new-password" placeholder="{% if !config.jellyfin_api_key.is_empty() %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% endif %}" style="flex:1">
-                </div>
-                <span class="form-hint">Ryokan asks the server to refresh its library after each import. For Plex, paste your X-Plex-Token. A saved key is never shown again. Leave the field blank to keep it.</span>
-            </div>
+            {% call ui::field("API key", for_id = "jellyfin_api_key", field_hint = "Used to refresh the server's library after each import. For Plex, paste your X-Plex-Token.") %}
+                <input type="password" name="jellyfin_api_key" id="jellyfin_api_key" autocomplete="new-password" placeholder="{% if !config.jellyfin_api_key.is_empty() %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% endif %}">
+            {% endcall %}
             <div class="settings-inline-actions">
                 <button type="button" class="btn btn-secondary"
                         hx-post="/api/jellyfin/test"
@@ -65,57 +60,45 @@
             </div>
         </div>
 
-        <div class="cf-section">
-            <h3>Seerr (Sonarr API Compatibility)</h3>
+        {% call ui::card("Seerr (Sonarr API Compatibility)") %}
             <p class="form-hint" style="margin-bottom: 12px;">Lets Seerr add anime through Ryokan. In Seerr, add a Sonarr server with this address and the key below.</p>
             <div class="setting-rows">
-                <label class="setting-row">
-                    <span class="setting-row-text">
-                        <span class="setting-row-title">Enable Sonarr API</span>
-                        <span class="setting-row-desc">Answers Sonarr API calls at <code>/api/v3/</code>.</span>
-                    </span>
+                {% call ui::setting_row("Enable Sonarr API") %}
                     <input type="checkbox" name="sonarr_enabled" id="sonarr_enabled" {% if config.sonarr_enabled %}checked{% endif %}>
-                </label>
+                {% endcall %}
             </div>
-            <div class="form-group">
-                <label for="sonarr_api_key">API Key</label>
-                <div style="display: flex; gap: 8px; align-items: center;">
-                    <input type="password" name="sonarr_api_key" id="sonarr_api_key" value="{{ config.sonarr_api_key }}" placeholder="Paste this key into Seerr's Sonarr server config" style="flex:1">
-                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('sonarr_api_key', this)" style="white-space:nowrap">Show</button>
-                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('sonarr_api_key', this)" style="white-space:nowrap">Copy</button>
-                    <button type="button" class="btn btn-secondary" onclick="generateApiKey()" style="white-space:nowrap">Generate</button>
+            {% call ui::field("API key", for_id = "sonarr_api_key") %}
+                <div class="field-with-actions">
+                    <input type="password" name="sonarr_api_key" id="sonarr_api_key" value="{{ config.sonarr_api_key }}" placeholder="Paste this key into Seerr's Sonarr server config">
+                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('sonarr_api_key', this)">Show</button>
+                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('sonarr_api_key', this)">Copy</button>
+                    <button type="button" class="btn btn-secondary" onclick="generateApiKey('sonarr_api_key')">Generate</button>
                 </div>
                 {% if crate::handlers::settings::shim_key_is_short(config.sonarr_api_key) %}
                 <div class="alert alert-warn" role="status" style="margin: 8px 0 0">This key is shorter than {{ crate::handlers::settings::MIN_SHIM_KEY_CHARS }} characters, so it is easy to guess. Press Generate, Save, then paste the new key into Seerr's Sonarr server.</div>
                 {% endif %}
-            </div>
-        </div>
+            {% endcall %}
+        {% endcall %}
 
-        <div class="cf-section">
-            <h3>Seerr (Radarr API Compatibility)</h3>
+        {% call ui::card("Seerr (Radarr API Compatibility)") %}
             <p class="form-hint" style="margin-bottom: 12px;">Lets Seerr add anime movies through Ryokan. In Seerr, add a Radarr server with this address, URL base <code>/radarr</code>, and the key below.</p>
             <div class="setting-rows">
-                <label class="setting-row">
-                    <span class="setting-row-text">
-                        <span class="setting-row-title">Enable Radarr API</span>
-                        <span class="setting-row-desc">Answers Radarr API calls at <code>/radarr/api/v3/</code>.</span>
-                    </span>
+                {% call ui::setting_row("Enable Radarr API") %}
                     <input type="checkbox" name="radarr_enabled" id="radarr_enabled" {% if config.radarr_enabled %}checked{% endif %}>
-                </label>
+                {% endcall %}
             </div>
-            <div class="form-group">
-                <label for="radarr_api_key">API Key</label>
-                <div style="display: flex; gap: 8px; align-items: center;">
-                    <input type="password" name="radarr_api_key" id="radarr_api_key" value="{{ config.radarr_api_key }}" placeholder="Paste this key into Seerr's Radarr server config" style="flex:1">
-                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('radarr_api_key', this)" style="white-space:nowrap">Show</button>
-                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('radarr_api_key', this)" style="white-space:nowrap">Copy</button>
-                    <button type="button" class="btn btn-secondary" onclick="generateRadarrApiKey()" style="white-space:nowrap">Generate</button>
+            {% call ui::field("API key", for_id = "radarr_api_key") %}
+                <div class="field-with-actions">
+                    <input type="password" name="radarr_api_key" id="radarr_api_key" value="{{ config.radarr_api_key }}" placeholder="Paste this key into Seerr's Radarr server config">
+                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('radarr_api_key', this)">Show</button>
+                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('radarr_api_key', this)">Copy</button>
+                    <button type="button" class="btn btn-secondary" onclick="generateApiKey('radarr_api_key')">Generate</button>
                 </div>
                 {% if crate::handlers::settings::shim_key_is_short(config.radarr_api_key) %}
                 <div class="alert alert-warn" role="status" style="margin: 8px 0 0">This key is shorter than {{ crate::handlers::settings::MIN_SHIM_KEY_CHARS }} characters, so it is easy to guess. Press Generate, Save, then paste the new key into Seerr's Radarr server.</div>
                 {% endif %}
-            </div>
-        </div>
+            {% endcall %}
+        {% endcall %}
 
         {# Issue #62 — External account linkage. Same fieldset
            + form-group + settings-inline-actions vocabulary as every
@@ -141,7 +124,7 @@
                     {% when Some with (acct) %}
                         <span class="form-hint">
                             <span class="log-badge log-badge-error" data-ext-auth-badge="error" {% if !acct.last_sync_auth_failed %}hidden{% endif %}>Re-link required</span>
-                            <span class="log-badge log-badge-info" data-ext-auth-badge="ok" {% if acct.last_sync_auth_failed %}hidden{% endif %}>{{ acct.provider_label }} · {{ acct.username }}</span>
+                            <span class="log-badge log-badge-info" data-ext-auth-badge="ok" {% if acct.last_sync_auth_failed %}hidden{% endif %}>{{ acct.provider_label }}: {{ acct.username }}</span>
                         </span>
                     {% when None %}
                         <span class="form-hint"><span class="log-badge">Not linked</span></span>
@@ -170,40 +153,44 @@
                        query — same physical pattern as the existing
                        checkbox-row primitive, just laid out
                        horizontally inside one form-group. #}
+                    {# The account's options are saved with the form,
+                       like everything else on the page. They used to
+                       save the moment one was ticked, with no word that
+                       they had, beside a sync interval that waited for
+                       Save. An unticked box posts nothing, so this
+                       field is what tells the save the options were on
+                       the page at all. #}
+                    <input type="hidden" name="ext_prefs" value="1">
                     <div class="form-group">
                         <label>Import lists</label>
                         <div class="ext-prefs-row">
                             <label class="checkbox-row">
-                                <input type="checkbox" data-ext-pref="import_watching" {% if acct.import_watching %}checked{% endif %} onchange="saveExternalAccountPrefs()">
+                                <input type="checkbox" name="ext_import_watching" id="ext_import_watching" {% if acct.import_watching %}checked{% endif %}>
                                 <span>Watching</span>
                             </label>
                             <label class="checkbox-row">
-                                <input type="checkbox" data-ext-pref="import_planning" {% if acct.import_planning %}checked{% endif %} onchange="saveExternalAccountPrefs()">
+                                <input type="checkbox" name="ext_import_planning" id="ext_import_planning" {% if acct.import_planning %}checked{% endif %}>
                                 <span>Plan to Watch</span>
                             </label>
                             <label class="checkbox-row">
-                                <input type="checkbox" data-ext-pref="import_paused" {% if acct.import_paused %}checked{% endif %} onchange="saveExternalAccountPrefs()">
+                                <input type="checkbox" name="ext_import_paused" id="ext_import_paused" {% if acct.import_paused %}checked{% endif %}>
                                 <span>Paused</span>
                             </label>
                             <label class="checkbox-row">
-                                <input type="checkbox" data-ext-pref="import_dropped" {% if acct.import_dropped %}checked{% endif %} onchange="saveExternalAccountPrefs()">
+                                <input type="checkbox" name="ext_import_dropped" id="ext_import_dropped" {% if acct.import_dropped %}checked{% endif %}>
                                 <span>Dropped</span>
                             </label>
                             <label class="checkbox-row">
-                                <input type="checkbox" data-ext-pref="import_completed" {% if acct.import_completed %}checked{% endif %} onchange="saveExternalAccountPrefs()">
+                                <input type="checkbox" name="ext_import_completed" id="ext_import_completed" {% if acct.import_completed %}checked{% endif %}>
                                 <span>Completed</span>
                             </label>
                         </div>
                     </div>
 
                     <div class="setting-rows">
-                        <label class="setting-row">
-                            <span class="setting-row-text">
-                                <span class="setting-row-title">Skip already-watched episodes</span>
-                                <span class="setting-row-desc">Only grab episodes past the ones you have already watched on the linked account.</span>
-                            </span>
-                            <input type="checkbox" data-ext-pref="skip_already_watched" {% if acct.skip_already_watched %}checked{% endif %} onchange="saveExternalAccountPrefs()">
-                        </label>
+                        {% call ui::setting_row("Skip already-watched episodes") %}
+                            <input type="checkbox" name="ext_skip_already_watched" id="ext_skip_already_watched" {% if acct.skip_already_watched %}checked{% endif %}>
+                        {% endcall %}
                     </div>
 
                     {# #62 — sync cadence. Range: 15 minutes to
@@ -211,8 +198,7 @@
                        outer Save Settings button (resolver coerces
                        out-of-range values back to the 30-minute
                        default). #}
-                    <div class="form-group">
-                        <label for="external_sync_interval_minutes">Sync interval (minutes)</label>
+                    {% call ui::field("Sync interval (minutes)", for_id = "external_sync_interval_minutes") %}
                         <input type="number"
                                id="external_sync_interval_minutes"
                                name="external_sync_interval_minutes"
@@ -220,7 +206,7 @@
                                max="10080"
                                step="1"
                                value="{{ config.external_sync_interval_minutes }}">
-                    </div>
+                    {% endcall %}
 
                     {# Same .settings-inline-actions row qBit/Jellyfin
                        use for their Test buttons. Sync now is the
@@ -230,21 +216,36 @@
                        interval + last-sync at a glance. #}
                     <div class="settings-inline-actions">
                         <button type="button" class="btn btn-primary" onclick="syncWatchListNow()">Sync now</button>
-                        <button type="button" class="btn btn-secondary" onclick="unlinkExternalAccount()">Unlink</button>
+                        {# Unlink asks first, through the shared confirm
+                           dialog (`data-ryokan-confirm-*`), and reloads
+                           once the server has done it, since the whole
+                           card changes. A button and not a form: this
+                           partial sits inside the Integrations form. #}
+                        <button type="button" class="btn btn-secondary"
+                                hx-post="/settings/oauth/unlink"
+                                hx-swap="none"
+                                data-ryokan-confirm-title="Unlink external account"
+                                data-ryokan-confirm-body="Imported series stay in your library. User scores and custom-list memberships are cleared. Re-link to restore them."
+                                data-ryokan-confirm-yes="Unlink"
+                                data-ryokan-confirm-no="Cancel"
+                                hx-on::after:request="if (event.detail.ctx.response.status < 400) window.location.reload()"
+                                hx-on::response:error="window.ryokanToast({kind: 'error', title: 'Account not unlinked', body: 'The account could not be unlinked. It is still linked.'})"
+                                hx-on::error="window.ryokanToast({kind: 'error', title: 'Account not unlinked', body: 'The server could not be reached. The account is still linked.'})">Unlink</button>
                         {# Auto-syncs + last-sync hint. The last-sync
-                           span's `data-relative-time` is the unix-
-                           epoch the JS updater (settings.js) keys
-                           off so the label re-renders ("4 minutes
-                           ago" → "5 minutes ago") without a page
-                           reload. When `last_sync_unix_ts` is None
-                           the attribute is omitted; the JS skips
-                           those elements and the "Never" text from
-                           server-render stays. #}
+                           span is a `data-ts` element like every
+                           other "time ago" in the app: base.js draws
+                           it ("4m ago"), sets the exact time as its
+                           tooltip and keeps it ticking (base.css
+                           keeps a `data-ts` element invisible until it
+                           has, so the server's label inside is only
+                           what a reader of the source sees). When
+                           `last_sync_unix_ts` is None
+                           there is no span and "Never" stays. #}
                         <span class="form-hint">
-                            Auto-syncs every {{ config.external_sync_interval_minutes }} min · last sync
+                            Auto-syncs every {{ config.external_sync_interval_minutes }} min. Last sync:
                             {% match acct.last_sync_unix_ts %}
                                 {% when Some with (ts) %}
-                                    <span data-relative-time="{{ ts }}">{{ acct.last_sync_label }}</span>
+                                    <span data-ts="{{ ts }}" data-ext-last-sync>{{ acct.last_sync_label }}</span>
                                 {% when None %}
                                     {{ acct.last_sync_label }}
                             {% endmatch %}
@@ -255,42 +256,21 @@
                        carries both Link buttons, mirroring how the
                        Sonarr/Radarr fieldsets present their enable
                        checkbox at the top. #}
-                    <div class="form-group">
-                        <label>Provider</label>
+                    {% call ui::field("Provider") %}
                         <div class="settings-inline-actions">
                             <button type="button" class="btn btn-primary" onclick="startExternalAccountLink('anilist')">Link AniList</button>
                             <button type="button" class="btn btn-secondary" onclick="startExternalAccountLink('mal')">Link MyAnimeList</button>
                         </div>
-                    </div>
+                    {% endcall %}
             {% endmatch %}
             {# Shown once the list has a use: an account is linked, or a
                series is already on it (an exclusion recorded before the
-               account was unlinked still needs its "Allow again"). #}
-            {% if external_account.is_some() || !sync_exclusions.is_empty() %}
-            <div class="form-group">
-                <label>Sync exclusions</label>
-                {% if sync_exclusions.is_empty() %}
-                <span class="form-hint">Nothing yet. Tick the box that keeps a series off your sync when removing it, and it is listed here.</span>
-                {% else %}
-                <span class="form-hint">Series kept off the sync when they were removed. A sync does not add them back until you allow them again.</span>
-                <ul class="sync-exclusions">
-                    {% for x in sync_exclusions %}
-                    {# A button, not a form: this partial sits inside the
-                       Integrations <form>, and a nested form would be
-                       dropped by the parser and its submit re-owned by
-                       the outer one (the autobrr regen button has the
-                       same story). Swaps the region like the outer form. #}
-                    <li class="sync-exclusion-row">
-                        <span class="sync-exclusion-title">{{ x.title }}</span>
-                        <button type="button" class="btn btn-ghost btn-sm"
-                                hx-post="/settings/sync-exclusions/{{ x.id }}/delete"
-                                hx-target="#settings-integrations-region"
-                                hx-swap="outerHTML">Allow again</button>
-                    </li>
-                    {% endfor %}
-                </ul>
-                {% endif %}
-            </div>
-            {% endif %}
+               account was unlinked still needs its "Allow again"). The
+               field is a partial of its own, which "Allow again"
+               answers with: see its comment. #}
+            {% let show_sync_exclusions = external_account.is_some() || !sync_exclusions.is_empty() %}
+            {% let exclusion_notice = "" %}
+            {% let exclusion_notice_kind = "" %}
+            {% include "partials/settings/sync_exclusions.html" %}
         </div>
 

@@ -14,27 +14,23 @@ use crate::services::{anibridge, anilist, mal};
 
 use super::types::{NormalizedStatus, SyncEntry};
 
-/// Map a normalized status to the `MonitorMode` Ryokan should write
-/// onto a freshly-imported series. Honors plan decisions #6 (PTW
-/// defaults to `monitor-future` instead of the issue body's
-/// `monitor-none`) and #7 (skip-already-watched is a per-account
-/// opt-in that flips Watching → `monitor-existing`).
+/// Map a list status to the `MonitorMode` the sync writes onto a series
+/// whose mode follows the list (a series the sync imported, or one set
+/// to "Sync from AL/MAL" in a monitor picker).
 ///
-/// Status → monitor mode without skip-already-watched:
-///   Watching, Repeating  → `all`     (grab back catalog + future)
-///   Planning             → `future`  (decision #6 — let the user
-///                                     start the show whenever, and
-///                                     have the recent few episodes
-///                                     ready)
-///   Paused, Completed    → `existing` (don't grab future episodes;
-///                                     leave anything already in
-///                                     the library alone)
-///   Dropped              → `none`    (track it exists, do nothing)
+///   Watching, Repeating, Planning → `all`
+///   Paused, Dropped, Completed    → `none`
 ///
-/// With skip_already_watched on: Watching → `existing` instead of
-/// `all`, so the back catalog isn't re-grabbed for series the user
-/// has already watched elsewhere. Other statuses unchanged —
-/// skip-already-watched only matters for the active list.
+/// The owner's rule: a show being watched or planned is wanted whole,
+/// and one that is paused, dropped or finished is not monitored. (It
+/// used to be Planning → `future` and Paused / Completed → `existing`.
+/// A synced series whose mode is not pinned moves to this mapping on
+/// the next sync.)
+///
+/// With `skip_already_watched` on (a per-account opt-in), Watching is
+/// `existing` instead of `all`, so the back catalog of a show the user
+/// is watching elsewhere is not grabbed. Planning is not affected:
+/// nothing of a planned show has been watched.
 pub fn monitor_mode_for(status: NormalizedStatus, skip_already_watched: bool) -> MonitorMode {
     match status {
         NormalizedStatus::Watching | NormalizedStatus::Repeating => {
@@ -44,9 +40,10 @@ pub fn monitor_mode_for(status: NormalizedStatus, skip_already_watched: bool) ->
                 MonitorMode::All
             }
         }
-        NormalizedStatus::Planning => MonitorMode::Future,
-        NormalizedStatus::Paused | NormalizedStatus::Completed => MonitorMode::Existing,
-        NormalizedStatus::Dropped => MonitorMode::None,
+        NormalizedStatus::Planning => MonitorMode::All,
+        NormalizedStatus::Paused | NormalizedStatus::Completed | NormalizedStatus::Dropped => {
+            MonitorMode::None
+        }
     }
 }
 

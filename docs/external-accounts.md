@@ -24,9 +24,24 @@ A MyAnimeList link renews itself. You only have to link again if you remove Ryok
 
 Ryokan checks the linked account every 30 minutes. Change that with **Sync interval (minutes)**. The minimum is 15.
 
-Tick the lists you want synced: Watching, Planning, Paused, Dropped, Completed. On each check, Ryokan adds series that are new on those lists and updates monitoring for series whose status changed. About once a week it reads the whole list again, which is when it notices anime you removed.
+Tick the lists you want synced (Watching, Plan to Watch, Paused, Dropped, Completed) and press **Save**. On each check, Ryokan adds series that are new on those lists and updates monitoring for series whose status changed. About once a week it reads the whole list again, which is when it notices anime you removed.
 
 **Sync now** runs a check immediately.
+
+### What the sync monitors
+
+A synced series is monitored according to its status on your list:
+
+| Status on your list | Monitoring |
+|---|---|
+| Watching, Plan to Watch | All Episodes |
+| Paused, Dropped, Completed | None |
+
+With **Skip already-watched episodes** on, a series you are Watching is set to Existing Episodes instead, so its earlier episodes are not downloaded.
+
+A mode you pick yourself under **Episode monitoring** is kept, and the sync leaves that series alone. The menu shows **pinned** beside the episode count when that is the case. To have the series follow your list again, pick **Sync from AniList** (or **MyAnimeList**) in the same menu. Ryokan then reads your list straight away.
+
+You can pick the same thing when you add a series. If the series is not on your list, nothing is monitored until it is.
 
 ## Keeping a removed series off the sync
 
@@ -34,9 +49,11 @@ Removing a series from Ryokan does not remove it from your AniList or MyAnimeLis
 
 To prevent that, tick **Keep it off my … sync** when you remove the series. It goes on the **Sync exclusions** list under Settings → Connections, and syncs skip it until you press **Allow again** there.
 
+The same list keeps out a sequel that [Future Seasons](wanted.md#future-seasons) added and you removed.
+
 ## One account at a time
 
-Only one account can be linked at a time. While it is linked, your score for each series is shown on its library card.
+Only one account can be linked at a time. While it is linked, your score for each series is shown on its series page. The library cards show it too while the library is sorted by **My score** (in the **Sort** menu).
 
 **Unlink** removes the link and the scores that came from it. The series it added stay in your library.
 

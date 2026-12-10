@@ -59,15 +59,15 @@ pub fn kind_label(kind: &str) -> &'static str {
 }
 
 /// Per-kind copy (placeholders, hint text, label names, visibility)
-/// for the Add/Edit form body. Mirrors `DC_KIND_COPY` in
-/// `static/js/settings.js` — keep both in lockstep when a new kind
-/// lands or copy is updated. Server-rendered into the templates so
-/// the modal opens with the kind-correct shape on first paint;
-/// without this the form rendered the qBit-style defaults and the
-/// JS path swapped them in async on `htmx:afterSettle`, which read
-/// as a structural flash on Edit-on-SAB / Edit-on-Deluge clicks.
-/// JS still owns the live kind-flip case (user toggles the dropdown
-/// after the modal opens).
+/// for the Add/Edit form body. This is the only copy of it. The form
+/// is rendered with the selected kind's values, so the dialog opens
+/// in the right shape, and every `<option>` of the Kind dropdown
+/// carries its own kind's values as `data-` attributes
+/// ([`kind_options`], `partials/settings/download_clients/kind_options.html`),
+/// which is what `applyDcKindCopy` in `static/js/settings.js` reads
+/// when the user picks another kind. The script used to hold a second
+/// copy of this table (`DC_KIND_COPY`) that had to be kept in step
+/// with this one by hand.
 pub struct DcKindCopy {
     pub url_placeholder: &'static str,
     pub url_hint: &'static str,
@@ -129,9 +129,7 @@ pub fn copy_for_kind(kind: &str) -> DcKindCopy {
             label_label: "Category",
             label_hint: "SAB category. Determines the post-processing target directory. Ryokan filters list_scoped by category so it only sees jobs it added.",
         },
-        // qBit + unknown fall through to the qBit default. Matches the
-        // JS map's `DC_KIND_COPY[kind] || DC_KIND_COPY.qbittorrent`
-        // shape.
+        // qBit + unknown fall through to the qBit default.
         _ => DcKindCopy {
             url_placeholder: "http://localhost:8080",
             url_hint: "Point at qBittorrent's Web UI base. Ryokan handles the API path internally.",
@@ -144,6 +142,37 @@ pub fn copy_for_kind(kind: &str) -> DcKindCopy {
             label_hint: "qBit category Ryokan tags every torrent with. Determines scoping (Ryokan only sees torrents in this category) AND the post-processing target directory if qBit's category-rule has one set.",
         },
     }
+}
+
+/// One entry of the form's Kind dropdown: the kind, its name in the
+/// list, its protocol, and the copy the form shows while it is picked.
+pub struct DcKindOption {
+    pub value: &'static str,
+    pub label: &'static str,
+    /// "torrent" or "usenet": which per-protocol default the Default
+    /// box follows when the kind changes.
+    pub protocol: &'static str,
+    pub copy: DcKindCopy,
+}
+
+/// The Kind dropdown, in the order it is shown. Called from the
+/// template (`crate::handlers::...` path), like [`copy_for_kind`].
+pub fn kind_options() -> Vec<DcKindOption> {
+    [
+        (KIND_QBITTORRENT, "qBittorrent"),
+        (KIND_DELUGE, "Deluge"),
+        (KIND_TRANSMISSION, "Transmission"),
+        (KIND_RTORRENT, "rTorrent"),
+        (KIND_SABNZBD, "SABnzbd (Usenet)"),
+    ]
+    .into_iter()
+    .map(|(value, label)| DcKindOption {
+        value,
+        label,
+        protocol: crate::models::download_clients::protocol_for_kind(value).unwrap_or("torrent"),
+        copy: copy_for_kind(value),
+    })
+    .collect()
 }
 
 /// Section partial — the entire card list + add slot wrapped in
@@ -1546,5 +1575,101 @@ mod write_only_secret_tests {
                 .await
                 .unwrap();
         assert_eq!(password, "dc-secret-123");
+    }
+}
+
+#[cfg(test)]
+mod kind_copy_tests {
+    //! The per-kind copy has one home, [`copy_for_kind`]. The form is
+    //! rendered from it for the selected kind, and every option of
+    //! the Kind dropdown carries its kind's copy for the script to
+    //! read when the user picks another kind.
+    use super::*;
+    use crate::test_support::{build_test_app_state, in_memory_pool};
+
+    async fn body(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// The `<option ...>` tag for `kind` in a rendered form.
+    fn option_tag<'a>(html: &'a str, kind: &str) -> &'a str {
+        let start = html
+            .find(&format!("<option value=\"{kind}\""))
+            .unwrap_or_else(|| panic!("no option for {kind}"));
+        let end = html[start..].find('>').unwrap() + start;
+        &html[start..=end]
+    }
+
+    #[test]
+    fn the_dropdown_lists_every_kind_the_handler_accepts() {
+        let options = kind_options();
+        let values: Vec<&str> = options.iter().map(|o| o.value).collect();
+        assert_eq!(
+            values,
+            [
+                KIND_QBITTORRENT,
+                KIND_DELUGE,
+                KIND_TRANSMISSION,
+                KIND_RTORRENT,
+                KIND_SABNZBD
+            ]
+        );
+        for option in &options {
+            assert!(is_known_kind(option.value));
+            // The protocol the Default box follows is the model's own.
+            assert_eq!(
+                Some(option.protocol),
+                crate::models::download_clients::protocol_for_kind(option.value)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_add_form_puts_each_kinds_copy_on_its_option() {
+        let state = build_test_app_state(in_memory_pool().await, None);
+        let html = body(settings_download_clients_add_form(State(state)).await).await;
+
+        // The form opens as a qBittorrent one.
+        assert!(option_tag(&html, "qbittorrent").contains(" selected"));
+        assert!(!option_tag(&html, "sabnzbd").contains(" selected"));
+
+        // SABnzbd's option says what the form turns into when picked:
+        // an API key shown as typed, no username, the usenet default.
+        let sab = option_tag(&html, "sabnzbd");
+        let copy = copy_for_kind(KIND_SABNZBD);
+        assert!(sab.contains("data-protocol=\"usenet\""), "{sab}");
+        assert!(sab.contains("data-password-label=\"API Key\""), "{sab}");
+        assert!(sab.contains("data-password-type=\"text\""), "{sab}");
+        assert!(sab.contains("data-username-visible=\"0\""), "{sab}");
+        assert!(
+            sab.contains(&format!(
+                "data-url-placeholder=\"{}\"",
+                copy.url_placeholder
+            )),
+            "{sab}"
+        );
+
+        // Every kind has the full set, so the script never reads a
+        // missing attribute as "undefined" into a label.
+        for option in kind_options() {
+            let tag = option_tag(&html, option.value);
+            for attr in [
+                "data-protocol=",
+                "data-url-placeholder=",
+                "data-url-hint=",
+                "data-username-visible=",
+                "data-username-hint=",
+                "data-password-label=",
+                "data-password-type=",
+                "data-password-hint=",
+                "data-label-label=",
+                "data-label-hint=",
+            ] {
+                assert!(tag.contains(attr), "{} lacks {attr}: {tag}", option.value);
+            }
+        }
     }
 }

@@ -42,8 +42,8 @@
                    data-series-name="{{ ep.search_haystack }}"
                    data-episode="{{ ep.episode }}"
                    data-monitored="{% if ep.monitored %}1{% else %}0{% endif %}"
-                   title="{{ ep.series_title }}{% if ep.episode == 1 %} · Premiere{% endif %} · Episode {{ ep.episode }}">
-                    <span class="calendar-month-pill-time" data-airing-at="{{ ep.airing_at }}">·</span>
+                   title="{{ ep.series_title }}, Episode {{ ep.episode }}{% if ep.episode == 1 %} (Premiere){% endif %}">
+                    <span class="calendar-month-pill-time" data-airing-at="{{ ep.airing_at }}">&nbsp;</span>
                     {% if ep.episode == 1 %}
                     <span class="calendar-month-pill-prem-mark" aria-label="Premiere" title="Premiere">★</span>
                     {% endif %}

@@ -26,6 +26,38 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 
+/// The page for an address no route has (`templates/not_found.html`).
+#[derive(askama::Template)]
+#[template(path = "not_found.html")]
+struct NotFoundTemplate;
+
+/// The router's fallback: an address no route has. A browser asking
+/// for a page gets one that says so, where it used to get a 404 with
+/// an empty body, a blank tab. Everything else keeps the bare 404: an
+/// API client reads the status, and an htmx request does not swap a
+/// 4xx body in (`noSwap` in `base.html`).
+pub async fn not_found(req: axum::extract::Request) -> Response {
+    use askama::Template;
+
+    let path = req.uri().path();
+    let is_htmx = req
+        .headers()
+        .get("HX-Request")
+        .is_some_and(|v| v.as_bytes() == b"true");
+    let wants_a_page = req.method() == axum::http::Method::GET
+        && !is_htmx
+        && !path.starts_with("/api/")
+        && !path.starts_with("/radarr/api/");
+    if !wants_a_page {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        axum::response::Html(NotFoundTemplate.render().unwrap_or_default()),
+    )
+        .into_response()
+}
+
 /// HTMX-aware redirect for middleware that holds a [`Request`]
 /// rather than the [`HxRequest`] extractor. Reads the `HX-Request`
 /// header directly. Used by the `require_auth` middleware so a
@@ -229,5 +261,45 @@ mod tests {
             .expect("build request");
         let resp = htmx_aware_redirect_from_req(&req, "/login");
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod not_found_tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+
+    async fn answer(method: &str, uri: &str, htmx: bool) -> (StatusCode, String) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if htmx {
+            req = req.header("HX-Request", "true");
+        }
+        let resp = not_found(req.body(Body::empty()).unwrap()).await;
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// A browser asking for a page that does not exist gets a page
+    /// that says so (it was a 404 with nothing in it, a blank tab).
+    /// An API client and an htmx request keep the bare status.
+    #[tokio::test]
+    async fn an_unknown_address_is_a_page_for_a_browser_and_a_bare_404_otherwise() {
+        let (status, body) = answer("GET", "/nope", false).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("There is no page at this address."), "{body}");
+        assert!(body.contains(r#"href="/""#), "{body}");
+
+        for (method, uri, htmx) in [
+            ("GET", "/api/nope", false),
+            ("GET", "/radarr/api/v3/nope", false),
+            ("POST", "/nope", false),
+            ("GET", "/nope", true),
+        ] {
+            let (status, body) = answer(method, uri, htmx).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+            assert!(body.is_empty(), "{method} {uri}: {body}");
+        }
     }
 }

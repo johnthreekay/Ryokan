@@ -11,7 +11,7 @@
 //      same partial with the new query string, keeping the URL
 //      bar honest via the `push` option (hx-push-url semantics).
 //
-//   3. iCal subscribe modal opens on the page-header button and
+//   3. iCal subscribe modal opens on the page toolbar's button and
 //      composes the subscription URL by fetching the picked
 //      key's plaintext via /api/api-keys/{id}/reveal (cookie-auth
 //      gated same as Settings).
@@ -115,24 +115,14 @@
             });
     }
 
+    // Closing is the dialog controller's (base.js).
     if (icalBtn && modal) {
         icalBtn.addEventListener('click', function () {
-            modal.style.display = 'flex';
+            window.ryokanModal.open(modal, icalBtn);
             refreshSubscribeUrl();
         });
     }
     if (keyPicker) keyPicker.addEventListener('change', refreshSubscribeUrl);
-
-    document.querySelectorAll('[data-modal-close="calendar-subscribe-modal"]').forEach(function (el) {
-        el.addEventListener('click', function () {
-            if (modal) modal.style.display = 'none';
-        });
-    });
-    if (modal) {
-        modal.addEventListener('click', function (ev) {
-            if (ev.target === modal) modal.style.display = 'none';
-        });
-    }
 
     if (copyBtn && urlInput) {
         copyBtn.addEventListener('click', function () {
@@ -150,7 +140,7 @@
     }
 
     // ── Per-cell time hydration ─────────────────────────────────
-    // Server renders `·` as a placeholder for both the list view
+    // Server renders a blank placeholder for both the list view
     // (`.calendar-episode-time`) and the grid view's pills
     // (`.calendar-month-pill-time`). We hydrate both shapes to
     // the user's local-time format on first paint and after every

@@ -113,3 +113,133 @@ test('indexer_edit_modal_stale_id_renders_error_partial', async ({ app, page }) 
     })
     .toContain('no longer exists');
 });
+
+// The Download Client dropdown in the indexer form offers only clients
+// of the indexer's protocol: a newznab indexer cannot be pinned to a
+// torrent client. The handler refuses a mismatch on save anyway; the
+// filter in settings.js is there so the doomed option cannot be picked.
+//
+// It has to be wired when the form arrives in the dialog, since the
+// form is fetched on demand. It used to be wired once at page load, to
+// forms that were no longer on the page, and so did nothing at all,
+// with no error anywhere. Only a browser shows whether it runs.
+test('indexer_form_offers_only_clients_of_its_protocol', async ({ app, page }) => {
+  const clientId = await app.seed('download_client', { name: 'Torrent Box', is_default: true });
+
+  await page.goto('/settings?tab=indexers');
+  await assertHtmxLoaded(page);
+  await exec(page, 'openIndexerAddModal();');
+
+  const kind = page.locator('#indexer-modal-body select[name="kind"]');
+  const clients = page.locator('#indexer-modal-body select[name="download_client_id"]');
+  const option = clients.locator(`option[value="${clientId}"]`);
+  await kind.waitFor({ state: 'attached', timeout: 5000 });
+  const state = () => option.evaluate((el) => ({ disabled: el.disabled, hidden: el.hidden }));
+
+  // A torznab indexer (the form's default kind) can use the torrent
+  // client, and pin to it.
+  await expect(kind).toHaveValue('torznab');
+  expect(await state(), 'a torrent client is offered to a torznab indexer').toEqual({
+    disabled: false,
+    hidden: false,
+  });
+  await clients.selectOption(String(clientId));
+
+  // Switch to newznab: the torrent client is no longer offered, and
+  // the pin to it falls back to the default.
+  await kind.selectOption('newznab');
+  expect(await state(), 'a torrent client is not offered to a newznab indexer').toEqual({
+    disabled: true,
+    hidden: true,
+  });
+  await expect(clients).toHaveValue('');
+
+  // And back.
+  await kind.selectOption('torznab');
+  expect(await state(), 'offered again once the indexer is torznab').toEqual({
+    disabled: false,
+    hidden: false,
+  });
+});
+
+// The download client form changes shape with its Kind: SABnzbd takes
+// an API key and no username, Deluge a password and no username, and
+// the names and hints of the fields follow. The form arrives rendered
+// for its kind; when the user picks another one, settings.js rewrites
+// it from `data-` attributes the server put on the picked option.
+// There is one copy of that text, in the handler. The script used to
+// hold a second one, so the handler tests cannot show that the two
+// agree on screen; this does.
+test('download_client_form_follows_its_kind', async ({ page }) => {
+  await page.goto('/settings?tab=downloads');
+  await assertHtmxLoaded(page);
+  await exec(page, 'openDcAddModal();');
+
+  const form = page.locator('#dc-modal-body form');
+  const kind = form.locator('select[name="kind"]');
+  await kind.waitFor({ state: 'attached', timeout: 5000 });
+  const secretLabel = form.locator('[data-dc-password-label]');
+  const secret = form.locator('[data-dc-password-input]');
+  const username = form.locator('[data-dc-username-group]');
+
+  // As rendered: a qBittorrent form.
+  await expect(kind).toHaveValue('qbittorrent');
+  await expect(secretLabel).toHaveText('Password');
+  await expect(secret).toHaveAttribute('type', 'password');
+  await expect(username).toBeVisible();
+  await expect(form.locator('[data-dc-label-label]')).toHaveText('Category');
+
+  // SABnzbd: the secret is an API key, typed in the open, and there is
+  // no username. The words come from the option, so "undefined" here
+  // would mean an attribute the script reads is not being rendered.
+  await kind.selectOption('sabnzbd');
+  await expect(secretLabel).toHaveText('API Key');
+  await expect(secret).toHaveAttribute('type', 'text');
+  await expect(username).toBeHidden();
+  await expect(form.locator('[data-dc-url-hint]')).toContainText('SABnzbd');
+  await expect(form.locator('[data-dc-password-hint]')).toContainText('API key');
+  await expect(form).not.toContainText('undefined');
+
+  // Deluge: a password again, still no username, and a Label.
+  await kind.selectOption('deluge');
+  await expect(secretLabel).toHaveText('Password');
+  await expect(secret).toHaveAttribute('type', 'password');
+  await expect(username).toBeHidden();
+  await expect(form.locator('[data-dc-label-label]')).toHaveText('Label');
+  await expect(form.locator('[data-dc-url-input]')).toHaveAttribute(
+    'placeholder',
+    'http://localhost:8112',
+  );
+
+  // And back to where it started.
+  await kind.selectOption('qbittorrent');
+  await expect(username).toBeVisible();
+  await expect(form.locator('[data-dc-label-label]')).toHaveText('Category');
+  await expect(form).not.toContainText('undefined');
+});
+
+// The same for the indexer form's two kinds: the API key hint names
+// the protocol, and the URL placeholder follows it.
+test('indexer_form_copy_follows_its_kind', async ({ page }) => {
+  await page.goto('/settings?tab=indexers');
+  await assertHtmxLoaded(page);
+  await exec(page, 'openIndexerAddModal();');
+
+  const form = page.locator('#indexer-modal-body form');
+  const kind = form.locator('select[name="kind"]');
+  await kind.waitFor({ state: 'attached', timeout: 5000 });
+  const hint = form.locator('[data-indexer-api-key-hint]');
+  const url = form.locator('[data-indexer-url-input]');
+
+  await expect(kind).toHaveValue('torznab');
+  await expect(hint).toContainText('torznab spec');
+  await expect(url).toHaveAttribute('placeholder', 'https://prowlarr.local/{N}/api');
+
+  await kind.selectOption('newznab');
+  await expect(hint).toContainText('newznab spec');
+  await expect(url).toHaveAttribute('placeholder', 'https://nzb.indexer.example/api');
+
+  await kind.selectOption('torznab');
+  await expect(hint).toContainText('torznab spec');
+  await expect(url).toHaveAttribute('placeholder', 'https://prowlarr.local/{N}/api');
+});

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">
+  <!-- The source of apple-touch-icon.png: the same mark as favicon.svg
+       with room around it, on a square the platform rounds itself. -->
+  <rect width="180" height="180" fill="#1e1e28"/>
+  <path transform="translate(34 34) scale(8)" fill="#cba6f7" d="M0 0h14v14h-2V2H5v12H3V2H2v12H0zM6 3h2v11H6zM9 3h2v11H9z"/>
+</svg>

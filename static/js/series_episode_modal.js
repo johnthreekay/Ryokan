@@ -70,7 +70,7 @@ function showEpisodeDetail(epNum, btn) {
         '<div class="ep-detail-row"><span class="ep-detail-label">Size</span><span class="ep-detail-value ep-detail-size-value">' + escHtml(size || '—') + '</span></div>' +
         '</div>' +
         '<div class="ep-detail-row" id="grab-history-section" style="margin-top:16px"><span class="ep-detail-label">Grab History</span><div id="grab-history-body" style="margin-top:6px;color:var(--text-dim);font-size:12px">Loading…</div></div>';
-    modal.style.display = 'flex';
+    window.ryokanModal.open(modal);
     // Now that the modal is open, sync the footer Delete File and
     // Cancel-Pending button visibilities. Both helpers gate on
     // `modal.style.display === 'flex'`, so calling them before the
@@ -160,7 +160,7 @@ function grabStateCell(entry, item) {
     }
     // Still downloading: the grab's own state, with the client's numbers under it.
     let detail = label.key === 'downloading' ? pct : label.text.toLowerCase() + ' at ' + pct;
-    if (label.key === 'downloading' && item.speed > 0) detail += ' · ' + formatBytes(item.speed) + '/s';
+    if (label.key === 'downloading' && item.speed > 0) detail += ', ' + formatBytes(item.speed) + '/s';
     return { cls: dbClass, text: entry.state, title: '', detail: detail };
 }
 
@@ -241,7 +241,7 @@ function renderGrabHistory(entries, epNum) {
             <td style="white-space:nowrap;color:var(--text-dim)">${escHtml(e.grabbed_at)}</td>
             <td class="${st.cls}" data-history-id="${e.id}"${st.title ? ` title="${escHtml(st.title)}"` : ''}>${escHtml(st.text)}${st.detail ? `<div class="grab-state-detail">${escHtml(st.detail)}</div>` : ''}</td>
             <td>${canFail ? `
-                <button class="btn-mark-failed" onclick="markEpisodeFailed(${e.id}, ${epNum}, this)">Mark Failed</button>
+                <button class="btn btn-sm btn-flat btn-flat-danger" onclick="markEpisodeFailed(${e.id}, ${epNum}, this)">Mark Failed</button>
             ` : ''}</td>
         </tr>`;
     }
@@ -312,7 +312,7 @@ function markEpisodeFailed(historyId, epNum, btn) {
                     kind: 'success',
                     category: 'auto_search',
                     title: `Episode ${epNum} re-grabbed`,
-                    body: first.release_title + (first.release_group ? ' · ' + first.release_group : ''),
+                    body: first.release_title + (first.release_group ? ' (' + first.release_group + ')' : ''),
                 });
             } else {
                 window.ryokanToast({
@@ -447,7 +447,7 @@ async function cancelPendingEpisode() {
             let data = {};
             try { data = await r.json(); } catch (_) {}
             if (!r.ok) throw new Error(data.message || 'Cancel failed');
-            document.getElementById('ep-detail-modal').style.display = 'none';
+            window.ryokanModal.close('ep-detail-modal');
             updateEpisodeRow(epNum, 'deleted');
             refreshEpisodeRows({ force: true });
             window.ryokanToast({
@@ -468,8 +468,3 @@ async function cancelPendingEpisode() {
         });
 }
 
-function closeEpisodeDetail(e) {
-    const modal = document.getElementById('ep-detail-modal');
-    if (e && e.target !== modal) return;
-    modal.style.display = 'none';
-}

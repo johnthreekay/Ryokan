@@ -1,27 +1,26 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 {# Per-page CSS now bundled in base.html — see comment there. #}
 
 {% block title %} - Calendar{% endblock %}
 
 {% block content %}
-<div class="page-header calendar-page-header">
+{# The page toolbar (`.page-toolbar`, topbar.css): the page's name, and
+   at its right end the page's one tool. iCal Link opens the dialog
+   with the subscription address (calendar.js finds the button by its
+   id). Then the content at the toolbar's left edge (`.subpage`), not
+   in the centered column these pages had. #}
+<div class="page-toolbar">
     <h2>Calendar</h2>
-    {# Sonarr-style "iCal Link" icon button. Opens a modal with the
-       subscription URL helper. Hidden when no calendar-scoped key
-       exists (the create-key prompt lives inside the modal anyway,
-       but if the user has zero keys total there's nothing to
-       compose, so the button just routes them to the API Keys
-       tab). #}
-    <button type="button"
-            class="btn btn-ghost calendar-ical-btn"
-            id="calendar-ical-btn"
-            title="Subscribe by URL"
-            aria-label="iCal Link">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></svg>
-        <span>iCal Link</span>
-    </button>
+    <div class="page-toolbar-end">
+        <button type="button" class="btn btn-flat btn-sm" id="calendar-ical-btn" title="Subscribe by URL">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></svg>
+            <span>iCal Link</span>
+        </button>
+    </div>
 </div>
 
+<div class="subpage">
 <div class="calendar-toolbar">
     {# HTMX-driven range toggle. Each tab's hx-get fetches the
        partial (handler branches on HxRequest) and swaps it into
@@ -93,26 +92,19 @@
 {%~ include "partials/calendar/list.html" ~%}
 {% endif %}
 </div>
+</div>{# /.subpage #}
 
 {# Subscribe modal — opened by the "iCal Link" button in the
    page header. Sonarr-style: the URL helper is one click away
    from the calendar surface but doesn't take vertical space on
    the page when not needed. #}
-<div class="modal-backdrop" id="calendar-subscribe-modal" style="display:none"
-     role="dialog" aria-modal="true" aria-labelledby="calendar-subscribe-modal-title">
-    <div class="modal" style="max-width: 560px">
-        <div class="modal-header">
-            <h3 id="calendar-subscribe-modal-title">iCal subscription</h3>
-            <button class="btn-icon" type="button" data-modal-close="calendar-subscribe-modal" aria-label="Close">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
-        </div>
+{% call ui::modal("calendar-subscribe-modal", "iCal subscription") %}
         <div class="api-keys-form" style="padding: 4px 0 12px">
             {% if calendar_keys.is_empty() %}
             <div class="api-keys-form-row">
-                <p class="form-hint">
-                    No <code>calendar</code>-scoped API keys configured. Create one on the
-                    <a class="link-accent" href="/settings?tab=api_keys">API Keys tab</a>
+                <p class="modal-message">
+                    No <code>calendar</code>-scoped API keys configured. Create one under
+                    <a class="link-accent" href="/settings?tab=api_keys">Settings &rarr; API Keys</a>
                     to subscribe.
                 </p>
             </div>
@@ -155,8 +147,7 @@
             </div>
             {% endif %}
         </div>
-    </div>
-</div>
+{% endcall %}
 
 {% endblock %}
 

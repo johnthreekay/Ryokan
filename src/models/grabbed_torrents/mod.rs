@@ -964,6 +964,51 @@ pub async fn is_known_hash(db: &SqlitePool, info_hash: &str) -> bool {
     .is_some()
 }
 
+/// The state of the newest grab of each of `hashes`: `pending`,
+/// `imported` or `failed` (the blocklist), keyed by the hash in lower
+/// case. A hash the table has never held is left out, and so is one
+/// whose newest grab is `removed` or `replaced` (unless an older grab
+/// of it is still on the blocklist): the Search page marks its results
+/// from this, and those two leave nothing to say.
+pub async fn states_for_hashes(
+    db: &SqlitePool,
+    hashes: &[String],
+) -> std::collections::HashMap<String, String> {
+    let wanted: Vec<String> = hashes
+        .iter()
+        .filter(|h| !h.is_empty())
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    if wanted.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let placeholders = vec!["?"; wanted.len()].join(",");
+    let sql = format!(
+        "SELECT lower(hash), state FROM grabbed_torrents \
+         WHERE lower(hash) IN ({placeholders}) ORDER BY id"
+    );
+    let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+    for hash in &wanted {
+        query = query.bind(hash);
+    }
+    let mut states = std::collections::HashMap::new();
+    // Oldest first, so the newest grab of a hash is the one kept. A
+    // `removed` or `replaced` grab has nothing to say itself, but it
+    // does not lift a block an older row still holds: the release was
+    // shown with no tag while `is_blocklisted` (any `failed` row) went
+    // on refusing it on every automatic path. Unblocking turns the
+    // `failed` rows into `replaced`, so a release the user let back in
+    // loses the tag as before.
+    for (hash, state) in query.fetch_all(db).await.unwrap_or_default() {
+        if matches!(state.as_str(), "pending" | "imported" | "failed") {
+            states.insert(hash, state);
+        } else if states.get(&hash).map(String::as_str) != Some("failed") {
+            states.remove(&hash);
+        }
+    }
+    states
+}
+
 /// Resolve a grab's `download_client_id` by hash. Used by the
 /// queue-action endpoints (pause/resume/delete) so a SAB job's
 /// nzo_id routes to the SAB client and a qBit hash routes to qBit
@@ -1614,6 +1659,26 @@ pub async fn delete_all_for_series(db: &SqlitePool, series_id: i64) -> Result<u6
         .bind(series_id)
         .execute(db)
         .await?;
+    Ok(result.rows_affected())
+}
+
+/// A series' downloads are gone but the series stays (its files were
+/// deleted from the library page): the grabs that were live are marked
+/// `removed`, like a download the user deleted in the client. Unlike
+/// [`delete_all_for_series`] the rows stay, so the history keeps its
+/// trail and the `failed` rows, which are the series' blocklist, keep
+/// blocking.
+pub async fn mark_live_removed_for_series(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'removed'
+         WHERE series_id = ? AND state IN ('pending', 'imported')",
+    )
+    .bind(series_id)
+    .execute(db)
+    .await?;
     Ok(result.rows_affected())
 }
 

@@ -647,7 +647,7 @@ fn should_persist_detail_cache_real_anilist_id_requires_match() {
 
 #[test]
 fn normalize_system_tab_known_tabs_pass_through() {
-    for tab in ["debug", "rss", "tasks", "review", "credits"] {
+    for tab in ["debug", "rss", "tasks", "review"] {
         assert_eq!(
             crate::handlers::system::normalize_system_tab_for_test(Some(tab.into())),
             tab
@@ -819,4 +819,201 @@ async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() 
     assert_eq!(unaired_of(&episodes), (1..=13).collect::<Vec<_>>());
 
     std::fs::remove_dir_all(&media_root).ok();
+}
+
+// ── The library grid ──
+
+async fn library_page(state: &crate::AppState, sort: Option<&str>) -> String {
+    index(
+        State(state.clone()),
+        Query(LibraryIndexQuery {
+            sort: sort.map(str::to_string),
+            ..Default::default()
+        }),
+    )
+    .await
+    .0
+}
+
+/// The card lost its tag row in the redesign, the user's own score
+/// with it, while the Sort menu kept "My score": the grid could be
+/// put in an order no card explained.
+#[tokio::test]
+async fn cards_show_the_user_s_score_only_while_sorted_by_it() {
+    let db = crate::test_support::in_memory_pool().await;
+    crate::models::external_accounts::link(
+        &db,
+        crate::models::external_accounts::LinkRequest {
+            provider: crate::models::external_accounts::PROVIDER_ANILIST.to_string(),
+            provider_user_id: "1".to_string(),
+            username: "u".to_string(),
+            access_token: "tok".to_string(),
+            refresh_token: String::new(),
+            access_token_expires_at: None,
+            score_format: "POINT_10".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let rated = crate::test_support::seed_series(&db, 1, "Rated").await;
+    crate::test_support::seed_series(&db, 2, "Unrated").await;
+    sqlx::query("UPDATE series SET user_score = 8 WHERE id = ?")
+        .bind(rated)
+        .execute(&db)
+        .await
+        .unwrap();
+    let state = crate::test_support::build_test_app_state(db, None);
+
+    let by_score = library_page(&state, Some("score")).await;
+    assert!(by_score.contains("library-grid-scores"), "{by_score}");
+    assert_eq!(
+        by_score.matches("tag-user-score").count(),
+        1,
+        "the rated series shows its score, the unrated one nothing"
+    );
+    assert!(by_score.contains("You: 8"), "{by_score}");
+
+    for sort in [None, Some("title_asc")] {
+        let page = library_page(&state, sort).await;
+        assert!(!page.contains("library-grid-scores"), "{sort:?}");
+        assert!(!page.contains("tag-user-score"), "{sort:?}");
+    }
+}
+
+/// A grab ahead of the first air date has no "N of M aired" to give;
+/// the rewritten label said "0 of 0 aired episodes on disk".
+#[tokio::test]
+async fn a_download_before_anything_has_aired_is_just_downloading() {
+    let db = crate::test_support::in_memory_pool().await;
+    let id = crate::test_support::seed_series(&db, 1, "Not Out Yet").await;
+    crate::models::episode_tags::record_grab(
+        &db,
+        id,
+        1,
+        &crate::services::source::ClassificationResult::unknown(),
+        "[Group] Not Out Yet - 01",
+        "Group",
+        0,
+        false,
+    )
+    .await
+    .unwrap();
+    let state = crate::test_support::build_test_app_state(db, None);
+    let page = library_page(&state, None).await;
+    assert!(page.contains(r#"title="Downloading""#), "{page}");
+    assert!(!page.contains("0 of 0"), "{page}");
+}
+
+async fn library_filtered(state: &crate::AppState, filter: &str) -> String {
+    index(
+        State(state.clone()),
+        Query(LibraryIndexQuery {
+            filter: Some(filter.to_string()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .0
+}
+
+/// A series row with an episode count and a status, and which of its
+/// episodes are monitored.
+async fn seed_counted(
+    db: &sqlx::SqlitePool,
+    anilist_id: i64,
+    title: &str,
+    episodes: Option<i32>,
+    status: &str,
+    monitored: &[i32],
+) -> i64 {
+    let id = crate::test_support::seed_series(db, anilist_id, title).await;
+    sqlx::query("UPDATE series SET episodes = ?, status = ?, monitor_mode = 'future' WHERE id = ?")
+        .bind(episodes)
+        .bind(status)
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+    let states: Vec<_> = (1..=episodes.unwrap_or(0))
+        .map(|n| crate::models::monitoring::EpisodeMonitorState {
+            episode_number: n,
+            monitored: monitored.contains(&n),
+        })
+        .collect();
+    crate::models::monitoring::replace_series_states(db, id, &states)
+        .await
+        .unwrap();
+    id
+}
+
+/// What "missing" means on a card, and what the Filter menu's Missing
+/// episodes keeps. Two things were wrong: a series with a download in
+/// flight dropped out of the filter (it went by the bar's color, and
+/// purple outranks red), and a series whose missing episodes nobody had
+/// asked for (everything before the join point under `future`) was red
+/// and listed, while the Wanted page had nothing for it.
+#[tokio::test]
+async fn missing_goes_by_monitored_episodes_whatever_the_bar_shows() {
+    let db = crate::test_support::in_memory_pool().await;
+    // Five aired, none here. Episodes 4 and 5 are wanted; 5 is
+    // downloading, so the bar is purple, and 4 is still missing.
+    let downloading = seed_counted(&db, 1, "Downloading One", Some(5), "FINISHED", &[4, 5]).await;
+    crate::models::episode_tags::record_grab(
+        &db,
+        downloading,
+        5,
+        &crate::services::source::ClassificationResult::unknown(),
+        "[Group] Downloading One - 05",
+        "Group",
+        0,
+        false,
+    )
+    .await
+    .unwrap();
+    // Five aired, none here, none wanted.
+    seed_counted(&db, 2, "Nobody Asked", Some(5), "FINISHED", &[]).await;
+    // Five aired, none here, all wanted.
+    seed_counted(
+        &db,
+        3,
+        "Plainly Missing",
+        Some(5),
+        "FINISHED",
+        &[1, 2, 3, 4, 5],
+    )
+    .await;
+    let state = crate::test_support::build_test_app_state(db, None);
+
+    let all = library_filtered(&state, "").await;
+    assert!(all.contains("card-progress-downloading"), "{all}");
+    assert!(
+        all.contains("Missing episodes, not monitored: 0 of 5"),
+        "aired episodes nobody asked for are orange, not red: {all}"
+    );
+    assert!(all.contains("Missing episodes, monitored: 0 of 5"), "{all}");
+
+    let missing = library_filtered(&state, "missing").await;
+    assert!(
+        missing.contains("Downloading One"),
+        "one episode in flight does not hide the one still missing: {missing}"
+    );
+    assert!(missing.contains("Plainly Missing"), "{missing}");
+    assert!(
+        !missing.contains("Nobody Asked"),
+        "nothing wanted is missing here, as on the Wanted page: {missing}"
+    );
+}
+
+/// A finished series no provider has given an episode count for has
+/// nothing to count against. The bar said "Ended: all 0 episodes
+/// downloaded", in green, with nothing on disk.
+#[tokio::test]
+async fn a_finished_series_with_no_episode_count_is_not_called_complete() {
+    let db = crate::test_support::in_memory_pool().await;
+    seed_counted(&db, 1, "Count Unknown", None, "FINISHED", &[]).await;
+    let state = crate::test_support::build_test_app_state(db, None);
+    let page = library_filtered(&state, "").await;
+    assert!(page.contains("No episode count known yet"), "{page}");
+    assert!(!page.contains("all 0 episodes"), "{page}");
+    assert!(!page.contains("card-progress-ended"), "{page}");
 }

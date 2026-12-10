@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 {# Modal body for the Edit flow. Returned by `GET /settings/
    indexers/{id}/edit-form` and swapped into `#indexer-modal-body`
    (innerHTML) when the user clicks an existing-indexer card.
@@ -21,15 +22,15 @@
                    form — the relabel helper in static/js/settings.js
                    wires both via this attribute. #}
                 <select id="indexer-edit-kind-{{ row.id }}" name="kind" data-indexer-kind-select>
-                    <option value="torznab" {% if row.kind == "torznab" %}selected{% endif %}>torznab</option>
-                    <option value="newznab" {% if row.kind == "newznab" %}selected{% endif %}>newznab</option>
+                    {%- let indexer_selected_kind = row.kind.as_str() %}
+                    {% include "partials/settings/indexers/kind_options.html" %}
                 </select>
             </div>
         </div>
 
         <div class="form-group">
             <label for="indexer-edit-url-{{ row.id }}">URL</label>
-            <input id="indexer-edit-url-{{ row.id }}" type="url" name="url" required value="{{ row.url }}" data-indexer-url-input>
+            <input id="indexer-edit-url-{{ row.id }}" type="url" name="url" required value="{{ row.url }}" placeholder="{{ crate::handlers::settings::indexers::url_placeholder_for_kind(row.kind.as_str()) }}" data-indexer-url-input>
         </div>
 
         <div class="form-group">
@@ -64,7 +65,7 @@
         <div class="form-group">
             <label for="indexer-edit-categories-{{ row.id }}">Categories</label>
             <input id="indexer-edit-categories-{{ row.id }}" type="text" name="categories" value="{{ row.categories }}" placeholder="automatic" data-indexer-categories-input>
-            <span class="form-hint">Comma separated ids. Blank asks for what each series needs, from what this indexer offers.</span>
+            <span class="form-hint">Comma separated ids. Blank asks for what each series needs.</span>
             {% if !reported_categories.is_empty() %}
             {# What the cached caps report, folded away; a chip toggles
                its id in the field (static/js/settings.js). #}
@@ -93,14 +94,14 @@
                 <input id="indexer-edit-ratio-{{ row.id }}" type="number" name="seed_ratio" step="0.1" min="0"
                        value="{% if let Some(r) = row.seed_ratio %}{{ r }}{% endif %}"
                        placeholder="(client default)">
-                <span class="form-hint">Per-torrent seed ratio passed to the download client at add time. Blank inherits the client's global default.</span>
+                <span class="form-hint">Blank uses the client's own.</span>
             </div>
             <div class="form-group">
                 <label for="indexer-edit-seed-time-{{ row.id }}">Seed Time (minutes)</label>
                 <input id="indexer-edit-seed-time-{{ row.id }}" type="number" name="seed_time_minutes" min="0"
                        value="{% if let Some(m) = row.seed_time_minutes %}{{ m }}{% endif %}"
                        placeholder="(client default)">
-                <span class="form-hint">Per-torrent minimum seed time. Blank inherits the client's global default.</span>
+                <span class="form-hint">Blank uses the client's own.</span>
             </div>
         </div>
 
@@ -114,20 +115,12 @@
         <input type="hidden" name="enabled" value="on">
 
         <div class="setting-rows">
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Private tracker</span>
-                    <span class="setting-row-desc">Each series opts in to upgrades from private trackers on its own page.</span>
-                </span>
+            {% call ui::setting_row("Private tracker", "Each series opts in to upgrades from private trackers on its own page.") %}
                 <input type="checkbox" name="is_private_tracker" {% if row.is_private_tracker %}checked{% endif %}>
-            </label>
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Enable RSS auto-sync</span>
-                    <span class="setting-row-desc">Poll this indexer's feed on every RSS sync.</span>
-                </span>
+            {% endcall %}
+            {% call ui::setting_row("Enable RSS auto-sync") %}
                 <input type="checkbox" name="rss_enabled" {% if row.rss_enabled %}checked{% endif %}>
-            </label>
+            {% endcall %}
         </div>
 
         <div class="form-group">
@@ -142,7 +135,7 @@
                 </option>
                 {% endfor %}
             </select>
-            <span class="form-hint">Send this indexer's grabs to one client. Torznab indexers take torrent clients, newznab indexers take usenet clients.</span>
+            <span class="form-hint">Torznab indexers take torrent clients, newznab indexers usenet clients.</span>
         </div>
     </div>
     <div class="modal-footer">
@@ -156,7 +149,7 @@
                 hx-disable="this"
                 onclick="ryokanWaitForIndexerTest(this)">Test</button>
         <span style="margin-right:auto"></span>
-        <button type="button" class="btn btn-secondary" onclick="closeIndexerModal()">Cancel</button>
+        <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Save changes</button>
     </div>
 </form>

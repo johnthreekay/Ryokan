@@ -135,6 +135,13 @@ function recycleDeleteNow(id) {
     });
 }
 
+// The Empty button's words. It is a toolbar button, an icon beside a
+// `.btn-label`, so only the label is rewritten while it works.
+function recycleSetEmptyLabel(btn, text) {
+    var label = btn.querySelector('.btn-label') || btn;
+    label.textContent = text;
+}
+
 function recycleEmpty(btn) {
     if (recycleInFlight || !window.ryokanConfirm) return;
     var countEl = document.getElementById('recycle-total-entries');
@@ -150,7 +157,7 @@ function recycleEmpty(btn) {
     }).then(function (result) {
         if (!result || !result.ok) return;
         recycleInFlight = true;
-        if (btn) { btn.disabled = true; btn.textContent = 'Emptying...'; }
+        if (btn) { btn.disabled = true; recycleSetEmptyLabel(btn, 'Emptying...'); }
         return recyclePost('/api/library/recycle/empty')
             .then(function (res) {
                 if (res.body && res.body.ok) {
@@ -166,7 +173,7 @@ function recycleEmpty(btn) {
             })
             .then(function () {
                 recycleInFlight = false;
-                if (btn) { btn.textContent = 'Empty recycle bin'; btn.disabled = false; recycleRefreshSummary(); }
+                if (btn) { recycleSetEmptyLabel(btn, 'Empty recycle bin'); btn.disabled = false; recycleRefreshSummary(); }
             });
     });
 }

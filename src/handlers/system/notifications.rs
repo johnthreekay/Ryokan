@@ -256,41 +256,32 @@ fn event_label(kind: &str) -> &'static str {
         "Imported" => "Imported",
         "ImportFailed" => "Import failed",
         "Misgrabbed" => "Misgrab detected",
-        "ClassifierNeedsReview" => "Classifier needs review",
+        "ClassifierNeedsReview" => "Needs review",
         "IndexerDown" => "Indexer down",
         "DownloadClientUnreachable" => "Download client unreachable",
-        "ExternalSyncReLinkRequired" => "Re-link required",
-        "Health" => "Health (test)",
+        "ExternalSyncReLinkRequired" => "Account re-link required",
+        "Health" => "Test",
         _ => "Unknown",
     }
 }
 
-/// One-liner describing when each event fires; rendered as the
-/// small-text hint under the checkbox label. Calibrated against the
-/// gh-118 issue body to set the user's expectation for noise level.
+/// What the name does not say: what the event is, where the word is
+/// Ryokan's own, and how often it can fire. Empty where the name is
+/// enough ("Imported"). They used to explain the mechanism behind each
+/// event ("Per-indexer 1h dedup so a broken indexer doesn't spam every
+/// tick").
 fn event_description(kind: &str) -> &'static str {
     match kind {
-        "Grabbed" => "A release was sent to the download client.",
-        "Imported" => "A file was hardlinked / copied / moved into the library.",
-        "ImportFailed" => "Post-processing couldn't import a file.",
-        "Misgrabbed" => {
-            "The files inside a grab named a different series. Ryokan removed and blocklisted it, or flagged it when auto-remove is off."
-        }
+        "Misgrabbed" => "A download's files belonged to another series.",
         "ClassifierNeedsReview" => {
-            "Quality classifier flagged a low-confidence verdict. Can be noisy during reclassify sweeps."
+            "Ryokan was unsure of a file's source or resolution. Noisy while a library is being classified."
         }
-        "IndexerDown" => {
-            "An indexer's RSS poll returned an error (rate-limit cooldowns are suppressed). Per-indexer 1h dedup so a broken indexer doesn't spam every tick."
-        }
-        "DownloadClientUnreachable" => {
-            "The Settings status probe couldn't reach the download client. Per-client 1h dedup so a refreshed Connections page doesn't fire repeatedly."
-        }
+        "IndexerDown" => "At most once an hour for each indexer.",
+        "DownloadClientUnreachable" => "At most once an hour for each client.",
         "ExternalSyncReLinkRequired" => {
-            "Your AniList or MyAnimeList token expired and a re-link is needed."
+            "The linked AniList or MyAnimeList account stopped working."
         }
-        "Health" => {
-            "Synthetic event used by the Send test button. Default-off; opt in if you want the test to fire through the per-event filter too."
-        }
+        "Health" => "What Send test sends.",
         _ => "",
     }
 }
@@ -441,7 +432,7 @@ pub async fn notifications_upsert(
     // HTMX path: render the section partial in place. The
     // `outerHTML` swap on `#notif-section` closes the modal (lives
     // inside the swapped fragment) and refreshes the card grid in
-    // one shot — no manual `closeNotificationModal()` call needed.
+    // one shot — no script has to close the dialog.
     // Plain form-POST path: redirect back to the tab with a toast.
     if is_htmx {
         let providers = load_provider_views(&state.db).await;

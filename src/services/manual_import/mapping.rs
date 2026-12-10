@@ -232,6 +232,7 @@ mod tests {
             resolved_by_id: false,
             mapping_note: None,
             search_results: Vec::new(),
+            monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
         }
     }
 
@@ -629,6 +630,7 @@ mod absolute_tests {
             resolved_by_id: false,
             mapping_note: None,
             search_results: Vec::new(),
+            monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
         };
         // Fits: no fetch, no change (a fetch here would hit the
         // network, so this doubles as a guard on the trigger).

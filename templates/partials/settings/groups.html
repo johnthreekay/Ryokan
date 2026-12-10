@@ -1,6 +1,7 @@
+{% import "ui.html" as ui %}
     {# Per-tab toast — see settings.html comment for the rationale. #}
     {% if let Some(msg) = message %}
-    <div class="alert alert-success" data-ryokan-toast="success" data-ryokan-toast-title="Release Groups">{{ msg }}</div>
+    <div data-ryokan-toast="success" data-ryokan-toast-title="Release Groups" hidden>{{ msg }}</div>
     {% endif %}
     {% if let Some(err) = error %}
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Release Groups">{{ err }}</div>
@@ -10,16 +11,15 @@
        scrolling under a sticky table header over the band when the
        scroll box sits inside a fieldset, and this tab holds the one
        scrolling table on Settings. #}
-    <div class="cf-section">
-        <h3>Release Group Source Map</h3>
-        <p class="form-hint">Tells Ryokan which source a release group usually uses, for files whose names do not say (SubsPlease is WEB, VCB-Studio is BD). Your edits are kept across restarts.</p>
+    {% call ui::card("Release Group Source Map") %}
+        <p class="form-hint">The source each release group usually releases, for files whose names do not say.</p>
 
         {% if !suggestions.is_empty() %}
         {# Suggested mappings — promoted to the top so the user sees
            what's actionable without scrolling past the (long)
            current-entries table. #}
         <div class="settings-label">Suggested mappings ({{ suggestions.len() }})</div>
-        <p class="form-hint">Suggested from your own overrides. Accept one to add it to the table.</p>
+        <p class="form-hint">From your own overrides.</p>
         <div class="rss-table-wrap group-table-wrap">
         <table class="rss-table group-source-table">
             <thead>
@@ -60,12 +60,11 @@
         </div>
         {% endif %}
 
-        {# Current entries comes BEFORE the Add form.
-           The previous layout sandwiched the Add form between the
-           Suggestions and Current Entries tables, breaking the
-           visual flow + hiding the bulk of the data behind a long
-           scroll. Now the data is the prominent content; Add lives
-           at the bottom where it doesn't interrupt scanning. #}
+        {# A row is edited from the row: its pencil opens the dialog
+           below with the row's values, and the toolbar's Add Group
+           opens it empty. There used to be one "Add or Update Group"
+           form under the table, and changing a group meant typing its
+           name there again. #}
         <div class="settings-label">Current entries ({{ groups.len() }})</div>
         <div class="rss-table-wrap group-table-wrap">
         <table class="rss-table group-source-table">
@@ -88,13 +87,21 @@
                     <td>{{ group.notes }}</td>
                     <td>{% if group.is_user_edit %}<span class="log-badge tag-origin-user">user</span>{% else %}<span class="log-badge tag-origin-seed">seed</span>{% endif %}</td>
                     <td>
+                        <button type="button" class="icon-btn" data-modal-open="group-edit-modal"
+                                data-group-name="{{ group.group_name }}"
+                                data-group-source="{{ group.source.as_str()|lowercase }}"
+                                data-group-confidence="{{ group.confidence }}"
+                                data-group-notes="{{ group.notes }}"
+                                title="Edit {{ group.group_name }}" aria-label="Edit {{ group.group_name }}">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                        </button>
                         <form method="post" action="/settings/groups/delete" class="group-delete-form"
                               hx-post="/settings/groups/delete"
                               hx-target="closest tr"
                               hx-swap="outerHTML">
                             <input type="hidden" name="group_name" value="{{ group.group_name }}">
-                            <button type="submit" class="btn btn-ghost btn-sm" title="Delete {{ group.group_name }}" aria-label="Delete {{ group.group_name }}">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+                            <button type="submit" class="btn-icon-danger" title="Delete {{ group.group_name }}" aria-label="Delete {{ group.group_name }}">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
                             </button>
                         </form>
                     </td>
@@ -103,35 +110,37 @@
             </tbody>
         </table>
         </div>
-    </div>
+    {% endcall %}
 
-    <div class="cf-section">
-        <h3>Add or Update Group</h3>
-        <form method="post" action="/settings/groups" class="settings-form group-upsert-form">
-            <div class="form-group">
-                <label for="new_group_name">Group Name</label>
-                <input type="text" name="group_name" id="new_group_name" required placeholder="e.g. SubsPlease">
-                <span class="form-hint">Submitting an existing group name updates that row instead of creating a new one.</span>
+    {# Add and edit share this dialog. `settings.js` fills it when it
+       opens: from the pressed row's `data-group-*`, or empty for the
+       toolbar's Add Group. A group's name is its key, so an edit shows
+       it and does not let it be changed. #}
+    {% call ui::modal("group-edit-modal", "Add group", box_class = "modal-sm") %}
+        <form method="post" action="/settings/groups" class="dc-modal-form" id="group-edit-form">
+            <div class="modal-body">
+                {% call ui::field("Group Name", for_id = "group_edit_name") %}
+                    <input type="text" name="group_name" id="group_edit_name" required placeholder="SubsPlease" autocomplete="off" autofocus>
+                {% endcall %}
+                {% call ui::field("Source", for_id = "group_edit_source") %}
+                    <select name="source" id="group_edit_source">
+                        <option value="web">WEB</option>
+                        <option value="bluray">BD</option>
+                        <option value="dvd">DVD</option>
+                        <option value="hdtv">HDTV</option>
+                        <option value="tv">TV</option>
+                    </select>
+                {% endcall %}
+                {% call ui::field("Confidence", for_id = "group_edit_confidence", field_hint = "0 to 1. The built-in groups use about 0.95.") %}
+                    <input type="number" name="confidence" id="group_edit_confidence" min="0" max="1" step="0.05" value="0.95" required>
+                {% endcall %}
+                {% call ui::field("Notes", for_id = "group_edit_notes") %}
+                    <input type="text" name="notes" id="group_edit_notes" autocomplete="off">
+                {% endcall %}
             </div>
-            <div class="form-group">
-                <label for="new_group_source">Source</label>
-                <select name="source" id="new_group_source">
-                    <option value="web">WEB</option>
-                    <option value="bluray">BD</option>
-                    <option value="dvd">DVD</option>
-                    <option value="hdtv">HDTV</option>
-                    <option value="tv">TV</option>
-                </select>
+            <div class="modal-footer modal-footer-end">
+                <button type="button" class="btn btn-ghost" data-modal-close="group-edit-modal">Cancel</button>
+                <button type="submit" class="btn btn-primary">Save</button>
             </div>
-            <div class="form-group">
-                <label for="new_group_confidence">Confidence (0.0 – 1.0)</label>
-                <input type="number" name="confidence" id="new_group_confidence" min="0" max="1" step="0.05" value="0.95" required>
-                <span class="form-hint">How strongly this mapping should weigh in classification. Defaults used by seeded groups are around 0.95.</span>
-            </div>
-            <div class="form-group">
-                <label for="new_group_notes">Notes</label>
-                <input type="text" name="notes" id="new_group_notes" placeholder="optional">
-            </div>
-            <button type="submit" class="btn btn-primary">Save Group</button>
         </form>
-    </div>
+    {% endcall %}

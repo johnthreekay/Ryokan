@@ -39,9 +39,9 @@ pub struct LibraryIndexQuery {
     #[serde(default)]
     pub list: Option<String>,
     /// `?search=<text>` library search. Case-insensitive substring
-    /// match against `title_english` / `title_romaji` /
-    /// `title_native`; composes with `list` (set both → series must
-    /// satisfy both predicates).
+    /// match against the series' titles (`shell::title_matches`: the
+    /// three languages and the stored `title`); composes with `list`
+    /// (set both → series must satisfy both predicates).
     #[serde(default)]
     pub search: Option<String>,
     /// #62 — `?sort=<key>` ordering. Currently supports
@@ -52,6 +52,38 @@ pub struct LibraryIndexQuery {
     /// `recent`.
     #[serde(default)]
     pub sort: Option<String>,
+    /// `?filter=<name>`: the Filter menu's status choices, Sonarr's
+    /// basic set (`monitored`, `unmonitored`, `continuing`, `ended`,
+    /// `missing`). Anything else is All. Composes with `list` and
+    /// `search`.
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+/// The library's address with these choices applied. Defaults are left
+/// out, so the plain library is `/`.
+fn library_href(sort: &str, list: &str, filter: &str, search: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (key, value, default) in [
+        ("sort", sort, "recent"),
+        ("list", list, ""),
+        ("filter", filter, ""),
+        ("search", search, ""),
+    ] {
+        if !value.is_empty() && value != default {
+            parts.push(format!("{key}={}", urlencoding::encode(value)));
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/?{}", parts.join("&"))
+    }
+}
+
+/// AniList's and MAL's words for a series that will air no more.
+fn series_has_ended(status: &str) -> bool {
+    matches!(status, "FINISHED" | "FINISHED_AIRING" | "CANCELLED")
 }
 
 pub async fn index(
@@ -86,15 +118,6 @@ pub async fn index(
         .map(|a| a.score_format)
         .unwrap_or_default();
 
-    // Whole-library counts for the identity row, captured BEFORE any
-    // filter mutates `library` — "31 series · 2 airing" describes the
-    // collection; the chips carry the per-scope counts.
-    let total_count = library.len();
-    let airing_count = library
-        .iter()
-        .filter(|s| matches!(s.status.as_str(), "RELEASING" | "CURRENTLY_AIRING"))
-        .count();
-
     // #62 — populate the scope-chip row + apply the active
     // filter. Names+counts are alphabetized; empty result means no
     // memberships synced yet (template hides the list chips).
@@ -128,12 +151,24 @@ pub async fn index(
     let search_query = q.search.unwrap_or_default();
     if !search_query.trim().is_empty() {
         let needle = search_query.trim().to_lowercase();
-        library.retain(|s| {
-            s.title_english.to_lowercase().contains(&needle)
-                || s.title_romaji.to_lowercase().contains(&needle)
-                || s.title_native.to_lowercase().contains(&needle)
-        });
+        library.retain(|s| super::shell::title_matches(s, &needle));
     }
+
+    // The Filter menu's status choice. Four of the five read only the
+    // series row, so they are applied here, before the folder scan
+    // below: only the cards that will be shown pay for it. "Missing"
+    // needs the card's own count and is applied after.
+    let status_filter = match q.filter.as_deref().unwrap_or("") {
+        v @ ("monitored" | "unmonitored" | "continuing" | "ended" | "missing") => v,
+        _ => "",
+    };
+    library.retain(|s| match status_filter {
+        "monitored" => s.monitor_mode != "none",
+        "unmonitored" => s.monitor_mode == "none",
+        "continuing" => !series_has_ended(&s.status),
+        "ended" => series_has_ended(&s.status),
+        _ => true,
+    });
 
     // #62 — sort-by-user-score. SQL already returned series
     // ordered by added_at DESC ("recent"); this is an opt-in
@@ -216,10 +251,8 @@ pub async fn index(
         _ => "recent".to_string(),
     };
 
-    // Decompose the canonical sort value into the key+direction pair
-    // the two-part sort control renders. Recomposition happens in
-    // static/js/index.js (librarySortNavigate); the canonical values
-    // in the URL and handler are unchanged.
+    // The canonical sort value as the key and direction the Sort menu
+    // shows: which row is active, and which way it is ordered now.
     let (sort_key, sort_desc) = match sort_value.as_str() {
         "oldest" => ("recent", false),
         "title_asc" => ("title", false),
@@ -242,12 +275,14 @@ pub async fn index(
         .iter()
         .map(|s| (s.id, s.folder_name.clone()))
         .collect();
-    let (disk_map, aired_map, tag_rows) = tokio::join!(
+    let (disk_map, aired_map, tag_rows, monitored_map) = tokio::join!(
         media::scan_series_folders_batch(&media_root, folder_list),
         local_metadata::aired_episode_counts(&state.db),
         episode_tags::active_states_all_series(&state.db),
+        monitoring::get_monitored_all_series(&state.db),
     );
     let aired_map = aired_map.unwrap_or_default();
+    let monitored_map = monitored_map.unwrap_or_default();
     let mut completed_by_series: HashMap<i64, std::collections::HashSet<i32>> = HashMap::new();
     let mut downloading_series: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for (sid, ep, tag_state) in tag_rows.unwrap_or_default() {
@@ -257,7 +292,7 @@ pub async fn index(
             completed_by_series.entry(sid).or_default().insert(ep);
         }
     }
-    let cards: Vec<(series::Series, super::CardProgress)> = library
+    let mut cards: Vec<(series::Series, super::CardProgress)> = library
         .into_iter()
         .map(|s| {
             let total = i64::from(s.episodes.unwrap_or(0));
@@ -302,29 +337,71 @@ pub async fn index(
             // zero on-disk episodes — an invisible "in flight" state
             // defeats the point of the bar.
             let pct = if downloading { pct.max(6) } else { pct };
-            let (card_state, label) = if downloading {
-                if aired > 0 {
-                    (
-                        "downloading",
-                        format!(
-                            "Downloading; {} of {} aired episodes on disk",
-                            downloaded, aired
-                        ),
-                    )
-                } else {
-                    ("downloading", "Downloading".to_string())
-                }
-            } else if aired == 0 {
-                ("idle", "Nothing aired yet".to_string())
-            } else if downloaded >= aired {
+            // Aired episodes that are monitored and not here: what
+            // the Wanted page lists for the series, and what Sonarr
+            // means by "missing". An aired episode nobody asked for
+            // (everything before the join point under the default
+            // `future` mode) is absent, not missing: counting those
+            // turned a series red, and listed it under Filter >
+            // Missing, while Wanted had nothing to search for.
+            let wanted_missing = if s.monitor_mode == "none" {
+                0
+            } else {
+                monitored_map.get(&s.id).map_or(0, |eps| {
+                    eps.iter()
+                        .filter(|ep| **ep >= 1 && i64::from(**ep) <= aired && !have.contains(*ep))
+                        .count()
+                })
+            };
+            // Sonarr's key: in flight beats everything, then missing
+            // (red when a missing episode is monitored, orange when
+            // none of them is), then complete (split by whether the
+            // series is still airing).
+            let ended = series_has_ended(&s.status);
+            let (card_state, label) = if downloading && aired == 0 {
+                // A grab ahead of the first air date: no count to give.
+                ("downloading", "Downloading".to_string())
+            } else if downloading {
                 (
-                    "complete",
-                    format!("All {} aired episodes downloaded", aired),
+                    "downloading",
+                    format!("Downloading: {downloaded} of {aired} aired episodes on disk"),
+                )
+            } else if wanted_missing > 0 {
+                (
+                    "missing",
+                    format!(
+                        "Missing episodes, monitored: {downloaded} of {aired} aired episodes downloaded"
+                    ),
+                )
+            } else if downloaded < aired {
+                (
+                    "missing-unmonitored",
+                    format!(
+                        "Missing episodes, not monitored: {downloaded} of {aired} aired episodes downloaded"
+                    ),
+                )
+            } else if aired == 0 {
+                // Nothing to count against: not aired yet, or a series
+                // whose episode count no provider has given. Before
+                // the finished check, which would call the second kind
+                // "all 0 episodes downloaded".
+                (
+                    "continuing",
+                    if ended {
+                        "No episode count known yet".to_string()
+                    } else {
+                        "Continuing: nothing has aired yet".to_string()
+                    },
+                )
+            } else if ended {
+                (
+                    "ended",
+                    format!("Ended: all {aired} episodes downloaded"),
                 )
             } else {
                 (
-                    "missing",
-                    format!("{} of {} aired episodes downloaded", downloaded, aired),
+                    "continuing",
+                    format!("Continuing: all {aired} aired episodes downloaded"),
                 )
             };
             let progress = super::CardProgress {
@@ -332,12 +409,113 @@ pub async fn index(
                 downloaded,
                 aired,
                 pct,
-                monitored: s.monitor_mode != "none",
+                missing: wanted_missing > 0,
                 label,
             };
             (s, progress)
         })
         .collect();
+
+    // "Missing episodes" goes by the count, not by the bar's color: a
+    // series with one episode downloading and ten missing is purple
+    // and still has missing episodes.
+    if status_filter == "missing" {
+        cards.retain(|(_, prog)| prog.missing);
+    }
+
+    // Sort menu. A key's row applies that key's default direction
+    // (newest first, A to Z, highest score first); the active key's
+    // row links to the other direction instead, and says which way
+    // the grid is ordered now.
+    let search_text = search_query.trim();
+    let sort_row = |label: &str, key: &str, default: &str, flipped: &str, now: (&str, &str)| {
+        let active = sort_key == key;
+        let target = if active && sort_value == default {
+            flipped
+        } else {
+            default
+        };
+        super::MenuLink {
+            label: label.to_string(),
+            href: library_href(target, &custom_list_filter, status_filter, search_text),
+            active,
+            hint: if !active {
+                String::new()
+            } else if sort_desc {
+                now.0.to_string()
+            } else {
+                now.1.to_string()
+            },
+        }
+    };
+    let mut sort_links = vec![
+        sort_row(
+            "Recently added",
+            "recent",
+            "recent",
+            "oldest",
+            ("Newest first", "Oldest first"),
+        ),
+        sort_row(
+            "Title",
+            "title",
+            "title_asc",
+            "title_desc",
+            ("Z to A", "A to Z"),
+        ),
+    ];
+    if !score_format.is_empty() {
+        sort_links.push(sort_row(
+            "My score",
+            "score",
+            "score",
+            "score_asc",
+            ("Highest first", "Lowest first"),
+        ));
+    }
+
+    // Filter menu: the status choices, then the synced lists.
+    let filter_choices = [
+        ("All", ""),
+        ("Monitored only", "monitored"),
+        ("Unmonitored only", "unmonitored"),
+        ("Continuing only", "continuing"),
+        ("Ended only", "ended"),
+        ("Missing episodes", "missing"),
+    ];
+    let filter_links: Vec<super::MenuLink> = filter_choices
+        .iter()
+        .map(|(label, value)| super::MenuLink {
+            label: (*label).to_string(),
+            href: library_href(&sort_value, &custom_list_filter, value, search_text),
+            active: status_filter == *value,
+            hint: String::new(),
+        })
+        .collect();
+    let filter_label = filter_choices
+        .iter()
+        .find(|(_, value)| !value.is_empty() && *value == status_filter)
+        .map(|(label, _)| (*label).to_string())
+        .unwrap_or_default();
+    let mut list_links: Vec<super::MenuLink> = Vec::new();
+    if !list_counts.is_empty() {
+        list_links.push(super::MenuLink {
+            label: "Any list".to_string(),
+            href: library_href(&sort_value, "", status_filter, search_text),
+            active: custom_list_filter.is_empty(),
+            hint: String::new(),
+        });
+        for (name, count) in &list_counts {
+            list_links.push(super::MenuLink {
+                label: name.clone(),
+                href: library_href(&sort_value, name, status_filter, search_text),
+                active: *name == custom_list_filter,
+                hint: count.to_string(),
+            });
+        }
+    }
+    let filtered =
+        !status_filter.is_empty() || !custom_list_filter.is_empty() || !search_text.is_empty();
 
     let recycle_enabled = cfg
         .as_ref()
@@ -359,17 +537,25 @@ pub async fn index(
         title_language: cfg
             .map(|c| c.title_language)
             .unwrap_or_else(|| "english".to_string()),
+        card_score_format: if sort_key == "score" {
+            score_format
+        } else {
+            String::new()
+        },
+        sort_links,
+        filter_links,
+        list_links,
+        search_clear_href: library_href(&sort_value, &custom_list_filter, status_filter, ""),
+        clear_href: library_href(&sort_value, "", "", ""),
+        search_query: search_text.to_string(),
+        custom_list_filter,
+        filter_label,
+        filtered,
         recycle_enabled,
         recycle_count,
-        score_format,
-        list_counts,
-        custom_list_filter,
-        search_query,
+        monitor_choices: super::monitor_picker_choices(&state.db).await,
         sort_value,
-        sort_key: sort_key.to_string(),
-        sort_desc,
-        total_count,
-        airing_count,
+        status_filter: status_filter.to_string(),
     };
     Html(template.render().unwrap_or_default())
 }
@@ -504,14 +690,14 @@ pub async fn series_detail(
         }
     }
 
-    // #62 — derive the "Sync from AL/MAL" dropdown option's
-    // visibility + label. Only show when both (a) an account is
-    // currently linked, and (b) this series row has a non-NULL
-    // synced_from_external_account_id pointing at the same account.
-    // Rule (b) keeps manually-added series (synced_from = NULL) from
-    // showing an option that wouldn't do anything useful; if the
-    // user later puts the manual series on their AL list, the next
-    // sync stamps synced_from and the option appears.
+    // #62: whether this series came from the watch-list sync: an
+    // account is linked, and the row's
+    // synced_from_external_account_id points at it. It gates the
+    // "pinned" note and the remove dialog's exclusion box, which only
+    // mean something for a series the list holds. The "Sync from
+    // AL/MAL" row itself is offered whenever an account is linked
+    // (`monitor_choices` below): choosing it on a series the list does
+    // not hold yet is how it starts following the list once it does.
     let synced_from = sqlx::query_scalar::<_, Option<i64>>(
         "SELECT synced_from_external_account_id FROM series WHERE id = ?",
     )
@@ -534,17 +720,28 @@ pub async fn series_detail(
         Some(crate::models::external_accounts::PROVIDER_MAL) => "MyAnimeList".to_string(),
         _ => String::new(),
     };
-    // When the series is sync-tracked and the user hasn't pinned a
-    // manual mode, the dropdown shows "Sync from AL/MAL" as selected.
-    // Otherwise the option matching the current monitor_mode is
-    // selected. Computed here so the template doesn't need a
-    // multi-clause condition per option.
-    let monitor_mode_select_value =
-        if can_sync_from_external_account && !monitor_mode_manual_override {
-            "sync".to_string()
-        } else {
-            monitor_mode.clone()
-        };
+    let future_seasons_in_use = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM series WHERE monitor_mode = 'future_seasons')",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0)
+        != 0;
+    // The menu's rows, shared with the Add New and bulk dialogs.
+    let monitor_choices = crate::models::monitoring::picker_choices(
+        (!sync_provider_label.is_empty()).then_some(sync_provider_label.as_str()),
+    );
+    // With an account linked and no manual mode pinned, the series
+    // follows the list (the sync writes the list's mode onto any
+    // unpinned row it finds there), so the menu shows the sync row as
+    // chosen. Otherwise the row matching the current monitor_mode is.
+    // Computed here so the template doesn't need a multi-clause
+    // condition per row.
+    let monitor_mode_select_value = if linked_account.is_some() && !monitor_mode_manual_override {
+        crate::models::monitoring::SYNC_CHOICE.to_string()
+    } else {
+        monitor_mode.clone()
+    };
 
     // #62 — render the "You: X" badge string per the linked
     // account's score_format. Hidden when no account is linked, the
@@ -777,6 +974,10 @@ pub async fn series_detail(
     // Issue #219 — the read lock releases before the template renders.
     let adult_without_indexers =
         super::adult_needs_indexer(detail.is_adult, state.indexers.read().await.len());
+    // The synopsis is on the page now, not folded away: a description
+    // cached before the sanitizer collapsed its breaks would show three
+    // empty lines over the source credit.
+    detail.description = crate::services::html::collapse_breaks(&detail.description);
     let template = SeriesTemplate {
         page: "library".to_string(),
         route_id: db_id.unwrap_or(provider_id),
@@ -803,6 +1004,8 @@ pub async fn series_detail(
         can_sync_from_external_account,
         sync_provider_label,
         monitor_mode_select_value,
+        monitor_choices,
+        future_seasons_in_use,
         user_score_display,
         custom_list_memberships,
         monitored_count,

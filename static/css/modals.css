@@ -11,16 +11,45 @@
     padding: 24px;
 }
 
+/* A dialog is one of three widths, and each grows with the window
+   between two stops, so a dialog is a fair share of a large screen
+   and not a fixed box that looks smaller the larger the screen is
+   (the questions were 420px on any window, the owner: "they just
+   look... so tiny"). The idea is Sonarr's, whose question dialogs are
+   720px; the sizes are ours. The default is the middle one, for a
+   form. `.modal-sm` is for a question or a form of a field or two,
+   `.modal-lg` for an editor. A dialog that holds a table of releases
+   or files sizes itself (`.modal-ep`, `.grab-picker-modal`). No
+   template writes a pixel width: `ui::modal` takes the class.
+
+   The box never passes the room the backdrop leaves it (`width:
+   100%`), and a phone gets the full-screen sheet further down. */
 .modal {
     background: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     width: 100%;
-    max-width: 600px;
-    max-height: 80vh;
+    max-width: clamp(600px, 50vw, 820px);
+    max-height: 90vh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
+}
+
+.modal-sm {
+    max-width: clamp(520px, 44vw, 680px);
+}
+
+.modal-lg {
+    max-width: clamp(720px, 62vw, 960px);
+}
+
+/* The dialog controller (base.js) moves focus onto the box when a
+   dialog opens, so the keyboard starts inside it. The box is not a
+   control: it takes the focus without drawing a ring around the whole
+   dialog. */
+.modal:focus {
+    outline: none;
 }
 
 .modal-header {
@@ -56,6 +85,45 @@
     flex: 1;
 }
 
+/* Every dialog has the same padding. A small one (a question, a
+   short form, a result to copy) used to be tighter than a full one,
+   in its body and its footer, which made the smallest dialogs smaller
+   still. */
+.modal-footer-end {
+    justify-content: flex-end;
+}
+
+/* What a dialog says when that is the whole of it (a question, a
+   notice, a prompt, "nothing to choose from yet"): the page's own
+   text size and color. It was a hint (13px, dimmed), which is for a
+   line under a field, not for the one thing the dialog is there to
+   say. `-lines` is for one a script fills in, whose text may carry
+   line breaks of its own. */
+.modal-message {
+    margin: 0;
+    color: var(--text);
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+
+.modal-message-lines {
+    white-space: pre-wrap;
+}
+
+/* The tick boxes a question can carry under its text ("Also delete
+   downloaded files"). Gone when there are none, so a plain question
+   has no gap under it. */
+.modal-extras {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 16px;
+}
+
+.modal-extras:empty {
+    display: none;
+}
+
 @media (max-width: 640px) {
     .modal-backdrop {
         padding: 0;
@@ -70,37 +138,77 @@
     }
 }
 
+/* Toasts: what just happened, or is happening, said for a few
+   seconds.
+
+   Where the sidebar is docked (above 900px) they sit inside it, at its
+   foot, the newest lowest, as wide as its entries: Sonarr's place for
+   them, and the one spot on the page nothing else uses. A toast there
+   is a compact card (further down). They were floating at the top
+   right, over a page toolbar's buttons, and then at the bottom left
+   half over the sidebar and half over the page (the owner: "a little
+   awkward").
+
+   Without a docked sidebar there is no such spot, so the stack floats
+   under the top bar: at the right on a tablet, across the screen on a
+   phone. Not at the bottom there: that is a dialog's Save and Cancel
+   and the library's selection bar. */
 .ryokan-toast-stack {
+    --toast-shift: -10px;
     position: fixed;
-    top: 72px;
-    right: 24px;
+    top: calc(var(--topbar-h) + 8px);
+    right: 12px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
+    width: 360px;
+    max-width: calc(100vw - 24px);
     z-index: 1100;
     pointer-events: none;
-    max-width: calc(100vw - 48px);
     /* Never taller than the room under the top bar: a run of toasts
-       (eight on a phone was 1,500px) put the lower ones and their
-       close buttons below the screen with no way to reach them. Past
-       that the stack scrolls; it stays click-through itself, and a
-       wheel or a drag over any toast moves it. `dvh` where supported,
-       so a phone's URL bar is accounted for. */
-    max-height: calc(100vh - 72px - 16px);
-    max-height: calc(100dvh - 72px - 16px);
+       would otherwise put some of them and their close buttons off the
+       screen with no way to reach them. Past that the stack scrolls;
+       it stays click-through itself, and a wheel or a drag over any
+       toast moves it. `dvh` where supported, so a phone's URL bar is
+       accounted for. */
+    max-height: calc(100vh - var(--topbar-h) - 24px);
+    max-height: calc(100dvh - var(--topbar-h) - 24px);
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-width: none;
 }
 
 @media (max-width: 640px) {
-    /* Stop above the bottom tab bar (the body's 56px bottom padding). */
     .ryokan-toast-stack {
-        max-height: calc(100vh - 72px - 56px - 8px);
-        max-height: calc(100dvh - 72px - 56px - 8px);
+        left: 12px;
+        width: auto;
+        max-width: none;
     }
 }
 
+/* In the docked sidebar: its width less the border at its right, with
+   its own 12px at the sides. At most half the window's height, so the
+   upper entries always stay reachable. */
+@media (min-width: 901px) {
+    .ryokan-toast-stack {
+        --toast-shift: 8px;
+        top: auto;
+        right: auto;
+        left: 0;
+        bottom: 0;
+        box-sizing: border-box;
+        width: calc(var(--sidebar-w) - 1px);
+        max-width: none;
+        padding: 0 12px 12px;
+        gap: 6px;
+        max-height: 50vh;
+        max-height: 50dvh;
+    }
+}
+
+/* One toast: the kind's icon (or the ring while a job runs), the
+   title and what it says, and the X. A step lighter than the sidebar
+   it floats over, so it reads as lying on top. */
 .ryokan-toast {
     position: relative;
     display: flex;
@@ -108,16 +216,20 @@
        fit rather than let the stack scroll. */
     flex-shrink: 0;
     align-items: flex-start;
-    gap: 12px;
-    min-width: 280px;
-    max-width: 380px;
-    padding: 12px 14px 12px 18px;
-    background: var(--bg-card);
-    border: 1px solid var(--border);
+    gap: 10px;
+    padding: 12px 10px 12px 14px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-accent);
     border-radius: var(--radius);
-    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
     pointer-events: auto;
-    overflow: hidden;
+}
+
+/* A toast comes in once, when it is first shown. The animation was on
+   the toast itself, so it ran again every time the element was put
+   back in the page: a toast carried to the next page (the stack is
+   rebuilt with each one) flashed in again on every navigation. */
+.ryokan-toast-entering {
     animation: ryokan-toast-enter 180ms ease-out;
 }
 
@@ -125,22 +237,40 @@
     animation: ryokan-toast-leave 200ms ease-in forwards;
 }
 
+/* The kind's icon, the same four a notice uses, in the kind's color. */
 .ryokan-toast-accent {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 4px;
+    flex: none;
+    width: 18px;
+    height: 18px;
     background: var(--text-dim);
+    -webkit-mask: var(--icon-info) center / contain no-repeat;
+    mask: var(--icon-info) center / contain no-repeat;
 }
 
-.ryokan-toast-info  .ryokan-toast-accent { background: var(--accent); }
+.ryokan-toast-info .ryokan-toast-accent { background: var(--accent); }
 
-.ryokan-toast-success .ryokan-toast-accent { background: var(--green); }
+.ryokan-toast-success .ryokan-toast-accent {
+    background: var(--green);
+    -webkit-mask-image: var(--icon-success);
+    mask-image: var(--icon-success);
+}
 
-.ryokan-toast-warn  .ryokan-toast-accent { background: var(--orange); }
+.ryokan-toast-warn .ryokan-toast-accent {
+    background: var(--yellow);
+    -webkit-mask-image: var(--icon-warn);
+    mask-image: var(--icon-warn);
+}
 
-.ryokan-toast-error .ryokan-toast-accent { background: var(--red); }
+.ryokan-toast-error .ryokan-toast-accent {
+    background: var(--red);
+    -webkit-mask-image: var(--icon-error);
+    mask-image: var(--icon-error);
+}
+
+/* While a job runs the ring stands in the icon's place. */
+.ryokan-toast.is-busy .ryokan-toast-accent {
+    display: none;
+}
 
 .ryokan-toast-content {
     flex: 1;
@@ -161,14 +291,17 @@
     font-size: 13px;
     font-weight: 600;
     color: var(--text-bright);
-    line-height: 1.35;
+    line-height: 18px;
+    overflow-wrap: anywhere;
 }
 
-/* Busy ring next to the title while a job runs; `finalize()` hides it. */
+/* Busy ring while a job runs; `finalize()` hides it. The icon's size,
+   in its slot. */
 .ryokan-toast-spinner {
-    flex: 0 0 auto;
-    width: 14px;
-    height: 14px;
+    flex: none;
+    box-sizing: border-box;
+    width: 18px;
+    height: 18px;
     border-radius: 50%;
     border: 2px solid var(--border-accent);
     border-top-color: var(--accent);
@@ -176,7 +309,7 @@
 }
 
 .ryokan-toast-warn .ryokan-toast-spinner {
-    border-top-color: var(--orange);
+    border-top-color: var(--yellow);
 }
 
 .ryokan-toast-error .ryokan-toast-spinner {
@@ -190,23 +323,25 @@
 }
 
 .ryokan-toast-body {
-    font-size: 12px;
+    font-size: 13px;
     color: var(--text-dim);
     line-height: 1.45;
-    word-wrap: break-word;
+    overflow-wrap: anywhere;
     white-space: pre-wrap;
 }
 
 .ryokan-toast-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     margin-top: 8px;
 }
 
 .ryokan-toast-close {
     flex-shrink: 0;
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
+    margin-top: -3px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -220,8 +355,99 @@
 }
 
 .ryokan-toast-close:hover {
-    background: var(--bg-elevated);
+    background: rgba(var(--text-bright-rgb), 0.08);
     color: var(--text-bright);
+}
+
+/* The toast as it sits in the sidebar: 216px to work with, so the
+   icon shares the title's line and what it says takes the card's whole
+   width under it, a size smaller. No shadow: it lies in the sidebar,
+   it does not float over anything. The X takes no room of its own; it
+   shows over the title's end under the pointer or the keyboard's
+   focus, and always where there is no pointer to hover with. */
+@media (min-width: 901px) {
+    .ryokan-toast {
+        display: grid;
+        grid-template-columns: 16px minmax(0, 1fr);
+        gap: 3px 8px;
+        align-items: start;
+        padding: 9px 10px;
+        border-color: var(--border);
+        box-shadow: none;
+    }
+
+    .ryokan-toast-accent,
+    .ryokan-toast-spinner {
+        grid-column: 1;
+        grid-row: 1;
+        width: 16px;
+        height: 16px;
+        margin-top: 1px;
+    }
+
+    /* Its children take their places in the card's own grid. */
+    .ryokan-toast-content {
+        display: contents;
+    }
+
+    .ryokan-toast-title-row {
+        grid-column: 2;
+        grid-row: 1;
+    }
+
+    /* A toast with no title: what it says takes the title's place. */
+    .ryokan-toast-title-row[style*="display: none"] + .ryokan-toast-body {
+        grid-column: 2;
+        grid-row: 1;
+    }
+
+    .ryokan-toast-body,
+    .ryokan-toast-actions {
+        grid-column: 1 / -1;
+    }
+
+    .ryokan-toast-body {
+        font-size: 12px;
+    }
+
+    .ryokan-toast-actions {
+        margin-top: 5px;
+    }
+
+    .ryokan-toast-actions .btn {
+        flex: 1 1 auto;
+    }
+
+    .ryokan-toast-close {
+        position: absolute;
+        top: 5px;
+        right: 5px;
+        width: 22px;
+        height: 22px;
+        margin: 0;
+        background: var(--bg-elevated);
+    }
+
+    .ryokan-toast-close:hover {
+        background: var(--border-accent);
+    }
+}
+
+@media (min-width: 901px) and (hover: hover) {
+    .ryokan-toast-close {
+        opacity: 0;
+    }
+
+    .ryokan-toast:hover .ryokan-toast-close,
+    .ryokan-toast-close:focus-visible {
+        opacity: 1;
+    }
+}
+
+@media (min-width: 901px) and (hover: none) {
+    .ryokan-toast-title-row {
+        padding-right: 22px;
+    }
 }
 
 /* ── Interactive search modal ─────────────────────────────────────
@@ -243,6 +469,16 @@
        inside `.is-modal-scroll` to reach Grab. */
     max-width: min(96vw, 1600px);
     width: 100%;
+}
+
+/* A phone gets the full-screen sheet every dialog is there. The
+   sheet's rule (`.modal { max-width: none }`, further up) is as
+   specific as the one above and comes first, so this dialog kept its
+   96vw and showed a strip of backdrop down each side. */
+@media (max-width: 640px) {
+    .modal-ep {
+        max-width: none;
+    }
 }
 
 /* Centered spinner + hint text for the interactive-search modal's two

@@ -1492,6 +1492,154 @@ mod handler_endpoints {
     ///   - format / episode / status badges,
     ///   - the `data-entry` JSON parses back to the same `id`, which
     ///     is what `addSeries(id, this)` in `static/js/index.js` reads.
+    /// A result that is already in the library links to its page; it
+    /// has no Add button. Adding it again went through the monitor
+    /// picker, whose preselected "All episodes" pinned the series'
+    /// monitoring over whatever it had been set to.
+    #[tokio::test]
+    async fn a_result_already_in_the_library_links_to_it() {
+        use crate::services::anilist::AnimeEntry;
+        use askama::Template;
+
+        let entry = |id: i64, id_mal: Option<i64>, title: &str, source: &str| AnimeEntry {
+            id,
+            id_mal,
+            title_romaji: title.into(),
+            title_english: title.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(12),
+            season_year: None,
+            source: source.into(),
+            average_score: None,
+        };
+        let db = crate::test_support::in_memory_pool().await;
+        // One series known by its AniList id, one added through the MAL
+        // fallback (negative id, found by its MAL id).
+        let by_anilist = crate::test_support::seed_series(&db, 21, "Tracked").await;
+        let by_mal = crate::test_support::seed_series(&db, -9876, "Tracked By MAL").await;
+        sqlx::query("UPDATE series SET mal_id = 9876 WHERE id = ?")
+            .bind(by_mal)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let library = super::super::LibraryIds::load(&db).await;
+        let html = super::super::build_search_results_partial(
+            vec![
+                entry(21, None, "Tracked", "al"),
+                entry(-9876, Some(9876), "Tracked By MAL", "mal"),
+                entry(555, None, "Not Tracked", "al"),
+            ],
+            "english",
+            &library,
+        )
+        .render()
+        .expect("partial renders");
+
+        assert!(
+            html.contains(&format!(r#"href="/series/{by_anilist}""#)),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(r#"href="/series/{by_mal}""#)),
+            "{html}"
+        );
+        assert_eq!(html.matches("In library").count(), 2, "{html}");
+        // The poster is the one control: it adds a result that is not
+        // in the library, and is a link for one that is. No card has a
+        // button under it.
+        assert_eq!(
+            html.matches("addSeries(").count(),
+            1,
+            "only the series that is not in the library can be added: {html}"
+        );
+        assert!(html.contains("addSeries(555, this)"), "{html}");
+        assert!(
+            html.contains(r#"aria-label="Add Not Tracked""#),
+            "a poster has no text, so it is labelled: {html}"
+        );
+        assert!(
+            html.contains(r#"aria-label="Open Tracked in your library""#),
+            "{html}"
+        );
+        assert!(!html.contains("add-result-action"), "{html}");
+        assert_eq!(
+            html.matches(r#"class="add-result-status add-result-in-library""#)
+                .count(),
+            2,
+            "the strip is what marks a result as in the library: {html}"
+        );
+    }
+
+    /// #292: AniList splits some MAL entries in two, so a MAL id names
+    /// two series. One part in the library must not mark the other as
+    /// "In library" (it linked to the first part's page and could not
+    /// be added). A MAL-sourced result has only its MAL id, and still
+    /// finds the row that holds it.
+    #[tokio::test]
+    async fn a_split_sibling_sharing_a_mal_id_is_not_in_the_library() {
+        use crate::services::anilist::AnimeEntry;
+        use askama::Template;
+
+        let entry = |id: i64, id_mal: Option<i64>, title: &str, source: &str| AnimeEntry {
+            id,
+            id_mal,
+            title_romaji: title.into(),
+            title_english: title.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(12),
+            season_year: None,
+            source: source.into(),
+            average_score: None,
+        };
+        let db = crate::test_support::in_memory_pool().await;
+        let first = crate::test_support::seed_series(&db, 1001, "First Stage").await;
+        sqlx::query("UPDATE series SET mal_id = 61469 WHERE id = ?")
+            .bind(first)
+            .execute(&db)
+            .await
+            .unwrap();
+        let library = super::super::LibraryIds::load(&db).await;
+
+        let html = super::super::build_search_results_partial(
+            vec![
+                entry(1001, Some(61469), "First Stage", "al"),
+                entry(1002, Some(61469), "Second Stage", "al"),
+            ],
+            "english",
+            &library,
+        )
+        .render()
+        .expect("partial renders");
+        assert_eq!(html.matches("In library").count(), 1, "{html}");
+        assert!(html.contains("addSeries(1002, this)"), "{html}");
+        assert!(
+            html.contains(r#"aria-label="Open First Stage in your library""#),
+            "{html}"
+        );
+
+        // The same series as MAL's own search returns it.
+        let html = super::super::build_search_results_partial(
+            vec![entry(-61469, Some(61469), "First Stage", "mal")],
+            "english",
+            &library,
+        )
+        .render()
+        .expect("partial renders");
+        assert!(
+            html.contains(&format!(r#"href="/series/{first}""#)),
+            "{html}"
+        );
+    }
+
     #[test]
     fn htmx_partial_renders_expected_markers_and_data_entry() {
         use crate::services::anilist::AnimeEntry;
@@ -1530,39 +1678,60 @@ mod handler_endpoints {
             },
         ];
 
-        let partial = super::super::build_search_results_partial(entries, "english");
+        let partial = super::super::build_search_results_partial(
+            entries,
+            "english",
+            &super::super::LibraryIds::default(),
+        );
         let html = partial.render().expect("partial renders");
 
-        // AL row: external link to anilist.co with the AL id, format
-        // underscore replaced, episodes count rendered, status class
-        // lowercased.
+        // AL card: external link to anilist.co with the AL id, and the
+        // series page's tag boxes for format (underscore as a space),
+        // episode count and year, in that order. The airing status is
+        // in the strip under the poster.
         assert!(
             html.contains(r#"href="https://anilist.co/anime/21""#),
-            "AL row must link to anilist.co with the entry id\n{html}"
+            "AL card must link to anilist.co with the entry id\n{html}"
         );
         assert!(
-            html.contains("TV SHORT"),
-            "format underscore must render as space\n{html}"
+            html.contains(concat!(
+                r#"<span class="tag tag-res">TV SHORT</span>"#,
+                r#"<span class="tag tag-res">220 eps</span>"#,
+                r#"<span class="tag tag-res">2002</span>"#,
+            )),
+            "the boxes are format, episodes, year\n{html}"
         );
-        assert!(html.contains("220 eps"), "episodes badge missing\n{html}");
         assert!(
-            html.contains("tag-status-finished"),
-            "status class must lowercase the AL enum\n{html}"
+            html.contains(r#"<div class="add-result-status">Finished</div>"#),
+            "the status strip names the airing status\n{html}"
+        );
+        // The results are the library's grid.
+        assert!(
+            html.contains(r#"class="library-grid add-results-grid""#),
+            "{html}"
         );
 
-        // MAL row: external link uses myanimelist.net + id_mal, episode
-        // fallback "?", source label is "MAL". Empty `format` falls back
-        // to "TBA" per the JS contract this replaced.
+        // MAL card: external link uses myanimelist.net + id_mal. What
+        // the provider does not know (no year, no format, no episode
+        // count) gets no box, not one reading "?" or "TBA", and the
+        // status falls back to the raw enum.
         assert!(
             html.contains(r#"href="https://myanimelist.net/anime/9876""#),
-            "MAL row must link to MAL with id_mal\n{html}"
+            "MAL card must link to MAL with id_mal\n{html}"
         );
+        assert_eq!(
+            html.matches(r#"class="add-result-tags""#).count(),
+            1,
+            "an entry with nothing known has no row of boxes\n{html}"
+        );
+        assert_eq!(html.matches("tag tag-res").count(), 3, "{html}");
+        assert!(!html.contains("TBA") && !html.contains(">?<"), "{html}");
         assert!(
-            html.contains("TBA"),
-            "empty format must fall back to TBA\n{html}"
+            html.contains(r#"<div class="add-result-status">RELEASING</div>"#),
+            "{html}"
         );
 
-        // The AL row's `data-entry` attribute must round-trip the JSON
+        // The AL card's `data-entry` attribute must round-trip the JSON
         // `addSeries` reads. Askama auto-escapes `"` to `&quot;`, so
         // strip-then-parse to confirm the embedded payload is intact.
         let needle = r#"data-entry=""#;

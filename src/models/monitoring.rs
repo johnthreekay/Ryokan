@@ -1,11 +1,18 @@
 use sqlx::{Row, SqlitePool};
 
+/// Which of a series' episodes are monitored. The slug (`as_str`) is
+/// what `series.monitor_mode` stores and what the pickers send.
+///
+/// `FutureSeasons` monitors none of the entry's own episodes. It asks
+/// `services::future_seasons` to watch the entry's SEQUEL chain and add
+/// a sequel that has not finished airing, with `Future`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorMode {
     All,
     Future,
     Missing,
     Existing,
+    FutureSeasons,
     None,
 }
 
@@ -16,6 +23,7 @@ impl MonitorMode {
             MonitorMode::Future => "future",
             MonitorMode::Missing => "missing",
             MonitorMode::Existing => "existing",
+            MonitorMode::FutureSeasons => "future_seasons",
             MonitorMode::None => "none",
         }
     }
@@ -25,9 +33,17 @@ impl MonitorMode {
             "all" => MonitorMode::All,
             "missing" => MonitorMode::Missing,
             "existing" => MonitorMode::Existing,
+            "future_seasons" => MonitorMode::FutureSeasons,
             "none" => MonitorMode::None,
             _ => MonitorMode::Future,
         }
+    }
+
+    /// True when the mode monitors episodes of the entry itself: every
+    /// mode but `None` and `FutureSeasons`, which watches the sequels.
+    /// What the Sonarr / Radarr shims report as "monitored".
+    pub fn monitors_own_episodes(self) -> bool {
+        !matches!(self, MonitorMode::None | MonitorMode::FutureSeasons)
     }
 
     pub fn label(self) -> &'static str {
@@ -36,9 +52,64 @@ impl MonitorMode {
             MonitorMode::Future => "Future Episodes",
             MonitorMode::Missing => "Missing Episodes",
             MonitorMode::Existing => "Existing Episodes",
+            MonitorMode::FutureSeasons => "Future Seasons",
             MonitorMode::None => "None",
         }
     }
+}
+
+/// What a picker sends for "Sync from AL/MAL". It is not a mode: it
+/// clears `series.monitor_mode_manual_override`, and the watch-list
+/// sync then writes the mode the list's status maps to
+/// (`external_sync::normalize::monitor_mode_for`).
+pub const SYNC_CHOICE: &str = "sync";
+
+/// One row of a monitor picker. The three pickers (the series page's
+/// Episode monitoring menu, the library's bulk dialog and the Add New
+/// dialog) all render `picker_choices`, so they offer the same modes
+/// in the same order with the same words.
+#[derive(Debug, Clone)]
+pub struct MonitorChoice {
+    /// A `MonitorMode` slug, or `SYNC_CHOICE`.
+    pub value: &'static str,
+    pub label: String,
+    pub desc: &'static str,
+    /// Why the row cannot be picked. Empty when it can.
+    pub disabled_reason: &'static str,
+}
+
+/// The picker rows, in the order they are shown. `sync_provider` is the
+/// linked account's name ("AniList", "MyAnimeList"); with no account
+/// the sync row is listed but cannot be picked, and says why.
+pub fn picker_choices(sync_provider: Option<&str>) -> Vec<MonitorChoice> {
+    let mode = |m: MonitorMode, desc: &'static str| MonitorChoice {
+        value: m.as_str(),
+        label: m.label().to_string(),
+        desc,
+        disabled_reason: "",
+    };
+    let sync_provider = sync_provider.filter(|p| !p.trim().is_empty());
+    vec![
+        mode(MonitorMode::All, "Monitor every episode"),
+        mode(MonitorMode::Future, "Only episodes that haven't aired yet"),
+        mode(MonitorMode::Missing, "Aired episodes that are not on disk"),
+        mode(MonitorMode::Existing, "Only episodes already on disk"),
+        MonitorChoice {
+            value: SYNC_CHOICE,
+            label: format!("Sync from {}", sync_provider.unwrap_or("AL/MAL")),
+            desc: "Follow your list. Shows you are watching or plan to watch are monitored. Paused, dropped and completed ones are not.",
+            disabled_reason: if sync_provider.is_some() {
+                ""
+            } else {
+                "Link an AniList or MyAnimeList account on Settings \u{2192} Connections first."
+            },
+        },
+        mode(
+            MonitorMode::FutureSeasons,
+            "No episodes of this entry. A sequel is added with Future Episodes once it is listed.",
+        ),
+        mode(MonitorMode::None, "Don't monitor any episodes"),
+    ]
 }
 
 #[derive(Debug, Clone)]
@@ -145,4 +216,68 @@ pub async fn get_monitored_episode_numbers(
         .into_iter()
         .map(|row| row.get("episode_number"))
         .collect())
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+
+    #[test]
+    fn every_mode_round_trips_through_its_slug() {
+        for mode in [
+            MonitorMode::All,
+            MonitorMode::Future,
+            MonitorMode::Missing,
+            MonitorMode::Existing,
+            MonitorMode::FutureSeasons,
+            MonitorMode::None,
+        ] {
+            assert_eq!(MonitorMode::from_str(mode.as_str()), mode);
+        }
+        // Unknown text is Future, as it was before the picker list.
+        assert_eq!(MonitorMode::from_str("nonsense"), MonitorMode::Future);
+        // The sync choice is not a mode.
+        assert_eq!(MonitorMode::from_str(SYNC_CHOICE), MonitorMode::Future);
+    }
+
+    #[test]
+    fn the_pickers_list_seven_choices_in_the_agreed_order() {
+        let values: Vec<&str> = picker_choices(Some("AniList"))
+            .iter()
+            .map(|c| c.value)
+            .collect();
+        assert_eq!(
+            values,
+            [
+                "all",
+                "future",
+                "missing",
+                "existing",
+                "sync",
+                "future_seasons",
+                "none"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_sync_choice_needs_a_linked_account() {
+        let linked = picker_choices(Some("MyAnimeList"));
+        let sync = linked.iter().find(|c| c.value == SYNC_CHOICE).unwrap();
+        assert_eq!(sync.label, "Sync from MyAnimeList");
+        assert!(sync.disabled_reason.is_empty());
+
+        for unlinked in [picker_choices(None), picker_choices(Some(""))] {
+            let sync = unlinked.iter().find(|c| c.value == SYNC_CHOICE).unwrap();
+            assert_eq!(sync.label, "Sync from AL/MAL");
+            assert!(!sync.disabled_reason.is_empty());
+            // Every other choice can always be picked.
+            assert!(
+                unlinked
+                    .iter()
+                    .filter(|c| c.value != SYNC_CHOICE)
+                    .all(|c| c.disabled_reason.is_empty())
+            );
+        }
+    }
 }

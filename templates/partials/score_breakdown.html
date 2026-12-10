@@ -1,0 +1,22 @@
+{#- A release's score breakdown, under its score badge: the Search
+    page's rows and the interactive search table both include this with
+    `breakdown` set (`scoring::breakdown_by_size`). One line per thing
+    that counted: its points, its name, and the value behind it. No
+    heading: it opens from the score it explains. -#}
+<div class="score-components">
+    {% if breakdown.is_empty() %}
+    <p class="score-components-empty">Nothing counted for or against this release.</p>
+    {% else %}
+    <ul>
+        {% for c in breakdown %}
+        <li>
+            <span class="sc-delta {{ c.sign_class() }}">{{ c.signed() }}</span>
+            <span class="sc-what">
+                <span class="sc-label">{{ c.label }}</span>
+                {% if let Some(detail) = c.detail %}<span class="sc-detail">{{ detail }}</span>{% endif %}
+            </span>
+        </li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+</div>

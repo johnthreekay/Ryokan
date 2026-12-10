@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 {# Modal body for the Add flow. Returned by `GET /api/download-
    clients/add-form` and also rendered server-side on initial
    section render so the modal opens fast on first click without
@@ -17,30 +18,24 @@
       hx-swap="outerHTML">
     <div class="modal-body">
         <div class="form-row">
-            <div class="form-group">
-                <label for="dc-add-name">Name</label>
+            {% call ui::field("Name", for_id = "dc-add-name") %}
                 <input id="dc-add-name" type="text" name="name" required maxlength="100" placeholder="e.g. Local qBit">
-            </div>
-            <div class="form-group">
-                <label for="dc-add-kind">Kind</label>
+            {% endcall %}
+            {% call ui::field("Kind", for_id = "dc-add-kind") %}
                 {# `data-dc-kind-select` lets the credential-relabel helper
                    in static/js/settings.js find every kind <select> in the
                    form regardless of which form (add vs edit) it lives in,
                    without depending on the per-row id suffix. #}
                 <select id="dc-add-kind" name="kind" data-dc-kind-select>
-                    <option value="qbittorrent" selected>qBittorrent</option>
-                    <option value="deluge">Deluge</option>
-                    <option value="transmission">Transmission</option>
-                    <option value="rtorrent">rTorrent</option>
-                    <option value="sabnzbd">SABnzbd (Usenet)</option>
+                    {%- let dc_selected_kind = "qbittorrent" %}
+                    {% include "partials/settings/download_clients/kind_options.html" %}
                 </select>
-            </div>
+            {% endcall %}
         </div>
-        <div class="form-group">
-            <label for="dc-add-url">URL</label>
+        {% call ui::field("URL", for_id = "dc-add-url") %}
             <input id="dc-add-url" type="url" name="url" required placeholder="{{ copy.url_placeholder }}" data-dc-url-input>
             <span class="form-hint" data-dc-url-hint>{{ copy.url_hint }}</span>
-        </div>
+        {% endcall %}
         {# `data-dc-credentials` marks the credential row so the
            relabel helper can hide the username field for SAB (SAB
            has no per-user auth — the password column carries the
@@ -63,20 +58,14 @@
                 <input id="dc-add-label" type="text" name="label" placeholder="anime">
                 <span class="form-hint" data-dc-label-hint>{{ copy.label_hint }}</span>
             </div>
-            <div class="form-group">
-                <label for="dc-add-download-path">Download path (as Ryokan sees it)</label>
+            {% call ui::field("Download path (as Ryokan sees it)", for_id = "dc-add-download-path", field_hint = "Blank if Ryokan and the client see the same paths.") %}
                 <input id="dc-add-download-path" type="text" name="download_path" placeholder="/downloads">
-                <span class="form-hint">Where Ryokan sees the client's finished downloads. Blank if both see the same paths.</span>
-            </div>
+            {% endcall %}
         </div>
         <div class="setting-rows">
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Enabled</span>
-                    <span class="setting-row-desc">Disable to keep the row but exclude it from grab routing.</span>
-                </span>
+            {% call ui::setting_row("Enabled") %}
                 <input type="checkbox" name="enabled" checked>
-            </label>
+            {% endcall %}
             {# Auto-checked when no row of this protocol is the
                current default. Initial render targets the qBit
                (default kind) torrent side; the kind-relabel JS
@@ -86,31 +75,19 @@
                state semantics mirror the Edit form so users
                see the same copy regardless of which path they
                arrived through. #}
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Default client</span>
-                    <span class="setting-row-desc">Receives grabs from indexers without a client of their own. Torrent and usenet have separate defaults.</span>
-                </span>
+            {% call ui::setting_row("Default client", "Takes grabs from indexers with no client of their own. Torrent and usenet each have a default.") %}
                 <input type="checkbox" name="is_default"
                        {% if first_torrent_client %}checked{% endif %}
                        data-dc-default-checkbox
                        data-first-torrent="{% if first_torrent_client %}1{% else %}0{% endif %}"
                        data-first-usenet="{% if first_usenet_client %}1{% else %}0{% endif %}">
-            </label>
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Remove completed downloads</span>
-                    <span class="setting-row-desc">Remove an imported download from this client, files included, once the client reports it finished seeding. Usenet jobs and Move-mode torrents go right after import. Partial and failed imports stay; the library keeps its own copy.</span>
-                </span>
+            {% endcall %}
+            {% call ui::setting_row("Remove completed downloads", "Removes an imported download, files included, once it has finished seeding.") %}
                 <input type="checkbox" name="remove_completed" checked>
-            </label>
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Remove failed downloads</span>
-                    <span class="setting-row-desc">When this client reports a download as failed, remove it from the client, files included, before Ryokan searches for a replacement. Off keeps the failed download in the client for a look; the release is blocklisted either way.</span>
-                </span>
+            {% endcall %}
+            {% call ui::setting_row("Remove failed downloads", "Removes a download the client reports as failed, files included. The release is blocklisted either way.") %}
                 <input type="checkbox" name="remove_failed" checked>
-            </label>
+            {% endcall %}
         </div>
     </div>
     <div class="modal-footer">
@@ -124,7 +101,7 @@
                 hx-swap="none"
                 hx-disable="this">Test connection</button>
         <span style="margin-right:auto"></span>
-        <button type="button" class="btn btn-secondary" onclick="closeDownloadClientModal()">Cancel</button>
+        <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Add</button>
     </div>
 </form>

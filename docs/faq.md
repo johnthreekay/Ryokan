@@ -46,7 +46,7 @@ Such a file is only replaced by a release that covers both episodes.
 
 ## Where do OVAs and specials go?
 
-A special that comes inside a batch for a TV series, such as `Show - OVA 01` or `Show - SP1`, goes into a `Specials` folder in the series folder and is named `S00E01` style. Jellyfin, Plex and Kodi all recognise that. It does not appear in the episode list.
+A special that comes inside a batch for a TV series, such as `Show - OVA 01` or `Show - SP1`, goes into a `Specials` folder in the series folder and is named `S00E01` style. Jellyfin, Plex and Kodi all recognize that. It does not appear in the episode list.
 
 Automatic search and RSS do not grab specials for a TV series. Use interactive search when you want one.
 
@@ -54,11 +54,11 @@ A series that is itself an OVA on AniList is treated like any other series.
 
 ## Can a .strm file stand in for an episode?
 
-Yes. A `.strm` file is a small text file containing a link to a stream, which Jellyfin, Emby and Kodi play in place of a video. Ryokan counts a `.strm` in the series folder as that episode, so the episode shows as present and is not searched for. Import Library picks them up too.
+Yes. A `.strm` file is a small text file containing a link to a stream, which Jellyfin, Emby and Kodi play in place of a video. Ryokan counts a `.strm` in the series folder as that episode, so the episode shows as present and is not searched for. **Library → Library Import** picks them up too.
 
 Ryokan never opens the link. The series page shows **Stream link** where the file size would be.
 
-An upgrade replaces a `.strm` like any other file. To prevent that, turn off **Upgrades** on the series page.
+An upgrade replaces a `.strm` like any other file. To prevent that, open the series page, click **Edit** in the toolbar, and turn off **Allow automatic upgrades**. The switch is saved as soon as you flip it.
 
 ## How do I back up?
 

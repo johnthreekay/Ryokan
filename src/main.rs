@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use utoipa::OpenApi;
@@ -44,6 +44,7 @@ use services::{
         handlers::library::crud::remove_series,
         handlers::library::crud::reconcile_fallbacks,
         handlers::library::crud::set_folder,
+        handlers::library::crud::refresh_series,
         handlers::library::crud::set_monitoring,
         handlers::library::crud::set_episode_monitoring,
         handlers::library::crud::set_allow_upgrades,
@@ -84,7 +85,6 @@ use services::{
         // Settings — Custom Formats
         handlers::settings::custom_formats::settings_custom_formats_upsert,
         handlers::settings::custom_formats::settings_custom_formats_delete,
-        handlers::settings::custom_formats::settings_custom_formats_minimum_score,
         handlers::settings::custom_formats::settings_custom_formats_import,
         handlers::settings::custom_formats::settings_custom_formats_import_resolve,
         handlers::settings::custom_formats::settings_custom_formats_install_defaults,
@@ -135,6 +135,7 @@ use services::{
         handlers::grab::grab_cancel,
         // Library bulk actions + recycle bin (#123)
         handlers::library::bulk::bulk_delete,
+        handlers::library::bulk::bulk_refresh,
         handlers::library::bulk::bulk_monitor,
         handlers::library::crud::bulk_manual_override,
         handlers::library::recycle::restore,
@@ -196,6 +197,7 @@ use services::{
         handlers::library::AddSeriesForm,
         handlers::library::RemoveSeriesForm,
         handlers::library::SetFolderForm,
+        handlers::library::RefreshSeriesForm,
         handlers::library::SetMonitoringForm,
         handlers::library::SetEpisodeMonitoringForm,
         handlers::library::SetAllowUpgradesForm,
@@ -216,7 +218,6 @@ use services::{
         handlers::settings::custom_formats::CustomFormatUpsertForm,
         handlers::settings::custom_formats::CfTestRequest,
         handlers::settings::custom_formats::CustomFormatDeleteForm,
-        handlers::settings::custom_formats::CustomFormatMinScoreForm,
         handlers::settings::custom_formats::CustomFormatImportForm,
         handlers::grab::GrabPreviewForm,
         handlers::grab::GrabPreviewCreated,
@@ -746,7 +747,7 @@ async fn main() {
         // #39 — Account recovery page. Linked from /login's "Forgot
         // password?" so a locked-out user can read the recipe without
         // needing to authenticate first. Dedicated template so they
-        // don't see the authed top-nav / Logout link they can't use.
+        // don't see the authed navigation / Logout link they can't use.
         .route(
             "/forgot-password",
             get(handlers::auth::forgot_password_page),
@@ -761,30 +762,56 @@ async fn main() {
             get(handlers::library::pages::needs_review_page),
         )
         .route("/library/recycle", get(handlers::library::recycle::page))
+        // Add New: the add-series search as a page under Library, and
+        // the top bar search box's dropdown (an HTML fragment).
+        .route("/library/add", get(handlers::library::shell::add_page))
+        .route("/shell/search", get(handlers::library::shell::search))
         // #122 manual import wizard. Form-POST + server render; the
         // per-group override controls swap a single card via HTMX.
         .route(
-            "/system/import",
+            "/library/import",
             get(handlers::system::manual_import::page).post(handlers::system::manual_import::start),
         )
+        // The wizard's address before it moved under Library: old
+        // bookmarks and history entries go on to the new one.
         .route(
-            "/system/import/{session_id}/group/{idx}",
+            "/system/import",
+            get(handlers::system::manual_import::moved),
+        )
+        // The folder picker behind the start form's Browse button.
+        .route(
+            "/library/import/browse",
+            post(handlers::system::manual_import::browse),
+        )
+        // Take a folder off the start page's "Scanned before" list.
+        .route(
+            "/library/import-folders/{id}/delete",
+            post(handlers::system::manual_import::forget_folder),
+        )
+        // The review's bar: select all or none, the monitor choice of
+        // the selected series, how files reach the media root.
+        .route(
+            "/library/import/{session_id}/bulk",
+            post(handlers::system::manual_import::bulk_action),
+        )
+        .route(
+            "/library/import/{session_id}/group/{idx}",
             post(handlers::system::manual_import::group_action),
         )
         .route(
-            "/system/import/{session_id}/group/{idx}/candidates",
+            "/library/import/{session_id}/group/{idx}/candidates",
             get(handlers::system::manual_import::picker_candidates),
         )
         .route(
-            "/system/import/{session_id}/discard",
+            "/library/import/{session_id}/discard",
             post(handlers::system::manual_import::discard),
         )
         .route(
-            "/system/import/{session_id}/confirm",
+            "/library/import/{session_id}/confirm",
             post(handlers::system::manual_import::confirm),
         )
         .route(
-            "/system/import/{session_id}/cancel",
+            "/library/import/{session_id}/cancel",
             post(handlers::system::manual_import::cancel),
         )
         .route(
@@ -803,10 +830,7 @@ async fn main() {
             "/series/{anilist_id}",
             get(handlers::library::pages::series_detail),
         )
-        .route(
-            "/search",
-            get(handlers::search::search_page).post(handlers::search::search_submit),
-        )
+        .route("/search", get(handlers::search::search_page))
         .route(
             "/api/anilist/search",
             get(handlers::library::search::anilist_search),
@@ -830,6 +854,10 @@ async fn main() {
         .route(
             "/api/library/folder",
             post(handlers::library::crud::set_folder),
+        )
+        .route(
+            "/api/library/refresh",
+            post(handlers::library::crud::refresh_series),
         )
         .route(
             "/api/library/monitoring",
@@ -871,6 +899,10 @@ async fn main() {
             "/api/library/bulk/delete",
             post(handlers::library::bulk::bulk_delete),
         )
+        .route(
+            "/api/library/bulk/refresh",
+            post(handlers::library::bulk::bulk_refresh),
+        )
         // Issue #114 — scoped API keys CRUD. All endpoints are
         // cookie-auth gated (the `protected_routes` group's
         // require_auth middleware wraps them). The plaintext is
@@ -887,6 +919,20 @@ async fn main() {
         .route(
             "/api/api-keys/{id}/delete",
             post(handlers::api_keys::delete),
+        )
+        // The Settings tab's own actions: the same handlers, answered
+        // as HTML (the cards partial) for htmx to swap in.
+        .route(
+            "/settings/api-keys/create",
+            post(handlers::api_keys::ui_create),
+        )
+        .route(
+            "/settings/api-keys/{id}/toggle",
+            post(handlers::api_keys::ui_toggle),
+        )
+        .route(
+            "/settings/api-keys/{id}/delete",
+            post(handlers::api_keys::ui_delete),
         )
         .route(
             "/api/series/{anilist_id}/auto-search",
@@ -968,8 +1014,15 @@ async fn main() {
         .route("/api/grab/confirm", post(handlers::grab::grab_confirm))
         .route("/api/grab/cancel", post(handlers::grab::grab_cancel))
         .route("/api/search/page", get(handlers::search::search_page_api))
+        // The download queue as JSON, for other callers; the Activity
+        // page draws its own rows (`/downloads/queue` below).
         .route("/api/torrents", get(handlers::search::get_torrents))
         .route("/downloads", get(handlers::downloads::downloads_page))
+        // The queue's rows again, for the page's five-second poll.
+        .route(
+            "/downloads/queue",
+            get(handlers::downloads::downloads_queue),
+        )
         .route(
             "/api/downloads/pause",
             post(handlers::downloads::api_pause_torrent),
@@ -1081,10 +1134,6 @@ async fn main() {
         .route(
             "/settings/oauth/mal/submit",
             post(handlers::oauth::mal_submit),
-        )
-        .route(
-            "/settings/oauth/preferences",
-            post(handlers::oauth::update_preferences),
         )
         .route("/settings/oauth/unlink", post(handlers::oauth::unlink))
         .route(
@@ -1229,10 +1278,6 @@ async fn main() {
             "/settings/autobrr/regenerate-key",
             post(handlers::settings::autobrr_key::settings_autobrr_regenerate_key),
         )
-        .route(
-            "/settings/custom-formats/minimum-score",
-            post(handlers::settings::custom_formats::settings_custom_formats_minimum_score),
-        )
         // 256 KiB is generous for TRaSH-Guides anime CF JSON (the
         // entire vendored set is ~70 KiB) but well below axum's 2 MiB
         // default — keeps the hidden-field re-echo on the collision
@@ -1331,6 +1376,8 @@ async fn main() {
         .route("/wanted/search-menu", get(handlers::wanted::search_menu))
         .route("/api/wanted/search", post(handlers::wanted::search))
         .route("/api/logs/poll", get(handlers::system::api_logs_poll))
+        // The same entries as table rows, for the Logs tab's live poll.
+        .route("/system/logs/rows", get(handlers::system::logs_rows))
         .route("/api/logs/clear", post(handlers::system::api_logs_clear))
         .route("/api/logs/export", get(handlers::system::api_logs_export))
         .route("/api/logs/client", post(handlers::system::api_logs_client))
@@ -1525,10 +1572,21 @@ async fn main() {
         HeaderValue::from_static("public, max-age=3600"),
     );
     let static_service = ServeDir::new("static");
+    // The tab icon at the site root. Every page links its own icons
+    // under `/static/icons/`, but a dashboard or a bookmark tool asks
+    // for `/favicon.ico` without reading a page. No session, like
+    // `/static`: the sign-in page has an icon too.
+    let favicon_service = ServeFile::new("static/icons/favicon.ico");
 
     let mut browser_routes = Router::new()
         .merge(public_routes)
         .merge(protected_routes)
+        .route_service(
+            "/favicon.ico",
+            tower::ServiceBuilder::new()
+                .layer(static_cache_control.clone())
+                .service(favicon_service),
+        )
         .nest_service(
             "/static",
             tower::ServiceBuilder::new()
@@ -1552,6 +1610,9 @@ async fn main() {
         .merge(radarr_routes)
         .merge(calendar_routes)
         .merge(webhook_routes)
+        // An address no route has: a page saying so for a browser, the
+        // bare 404 for everything else.
+        .fallback(handlers::responses::not_found)
         .layer(compression)
         .layer(axum::middleware::from_fn_with_state(
             handlers::security_headers::SecurityHeaders::from_env(),
@@ -1610,7 +1671,7 @@ async fn main() {
         &db,
         "post_processing",
         "Post-processing",
-        "Every 1 minute (when enabled)",
+        "Every 1 minute",
         false,
     )
     .await;
@@ -1624,7 +1685,7 @@ async fn main() {
         &db,
         "upgrade_search",
         "Quality upgrade search",
-        "Every 24 hours (when enabled)",
+        "Every 24 hours",
         upgrade_enabled,
     )
     .await;
@@ -1787,6 +1848,7 @@ async fn main() {
     // fresh sweep on every `cargo run`.
     {
         let metadata_db = db.clone();
+        let metadata_state = state.clone();
         let task_registry_metadata_refresh = state.tasks.clone();
         tokio::spawn(async move {
             supervise(
@@ -1794,6 +1856,7 @@ async fn main() {
                 "metadata_refresh",
                 move || {
                     let db = metadata_db.clone();
+                    let state = metadata_state.clone();
                     async move {
                         let period = std::time::Duration::from_secs(12 * 60 * 60);
                         let delay = models::scheduled_tasks::duration_until_next_run(
@@ -1830,6 +1893,10 @@ async fn main() {
                                 &detail,
                             )
                             .await;
+                            // The relation caches were just read
+                            // again: add what the Future Seasons
+                            // series are waiting for.
+                            services::future_seasons::check_all(&state).await;
                             tokio::time::sleep(period).await;
                         }
                     }
@@ -1927,7 +1994,7 @@ async fn main() {
                             &db,
                             "backup",
                             "Backup",
-                            "Daily or weekly (Settings → General)",
+                            "Daily or weekly",
                             enabled,
                         )
                         .await;
@@ -2331,7 +2398,7 @@ async fn main() {
                             &pp_state.db,
                             "post_processing",
                             "Post-processing",
-                            "Every 1 minute (when enabled)",
+                            "Every 1 minute",
                             enabled,
                         )
                         .await;
@@ -2480,7 +2547,7 @@ async fn main() {
                             &upgrade_state.db,
                             "upgrade_search",
                             "Quality upgrade search",
-                            "Every 24 hours (when enabled)",
+                            "Every 24 hours",
                             enabled,
                         )
                         .await;

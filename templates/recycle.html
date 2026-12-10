@@ -1,23 +1,39 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 
 {% block title %} - Recycle Bin{% endblock %}
 
 {% block content %}
-<div class="page-header recycle-header">
+{# A sub-page of Library (`page` is `library_recycle`): the page toolbar
+   with the page's name and its one page-wide action, then the content
+   at the library grid's left edge (`.subpage`, topbar.css). The
+   toolbar's Empty button keeps its id for recycle.js, which disables
+   it while the bin is empty and rewrites its `.btn-label` while it
+   works. There is no "Back to Library" button: the sidebar is how to
+   get back. #}
+<div class="page-toolbar">
     <h2>Recycle Bin</h2>
-    <a href="/" class="btn btn-secondary">Back to Library</a>
+    {% if enabled %}
+    <div class="page-toolbar-end">
+        <button type="button" id="recycle-empty-btn" class="btn btn-flat btn-sm btn-flat-danger" onclick="recycleEmpty(this)" title="Permanently delete everything in the recycle bin" {% if total_entries == 0 %}disabled{% endif %}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2"/></svg>
+            <span class="btn-label">Empty recycle bin</span>
+        </button>
+    </div>
+    {% endif %}
 </div>
 
+<div class="subpage subpage-narrow">
 {% if !enabled %}
 <div class="alert alert-warn" role="status">
     <strong>Recycle bin is off.</strong>
-    Deletes are permanent right now. Set a recycle bin path under <a href="/settings">Settings &rarr; General</a> to make episode and series deletes restorable.
+    Deletes are permanent right now. Set a <a href="/settings?tab=general#recycle_bin_path">recycle bin path</a> to make episode and series deletes restorable.
 </div>
 {% else %}
 {% if unwritable %}
 <div class="alert alert-warn" role="status">
     <strong>Recycle bin is not writable. Deletes are refused until this is fixed.</strong>
-    The last delete could not write to <code>{{ bin_path }}</code> and was refused, so nothing was removed. Check the path and permissions under <a href="/settings">Settings &rarr; General</a>. Details are in <a href="/system?tab=logs">System &rarr; Logs</a>.
+    The last delete could not write to <code>{{ bin_path }}</code> and was refused, so nothing was removed. Check the <a href="/settings?tab=general#recycle_bin_path">recycle bin path</a> and its permissions. Details are in <a href="/system?tab=logs">System &rarr; Logs</a>.
 </div>
 {% endif %}
 {% if !load_error.is_empty() %}
@@ -34,27 +50,23 @@
         </span>
         <span class="recycle-summary-path" title="{{ bin_path }}"><code>{{ bin_path }}</code></span>
     </div>
-    <button type="button" id="recycle-empty-btn" class="btn btn-danger" onclick="recycleEmpty(this)" {% if total_entries == 0 %}disabled{% endif %}>Empty recycle bin</button>
 </div>
 
 <form method="get" action="/library/recycle" class="recycle-filters">
-    <div class="form-group">
-        <label for="recycle-filter-series">Series</label>
+    {% call ui::field("Series", for_id = "recycle-filter-series") %}
         <select name="series" id="recycle-filter-series" onchange="this.form.requestSubmit()">
             <option value="">All series</option>
             {% for opt in series_options %}
             <option value="{{ opt.0 }}" {% if filter_series == opt.0.to_string() %}selected{% endif %}>{{ opt.1 }}</option>
             {% endfor %}
         </select>
-    </div>
-    <div class="form-group">
-        <label for="recycle-filter-from">Deleted from</label>
+    {% endcall %}
+    {% call ui::field("Deleted from", for_id = "recycle-filter-from") %}
         <input type="date" name="from" id="recycle-filter-from" value="{{ filter_from }}" onchange="this.form.requestSubmit()">
-    </div>
-    <div class="form-group">
-        <label for="recycle-filter-to">to</label>
+    {% endcall %}
+    {% call ui::field("to", for_id = "recycle-filter-to") %}
         <input type="date" name="to" id="recycle-filter-to" value="{{ filter_to }}" onchange="this.form.requestSubmit()">
-    </div>
+    {% endcall %}
     {# Filters submit themselves on change; the button only exists for
        keyboard users and no-JS. #}
     <button type="submit" class="btn btn-secondary recycle-filter-apply">Apply</button>
@@ -94,7 +106,7 @@
                 {% for e in g.entries %}
                 <tr id="recycle-{{ e.entry_id }}" data-bytes="{{ e.size_bytes }}" data-bytes-label="{{ e.size }}">
                     <td class="recycle-series">{{ e.series_title }}</td>
-                    <td>{% if e.kind_is_folder %}<span class="badge">{{ e.label }}</span>{% else %}{{ e.label }}{% endif %}</td>
+                    <td>{% if e.kind_is_folder %}<span class="tag">{{ e.label }}</span>{% else %}{{ e.label }}{% endif %}</td>
                     <td><span class="recycle-path" title="{{ e.original_path }}">{{ e.original_path }}</span></td>
                     <td class="recycle-nowrap"><span data-ts="{{ e.recycled_at }}"></span></td>
                     <td class="recycle-nowrap">{{ e.purge_in }}</td>
@@ -112,6 +124,7 @@
 {% endfor %}
 </div>
 {% endif %}
+</div>
 {% endblock %}
 
 {% block page_js %}<script src="/static/js/recycle.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}

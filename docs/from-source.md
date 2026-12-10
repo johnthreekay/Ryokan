@@ -122,6 +122,42 @@ exec chpst -u ryokan:ryokan ./ryokan
 
 To move an existing install's data, stop Ryokan and copy everything from the old `data` folder into the new one, including the hidden `.ryokan-key` file. Then set `RYOKAN_DATA_DIR` and start it. Without the copy, Ryokan starts with an empty library. Without the key file, linked AniList and MyAnimeList accounts have to be linked again.
 
+## Reset auth
+
+If you forget your password, you can delete the account and create a new one. Your library, settings and linked accounts are kept.
+
+Create an empty file named `.reset-auth` in the data folder, next to `ryokan.db`, then start Ryokan once with `--reset-auth`. Both are needed, and Ryokan deletes the file once the reset has run, so there is nothing to undo afterwards.
+
+For Docker, see [Reset auth](docker.md#reset-auth) in the Docker reference.
+
+### From the checkout
+
+1. Stop Ryokan if it is running.
+2. Create the file and start Ryokan with the flag:
+
+    ```sh
+    touch data/.reset-auth
+    cargo run -- --reset-auth
+    ```
+
+3. Open Ryokan. It asks you to create a new account.
+
+### As a service
+
+These use the folders from the service examples above.
+
+1. Stop the service.
+2. Create the file and start Ryokan by hand:
+
+    ```sh
+    sudo -u ryokan touch /var/lib/ryokan/.reset-auth
+    cd /opt/ryokan
+    sudo -u ryokan env RYOKAN_DATA_DIR=/var/lib/ryokan ./ryokan --reset-auth
+    ```
+
+3. Open Ryokan. It asks you to create a new account.
+4. Press Ctrl+C in the terminal, then start the service again.
+
 ## Tests and lints
 
 ```sh
@@ -132,7 +168,7 @@ cargo clippy --workspace --all-targets --features test-support -- -D warnings   
 
 ## Where next
 
-- **[Configuration](configuration.md)**: the Settings tabs.
+- **[Configuration](configuration.md)**: the Settings sections.
 - **[Download clients](download-clients.md)**: per-client setup notes.
 - **[Docker reference](docker.md)**: the environment variable table; the `RYOKAN_*` variables work the same way when running from source.
 

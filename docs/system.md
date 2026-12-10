@@ -7,9 +7,11 @@ The **System** page shows what Ryokan has been doing: logs, RSS activity, backgr
 Everything Ryokan does is logged here. When something did not work, this is the first place to look.
 
 - **Category**: one per part of Ryokan (Search, Grab, AniList, DownloadClient, PostProcess, and so on).
-- **Level**: trace, debug, info, warn or error. Ryokan only stores `info` and above unless you lower `RYOKAN_DB_LOG_LEVEL`. See [Environment variables](docker.md#environment-variables).
-- **Search**: matches text in the message and detail columns, so you can look for a release title or file name.
+- **Level**: trace, debug, info, warn or error. This is the lowest level shown, so Warn shows warnings and errors. Ryokan only stores `info` and above unless you lower `RYOKAN_DB_LOG_LEVEL`. See [Environment variables](docker.md#environment-variables).
+- **Search**: matches text in the message and detail columns, so you can look for a release title or file name. The list filters as you type.
 - **Live**: shows new entries as they arrive.
+- **Download**: saves the logs from today, the last 7 days, the last 30 days, or all of them.
+- **Clear**: deletes the logs.
 
 Entries are listed newest first, 200 to a page. Filters and the page number are kept in the address bar, so you can reload or share the link. Logs older than about 30 days are deleted.
 
@@ -17,21 +19,17 @@ Entries are listed newest first, 200 to a page. Filters and the page number are 
 
 ## RSS
 
-The history of RSS checks, one row per feed each time it was checked: how many items came back, the newest title, and the error if the check failed.
+A **Status** card shows whether automatic RSS sync is on, how often it runs, and the result of the last sync. Below it, **Recent RSS decisions** lists the releases the feeds brought in: the series, the release, what Ryokan decided (grabbed, rejected, skipped or error), and why. You can filter the list by text or by decision.
 
 Use it to see whether Ryokan saw a release you expected it to grab, or whether a feed has stopped working.
 
-**Sync RSS Now** checks all feeds immediately. The schedule is set under **Settings → General → RSS Sync Interval**.
+**Sync RSS Now** checks all feeds immediately. The schedule is set under **Settings → General → RSS sync interval**.
 
 ## Scheduled Tasks
 
 Ryokan's background tasks, such as the watch-list sync, post-processing, the upgrade search, and metadata refresh. Each row shows the schedule, the result of the last run and when it ran, and a **Run now** button.
 
 If a feature seems stuck, check here whether its task is running and what the last run reported.
-
-## Import Library
-
-A wizard for anime you already have on disk. See [Importing an existing library](manual-import.md).
 
 ## Backup
 
@@ -42,7 +40,7 @@ A backup is a `.tar.gz` containing the database, the encryption key that protect
 !!! warning "A backup contains your passwords"
     It holds the encryption key, your account tokens, and every download client password. Store it as you would any secret.
 
-    To send a backup to someone for support, tick **Sanitize**. Passwords, API keys and tokens are blanked, the log is cut to its last 1000 lines, and the encryption key is left out.
+    To send a backup to someone for support, tick **Sanitize for support**. Passwords, API keys and tokens are blanked, the log is cut to its last 1000 lines, and the encryption key is left out.
 
 - **Download backup** builds a backup and downloads it in your browser.
 - **Save to backup folder** writes one to the folder set under Settings → General and deletes old ones beyond the number you keep. The folder's backups are listed below, each with Download and Delete.
@@ -55,7 +53,7 @@ By default the backup folder is `/data/backups`, on the same volume as the datab
 1. Upload a backup. Ryokan checks it, saves a backup of the current state to the backup folder (`auto-pre-restore-<time>.tar.gz`), and stages the restore.
 2. Restart Ryokan. In Docker: `docker compose restart ryokan`. Ryokan does not restart itself.
 
-Until you restart, the tab shows the staged backup and a **Cancel restore** button. After the restart everyone is signed out.
+Until you restart, the Backup section shows the staged backup and a **Cancel restore** button. After the restart everyone is signed out.
 
 Things to know:
 
@@ -65,7 +63,7 @@ Things to know:
 
 ## Needs Review
 
-Episodes where Ryokan was not sure of the source (BluRay or WEB) or the release group. For each one you can accept its guess or set the right value.
+Episodes where Ryokan was not sure of a file's source (BluRay or WEB) or resolution. Every episode starts ticked. Untick any you do not want to change, pick the right source and resolution, and click **Apply to selected**.
 
 Keeping these correct matters for upgrades, since Ryokan compares new releases against the quality it thinks you have. Unusual file names and imported libraries produce most of the entries.
 
@@ -75,7 +73,7 @@ Notifications for these are off by default, because a reclassify run can produce
 
 A misgrab is a download whose files clearly belong to a different series than the one it was grabbed for. By default Ryokan removes it from the download client, blocklists the release, notifies you, and searches again.
 
-This tab lists what was caught: the series, the release, some of its file names, and what happened to it.
+This section lists what was caught: the series, the release, some of its file names, and what happened to it.
 
 - **Restore**: the release was right after all. Ryokan stops treating it as a misgrab and adds the download back if it was removed.
 - **Dismiss**: it was a misgrab. The release stays blocklisted and the row is removed. If the download is still in the client, it is removed now.
@@ -92,7 +90,7 @@ Where Ryokan sends notifications.
 - **Webhook**: posts JSON to any URL, for ntfy, Apprise, n8n or your own receiver.
 - **Custom script**: runs a program on the machine Ryokan runs on, for jobs like re-encoding a file once it is imported. See [Custom scripts](#custom-scripts).
 
-For each one, choose which events it receives: Grabbed, Imported, Import failed, Classifier needs review, Indexer down, Download client unreachable, Re-link required. **Send test** sends a test event.
+For each one, choose which events it receives: Grabbed, Imported, Import failed, Misgrab detected, Needs review, Indexer down, Download client unreachable, Account re-link required, and Test. A new one starts with Grabbed, Imported, Import failed, Misgrab detected and Account re-link required ticked. **Send test** sends a test event.
 
 ??? info "Verifying webhook signatures"
     Set a secret and Ryokan signs each request so the receiver can check where it came from.
@@ -154,14 +152,19 @@ A custom script runs with the same access to your files as Ryokan itself, and an
 
 Opens this site.
 
-## Credits
-
-The services, data sources, libraries and fonts Ryokan uses, with their licenses.
-
 ## Debug
 
 - **Force MAL/Tenrai fallback**: skip AniList and fetch metadata from MyAnimeList. Use it while AniList is rate-limiting you or down, and turn it off afterwards.
 - **Force Kitsu fallback**: the same, using Kitsu.
+
+These two change nothing until you press **Save** at the top of the page.
+
+The **Maintenance** card has four buttons. Each runs at once.
+
+- **Rebuild**: fetches fresh metadata for every series.
+- **Reconcile**: moves series added under a MAL or Kitsu id to their AniList entry when one exists.
+- **Classify**: tags files that have no source and resolution tag yet.
+- **Clear**: lets RSS grab episodes it has already grabbed.
 
 ---
 

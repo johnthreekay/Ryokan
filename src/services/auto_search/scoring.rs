@@ -301,7 +301,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
     let overlap_delta = (best_overlap * 40.0) as i32;
     add(
         &mut parts,
-        "Title Alias Match",
+        "Title alias match",
         overlap_delta,
         Some(format!(
             "{:.0}% of best alias tokens matched",
@@ -324,12 +324,12 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
         let detail = Some(p.summary());
         if delta == 0 {
             parts.push(ScoreComponent {
-                label: "Title Match Confidence".to_string(),
+                label: "Title match confidence".to_string(),
                 delta: 0,
                 detail,
             });
         } else {
-            add(&mut parts, "Title Match Confidence", delta, detail);
+            add(&mut parts, "Title match confidence", delta, detail);
         }
         if let Some(identity) = &p.identity
             && let Some(entry) = identity.looks_like()
@@ -338,7 +338,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
                 IdentityVerdict::Rival => (IDENTITY_RIVAL_PENALTY, format!("looks like {entry}")),
                 _ => (IDENTITY_TIE_PENALTY, format!("fits {entry} as well")),
             };
-            add(&mut parts, "Franchise Identity", delta, Some(detail));
+            add(&mut parts, "Franchise identity", delta, Some(detail));
         }
     }
 
@@ -349,7 +349,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
     if !numbering.season_allowed(&release, expected_season) {
         add(
             &mut parts,
-            "Season Mismatch",
+            "Season mismatch",
             -100,
             Some(format!("release season ≠ expected S{expected_season:02}")),
         );
@@ -368,10 +368,10 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
             if !batch_search_mode
                 && (lower.contains("movie") || lower.contains("special") || lower.contains("ova"))
             {
-                add(&mut parts, "Movie / Special / OVA", 8, None);
+                add(&mut parts, "Movie / special / OVA", 8, None);
             }
             if result.is_batch && !batch_search_mode {
-                add(&mut parts, "Batch Penalty (single target)", -5, None);
+                add(&mut parts, "Batch penalty (single target)", -5, None);
             }
         }
         SearchTarget::Episode(ep) => {
@@ -386,13 +386,13 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
                     // line on every row in the breakdown. Suppress.
                     add(
                         &mut parts,
-                        "Batch Penalty (episode target)",
+                        "Batch penalty (episode target)",
                         -20,
                         Some("single-episode grab preferred".to_string()),
                     );
                 }
             } else {
-                add(&mut parts, "Single-Episode Target", 10, None);
+                add(&mut parts, "Single-episode target", 10, None);
             }
             let parsed = release.for_series(anchors).episodes;
             // #303 — The number the series' numbering reads as the
@@ -416,20 +416,20 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
                     }
                     _ => format!("release covers episode {ep}"),
                 };
-                add(&mut parts, "Episode Number Match", 40, Some(detail));
+                add(&mut parts, "Episode number match", 40, Some(detail));
             } else if absolute_offset > 0 && !parsed.is_empty() {
                 // #30 — franchise-alias fallback surfaces candidates
                 // whose parsed number matches neither target. Bury them.
                 add(
                     &mut parts,
-                    "Wrong Episode Number",
+                    "Wrong episode number",
                     -1000,
                     Some("franchise-pass release doesn't match target ep".to_string()),
                 );
             } else if absolute_offset > 0 && parsed.is_empty() {
                 add(
                     &mut parts,
-                    "Unparseable Episode Number",
+                    "Unparseable episode number",
                     -500,
                     Some("franchise-pass release with no parseable ep".to_string()),
                 );
@@ -441,7 +441,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
         &result.group,
         &quality::parse_group_list(&config.preferred_groups),
     );
-    add(&mut parts, "Preferred Group (auto)", group_bonus, None);
+    add(&mut parts, "Preferred group (auto)", group_bonus, None);
 
     // Classification-aware quality scoring.
     let classification_delta = source::score_classification(
@@ -453,7 +453,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
     );
     add(
         &mut parts,
-        "Source / Resolution Fit",
+        "Source / resolution fit",
         classification_delta,
         Some(format!(
             "{} {}",
@@ -469,7 +469,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
     {
         add(
             &mut parts,
-            "Finished Series BD Bonus",
+            "Finished series BD bonus",
             35,
             Some("finished series + prefer_bd + BluRay source".to_string()),
         );
@@ -677,7 +677,7 @@ mod tests {
         let seven = parts("[Erai-raws] Show - 07 [1080p].mkv");
         let matched = seven
             .iter()
-            .find(|p| p.label == "Episode Number Match")
+            .find(|p| p.label == "Episode number match")
             .expect("- 07 is episode 6");
         assert_eq!(
             matched.detail.as_deref(),
@@ -685,11 +685,11 @@ mod tests {
         );
         let six = parts("[Erai-raws] Show - 06 [1080p].mkv");
         assert!(
-            six.iter().all(|p| p.label != "Episode Number Match"),
+            six.iter().all(|p| p.label != "Episode number match"),
             "{six:?}"
         );
         assert!(
-            six.iter().any(|p| p.label == "Wrong Episode Number"),
+            six.iter().any(|p| p.label == "Wrong episode number"),
             "{six:?}"
         );
     }
@@ -722,18 +722,18 @@ mod tests {
         };
         let tagged = labels("[DKB] Show - S06E07 [1080p].mkv", sbr);
         assert!(
-            !tagged.contains(&"Season Mismatch".to_string()),
+            !tagged.contains(&"Season mismatch".to_string()),
             "{tagged:?}"
         );
         assert!(
-            tagged.contains(&"Episode Number Match".to_string()),
+            tagged.contains(&"Episode number match".to_string()),
             "{tagged:?}"
         );
         let other = labels("[DKB] Show - S05E07 [1080p].mkv", sbr);
-        assert!(other.contains(&"Season Mismatch".to_string()), "{other:?}");
+        assert!(other.contains(&"Season mismatch".to_string()), "{other:?}");
         let unconfirmed = labels("[DKB] Show - S06E07 [1080p].mkv", sbr.with_tag_season(None));
         assert!(
-            unconfirmed.contains(&"Season Mismatch".to_string()),
+            unconfirmed.contains(&"Season mismatch".to_string()),
             "{unconfirmed:?}"
         );
     }
@@ -755,9 +755,9 @@ mod tests {
         );
 
         let labels: Vec<_> = parts.iter().map(|p| p.label.as_str()).collect();
-        assert!(labels.contains(&"Single-Episode Target"), "{labels:?}");
-        assert!(labels.contains(&"Episode Number Match"), "{labels:?}");
-        assert!(labels.contains(&"Title Alias Match"), "{labels:?}");
+        assert!(labels.contains(&"Single-episode target"), "{labels:?}");
+        assert!(labels.contains(&"Episode number match"), "{labels:?}");
+        assert!(labels.contains(&"Title alias match"), "{labels:?}");
         // Score climbed from 100 by alias + single-ep + episode-match
         // contributions (≥ 50 minimum: 10 + 40).
         assert!(score >= 100 + 10 + 40, "got {score}");
@@ -786,9 +786,9 @@ mod tests {
         };
         assert!(
             labels("[EA]Show_05_[1920x1080][HEVC].mkv")
-                .contains(&"Episode Number Match".to_string())
+                .contains(&"Episode number match".to_string())
         );
-        assert!(!labels("[Group] Show 5 (BD 1080p)").contains(&"Episode Number Match".to_string()));
+        assert!(!labels("[Group] Show 5 (BD 1080p)").contains(&"Episode number match".to_string()));
     }
 
     #[test]
@@ -808,7 +808,7 @@ mod tests {
         );
         let batch_pen = parts
             .iter()
-            .find(|p| p.label.starts_with("Batch Penalty"))
+            .find(|p| p.label.starts_with("Batch penalty"))
             .expect("expected batch penalty in non-batch-search mode");
         assert_eq!(batch_pen.delta, -20);
     }
@@ -829,7 +829,7 @@ mod tests {
             /* batch_search_mode */ true,
         );
         assert!(
-            !parts.iter().any(|p| p.label.starts_with("Batch Penalty")),
+            !parts.iter().any(|p| p.label.starts_with("Batch penalty")),
             "batch_search_mode must suppress batch penalty: {parts:?}"
         );
     }
@@ -837,7 +837,7 @@ mod tests {
     #[test]
     fn rescore_buries_franchise_pass_release_with_wrong_episode_number() {
         // absolute_offset > 0 + parsed numbers don't match either
-        // relative or absolute target ⇒ -1000 "Wrong Episode Number"
+        // relative or absolute target ⇒ -1000 "Wrong episode number"
         // burial. This is the franchise-alias guard from #30.
         let mut r = candidate("[GroupX] Other Show - 99 [1080p].mkv", "h1");
         r.score = 0;
@@ -854,7 +854,7 @@ mod tests {
         );
         let pen = parts
             .iter()
-            .find(|p| p.label == "Wrong Episode Number")
+            .find(|p| p.label == "Wrong episode number")
             .expect("expected -1000 burial");
         assert_eq!(pen.delta, -1000);
     }
@@ -879,7 +879,7 @@ mod tests {
         );
         let pen = parts
             .iter()
-            .find(|p| p.label == "Unparseable Episode Number")
+            .find(|p| p.label == "Unparseable episode number")
             .expect("expected -500 burial");
         assert_eq!(pen.delta, -500);
     }
@@ -901,7 +901,7 @@ mod tests {
         );
         let bonus = parts
             .iter()
-            .find(|p| p.label == "Movie / Special / OVA")
+            .find(|p| p.label == "Movie / special / OVA")
             .expect("movie bonus");
         assert_eq!(bonus.delta, 8);
     }
@@ -922,7 +922,7 @@ mod tests {
             0,
             false,
         );
-        assert!(!parts.iter().any(|p| p.label == "Finished Series BD Bonus"));
+        assert!(!parts.iter().any(|p| p.label == "Finished series BD bonus"));
 
         // PreferBd + BluRay + finished → bonus fires.
         let (_, parts) = rescore(
@@ -936,7 +936,7 @@ mod tests {
         );
         let bd_bonus = parts
             .iter()
-            .find(|p| p.label == "Finished Series BD Bonus")
+            .find(|p| p.label == "Finished series BD bonus")
             .expect("BD bonus");
         assert_eq!(bd_bonus.delta, 35);
 
@@ -950,7 +950,7 @@ mod tests {
             0,
             false,
         );
-        assert!(!parts.iter().any(|p| p.label == "Finished Series BD Bonus"));
+        assert!(!parts.iter().any(|p| p.label == "Finished series BD bonus"));
     }
 
     #[test]
@@ -979,7 +979,7 @@ mod tests {
         );
         let pen = parts
             .iter()
-            .find(|p| p.label == "Season Mismatch")
+            .find(|p| p.label == "Season mismatch")
             .expect("season-mismatch penalty");
         assert_eq!(pen.delta, -100);
     }
@@ -1007,7 +1007,7 @@ mod tests {
     fn confidence_delta(parts: &[ScoreComponent]) -> i32 {
         parts
             .iter()
-            .find(|p| p.label == "Title Match Confidence")
+            .find(|p| p.label == "Title match confidence")
             .expect("confidence line is always present for a stamped candidate")
             .delta
     }
@@ -1041,7 +1041,7 @@ mod tests {
         assert_eq!(confidence_delta(&parts_f), FUZZY_MATCH_PENALTY);
         let detail = parts_f
             .iter()
-            .find(|p| p.label == "Title Match Confidence")
+            .find(|p| p.label == "Title match confidence")
             .and_then(|p| p.detail.clone())
             .unwrap_or_default();
         assert!(detail.starts_with("Fuzzy alias match"), "{detail}");
@@ -1125,7 +1125,7 @@ mod tests {
             0,
             false,
         );
-        assert!(parts.iter().all(|p| p.label != "Title Match Confidence"));
+        assert!(parts.iter().all(|p| p.label != "Title match confidence"));
     }
 
     #[test]
@@ -1182,13 +1182,13 @@ mod tests {
         };
         let generic = score_for("[GroupX] Other Show The Animation - 01 [1080p].mkv");
         assert!(
-            generic.iter().all(|p| p.label != "Title Alias Match"),
+            generic.iter().all(|p| p.label != "Title alias match"),
             "{generic:?}"
         );
         let distinctive = score_for("[GroupX] Risa Something - 01 [1080p].mkv");
         let alias_part = distinctive
             .iter()
-            .find(|p| p.label == "Title Alias Match")
+            .find(|p| p.label == "Title alias match")
             .expect("the distinctive token alone is a full match");
         assert_eq!(alias_part.delta, 40);
     }
@@ -1223,7 +1223,7 @@ mod tests {
         let kaiju = "[SubsPlease] Kaiju No. 8 - 01 (1080p) [ABCD1234].mkv";
         let punctuation = parts_for(&["!!!".to_string()], kaiju);
         assert!(
-            punctuation.iter().all(|p| p.label != "Title Alias Match"),
+            punctuation.iter().all(|p| p.label != "Title alias match"),
             "{punctuation:?}"
         );
         // AniList's English `[Oshi No Ko]` keeps its text: no credit on
@@ -1231,13 +1231,13 @@ mod tests {
         let oshi = ["[Oshi No Ko]".to_string()];
         let other = parts_for(&oshi, kaiju);
         assert!(
-            other.iter().all(|p| p.label != "Title Alias Match"),
+            other.iter().all(|p| p.label != "Title alias match"),
             "{other:?}"
         );
         let own = parts_for(&oshi, "[SubsPlease] Oshi no Ko - 05 (1080p) [ABCD1234].mkv");
         let alias_part = own
             .iter()
-            .find(|p| p.label == "Title Alias Match")
+            .find(|p| p.label == "Title alias match")
             .expect("its own release matches");
         assert_eq!(alias_part.delta, 40);
     }
@@ -1274,7 +1274,7 @@ mod tests {
         let line = |parts: &[ScoreComponent]| {
             parts
                 .iter()
-                .find(|p| p.label == "Franchise Identity")
+                .find(|p| p.label == "Franchise identity")
                 .map(|p| (p.delta, p.detail.clone().unwrap_or_default()))
         };
         assert_eq!(

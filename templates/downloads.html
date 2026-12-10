@@ -1,105 +1,65 @@
 {% extends "base.html" %}
 {# Per-page CSS now bundled in base.html — see comment there. #}
 
-{% block title %} - Downloads{% endblock %}
+{% block title %} - {% if tab == "history" %}History{% else if tab == "blocklist" %}Blocklist{% else %}Queue{% endif %}{% endblock %}
 
 {% block content %}
-<div class="page-header">
-    <h2>Downloads</h2>
+{# The page toolbar names the open Activity page (the sidebar lists
+   the three), then the content at the toolbar's left edge. #}
+<div class="page-toolbar">
+    <h2>{% if tab == "history" %}History{% else if tab == "blocklist" %}Blocklist{% else %}Queue{% endif %}</h2>
 </div>
 
-<div class="system-tabs">
-    <a href="/downloads?tab=queue" class="system-tab {% if tab == "queue" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-        Queue
-    </a>
-    <a href="/downloads?tab=history" class="system-tab {% if tab == "history" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-        History
-    </a>
-    <a href="/downloads?tab=blocklist" class="system-tab {% if tab == "blocklist" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
-        Blocklist{% if !blocklist.is_empty() %} ({{ blocklist.len() }}){% endif %}
-    </a>
-</div>
+{# Each Activity page is its table set straight on the page, the
+   Search page's recipe (`.results-table`, static/AGENTS.md): no panel
+   around it, the heading row pinned under the page toolbar, and the
+   page itself scrolling. Each was a table inside a card that scrolled
+   sideways within it. Under about 760px of room a row is a block
+   (`pages/downloads.css`). #}
+<div class="subpage activity-page">
+
 
 {% if tab == "queue" %}
-<div class="rss-panel">
-    {# The notice about a client that did not answer sits outside
-       #queue-container, which the poll rewrites, and beside the rows
-       instead of in their place: with one client down the others'
-       queues are still listed (the notice says so). downloads.js keeps
-       it in step with each poll. #}
-    <div id="queue-alert" class="alert alert-warn" role="status"{% if queue_error.is_empty() %} style="display:none"{% endif %}>{{ queue_error }}</div>
-    <div id="queue-container">
-        {% if queue.is_empty() && !queue_error.is_empty() %}
-        {# Nothing could be read: not the same as nothing queued. #}
-        {% else if queue.is_empty() %}
-        <div class="logs-empty">
-            <p>No active downloads.</p>
-            <p class="form-hint">New grabs land here automatically; via RSS, auto-search, or a manual grab from the Search tab.</p>
-        </div>
-        {% else %}
-        <div class="rss-table-wrap"><table class="rss-table"><thead><tr>
-            <th>Name</th><th>Size</th><th>Progress</th><th>Speed</th><th>ETA</th><th>Status</th><th>Actions</th>
-        </tr></thead><tbody>
-        {% for t in queue %}
-        <tr data-hash="{{ t.hash }}">
-            <td><div class="dl-torrent-name" title="{{ t.name }}">{{ t.name }}</div></td>
-            <td>{{ t.size_display }}</td>
-            <td><div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:{{ t.progress_pct }}%"></div></div><span class="dl-progress-text">{{ t.progress_pct }}%</span></div></td>
-            <td>{{ t.speed_display }}</td>
-            <td>{{ t.eta_display }}</td>
-            <td><span class="log-badge {{ t.state_badge_class }}">{{ t.state_label }}</span></td>
-            <td class="dl-actions">
-                {% if t.is_paused %}
-                <button class="btn btn-ghost btn-sm" data-dl-action="resume" title="Resume"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg></button>
-                {% else %}
-                <button class="btn btn-ghost btn-sm" data-dl-action="pause" title="Pause"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg></button>
-                {% endif %}
-                <button class="btn btn-ghost btn-sm" data-dl-action="copy" title="Copy infohash"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg></button>
-                <button class="btn btn-ghost btn-sm" data-dl-action="delete" title="Remove"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg></button>
-            </td>
-        </tr>
-        {% endfor %}
-        </tbody></table></div>
-        {% endif %}
-    </div>
-</div>
+<div id="queue-panel">{% include "partials/downloads/queue.html" %}</div>
 
 {% else if tab == "history" %}
-<div class="rss-panel">
-    {% if history.is_empty() %}
-    <div class="logs-empty">No download history yet.</div>
-    {% else %}
-    <div class="rss-table-controls">
-        <input type="search" id="history-filter" class="settings-input" placeholder="Filter by name or series..." oninput="filterHistory()">
-        <select id="history-state-filter" onchange="filterHistory()">
-            <option value="all">All states</option>
-            <option value="pending">Pending</option>
-            <option value="imported">Imported</option>
-            <option value="replaced">Replaced (upgraded)</option>
-            <option value="failed">Failed</option>
-            <option value="removed">Removed</option>
-        </select>
-    </div>
-    <div class="rss-table-wrap">
-        <table class="rss-table" id="history-table">
-            <thead>
-                <tr>
-                    <th>Grabbed</th>
-                    <th>Series</th>
-                    <th>Release</th>
-                    <th>Episodes</th>
-                    <th>Status</th>
-                </tr>
-            </thead>
-            <tbody>
+{% if history.is_empty() %}
+<div class="empty-state"><p>No download history yet.</p></div>
+{% else %}
+{# Every grab is in the page, so the box and the list filter the rows
+   in place as they change (`filterHistory`, downloads.js), which also
+   keeps the count beside them and shows the line under the table when
+   nothing matches. No button, as on Logs. #}
+<div class="search-bar activity-search" role="search">
+    <input type="text" id="history-filter" placeholder="Search history..." aria-label="Search history" autocomplete="off" oninput="filterHistory()">
+    <select id="history-state-filter" aria-label="State" onchange="filterHistory()">
+        <option value="all">All states</option>
+        <option value="pending">Pending</option>
+        <option value="imported">Imported</option>
+        <option value="replaced">Replaced</option>
+        <option value="failed">Failed</option>
+        <option value="removed">Removed</option>
+    </select>
+</div>
+<div class="results-bar">
+    <p class="results-count" id="history-count" data-total="{{ history.len() }}">{{ history.len() }} grab{% if history.len() != 1 %}s{% endif %}</p>
+</div>
+<table class="results-table activity-table history-table" id="history-table">
+    <thead>
+        <tr>
+            <th class="act-col-when">Grabbed</th>
+            <th class="act-col-series">Series</th>
+            <th class="act-col-release">Release</th>
+            <th class="act-col-eps">Episodes</th>
+            <th class="act-col-status">Status</th>
+        </tr>
+    </thead>
+    <tbody>
                 {% for entry in history %}
                 <tr data-state="{{ entry.state }}" data-text="{{ entry.series_title }} {{ entry.torrent_name }}">
-                    <td><span data-ts="{{ entry.grabbed_at }}" data-ts-rendered="1" title="{{ entry.grabbed_at }} UTC">{{ entry.grabbed_at_relative() }}</span></td>
-                    <td title="{{ entry.series_title }}">{% if entry.series_id > 0 %}<a href="/series/{{ entry.series_id }}">{{ entry.series_title }}</a>{% else %}{{ entry.series_title }}{% endif %}</td>
-                    <td>
+                    <td class="act-col-when"><span data-ts="{{ entry.grabbed_at }}" data-ts-rendered="1" title="{{ entry.grabbed_at }} UTC">{{ entry.grabbed_at_relative() }}</span></td>
+                    <td class="act-col-series" title="{{ entry.series_title }}">{% if entry.series_id > 0 %}<a href="/series/{{ entry.series_id }}">{{ entry.series_title }}</a>{% else %}{{ entry.series_title }}{% endif %}</td>
+                    <td class="act-col-release">
                         <div class="dl-torrent-name" title="{{ entry.torrent_name }}">{{ entry.torrent_name }}</div>
                         {% if entry.state == "replaced" && !entry.replaced_by_torrent_name.is_empty() %}
                         <div class="dl-replaced-note" title="Replaced by {{ entry.replaced_by_torrent_name }}">↪ replaced by <span class="dl-replaced-target">{{ entry.replaced_by_torrent_name }}</span></div>
@@ -107,8 +67,8 @@
                         <div class="dl-replaced-note dl-replaced-note-upgrade" title="Replaced {{ entry.replaces_count }} earlier grab{% if entry.replaces_count != 1 %}s{% endif %}">↑ upgraded {{ entry.replaces_count }} earlier grab{% if entry.replaces_count != 1 %}s{% endif %}</div>
                         {% endif %}
                     </td>
-                    <td>{% for ep in entry.episode_numbers %}{% if !loop.first %}, {% endif %}{{ ep }}{% endfor %}</td>
-                    <td>
+                    <td class="act-col-eps">{% for ep in entry.episode_numbers %}{% if !loop.first %}, {% endif %}{{ ep }}{% endfor %}</td>
+                    <td class="act-col-status">
                         {% if entry.state == "imported" %}
                         <span class="log-badge log-badge-info">imported</span>
                         {% else if entry.state == "pending" %}
@@ -125,37 +85,35 @@
                     </td>
                 </tr>
                 {% endfor %}
-            </tbody>
-        </table>
-    </div>
-    {% endif %}
-</div>
+    </tbody>
+</table>
+<div class="empty-state" id="history-none" hidden><p>No grabs match.</p></div>
+{% endif %}
 
 {% else if tab == "blocklist" %}
-<div class="rss-panel">
-    {% if blocklist.is_empty() %}
-    <div class="logs-empty">No blocked downloads.</div>
-    {% else %}
-    <div class="rss-table-wrap">
-        <table class="rss-table" id="blocklist-table">
-            <thead>
-                <tr>
-                    <th>Grabbed</th>
-                    <th>Series</th>
-                    <th>Release</th>
-                    <th>Episodes</th>
-                    <th>Actions</th>
-                </tr>
-            </thead>
-            <tbody>
+{# The line under the table is always in the page: the stylesheet
+   shows it when the table has no rows, which is also the state after
+   the last row is removed in place. #}
+{% if !blocklist.is_empty() %}
+<table class="results-table activity-table blocklist-table" id="blocklist-table">
+    <thead>
+        <tr>
+            <th class="act-col-when">Grabbed</th>
+            <th class="act-col-series">Series</th>
+            <th class="act-col-release">Release</th>
+            <th class="act-col-eps">Episodes</th>
+            <th class="act-col-actions"><span class="visually-hidden">Actions</span></th>
+        </tr>
+    </thead>
+    <tbody>
                 {% for entry in blocklist %}
                 <tr id="blocklist-row-{{ entry.id }}">
-                    <td><span data-ts="{{ entry.grabbed_at }}" data-ts-rendered="1" title="{{ entry.grabbed_at }} UTC">{{ entry.grabbed_at_relative() }}</span></td>
-                    <td title="{{ entry.series_title }}">{% if entry.series_id > 0 %}<a href="/series/{{ entry.series_id }}">{{ entry.series_title }}</a>{% else %}{{ entry.series_title }}{% endif %}</td>
-                    <td><div class="dl-torrent-name" title="{{ entry.torrent_name }}">{{ entry.torrent_name }}</div>{% if !entry.failure_reason.is_empty() %}<span class="tag tag-res" title="Why it was blocklisted">{{ entry.failure_reason_label() }}</span>{% endif %}</td>
-                    <td>{% for ep in entry.episode_numbers %}{% if !loop.first %}, {% endif %}{{ ep }}{% endfor %}</td>
-                    <td>
-                        <form method="post" action="/api/downloads/blocklist/remove" style="display:inline"
+                    <td class="act-col-when"><span data-ts="{{ entry.grabbed_at }}" data-ts-rendered="1" title="{{ entry.grabbed_at }} UTC">{{ entry.grabbed_at_relative() }}</span></td>
+                    <td class="act-col-series" title="{{ entry.series_title }}">{% if entry.series_id > 0 %}<a href="/series/{{ entry.series_id }}">{{ entry.series_title }}</a>{% else %}{{ entry.series_title }}{% endif %}</td>
+                    <td class="act-col-release"><div class="dl-torrent-name" title="{{ entry.torrent_name }}">{{ entry.torrent_name }}</div>{% if !entry.failure_reason.is_empty() %}<span class="tag tag-res" title="Why it was blocklisted">{{ entry.failure_reason_label() }}</span>{% endif %}</td>
+                    <td class="act-col-eps">{% for ep in entry.episode_numbers %}{% if !loop.first %}, {% endif %}{{ ep }}{% endfor %}</td>
+                    <td class="act-col-actions">
+                        <form method="post" action="/api/downloads/blocklist/remove"
                               hx-post="/api/downloads/blocklist/remove"
                               hx-target="closest tr"
                               hx-swap="outerHTML"
@@ -164,20 +122,29 @@
                               data-ryokan-confirm-yes="Remove"
                               data-ryokan-confirm-no="Cancel">
                             <input type="hidden" name="id" value="{{ entry.id }}">
-                            <button type="submit" class="btn btn-ghost btn-sm" title="Remove from blocklist">
+                            <button type="submit" class="btn-icon-danger" title="Remove from blocklist" aria-label="Remove from blocklist">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
                             </button>
                         </form>
                     </td>
                 </tr>
                 {% endfor %}
-            </tbody>
-        </table>
-    </div>
-    {% endif %}
-</div>
+    </tbody>
+</table>
+{% endif %}
+<div class="empty-state blocklist-empty"><p>No blocked downloads.</p></div>
 
 {% endif %}
+</div>{# /.subpage #}
+{% endblock %}
+
+{# Queue, History and Blocklist are the sidebar's Activity entries.
+   This page knows which one is open and how long the blocklist is,
+   so it fills base.html's `nav_activity` block itself. #}
+{% block nav_activity %}
+<a href="/downloads?tab=queue" class="side-link{% if tab == "queue" %} active{% endif %}"{% if tab == "queue" %} aria-current="page"{% endif %}>Queue</a>
+<a href="/downloads?tab=history" class="side-link{% if tab == "history" %} active{% endif %}"{% if tab == "history" %} aria-current="page"{% endif %}>History</a>
+<a href="/downloads?tab=blocklist" class="side-link{% if tab == "blocklist" %} active{% endif %}"{% if tab == "blocklist" %} aria-current="page"{% endif %}>Blocklist{% if !blocklist.is_empty() %}<span class="side-count">{{ blocklist.len() }}</span>{% endif %}</a>
 {% endblock %}
 
 {% block page_js %}<script src="/static/js/downloads.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}

@@ -7,13 +7,12 @@
 <div class="dc-page">
     {# Per-tab toast — see settings.html comment for the rationale. #}
     {% if let Some(msg) = message %}
-    <div class="alert alert-success" data-ryokan-toast="success" data-ryokan-toast-title="Download Clients">{{ msg }}</div>
+    <div data-ryokan-toast="success" data-ryokan-toast-title="Download Clients" hidden>{{ msg }}</div>
     {% endif %}
     {% if let Some(err) = error %}
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Download Clients">{{ err }}</div>
     {% endif %}
 
-    <p class="form-hint" style="margin-bottom: 16px;">Grabs go to the default client unless an indexer is pinned to another one on the <a href="/settings?tab=indexers">Indexers</a> tab.</p>
     {% let rows = download_clients.clone() %}
     {%~ include "partials/settings/download_clients/list.html" ~%}
 </div>

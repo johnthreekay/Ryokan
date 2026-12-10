@@ -6,7 +6,7 @@
 use axum::{Json, http::StatusCode};
 
 use crate::AppState;
-use crate::models::{config, metadata_cache, monitoring, series};
+use crate::models::{config, metadata_cache, series};
 use crate::services::{anibridge, anilist, media};
 
 use super::types::{
@@ -301,7 +301,7 @@ pub(super) async fn build_sonarr_series_from_search(
     };
 
     let monitored = db_series
-        .map(|s| s.monitor_mode_enum() != monitoring::MonitorMode::None)
+        .map(|s| s.monitor_mode_enum().monitors_own_episodes())
         .unwrap_or(true);
 
     SonarrSeries {
@@ -384,7 +384,7 @@ pub(super) async fn build_sonarr_series_from_tracked(
     // Episodes, not files: a multi-episode file counts for each
     // episode it holds (issue #246).
     let on_disk: i32 = disk_files.iter().map(|f| f.span().count()).sum();
-    let monitored = s.monitor_mode_enum() != monitoring::MonitorMode::None;
+    let monitored = s.monitor_mode_enum().monitors_own_episodes();
 
     let path = if cfg.media_root.is_empty() {
         format!("/media/{}", s.folder_name)

@@ -131,6 +131,7 @@ struct DownloadsTemplate {
     tab: String,
     queue: Vec<QueueTorrentView>,
     queue_error: String,
+    queue_pointer: &'static str,
     history: Vec<grabbed_torrents::GrabbedTorrentWithSeries>,
     blocklist: Vec<grabbed_torrents::GrabbedTorrentWithSeries>,
     title_language: String,
@@ -169,8 +170,16 @@ pub(crate) struct QueueLoad {
     /// Downloading first, then by progress; whatever answered.
     pub items: Vec<crate::services::download_client::DownloadItem>,
     /// Interface-voice notice, empty when every client answered (and
-    /// at least one is configured).
+    /// at least one is configured). The whole of it as plain text, for
+    /// the JSON queue; the page shows `lead` and words the pointer
+    /// itself, as links.
     pub error: String,
+    /// `error` without its last sentence, the one that says where to
+    /// go.
+    pub lead: String,
+    /// Which pointer the page adds after `lead`: `"add"` (no client is
+    /// configured), `"check"` (one did not answer), or none.
+    pub pointer: &'static str,
     /// No client answered (or none is configured): `items` is empty
     /// because nothing could be read, not because nothing is queued.
     pub nothing_loaded: bool,
@@ -190,6 +199,8 @@ pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
         return QueueLoad {
             items: Vec::new(),
             error: "No download client is configured. Add one under Settings → Download Clients to see its queue here.".to_string(),
+            lead: "No download client is configured.".to_string(),
+            pointer: "add",
             nothing_loaded: true,
         };
     }
@@ -223,6 +234,8 @@ pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
         return QueueLoad {
             items: torrents,
             error: String::new(),
+            lead: String::new(),
+            pointer: "",
             nothing_loaded: false,
         };
     }
@@ -282,8 +295,52 @@ pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
             "{}{} Check the connection details under Settings → Download Clients; the full error is in System → Logs.",
             lead, partial
         ),
+        lead: format!("{}{}", lead, partial),
+        pointer: "check",
         nothing_loaded,
     }
+}
+
+/// The queue as the page shows it: a row per item, and the notice
+/// about the clients that did not answer (empty when all did).
+async fn queue_views(state: &AppState) -> (Vec<QueueTorrentView>, String, &'static str) {
+    let loaded = load_queue(state).await;
+    let views = loaded.items.iter().map(torrent_to_view).collect();
+    (views, loaded.lead, loaded.pointer)
+}
+
+/// The queue's own part of the Downloads page, which the page includes
+/// and its poll fetches again.
+#[derive(Template)]
+#[template(path = "partials/downloads/queue.html")]
+struct QueuePartial {
+    queue: Vec<QueueTorrentView>,
+    queue_error: String,
+    /// `QueueLoad::pointer`.
+    queue_pointer: &'static str,
+}
+
+/// `GET /downloads/queue`: the queue, rendered. The Downloads page
+/// polls this every five seconds and puts the answer where the last
+/// one was. Always 200: a client that did not answer is the notice
+/// inside the markup, as on the page itself. (`/api/torrents` is the
+/// same queue as JSON, for other callers.)
+///
+/// The page used to draw each poll in script from that JSON, a second
+/// copy of the rows beside the template's. The copies had drifted: the
+/// script's rows had no tooltip on the name and its empty state had
+/// lost a line, so both changed five seconds after the page loaded.
+pub async fn downloads_queue(State(state): State<AppState>) -> Html<String> {
+    let (queue, queue_error, queue_pointer) = queue_views(&state).await;
+    Html(
+        QueuePartial {
+            queue,
+            queue_error,
+            queue_pointer,
+        }
+        .render()
+        .unwrap_or_default(),
+    )
 }
 
 pub async fn downloads_page(
@@ -302,12 +359,10 @@ pub async fn downloads_page(
         .map(|c| c.title_language)
         .unwrap_or_else(|| "english".to_string());
 
-    let (queue, queue_error) = if tab == "queue" {
-        let loaded = load_queue(&state).await;
-        let views = loaded.items.iter().map(torrent_to_view).collect();
-        (views, loaded.error)
+    let (queue, queue_error, queue_pointer) = if tab == "queue" {
+        queue_views(&state).await
     } else {
-        (Vec::new(), String::new())
+        (Vec::new(), String::new(), "")
     };
 
     let history = if tab == "history" {
@@ -331,6 +386,7 @@ pub async fn downloads_page(
         tab,
         queue,
         queue_error,
+        queue_pointer,
         history,
         blocklist,
         title_language: title_language.clone(),
@@ -642,6 +698,53 @@ mod tests {
             body.starts_with("No download client is configured"),
             "{body}"
         );
+    }
+
+    /// What sits inside the page's `#queue-panel`.
+    fn panel_of(page: &str) -> &str {
+        let open = r#"<div id="queue-panel">"#;
+        let start = page.find(open).expect("the page has the queue panel") + open.len();
+        let end = page[start..]
+            .find("</div>\n\n")
+            .expect("the panel closes before the next block");
+        &page[start..start + end]
+    }
+
+    #[tokio::test]
+    async fn the_poll_fragment_is_the_page_s_own_queue_markup() {
+        // One client answering, one not: rows and the notice at once.
+        let state = state_with_clients(&[Some("[G] Show - 01.mkv"), None]).await;
+        let page = queue_page(&state).await;
+        let fragment = downloads_queue(State(state.clone())).await.0;
+
+        assert!(fragment.contains("[G] Show - 01.mkv"), "{fragment}");
+        assert!(
+            fragment.contains("Queues from the other clients are still shown."),
+            "{fragment}"
+        );
+        assert!(
+            fragment.contains(r#"title="[G] Show - 01.mkv""#),
+            "the name keeps its tooltip after a poll: {fragment}"
+        );
+        // The poll skips the swap when the answer is what is shown, so
+        // the two must be the same text, not merely alike.
+        assert_eq!(panel_of(&page).trim(), fragment.trim());
+    }
+
+    #[tokio::test]
+    async fn the_poll_fragment_never_calls_an_unread_queue_empty() {
+        let down = state_with_clients(&[None, None]).await;
+        let fragment = downloads_queue(State(down)).await.0;
+        assert!(fragment.contains("download clients"), "{fragment}");
+        assert!(!fragment.contains("No active downloads."), "{fragment}");
+
+        let idle = state_with_clients(&[]).await;
+        let fragment = downloads_queue(State(idle)).await.0;
+        assert!(
+            fragment.contains("No download client is configured"),
+            "{fragment}"
+        );
+        assert!(!fragment.contains("No active downloads."), "{fragment}");
     }
 
     // Mirror of the exhaustive-match pattern in

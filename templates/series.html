@@ -1,9 +1,87 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 {# Per-page CSS now bundled in base.html — see comment there. #}
 
 {% block title %} - {% if title_language == "romaji" %}{% if !detail.title_romaji.is_empty() %}{{ detail.title_romaji }}{% else if !detail.title_english.is_empty() %}{{ detail.title_english }}{% else %}{{ detail.title_native }}{% endif %}{% else if title_language == "native" %}{% if !detail.title_native.is_empty() %}{{ detail.title_native }}{% else if !detail.title_romaji.is_empty() %}{{ detail.title_romaji }}{% else %}{{ detail.title_english }}{% endif %}{% else %}{% if !detail.title_english.is_empty() %}{{ detail.title_english }}{% else if !detail.title_romaji.is_empty() %}{{ detail.title_romaji }}{% else %}{{ detail.title_native }}{% endif %}{% endif %}{% endblock %}
 
 {% block content %}
+{# ── Page toolbar (`.page-toolbar` in topbar.css), split like the
+   library's: what refreshes and searches at the left, what changes the
+   series (Episode monitoring, Edit, Delete) held against the right
+   edge in `.page-toolbar-end`. Actions only: the AniList and
+   MyAnimeList links stay in the header, where six labelled buttons
+   leave them no room on a laptop. A series that is not in the library
+   has two: searching for it, and adding it, which keeps the primary
+   fill. The
+   buttons keep a `.btn-label` span because `setBusyButton` swaps that
+   text while a job runs and must leave the icon alone. #}
+<div class="page-toolbar series-toolbar">
+    {% if is_tracked %}
+    {% if let Some(id) = db_id %}
+    <button type="button" class="btn btn-flat btn-sm" id="btn-refresh-scan" onclick="refreshAndScanSeries(this)" title="Fetch this series' metadata again and scan its folder for files">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        <span class="btn-label">Refresh and scan</span>
+    </button>
+    <button type="button" class="btn btn-flat btn-sm" id="btn-auto-search" onclick="autoSearchSeries(this)" title="Search for every monitored episode that is missing">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+        <span class="btn-label">Search monitored episodes</span>
+    </button>
+    <button type="button" class="btn btn-flat btn-sm" id="btn-toolbar-isearch" onclick="openInteractiveBatchSearch(this)" title="List the batch releases and pick one yourself">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="12" y2="6"/><line x1="3" y1="12" x2="10" y2="12"/><line x1="3" y1="18" x2="9" y2="18"/><circle cx="17" cy="15" r="3"/><line x1="19.2" y1="17.2" x2="21" y2="19"/></svg>
+        <span class="btn-label">Interactive search</span>
+    </button>
+    <div class="page-toolbar-end">
+        {# Episode monitoring: the series' monitoring mode, one click per
+           choice (it was a select in a card under the header). Each row
+           posts the mode, and the `ryokan-monitoring-changed` event the
+           handler answers with redraws every episode's bookmark, the
+           count here and the active row (`applyMonitoringState` in
+           series_episode_actions.js). `#monitor-mode` keeps its id for
+           that script; its `data-value` is the mode shown as chosen. #}
+        <div class="dropdown" data-menu id="monitor-mode" data-value="{{ monitor_mode_select_value }}">
+            <button type="button" class="btn btn-flat btn-sm" data-menu-trigger aria-haspopup="true" aria-expanded="false" title="Choose which episodes Ryokan looks for">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg>
+                <span class="btn-label">Episode monitoring</span>
+            </button>
+            <div class="dropdown-menu dropdown-menu-end" hidden>
+                <div class="dropdown-caption" id="monitor-summary"><span id="monitor-count">{{ monitored_count }} monitored</span><span id="monitor-pinned"{% if !monitor_mode_manual_override || sync_provider_label.is_empty() %} hidden{% endif %} title="This mode was chosen here. The {{ sync_provider_label }} sync leaves it alone.">, pinned</span></div>
+                {# The rows are `models::monitoring::picker_choices`, the
+                   list the Add New and bulk dialogs render too. The
+                   sync row clears the manual pin, so the series
+                   follows the linked list again; with no account
+                   linked it is listed but disabled, and its tooltip
+                   says why. #}
+                {% for c in monitor_choices %}
+                <button type="button" class="dropdown-item{% if monitor_mode_select_value == c.value %} active{% endif %}" data-monitor-mode="{{ c.value }}" data-menu-close title="{% if c.disabled_reason.is_empty() %}{{ c.desc }}{% else %}{{ c.disabled_reason }}{% endif %}"{% if !c.disabled_reason.is_empty() %} disabled{% endif %} hx-on::response:error="monitorModeFailed()" hx-on::error="monitorModeFailed()" hx-post="/api/library/monitoring" hx-vals='{"series_id": {{ id }}, "monitor_mode": "{{ c.value }}"}' hx-swap="none">{{ c.label }}{% if monitor_mode_select_value == "sync" && monitor_mode == c.value %}<span class="dropdown-item-hint" data-in-force>in force</span>{% endif %}</button>
+                {% endfor %}
+            </div>
+        </div>
+        <button type="button" class="btn btn-flat btn-sm" id="btn-edit-series" onclick="openSeriesEdit()" title="Folder, upgrades and search settings for this series">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 013 3L7 19l-4 1 1-4z"/></svg>
+            <span class="btn-label">Edit</span>
+        </button>
+        <button type="button" class="btn btn-flat btn-sm btn-flat-danger" id="btn-track" onclick="removeSeries({{ id }})" title="Remove this series from the library">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2"/></svg>
+            <span class="btn-label">Delete</span>
+        </button>
+    </div>
+    {% endif %}
+    {% else %}
+    {# A series that is not in the library yet can still be searched,
+       as it could before the toolbar: a sequel opened from a Relations
+       card, grabbed without adding it first. The request carries the
+       AniList id (`seriesIdKindParam`, `?by=anilist`). #}
+    <button type="button" class="btn btn-flat btn-sm" id="btn-auto-search" onclick="autoSearchSeries(this)" title="Search for this series' aired episodes">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+        <span class="btn-label">Search monitored episodes</span>
+    </button>
+    <button type="button" class="btn btn-primary btn-sm" id="btn-track" onclick="addSeries()">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <span class="btn-label">Add to library</span>
+    </button>
+    {% endif %}
+</div>
+
 <!-- Banner -->
 {% if !detail.banner_url.is_empty() %}
 <div class="detail-banner">
@@ -56,49 +134,11 @@
             {% if detail.is_adult %}<span class="tag tag-adult" title="Adult title. Nyaa keeps these on sukebei, which Ryokan does not search.">18+</span>{% endif %}
         </div>
 
-        <div class="detail-genres">
-            {% for g in detail.genres %}
-            <span class="genre-tag">{{ g }}</span>
-            {% endfor %}
-        </div>
-
-        {# #62 — AL custom-list membership badges. Hidden when
-           the series isn't on any of the user's custom lists (or
-           no account is linked). Each badge links back to the
-           library filtered to that list so the user can quickly
-           pivot from "what's in this list" to "the list itself." #}
-        {% if !custom_list_memberships.is_empty() %}
-        <div class="detail-custom-lists">
-            <span class="detail-custom-lists-label">Lists:</span>
-            {% for list_name in custom_list_memberships %}
-            <a href="/?list={{ list_name|urlencode }}" class="tag-custom-list">{{ list_name }}</a>
-            {% endfor %}
-        </div>
-        {% endif %}
-
-        <div class="detail-actions">
-            <button class="btn btn-primary" id="btn-auto-search" onclick="autoSearchSeries(this)">
-                <span class="btn-label">Search Monitored Episodes</span>
-            </button>
-            {% if is_tracked %}
-                {% if let Some(id) = db_id %}
-                <button class="btn btn-danger" id="btn-track" onclick="removeSeries({{ id }})">Remove from Library</button>
-                {% endif %}
-            {% else %}
-            <button class="btn btn-secondary" id="btn-track" onclick="addSeries()">+ Add to Library</button>
-            {% endif %}
-            {% if !anilist_url.is_empty() %}<a href="{{ anilist_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">AniList</a>{% endif %}
-            {% if !mal_url.is_empty() %}<a href="{{ mal_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">MyAnimeList</a>{% endif %}
-        </div>
         {% if metadata_is_stale %}
         <div class="alert alert-warn metadata-stale-banner" role="status">
             <strong>Metadata may be out of date.</strong>
             Last successful refresh was <span data-ts="{{ metadata_refreshed_at }}" data-ts-rendered="1" title="{{ metadata_refreshed_at }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(metadata_refreshed_at) }}</span>.
             The metadata providers may be down, or Ryokan was not running. Check <a href="/system?tab=logs">System &rarr; Logs</a> for fetch errors.
-        </div>
-        {% else if !metadata_refreshed_at.is_empty() %}
-        <div class="detail-meta-refresh">
-            <span class="form-hint">Metadata last refreshed <span data-ts="{{ metadata_refreshed_at }}" data-ts-rendered="1" title="{{ metadata_refreshed_at }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(metadata_refreshed_at) }}</span></span>
         </div>
         {% endif %}
         {# Issue #219 — adult titles are unsearchable without an
@@ -110,12 +150,51 @@
         </div>
         {% endif %}
 
-        {% if !detail.description.is_empty() %}
-        <details class="detail-synopsis">
-            <summary>Synopsis:</summary>
-            <div class="synopsis-body">{{ detail.description|safe }}</div>
-        </details>
-        {% endif %}
+        {# What the series is about, then what there is to look up
+           about it. The synopsis is on the page, cut to four lines by
+           the stylesheet, with a More button `series.js` shows when
+           there is more (it was folded away behind "Synopsis:"). The
+           rest is one list of name and value (`.detail-facts`): it was
+           a row of round genre chips, a row of list chips after a
+           "Lists:" caption, two bare words for the provider links, a
+           folder icon with the path, and a hint line for the refresh
+           time, each in a look of its own. Genres are words here, not
+           labels: a label is for a state or a kind (static/AGENTS.md). #}
+        <div class="detail-body">
+            {% if !detail.description.is_empty() %}
+            <div class="detail-synopsis">
+                <div class="synopsis-body" id="synopsis-body">{{ detail.description|safe }}</div>
+                <button type="button" class="synopsis-toggle" aria-controls="synopsis-body" aria-expanded="false" hidden>More</button>
+            </div>
+            {% endif %}
+            <dl class="detail-facts">
+                {% if !detail.genres.is_empty() %}
+                <dt>Genres</dt>
+                <dd>{% for g in detail.genres %}{{ g }}{% if !loop.last %}, {% endif %}{% endfor %}</dd>
+                {% endif %}
+                {# #62 — the user's AL custom lists this series is on,
+                   each a link to the library filtered to that list.
+                   Absent with no linked account or no membership. #}
+                {% if !custom_list_memberships.is_empty() %}
+                <dt>Lists</dt>
+                <dd>{% for list_name in custom_list_memberships %}<a href="/?list={{ list_name|urlencode }}">{{ list_name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}</dd>
+                {% endif %}
+                {% if !anilist_url.is_empty() || !mal_url.is_empty() %}
+                <dt>Links</dt>
+                <dd>{% if !anilist_url.is_empty() %}<a href="{{ anilist_url }}" target="_blank" rel="noopener noreferrer">AniList</a>{% endif %}{% if !anilist_url.is_empty() && !mal_url.is_empty() %}, {% endif %}{% if !mal_url.is_empty() %}<a href="{{ mal_url }}" target="_blank" rel="noopener noreferrer">MyAnimeList</a>{% endif %}</dd>
+                {% endif %}
+                {# Where the series lives on disk. Sonarr shows it in
+                   the header too. #}
+                {% if is_tracked %}
+                <dt>Path</dt>
+                <dd>{% if folder_name.is_empty() %}<span class="folder-path folder-unmapped">Will be created on first import</span>{% else %}<span class="folder-path">{{ media_root }}/{{ folder_name }}</span>{% endif %}</dd>
+                {% endif %}
+                {% if !metadata_is_stale && !metadata_refreshed_at.is_empty() %}
+                <dt>Metadata</dt>
+                <dd>Refreshed <span data-ts="{{ metadata_refreshed_at }}" data-ts-rendered="1" title="{{ metadata_refreshed_at }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(metadata_refreshed_at) }}</span></dd>
+                {% endif %}
+            </dl>
+        </div>
     </div>
 </div>
 
@@ -123,8 +202,13 @@
 {% if !relation_groups.is_empty() %}
 <div class="relations-section">
     <h3 class="relations-heading">Relations</h3>
-    <div class="relations-row">
-        <button type="button" class="relation-scroll-btn relation-scroll-btn-left" aria-label="Scroll relations left" hidden>
+    {# `no-scroll` until series.js finds the cards overflow: no arrows
+       before the script has measured, and none without it. The arrows
+       never carry `hidden`: base.css makes that `display: none` for
+       good, and an arrow leaving the row at either end made every card
+       jump sideways. #}
+    <div class="relations-row no-scroll">
+        <button type="button" class="relation-scroll-btn relation-scroll-btn-left" aria-label="Scroll relations left">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
         </button>
         <div class="relation-cards">
@@ -156,165 +240,13 @@
         {% endfor %}
         {% endfor %}
         </div>
-        <button type="button" class="relation-scroll-btn relation-scroll-btn-right" aria-label="Scroll relations right" hidden>
+        <button type="button" class="relation-scroll-btn relation-scroll-btn-right" aria-label="Scroll relations right">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
         </button>
     </div>
 </div>
 {% endif %}
 
-
-<!-- Folder mapping -->
-{% if is_tracked %}
-<div class="detail-section folder-section">
-    <div class="folder-row">
-        <span class="folder-label">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px"><path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/></svg>
-            Path:
-        </span>
-        {% if folder_name.is_empty() %}
-        <span class="folder-path folder-unmapped">Will be created on first import</span>
-        {% else %}
-        <span class="folder-path">{{ media_root }}/{{ folder_name }}</span>
-        {% endif %}
-    </div>
-</div>
-{% endif %}
-
-
-{% if is_tracked %}
-<div class="detail-section monitoring-section">
-    <div class="monitoring-card">
-        <div class="monitoring-row">
-            <span class="folder-label">Monitoring:</span>
-            <div class="monitoring-controls">
-                {# Issue #166 — declarative HTMX. `change` triggers the
-                   POST; the server returns `HX-Refresh: true` for the
-                   HTMX branch so the page reloads (equivalent to the
-                   prior `location.reload()` in JS). The non-HTMX path
-                   still returns JSON for `toggleMonitorAll` callers
-                   in series_episode_actions.js. #}
-                   <select id="monitor-mode" class="folder-select monitoring-select"
-                   name="monitor_mode"
-                   hx-post="/api/library/monitoring"
-                   hx-trigger="change"
-                   hx-vals='js:{series_id: parseInt(SD.dbId)}'
-                   hx-swap="none">
-                   <option value="all" {% if monitor_mode_select_value == "all" %}selected{% endif %}>All Episodes</option>
-                   <option value="future" {% if monitor_mode_select_value == "future" %}selected{% endif %}>Future Episodes</option>
-                   <option value="missing" {% if monitor_mode_select_value == "missing" %}selected{% endif %}>Missing Episodes</option>
-                   <option value="existing" {% if monitor_mode_select_value == "existing" %}selected{% endif %}>Existing Episodes</option>
-                   <option value="none" {% if monitor_mode_select_value == "none" %}selected{% endif %}>None</option>
-                   {% if can_sync_from_external_account %}
-                   {# #62 — clearing the manual-override flag.
-                   Only visible when the series came from sync; for
-                   manually-added series the option would be a
-                   no-op. The "follow your AL/MAL list" choice
-                   lives in the same dropdown as the manual modes
-                   so the user has one control surface for "auto
-                   vs. pinned." #}
-                   <option value="sync"{% if monitor_mode_select_value == "sync" %} selected{% endif %}>Sync from {{ sync_provider_label }}</option>
-                   {% endif %}
-                   </select>
-                   <span class="form-hint" id="monitor-summary">(<span id="monitor-count">{{ monitored_count }} monitored</span><span id="monitor-pinned"{% if !(monitor_mode_manual_override && can_sync_from_external_account) %} hidden{% endif %}> · pinned</span>)</span>
-                   </div>
-                   </div>
-                   <div class="monitoring-divider"></div>
-                   <div class="monitoring-row">
-                   <span class="folder-label">Upgrades:</span>
-                   <div class="monitoring-controls">
-                   {# Issue #166 — HTMX-driven series-level toggles. The
-                   server takes form data (series_id, allow) and acks
-                   with an empty 200 for the HTMX branch. `hx-swap=none`
-                   keeps the rendered checkbox as the source of truth
-                   for the visual state; the `hx-on::response:error`
-                   handler reverts the click + toasts when the server
-                   rejects (4xx/5xx). The `noSwap` config in base.html
-                   keeps error bodies out of the page, so the visual
-                   revert is the only client work needed. #}
-                <div class="monitoring-toggles">
-                    <label class="checkbox-row">
-                        <input type="checkbox" id="allow-upgrades"
-                               {% if allow_upgrades %}checked{% endif %}
-                               hx-post="/api/library/allow-upgrades"
-                               hx-vals='js:{series_id: parseInt(SD.dbId), allow: this.checked}'
-                               hx-swap="none"
-                               hx-on::response:error="this.checked = !this.checked; window.ryokanToast({kind: 'error', category: 'library', title: 'Upgrades toggle failed', body: 'Failed to update upgrades toggle', log: true})">
-                        Allow automatic upgrades
-                    </label>
-                    {# Issue #28 — PT upgrade opt-in, a sub-decision of
-                       "upgrades at all", so it sits second on the line. #}
-                    <label class="checkbox-row">
-                        <input type="checkbox" id="allow-pt-upgrades"
-                               {% if allow_pt_upgrades %}checked{% endif %}
-                               hx-post="/api/library/allow-pt-upgrades"
-                               hx-vals='js:{series_id: parseInt(SD.dbId), allow: this.checked}'
-                               hx-swap="none"
-                               hx-on::response:error="this.checked = !this.checked; window.ryokanToast({kind: 'error', category: 'library', title: 'PT-upgrades toggle failed', body: 'Failed to update PT-upgrades toggle', log: true})">
-                        Include private trackers
-                    </label>
-                </div>
-            </div>
-        </div>
-        {# #23 — Per-series search overrides. Both fields are blank by
-           default; leaving them blank inherits the global defaults from
-           Settings → Quality (rendered as placeholders here). #}
-        <div class="monitoring-divider"></div>
-        <details class="monitoring-row" id="advanced-search-panel">
-            <summary class="folder-label" style="cursor:pointer">Advanced search overrides</summary>
-            {# Issue #166 — HTMX-driven save. The form posts to
-               `/api/library/search-overrides` with `series_id` as a
-               hidden field; the server returns a rendered
-               `partials/series/save_status_pill.html` partial that
-               swaps into `#series-search-overrides-status`. The CSS
-               on `.save-status-pill-ok` auto-fades the "Saved" pill
-               after 2s, replacing the prior JS setTimeout dance. #}
-            <form class="monitoring-controls" style="display:flex;flex-direction:column;align-items:stretch;gap:14px;margin-top:10px"
-                hx-post="/api/library/search-overrides"
-                hx-target="#series-search-overrides-status"
-                hx-swap="innerHTML">
-                <input type="hidden" name="series_id" value="{% if let Some(db_id_val) = db_id %}{{ db_id_val }}{% endif %}">
-                <div class="form-group" style="margin:0">
-                    <label for="series-custom-query-tokens">Custom query tokens</label>
-                    <input type="text" name="custom_query_tokens" id="series-custom-query-tokens" value="{{ custom_query_tokens }}"
-                        placeholder="{% if !default_custom_query_tokens.is_empty() %}global: {{ default_custom_query_tokens }}{% else %}e.g. bd 1080p{% endif %}">
-                    <span class="form-hint">Keywords added to every search for this series. Blank uses the global default.</span>
-                </div>
-                <div class="form-group" style="margin:0">
-                    <label for="series-restrict-to-group">Restrict to Nyaa uploader <span class="form-hint" style="font-weight:normal">(Nyaa only)</span></label>
-                    <input type="text" name="restrict_to_uploader" id="series-restrict-to-group" value="{{ restrict_to_uploader }}"
-                        placeholder="{% if !default_restrict_to_uploader.is_empty() %}global: {{ default_restrict_to_uploader }}{% else %}(none){% endif %}">
-                    <span class="form-hint">Only show releases from this Nyaa account for this series. Blank uses the global default.</span>
-                </div>
-                <div class="form-group" style="margin:0">
-                    <label for="series-only-groups">Only grab from groups</label>
-                    <input type="text" name="only_groups" id="series-only-groups" value="{{ only_groups }}"
-                        placeholder="{% if !default_only_groups.is_empty() %}global: {{ default_only_groups }}{% else %}any group{% endif %}">
-                    <span class="form-hint">Release groups, comma separated. RSS, automatic search, upgrades, batches and autobrr take this series only from these groups, even ones on the global Blocked list. Interactive search on this page still lists the others, last. Blank uses the global setting.</span>
-                </div>
-                <div class="form-group" style="margin:0">
-                    <label for="series-alternate-titles">Alternate titles</label>
-                    <textarea name="alternate_titles" id="series-alternate-titles" rows="2" placeholder="One per line">{{ alternate_titles }}</textarea>
-                    <span class="form-hint">Other names release groups use for this series, one per line. Automatic search and RSS only take a release that names the series exactly, so this is where a group's own name for it goes.</span>
-                </div>
-                <div class="form-group" style="margin:0">
-                    <label for="series-episode-numbering">Episode numbering</label>
-                    <select name="episode_numbering" id="series-episode-numbering">
-                        <option value=""{% if episode_numbering.is_empty() %} selected{% endif %}>Automatic</option>
-                        <option value="anilist"{% if episode_numbering == "anilist" %} selected{% endif %}>AniList (each entry counts from 1)</option>
-                        <option value="absolute"{% if episode_numbering == "absolute" %} selected{% endif %}>Absolute (counts on from earlier entries)</option>
-                    </select>
-                    {% include "partials/series/numbering_hint.html" %}
-                </div>
-                <div style="display:flex;gap:8px;align-items:center">
-                    <button type="submit" class="btn btn-primary">Save</button>
-                    <span class="form-hint" id="series-search-overrides-status"></span>
-                </div>
-            </form>
-        </details>
-    </div>
-</div>
-{% endif %}
 
 <!-- Episodes -->
 {% if !episodes.is_empty() || ep_total > 0 %}
@@ -342,9 +274,9 @@
                page reload. Empty textContent renders invisibly. #}
             <span class="season-size">{{ size_display }}</span>
         </div>
+        <div class="season-header-actions">
         {% if is_tracked %}
         {% if let Some(id) = db_id %}
-        <div class="season-header-actions">
             <button class="icon-btn btn-search-batch" type="button"
                 id="btn-search-batch"
                 onclick="searchBatchReleases(this)"
@@ -379,9 +311,21 @@
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg>
                 {% endif %}
             </button>
+        {% endif %}
+        {% endif %}
+            {# Table options (Sonarr's cog): which columns the table
+               shows. In the header, not the table's own head row,
+               because a phone has no head row. #}
+            <button class="icon-btn" type="button"
+                id="btn-table-options"
+                onclick="openTableOptions()"
+                title="Table options"
+                aria-label="Table options">
+                <span class="icon-btn-inner">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
+                </span>
+            </button>
         </div>
-        {% endif %}
-        {% endif %}
     </div>
     <div class="season-body" id="season-body-eps">
         {% if episodes.is_empty() %}
@@ -392,11 +336,13 @@
         <table class="episode-table">
             <thead>
                 <tr>
+                    <th class="ep-col-monitor"><span class="visually-hidden">Monitored</span></th>
                     <th class="ep-col-status"></th>
                     <th class="ep-col-num">#</th>
-                    <th class="ep-col-monitor">Mon</th>
                     <th class="ep-col-title">Title</th>
+                    <th class="ep-col-file">File name</th>
                     <th class="ep-col-aired">Air Date</th>
+                    <th class="ep-col-size">Size</th>
                     <th class="ep-col-quality" style="text-align:center">Status</th>
                     <th class="ep-col-actions">Actions</th>
                 </tr>
@@ -429,6 +375,13 @@
                    series.js) can restore the correct no-file state
                    without waiting for the next /episodes poll. #}
                 <tr class="{% if ep.downloaded %}ep-row-have{% else if ep.quality_state == "grabbed" %}ep-row-queued{% else if ep.unaired %}ep-row-unaired{% else %}ep-row-missing{% endif %}" data-unaired="{{ ep.unaired }}">
+                    <td class="ep-col-monitor">
+                        {% if is_tracked %}
+                        {% if let Some(id) = db_id %}
+                        {%~ include "partials/series/episode_monitor_button.html" ~%}
+                        {% endif %}
+                        {% endif %}
+                    </td>
                     <td class="ep-col-status">
                         {% if ep.on_disk %}
                         <span class="ep-status-icon ep-have" title="On disk">
@@ -452,15 +405,6 @@
                         {% endif %}
                     </td>
                     <td class="ep-col-num">{{ ep.number }}</td>
-                    <td class="ep-col-monitor">
-                        {% if is_tracked %}
-                        {% if let Some(id) = db_id %}
-                        {%~ include "partials/series/episode_monitor_button.html" ~%}
-                        {% endif %}
-                        {% else %}
-                        <span class="ep-action-placeholder">—</span>
-                        {% endif %}
-                    </td>
                     <td class="ep-col-title">
                         {% if !ep.title.is_empty() %}
                         <button class="ep-title-btn title-switcher" type="button"
@@ -506,7 +450,12 @@
                         </button>
                         {% endif %}
                     </td>
+                    {# File name and Size are off until turned on in Table
+                       options; `syncEpisodeDataset` (series.js) keeps
+                       both current as imports land. #}
+                    <td class="ep-col-file" title="{{ ep.filename }}"><span class="ep-file-name">{{ ep.filename }}</span></td>
                     <td class="ep-col-aired">{{ ep.aired }}</td>
+                    <td class="ep-col-size">{{ ep.size_display }}</td>
                     <td class="ep-col-quality" style="text-align:center"
                         {% if ep.quality_state == "grabbed" %}data-original-html="<span class='tag tag-quality-grabbed'>{{ ep.quality }}</span>"{% endif %}>
                         {% if ep.quality_state == "grabbed" %}
@@ -572,24 +521,191 @@
                 {% endfor %}
             </tbody>
         </table>
+        {# The browser's column order (Table options), applied here
+           so the table never paints in the default order first. The
+           function is defined in base.html's opening script. #}
+        <script>window.ryokanEpisodeColumns && window.ryokanEpisodeColumns.applyOrder();</script>
         {% endif %}
     </div>
 </div>
 {% endif %}
 
-<!-- Episode detail popup -->
-<div class="modal-backdrop" id="ep-detail-modal" style="display:none" onclick="closeEpisodeDetail(event)">
-    <div class="modal modal-ep" onclick="event.stopPropagation()">
-        <div class="modal-header">
-            <h3 id="ep-detail-title">Episode</h3>
-            <button class="btn-icon" onclick="document.getElementById('ep-detail-modal').style.display='none'">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
+<!-- Edit series: what was the Monitoring card under the header (minus
+     the monitoring mode, which is the toolbar's Episode monitoring
+     menu). The two switches save as they are flipped, as they always
+     have; the search fields save with Save. -->
+{% if is_tracked %}
+{% call ui::modal("series-edit-modal", "Edit series", box_class = "series-edit-modal") %}
+        <div class="modal-body series-edit-body">
+            <div class="form-group">
+                <span class="settings-label">Path</span>
+                {% if folder_name.is_empty() %}
+                <span class="folder-path folder-unmapped">Will be created on first import</span>
+                {% else %}
+                <span class="folder-path">{{ media_root }}/{{ folder_name }}</span>
+                {% endif %}
+            </div>
+            {# Issue #166: each switch posts on change and reverts itself
+               when the server refuses (`noSwap` keeps the error body
+               out of the page). #}
+            <div class="setting-rows">
+                {% call ui::setting_row("Allow automatic upgrades", "Replace an episode when a better release appears.") %}
+                    <input type="checkbox" id="allow-upgrades"
+                           {% if allow_upgrades %}checked{% endif %}
+                           hx-post="/api/library/allow-upgrades"
+                           hx-vals='js:{series_id: parseInt(SD.dbId), allow: this.checked}'
+                           hx-swap="none"
+                           hx-on::after:request="seriesSwitchSaved(this, event)"
+                           hx-on::response:error="seriesSwitchFailed(this, 'Upgrades not changed')"
+                           hx-on::error="seriesSwitchFailed(this, 'Upgrades not changed')">
+                {% endcall %}
+                {# Issue #28: a sub-decision of "upgrades at all". #}
+                {% call ui::setting_row("Include private trackers", "Let an upgrade come from a private tracker.") %}
+                    <input type="checkbox" id="allow-pt-upgrades"
+                           {% if allow_pt_upgrades %}checked{% endif %}
+                           hx-post="/api/library/allow-pt-upgrades"
+                           hx-vals='js:{series_id: parseInt(SD.dbId), allow: this.checked}'
+                           hx-swap="none"
+                           hx-on::after:request="seriesSwitchSaved(this, event)"
+                           hx-on::response:error="seriesSwitchFailed(this, 'Private tracker upgrades not changed')"
+                           hx-on::error="seriesSwitchFailed(this, 'Private tracker upgrades not changed')">
+                {% endcall %}
+            </div>
+            {# #23: per-series search overrides. Blank inherits the
+               global default from Settings, shown as the placeholder.
+               Issue #166: the form posts to
+               `/api/library/search-overrides` and the answer is the
+               status pill beside Save in the footer. #}
+            <form id="series-edit-form" class="series-edit-form"
+                hx-post="/api/library/search-overrides"
+                hx-target="#series-search-overrides-status"
+                hx-swap="innerHTML"
+                hx-on::after:swap="seriesOverridesSaved(this)">
+                <input type="hidden" name="series_id" value="{% if let Some(db_id_val) = db_id %}{{ db_id_val }}{% endif %}">
+                {% call ui::field("Custom query tokens", for_id = "series-custom-query-tokens", field_hint = "Keywords added to every search for this series. Blank uses the global default.") %}
+                    <input type="text" name="custom_query_tokens" id="series-custom-query-tokens" value="{{ custom_query_tokens }}"
+                        placeholder="{% if !default_custom_query_tokens.is_empty() %}global: {{ default_custom_query_tokens }}{% else %}e.g. bd 1080p{% endif %}">
+                {% endcall %}
+                {% call ui::field("Restrict to Nyaa uploader <span class=\"form-hint\" style=\"font-weight:normal\">(Nyaa only)</span>", for_id = "series-restrict-to-group", field_hint = "Only show releases from this Nyaa account for this series. Blank uses the global default.") %}
+                    <input type="text" name="restrict_to_uploader" id="series-restrict-to-group" value="{{ restrict_to_uploader }}"
+                        placeholder="{% if !default_restrict_to_uploader.is_empty() %}global: {{ default_restrict_to_uploader }}{% else %}(none){% endif %}">
+                {% endcall %}
+                {% call ui::field("Only grab from groups", for_id = "series-only-groups", field_hint = "Release groups, comma separated. RSS, automatic search, upgrades, batches and autobrr take this series only from these groups, even ones on the global Blocked list. Interactive search on this page still lists the others, last. Blank uses the global setting.") %}
+                    <input type="text" name="only_groups" id="series-only-groups" value="{{ only_groups }}"
+                        placeholder="{% if !default_only_groups.is_empty() %}global: {{ default_only_groups }}{% else %}any group{% endif %}">
+                {% endcall %}
+                {% call ui::field("Alternate titles", for_id = "series-alternate-titles", field_hint = "Other names release groups use for this series, one per line. Automatic search and RSS only take a release that names the series exactly, so this is where a group's own name for it goes.") %}
+                    <textarea name="alternate_titles" id="series-alternate-titles" rows="2" placeholder="One per line">{{ alternate_titles }}</textarea>
+                {% endcall %}
+                {% call ui::field("Episode numbering", for_id = "series-episode-numbering") %}
+                    <select name="episode_numbering" id="series-episode-numbering">
+                        <option value=""{% if episode_numbering.is_empty() %} selected{% endif %}>Automatic</option>
+                        <option value="anilist"{% if episode_numbering == "anilist" %} selected{% endif %}>AniList (each entry counts from 1)</option>
+                        <option value="absolute"{% if episode_numbering == "absolute" %} selected{% endif %}>Absolute (counts on from earlier entries)</option>
+                    </select>
+                    {% include "partials/series/numbering_hint.html" %}
+                {% endcall %}
+            </form>
         </div>
+        <div class="modal-footer">
+            <span class="form-hint" id="series-search-overrides-status"></span>
+            <span class="modal-footer-spacer"></span>
+            <button class="btn btn-secondary" type="button" data-modal-close>Close</button>
+            <button class="btn btn-primary" type="submit" form="series-edit-form">Save</button>
+        </div>
+{% endcall %}
+{% endif %}
+
+<!-- Table options (Sonarr's Table Options): which columns the episodes
+     table shows and in which order. One list in a single column, which
+     grows with the window (the idea is Sonarr's; the row is ours). One
+     row per column: a grip at the left to drag it by (or the arrow
+     keys while the grip has focus), its name, and at the right a box
+     that shows or hides it. The bookmark is not listed (it stays
+     first). The title can be hidden like any other column, as in
+     Sonarr, though it is the row's way into the episode dialog. Every
+     change applies at
+     once, so the table behind the dialog is the preview; the choice is
+     kept in this browser (`window.ryokanEpisodeColumns`, set up in
+     base.html). The rows are in the default order and unticked here,
+     and `openTableOptions` reorders and ticks them: the server does
+     not know the browser's choice. -->
+{% call ui::modal("table-options-modal", "Table options", box_class = "table-options-modal") %}
+        <div class="modal-body table-options-body">
+            <p class="form-hint">Choose which columns are visible in the episodes table<span class="table-options-order-hint"> and which order they appear in</span>.</p>
+            <ul class="col-list" id="table-options-list">
+                <li class="col-item" data-col-option="status" data-col-name="On disk">
+                    <button type="button" class="col-grip" aria-label="Move On disk" title="Drag to reorder, or press the up and down arrow keys"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button>
+                    <label class="col-item-label">
+                        <span class="col-item-name">On disk</span>
+                        <input type="checkbox" data-col="status" onchange="setEpisodeColumn(this)">
+                    </label>
+                </li>
+                <li class="col-item" data-col-option="num" data-col-name="Episode number">
+                    <button type="button" class="col-grip" aria-label="Move Episode number" title="Drag to reorder, or press the up and down arrow keys"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button>
+                    <label class="col-item-label">
+                        <span class="col-item-name">Episode number</span>
+                        <input type="checkbox" data-col="num" onchange="setEpisodeColumn(this)">
+                    </label>
+                </li>
+                <li class="col-item" data-col-option="title" data-col-name="Title">
+                    <button type="button" class="col-grip" aria-label="Move Title" title="Drag to reorder, or press the up and down arrow keys"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button>
+                    <label class="col-item-label">
+                        <span class="col-item-name">Title</span>
+                        <input type="checkbox" data-col="title" onchange="setEpisodeColumn(this)">
+                    </label>
+                </li>
+                <li class="col-item" data-col-option="file" data-col-name="File name">
+                    <button type="button" class="col-grip" aria-label="Move File name" title="Drag to reorder, or press the up and down arrow keys"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button>
+                    <label class="col-item-label">
+                        <span class="col-item-name">File name</span>
+                        <input type="checkbox" data-col="file" onchange="setEpisodeColumn(this)">
+                    </label>
+                </li>
+                <li class="col-item" data-col-option="aired" data-col-name="Air date">
+                    <button type="button" class="col-grip" aria-label="Move Air date" title="Drag to reorder, or press the up and down arrow keys"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button>
+                    <label class="col-item-label">
+                        <span class="col-item-name">Air date</span>
+                        <input type="checkbox" data-col="aired" onchange="setEpisodeColumn(this)">
+                    </label>
+                </li>
+                <li class="col-item" data-col-option="size" data-col-name="Size">
+                    <button type="button" class="col-grip" aria-label="Move Size" title="Drag to reorder, or press the up and down arrow keys"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button>
+                    <label class="col-item-label">
+                        <span class="col-item-name">Size</span>
+                        <input type="checkbox" data-col="size" onchange="setEpisodeColumn(this)">
+                    </label>
+                </li>
+                <li class="col-item" data-col-option="quality" data-col-name="Status">
+                    <button type="button" class="col-grip" aria-label="Move Status" title="Drag to reorder, or press the up and down arrow keys"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button>
+                    <label class="col-item-label">
+                        <span class="col-item-name">Status</span>
+                        <input type="checkbox" data-col="quality" onchange="setEpisodeColumn(this)">
+                    </label>
+                </li>
+                <li class="col-item" data-col-option="actions" data-col-name="Actions">
+                    <button type="button" class="col-grip" aria-label="Move Actions" title="Drag to reorder, or press the up and down arrow keys"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button>
+                    <label class="col-item-label">
+                        <span class="col-item-name">Actions</span>
+                        <input type="checkbox" data-col="actions" onchange="setEpisodeColumn(this)">
+                    </label>
+                </li>
+            </ul>
+            <span class="visually-hidden" id="table-options-live" aria-live="polite"></span>
+        </div>
+        <div class="modal-footer">
+            <button class="btn btn-ghost" type="button" onclick="resetEpisodeColumns()">Reset to default</button>
+            <span class="modal-footer-spacer"></span>
+            <button class="btn btn-primary" type="button" data-modal-close>Close</button>
+        </div>
+{% endcall %}
+
+<!-- Episode detail popup -->
+{% call ui::modal("ep-detail-modal", "Episode", box_class = "modal-ep", heading_id = "ep-detail-title") %}
         <div class="modal-body">
             <div id="ep-detail-body" class="ep-detail-info"></div>
         </div>
-        <div class="modal-footer" id="ep-detail-footer" style="padding:12px 24px;border-top:1px solid var(--border);gap:8px;display:flex;align-items:center">
+        <div class="modal-footer" id="ep-detail-footer">
             {# HTMX migration (issue #129, Phase 2): per-episode delete is
                wired declaratively. The `hx-post` URL is set per-modal-open
                in `series.js::showEpisodeDetail` so the singleton button
@@ -599,53 +715,41 @@
                from the handler drives the toast + row update via the
                listener in `series_episode_modal.js`. The `hx-on::after:request`
                handler closes the modal on success. #}
-            <button class="btn-delete-file" id="btn-delete-file" style="display:none"
+            <button class="btn btn-sm btn-danger-quiet" id="btn-delete-file" style="display:none"
                 hx-swap="none"
                 data-ryokan-confirm-title="Delete episode file"
                 data-ryokan-confirm-yes="Delete"
                 data-ryokan-confirm-danger="1"
-                hx-on::after:request="if (event.detail.ctx.response.status < 400) document.getElementById('ep-detail-modal').style.display='none'">
+                hx-on::after:request="if (event.detail.ctx.response.status < 400) ryokanModal.close('ep-detail-modal')">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:4px"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2"/></svg>
                 Delete File
             </button>
-            <button class="btn-delete-file" id="btn-cancel-pending" style="display:none" onclick="cancelPendingEpisode()">
+            <button class="btn btn-sm btn-danger-quiet" id="btn-cancel-pending" style="display:none" onclick="cancelPendingEpisode()">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:4px"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
                 Cancel Pending
             </button>
         </div>
-    </div>
-</div>
+{% endcall %}
 
 <!-- Interactive Search Modal -->
-<div class="modal-backdrop" id="isearch-modal" style="display:none" onclick="closeInteractiveSearch(event)">
-    <div class="modal modal-ep" onclick="event.stopPropagation()">
-        <div class="modal-header">
-            <h3 id="isearch-title">Interactive Search</h3>
-            <button class="btn-icon" onclick="document.getElementById('isearch-modal').style.display='none'">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
-        </div>
+{% call ui::modal("isearch-modal", "Interactive Search", box_class = "modal-ep", heading_id = "isearch-title") %}
         <div class="modal-body is-modal-scroll" id="isearch-body">
             <div style="text-align:center;color:var(--text-dim);padding:32px">Searching…</div>
         </div>
-    </div>
-</div>
+{% endcall %}
 
 <!-- Manual Source Override Modal -->
-<div class="modal-backdrop" id="override-modal" style="display:none" onclick="closeManualOverride(event)">
-    <div class="modal" onclick="event.stopPropagation()" style="max-width:420px">
-        <div class="modal-header">
-            <h3 id="override-title">Override classification</h3>
-            <button class="btn-icon" onclick="document.getElementById('override-modal').style.display='none'">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
-        </div>
-        <div class="modal-body" style="padding:16px 24px">
+{% call ui::modal("override-modal", "Override classification", box_class = "modal-sm", heading_id = "override-title") %}
+        <div class="modal-body">
             <p class="form-hint" style="margin-top:0">Pin the source and resolution for this episode. Clear the override to let Ryokan classify it again.</p>
+            {# Two fields in the dialogs' own shape (`ui::field`). Their
+               captions were spans in a class no stylesheet had
+               (`form-label`), so they were plain page text beside a
+               toolbar-sized select. #}
             <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px">
-                <label class="form-row">
-                    <span class="form-label">Source</span>
-                    <select id="override-source" class="folder-select">
+                <div class="form-row">
+                {% call ui::field("Source", for_id = "override-source") %}
+                    <select id="override-source">
                         <option value="bluray_bdmv">BD-RAW</option>
                         <option value="bluray_remux">BD-Remux</option>
                         <option value="bluray">BD</option>
@@ -661,10 +765,9 @@
                            unusable (400 on explicit Apply). Clear override to
                            un-pin; re-classify to ask the classifier again. #}
                     </select>
-                </label>
-                <label class="form-row">
-                    <span class="form-label">Resolution</span>
-                    <select id="override-resolution" class="folder-select">
+                {% endcall %}
+                {% call ui::field("Resolution", for_id = "override-resolution") %}
+                    <select id="override-resolution">
                         <option value="2160p">2160p</option>
                         <option value="1080p">1080p</option>
                         <option value="720p">720p</option>
@@ -675,11 +778,12 @@
                            with 400, so the dropdown shouldn't advertise
                            it. Unknown-resolution rows pre-fill to 1080p. #}
                     </select>
-                </label>
+                {% endcall %}
+                </div>
                 <div id="override-status" class="form-hint"></div>
             </div>
         </div>
-        <div class="modal-footer" style="padding:12px 24px;border-top:1px solid var(--border);gap:8px;display:flex;justify-content:flex-end;flex-wrap:wrap">
+        <div class="modal-footer modal-footer-end" style="flex-wrap:wrap">
             {# Issue #166 — Re-classify renders the verdict pill into
                `#override-status` and schedules a 600ms delayed reload
                via `hx-on::after:request` so the user can read the new
@@ -705,16 +809,14 @@
                 hx-vals='js:{...manualOverrideApplyVals()}'
                 hx-swap="none">Apply</button>
         </div>
-    </div>
-</div>
+{% endcall %}
 
 <!-- Remove-from-library confirmation modal — dedicated destructive variant,
      not a ryokanConfirm call. The shared confirm modal is too compact to sell
      the stakes of a library remove (folder deletion, download-client
      side-effects, media server cleanup). This one inlines the concrete path, file count, and
      size so the user can read exactly what is about to disappear. -->
-<div class="modal-backdrop" id="remove-series-modal" style="display:none">
-    <div class="modal remove-series-modal">
+{% call ui::modal_shell("remove-series-modal", "remove-series-title", box_class = "remove-series-modal modal-sm") %}
         <div class="modal-header remove-series-header">
             <div class="remove-series-heading">
                 <div class="remove-series-icon" aria-hidden="true">
@@ -725,7 +827,7 @@
                     </svg>
                 </div>
                 <div class="remove-series-heading-text">
-                    <h3>Remove from library</h3>
+                    <h3 id="remove-series-title">Remove from library</h3>
                     <p class="remove-series-subtitle title-switcher">
                         <span class="title-option" data-title-lang="english">{% if !detail.title_english.is_empty() %}{{ detail.title_english }}{% else if !detail.title_romaji.is_empty() %}{{ detail.title_romaji }}{% else %}{{ detail.title_native }}{% endif %}</span>
                         <span class="title-option" data-title-lang="romaji">{% if !detail.title_romaji.is_empty() %}{{ detail.title_romaji }}{% else if !detail.title_english.is_empty() %}{{ detail.title_english }}{% else %}{{ detail.title_native }}{% endif %}</span>
@@ -733,9 +835,7 @@
                     </p>
                 </div>
             </div>
-            <button class="btn-icon" type="button" id="remove-series-close" aria-label="Close">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
+            {{ ui::close_button() }}
         </div>
         <div class="modal-body remove-series-body">
             {% if !folder_name.is_empty() %}
@@ -760,19 +860,22 @@
             {% else %}
             <p class="remove-series-final-warning">This cannot be undone.</p>
             {% endif %}
-            {% if can_sync_from_external_account %}
+            {# Offered when something could add the series back: the
+               watch-list sync for a series it holds, or a Future Seasons
+               series that adds its sequels (`services::future_seasons`
+               skips an excluded entry too). #}
+            {% if can_sync_from_external_account || future_seasons_in_use %}
             <label class="checkbox-row remove-series-exclude">
                 <input type="checkbox" id="remove-series-exclude">
-                <span>Keep it off my {{ sync_provider_label }} sync. The next sync will not add it back. Undo on Settings → Connections.</span>
+                <span>{% if can_sync_from_external_account %}Keep it off my {{ sync_provider_label }} sync. The next sync will not add it back.{% else %}Keep it out of the library. Future Seasons will not add it back.{% endif %} Undo under <a href="/settings?tab=integrations#sync-exclusions">Sync exclusions</a>.</span>
             </label>
             {% endif %}
         </div>
         <div class="modal-footer remove-series-footer">
-            <button class="btn btn-secondary" type="button" id="remove-series-cancel">Cancel</button>
+            <button class="btn btn-secondary" type="button" id="remove-series-cancel" data-modal-close>Cancel</button>
             <button class="btn btn-danger" type="button" id="remove-series-confirm">Remove from library</button>
         </div>
-    </div>
-</div>
+{% endcall %}
 
 <div id="series-data" hidden
     data-recycle-enabled="{% if recycle_enabled %}true{% else %}false{% endif %}"

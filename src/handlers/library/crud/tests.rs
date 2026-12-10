@@ -262,22 +262,34 @@ mod crud_ci {
     }
 
     #[test]
-    fn monitor_mode_sync_sentinel_matches_template_literal() {
-        // The dropdown in templates/series.html hardcodes
-        // <option value="sync">; the handler's branch keys off
-        // MONITOR_MODE_SYNC_SENTINEL. A rename of the constant
-        // would silently desync the two and the dropdown option
-        // would no-op. Pin the value so the rename forces a
-        // template edit.
+    fn monitor_mode_sync_sentinel_is_what_the_pickers_post() {
+        // The pickers render their rows from
+        // `models::monitoring::picker_choices` and post a row's value;
+        // the handler's branch keys off MONITOR_MODE_SYNC_SENTINEL.
+        // Both come from one constant now. Pin its value, which old
+        // tabs and API callers send, and that the picker list carries
+        // it and every template that posts a mode takes its rows from
+        // that list.
         assert_eq!(super::super::MONITOR_MODE_SYNC_SENTINEL, "sync");
-        // Also confirm the template still emits the literal —
-        // catches the inverse: someone renames the template
-        // option but forgets the const.
-        let template = include_str!("../../../../templates/series.html");
         assert!(
-            template.contains(r#"<option value="sync""#),
-            "templates/series.html must keep the sync sentinel option in sync with MONITOR_MODE_SYNC_SENTINEL"
+            crate::models::monitoring::picker_choices(Some("AniList"))
+                .iter()
+                .any(|c| c.value == super::super::MONITOR_MODE_SYNC_SENTINEL)
         );
+        let series_page = include_str!("../../../../templates/series.html");
+        assert!(
+            series_page.contains(r#""monitor_mode": "{{ c.value }}""#),
+            "templates/series.html must post the picker row's own value"
+        );
+        let dialog_rows =
+            include_str!("../../../../templates/partials/library/monitor_options.html");
+        assert!(dialog_rows.contains(r#"data-mode="{{ c.value }}""#));
+        for page in [
+            include_str!("../../../../templates/add.html"),
+            include_str!("../../../../templates/index.html"),
+        ] {
+            assert!(page.contains(r#"{% include "partials/library/monitor_options.html" %}"#));
+        }
     }
 
     #[tokio::test]
@@ -320,11 +332,144 @@ mod crud_ci {
         assert_eq!(row.monitor_mode, "all");
     }
 
+    // ─── apply_monitor_choice (the pickers' shared write) ────
+
+    #[tokio::test]
+    async fn the_sync_choice_on_a_new_series_starts_unmonitored_and_unpinned() {
+        // Add New with "Sync from AL/MAL": until the list has
+        // answered, the series is in the mode of one that is not on
+        // the list, and not the airing-status default nobody chose.
+        // The row is left unpinned so the sync may write its mode.
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 60, "Fresh").await;
+        sqlx::query("UPDATE series SET episodes = 12, status = 'FINISHED' WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+
+        let outcome = apply_monitor_choice(&state, series_id, "sync", ChoiceOrigin::NewSeries)
+            .await
+            .expect("choice applies");
+        assert!(!outcome.manual_override);
+        assert_eq!(outcome.summary.monitored_count, 0);
+        assert_eq!(outcome.summary.total_count, 12);
+        let row = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+        assert_eq!(row.monitor_mode, "none");
+        assert!(!row.monitor_mode_manual_override);
+    }
+
+    #[tokio::test]
+    async fn the_sync_choice_on_a_tracked_series_keeps_its_mode() {
+        // The same choice from the series menu or the bulk dialog:
+        // the mode in force stays until the list says otherwise.
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 61, "Tracked").await;
+        sqlx::query(
+            "UPDATE series SET monitor_mode = 'missing', monitor_mode_manual_override = 1 WHERE id = ?",
+        )
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+
+        let outcome = apply_monitor_choice(
+            &state,
+            series_id,
+            "sync",
+            ChoiceOrigin::Change { auto_grab: false },
+        )
+        .await
+        .expect("choice applies");
+        assert!(!outcome.manual_override);
+        let row = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+        assert_eq!(row.monitor_mode, "missing");
+        assert!(!row.monitor_mode_manual_override);
+    }
+
+    #[tokio::test]
+    async fn future_seasons_is_pinned_and_monitors_no_episode() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 62, "Season 1").await;
+        sqlx::query("UPDATE series SET episodes = 12, status = 'RELEASING' WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+
+        for origin in [
+            ChoiceOrigin::NewSeries,
+            ChoiceOrigin::Change { auto_grab: false },
+        ] {
+            let outcome = apply_monitor_choice(&state, series_id, "future_seasons", origin)
+                .await
+                .expect("choice applies");
+            assert!(outcome.manual_override);
+            assert_eq!(outcome.summary.mode, monitoring::MonitorMode::FutureSeasons);
+            assert_eq!(outcome.summary.monitored_count, 0, "{origin:?}");
+            assert_eq!(outcome.summary.total_count, 12);
+        }
+        let row = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+        assert_eq!(row.monitor_mode, "future_seasons");
+        assert!(row.monitor_mode_manual_override);
+        // The series page and the API name it.
+        let state = build_test_app_state(db.clone(), None);
+        let form = super::super::SetMonitoringForm {
+            series_id,
+            monitor_mode: "future_seasons".to_string(),
+            auto_grab: None,
+        };
+        let resp = set_monitoring(State(state), axum_htmx::HxRequest(false), axum::Form(form))
+            .await
+            .expect("non-HTMX call returns Ok");
+        let body = response_json(resp).await;
+        assert_eq!(body["monitor_mode"], "future_seasons");
+        assert_eq!(body["monitor_mode_label"], "Future Seasons");
+        assert_eq!(body["monitored_episodes"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_choice_for_a_series_that_is_gone_is_an_error() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db, None);
+        for choice in ["all", "sync", "future_seasons"] {
+            let res = apply_monitor_choice(
+                &state,
+                4242,
+                choice,
+                ChoiceOrigin::Change { auto_grab: false },
+            )
+            .await;
+            assert!(res.is_err(), "{choice}");
+        }
+    }
+
+    // ─── refresh_series ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn refresh_series_answers_404_for_a_series_that_is_not_there() {
+        // The toolbar button posts the page's library id. A page left
+        // open after the series was removed elsewhere must get a clear
+        // answer, and must not reach the metadata providers: with no
+        // row there is nothing to ask them about. (The fetch itself is
+        // `metadata_sync`'s, covered by tests/metadata_sync_e2e.rs.)
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db, None);
+        let err = refresh_series(State(state), Form(RefreshSeriesForm { series_id: 4242 }))
+            .await
+            .expect_err("no such series");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        assert_eq!(err.1, "Series not found");
+    }
+
     // ─── set_episode_monitoring ──────────────────────────────
 
     #[tokio::test]
     async fn set_episode_monitoring_htmx_reports_the_series_totals() {
-        // The Yes / No pill swaps only itself, so the handler tells the
+        // The episode bookmark swaps only itself, so the handler tells the
         // page the series' new count and whether every episode is still
         // monitored through `HX-Trigger`, and the note beside the
         // Monitoring dropdown plus the Monitor-all button follow
@@ -1663,4 +1808,49 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
         );
     }
     eprintln!("D1 integration verified");
+}
+
+/// A monitor choice the add cannot apply is refused before the series
+/// is written: a misspelled mode used to be read as Future Episodes and
+/// pinned, and Sync with no account linked left a new series at `none`
+/// with nothing said.
+#[tokio::test]
+async fn add_refuses_a_monitor_choice_it_cannot_apply_and_writes_nothing() {
+    let db = test_support::in_memory_pool().await;
+    let state = test_support::build_test_app_state(db.clone(), None);
+    for (choice, message) in [
+        ("All", "Unknown monitor mode."),
+        (
+            "sync",
+            "Link an AniList or MyAnimeList account before choosing Sync.",
+        ),
+    ] {
+        let form: AddSeriesForm = serde_json::from_value(serde_json::json!({
+            "anilist_id": 4242,
+            "mal_id": null,
+            "title": "Show",
+            "title_romaji": "Show",
+            "title_english": "Show",
+            "title_native": "",
+            "cover_url": "",
+            "format": "TV",
+            "status": "FINISHED",
+            "episodes": 12,
+            "season_year": 2020,
+            "monitor_mode": choice,
+        }))
+        .unwrap();
+        let (status, text) = add_series(axum::extract::State(state.clone()), axum::Json(form))
+            .await
+            .expect_err("refused");
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{choice}");
+        assert_eq!(text, message);
+        assert!(
+            series::get_by_anilist_id(&db, 4242)
+                .await
+                .unwrap()
+                .is_none(),
+            "{choice}: nothing was added"
+        );
+    }
 }

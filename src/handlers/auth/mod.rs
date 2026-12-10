@@ -1009,7 +1009,7 @@ pub async fn login_page(State(state): State<AppState>) -> impl IntoResponse {
 ///
 /// Rendering a dedicated template (rather than sharing `/help`)
 /// keeps the recovery shell clean: unauthenticated visitors don't
-/// see the authed top-nav or a Logout link they can't use, and the
+/// see the authed navigation or a Logout link they can't use, and the
 /// rest of `/help`'s content (scoring tables, search tips, grab
 /// instructions) stays behind the auth wall where it belongs.
 pub async fn forgot_password_page() -> Html<String> {

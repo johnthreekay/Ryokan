@@ -32,10 +32,14 @@
 use sqlx::{FromRow, SqlitePool};
 
 /// Heartbeat TTL — time since the last heartbeat at which the TTL sweep
-/// considers a pending grab abandoned and auto-commits it. Matches
-/// decision #3: 1-minute TTL with a 1-minute sweep tick, so worst-case
-/// auto-commit latency is ~2 minutes after tab close.
-pub const HEARTBEAT_TTL_SECS: i64 = 60;
+/// considers a pending grab abandoned and auto-commits it. The picker
+/// sends a heartbeat every 30 s, but a browser slows a background tab's
+/// timers to one a minute, so at 60 s a picker left open in another tab
+/// lapsed between two beats and was committed with nobody pressing
+/// Confirm. 150 s leaves room for two such beats to go missing. With
+/// the 1-minute sweep tick, a preview whose browser really is gone is
+/// committed about three and a half minutes later at worst.
+pub const HEARTBEAT_TTL_SECS: i64 = 150;
 
 #[derive(Debug, Clone, FromRow)]
 // The struct carries more columns than the handler currently reads;

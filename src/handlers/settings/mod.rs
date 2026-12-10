@@ -150,10 +150,20 @@ struct SettingsTemplate {
     suggestions: Vec<group_source_map::GroupSuggestion>,
     custom_formats: Vec<CustomFormatView>,
     custom_format_edit: Option<CustomFormatEditView>,
-    /// Pre-rendered string for the minimum-score input. Empty when the
-    /// floor is the `i32::MIN` "no floor" sentinel. Computed here so the
-    /// Askama template doesn't need to compare against an integer path.
+    /// Pre-rendered string for the minimum-score input (Quality &
+    /// Releases). Empty when the floor is the `i32::MIN` "no floor"
+    /// sentinel. Computed here so the Askama template doesn't need to
+    /// compare against an integer path.
     custom_format_min_score_display: String,
+    /// The Search page order's rows (Quality & Releases), the saved
+    /// one marked.
+    search_sorts: Vec<crate::handlers::search::SortChoice>,
+    /// What went wrong beside a save that went through (a media root
+    /// Ryokan cannot reach, a media server that did not answer). A
+    /// save's confirmation is a toast and nothing on the page; this
+    /// stays on the page until the next save. General and Connections
+    /// set it, after `build_settings_template`.
+    warning: Option<String>,
     /// Populated when the import flow hit a name collision. The CF tab
     /// renders a review block with per-collision radio buttons so the
     /// user can pick overwrite/rename/skip for each conflicting CF.
@@ -257,12 +267,10 @@ pub(crate) struct ExternalAccountView {
     /// ago", "2 hours ago", "3 days ago"). Computed server-side
     /// once per render so the template doesn't carry the time math.
     pub last_sync_label: String,
-    /// Raw unix timestamp the live-updater JS keys off via
-    /// `data-relative-time`. `None` when no sync has succeeded yet
-    /// (the JS skips the element in that case so "Never" stays
-    /// rendered as-is). Splitting this out from the label lets the
-    /// initial render stay correct when JS is disabled while the
-    /// JS path keeps the label fresh between page loads.
+    /// Raw unix timestamp for the label's `data-ts` attribute, which
+    /// base.js keeps ticking like every other "time ago" in the app.
+    /// `None` when no sync has succeeded yet, and the template then
+    /// renders "Never" with no such element.
     pub last_sync_unix_ts: Option<i64>,
 }
 
@@ -328,6 +336,16 @@ fn min_score_display(score: i32) -> String {
     } else {
         score.to_string()
     }
+}
+
+/// The Search page order's rows for Quality & Releases, the saved one
+/// marked. The column (`config.search_default_sort`) is outside
+/// `Config`, so it is read here and not off the config row.
+async fn search_sort_choices(db: &sqlx::SqlitePool) -> Vec<crate::handlers::search::SortChoice> {
+    use crate::handlers::search::SearchSort;
+    let saved = SearchSort::from_slug(&config::get_search_default_sort(db).await)
+        .unwrap_or(SearchSort::Score);
+    SearchSort::choices(saved)
 }
 
 #[derive(Deserialize)]
@@ -539,6 +557,25 @@ pub struct IntegrationsForm {
     /// value is preserved.
     #[serde(default)]
     external_sync_interval_minutes: Option<i32>,
+    /// The linked account's import options (`external_accounts`, not
+    /// the config row). `ext_prefs` is a hidden field the page renders
+    /// with them: an unticked box posts nothing, so without it a form
+    /// from a page with no account linked would read as "every option
+    /// off". They used to save one by one as they were ticked.
+    #[serde(default)]
+    ext_prefs: Option<String>,
+    #[serde(default)]
+    ext_import_watching: Option<String>,
+    #[serde(default)]
+    ext_import_planning: Option<String>,
+    #[serde(default)]
+    ext_import_paused: Option<String>,
+    #[serde(default)]
+    ext_import_dropped: Option<String>,
+    #[serde(default)]
+    ext_import_completed: Option<String>,
+    #[serde(default)]
+    ext_skip_already_watched: Option<String>,
 }
 
 #[derive(Template)]
@@ -546,6 +583,7 @@ pub struct IntegrationsForm {
 pub(crate) struct IntegrationsFormPartial {
     pub config: config::Config,
     pub message: Option<String>,
+    pub warning: Option<String>,
     pub error: Option<String>,
     pub external_account: Option<ExternalAccountView>,
     pub sync_exclusions: Vec<crate::models::sync_exclusions::SyncExclusion>,
@@ -577,6 +615,12 @@ pub struct QualityForm {
     custom_format_cutoff_score: String,
     #[serde(default)]
     custom_format_upgrade_increment: String,
+    /// "Minimum Custom Format Score", the floor automatic search
+    /// applies. Blank is "no minimum" (`i32::MIN`), unlike the two
+    /// above; a form without the field keeps the stored value. It had
+    /// a form and a Save of its own on the Custom Formats section.
+    #[serde(default)]
+    custom_format_minimum_score: Option<String>,
     /// Checkboxes — unchecked omits the field; `#[serde(default)]`
     /// makes serde_urlencoded map the absence to `None`.
     #[serde(default)]
@@ -585,12 +629,19 @@ pub struct QualityForm {
     seadex_enabled: Option<String>,
     #[serde(default)]
     default_custom_query_tokens: Option<String>,
+    /// The Search page's order when its address names none: a
+    /// `SearchSort` slug. Absent or unknown keeps the saved one. It was
+    /// on the Nyaa card.
+    #[serde(default)]
+    search_default_sort: Option<String>,
 }
 
 #[derive(Template)]
 #[template(path = "partials/settings/quality_form.html")]
 pub struct QualityFormPartial {
     pub config: config::Config,
+    pub custom_format_min_score_display: String,
+    pub search_sorts: Vec<crate::handlers::search::SortChoice>,
     pub message: Option<String>,
     pub error: Option<String>,
 }
@@ -699,6 +750,7 @@ pub struct GeneralFormPartial {
     /// Settings → General → File naming (#124).
     pub naming: NamingPanel,
     pub message: Option<String>,
+    pub warning: Option<String>,
     pub error: Option<String>,
     pub version: &'static str,
 }
@@ -793,8 +845,13 @@ pub(crate) fn resolve_external_sync_interval_minutes(
     }
 }
 
+/// The section a Settings address shows. With none named, or one that
+/// does not exist, it is General: the media root, post-processing and
+/// file naming are the first things an install needs, and Settings
+/// used to open on Connections with General last in the list.
 fn normalize_settings_tab(tab: Option<String>) -> String {
     match tab.as_deref() {
+        Some("integrations") => "integrations".to_string(),
         Some("quality") => "quality".to_string(),
         Some("custom_formats") => "custom_formats".to_string(),
         Some("groups") => "groups".to_string(),
@@ -814,7 +871,7 @@ fn normalize_settings_tab(tab: Option<String>) -> String {
         // at `/api/api-keys/*` since the create flow needs JS to show
         // the plaintext exactly once.
         Some("api_keys") => "api_keys".to_string(),
-        _ => "integrations".to_string(),
+        _ => "general".to_string(),
     }
 }
 
@@ -1043,6 +1100,8 @@ async fn build_settings_template(
         custom_formats,
         custom_format_edit,
         custom_format_min_score_display,
+        search_sorts: search_sort_choices(&state.db).await,
+        warning: None,
         custom_format_import_review: import_review,
         message: msg,
         error: err,
@@ -1541,8 +1600,8 @@ pub async fn settings_submit(
             .as_ref()
             .map(|c| c.custom_format_upgrade_increment)
             .unwrap_or(1),
-        // Carried forward from the existing row — edited via the
-        // dedicated Custom Formats tab's minimum-score form, not here.
+        // Carried forward from the existing row: the Quality &
+        // Releases form saves it, not this one.
         custom_format_minimum_score: existing_cfg
             .as_ref()
             .map(|c| c.custom_format_minimum_score)
@@ -1673,7 +1732,14 @@ pub async fn settings_submit(
         },
     };
 
-    let active_tab = normalize_settings_tab(form.tab.clone());
+    // The legacy bulk post reads a missing tab as Integrations, as it
+    // always has (see the field resolvers above); only the page's own
+    // default section moved to General.
+    let active_tab = normalize_settings_tab(
+        form.tab
+            .clone()
+            .or_else(|| Some("integrations".to_string())),
+    );
 
     if let Err(e) = config::save_config(&state.db, &cfg).await {
         logger::error(
@@ -1723,6 +1789,8 @@ pub async fn settings_submit(
             custom_formats,
             custom_format_edit: None,
             custom_format_min_score_display,
+            search_sorts: search_sort_choices(&state.db).await,
+            warning: None,
             custom_format_import_review: None,
             message: None,
             error: Some(format!("Failed to save: {}", e)),
@@ -1771,7 +1839,9 @@ pub async fn settings_submit(
         // user with a stale browser tab doesn't blank them out
         // on save, but they don't drive runtime behavior.
 
-        connect_media_server(&state, &cfg, &mut notices).await;
+        let mut failures = Vec::new();
+        connect_media_server(&state, &cfg, &mut notices, &mut failures).await;
+        notices.append(&mut failures);
 
         if !cfg.media_root.is_empty() && !std::path::Path::new(&cfg.media_root).is_dir() {
             notices.push(format!(
@@ -1821,6 +1891,8 @@ pub async fn settings_submit(
         custom_formats,
         custom_format_edit: None,
         custom_format_min_score_display,
+        search_sorts: search_sort_choices(&state.db).await,
+        warning: None,
         custom_format_import_review: None,
         // Joined with " " — not "<br>" — because the template now
         // auto-escapes `message`. Each notice is a complete sentence
@@ -1991,17 +2063,21 @@ pub async fn settings_general_submit(
     )
     .await;
 
+    // `notices` is the confirmation, shown as a toast and gone;
+    // `warnings` is what went wrong beside the save, which stays on the
+    // page. They were one message in one banner.
     let mut notices = vec!["Settings saved.".to_string()];
+    let mut warnings: Vec<String> = Vec::new();
     if !cfg.media_root.is_empty() && !std::path::Path::new(&cfg.media_root).is_dir() {
-        notices.push(format!(
-            "Warning: media root '{}' is not accessible.",
+        warnings.push(format!(
+            "The media root '{}' is not accessible.",
             cfg.media_root
         ));
     }
     let raw_recycle_path = form_recycle_bin_path_raw.trim();
     if !raw_recycle_path.is_empty() && cfg.recycle_bin_path.is_empty() {
-        notices.push(format!(
-            "Warning: recycle bin path '{}' is not allowed. Recycle bin left off.",
+        warnings.push(format!(
+            "The recycle bin path '{}' is not allowed. The recycle bin is left off.",
             raw_recycle_path
         ));
     }
@@ -2023,8 +2099,8 @@ pub async fn settings_general_submit(
                     None => {}
                 }
             }
-            Err(e) => notices.push(format!(
-                "Warning: recycle bin '{}' is not writable. Deletes will be refused until this is fixed ({}).",
+            Err(e) => warnings.push(format!(
+                "The recycle bin '{}' is not writable. Deletes will be refused until this is fixed ({}).",
                 cfg.recycle_bin_path, e
             )),
         }
@@ -2049,15 +2125,22 @@ pub async fn settings_general_submit(
                 "Scheduled backups will be written to {}.",
                 dir.display()
             )),
-            Err(e) => notices.push(format!(
-                "Warning: the backup folder '{}' is not writable ({}). Scheduled backups will fail until this is fixed.",
+            Err(e) => warnings.push(format!(
+                "The backup folder '{}' is not writable ({}). Scheduled backups will fail until this is fixed.",
                 dir.display(),
                 e
             )),
         }
     }
 
-    general_response(&state, Some(cfg), Some(notices.join(" ")), None, is_htmx).await
+    general_saved_response(
+        &state,
+        cfg,
+        notices.join(" "),
+        (!warnings.is_empty()).then(|| warnings.join(" ")),
+        is_htmx,
+    )
+    .await
 }
 
 /// Settings → General → File naming (#124): the three template fields
@@ -2094,19 +2177,19 @@ pub(crate) const NAMING_FIELDS: [(TemplateKind, &str, &str, &str); 3] = [
         TemplateKind::SeriesFolder,
         "series_folder_format",
         "Series folder",
-        "Applies when a series is added. Series already in the library keep their folder name.",
+        "Used when a series is added. Existing folders keep their names.",
     ),
     (
         TemplateKind::SeasonFolder,
         "season_folder_format",
         "Season folder",
-        "Applies to every import. Changing it sends new episodes of existing series into a new season folder.",
+        "Changing it puts new episodes of existing series in a new folder.",
     ),
     (
         TemplateKind::EpisodeFile,
         "episode_file_format",
         "Episode file",
-        "Applies to every import. Files already in the library keep their names. Must end with {ext} and include {episode.number}.",
+        "Must include {episode.number} and end with {ext}. Existing files keep their names.",
     ),
 ];
 
@@ -2183,6 +2266,29 @@ async fn general_response(
     error: Option<String>,
     is_htmx: bool,
 ) -> Response {
+    general_render(state, cfg, message, None, error, is_htmx).await
+}
+
+/// The answer to a save that went through: its confirmation, and what
+/// went wrong beside it, if anything.
+async fn general_saved_response(
+    state: &AppState,
+    cfg: config::Config,
+    message: String,
+    warning: Option<String>,
+    is_htmx: bool,
+) -> Response {
+    general_render(state, Some(cfg), Some(message), warning, None, is_htmx).await
+}
+
+async fn general_render(
+    state: &AppState,
+    cfg: Option<config::Config>,
+    message: Option<String>,
+    warning: Option<String>,
+    error: Option<String>,
+    is_htmx: bool,
+) -> Response {
     let cfg = match cfg {
         Some(c) => c,
         None => match config::get_config(&state.db).await {
@@ -2197,6 +2303,7 @@ async fn general_response(
                 naming: naming_panel(&cfg),
                 config: cfg,
                 message,
+                warning,
                 error,
                 version: env!("CARGO_PKG_VERSION"),
             }
@@ -2212,7 +2319,7 @@ async fn general_response(
     // mutations rather than re-fetching what's in the DB (which on
     // a save-error path would lose their unsaved input). The other
     // 7 fan-out queries parallelize via `tokio::join!`.
-    let template = build_settings_template(
+    let mut template = build_settings_template(
         state,
         Some("general".to_string()),
         None,
@@ -2222,6 +2329,7 @@ async fn general_response(
         Some(cfg),
     )
     .await;
+    template.warning = warning;
     Html(template.render().unwrap_or_default()).into_response()
 }
 
@@ -2245,14 +2353,19 @@ pub async fn settings_quality_submit(
         }
     };
 
+    // Each number is read on its own. A bad one refuses the save and
+    // hands back the rest of what was typed (the field itself shows its
+    // stored value): the refusal used to re-render the saved settings,
+    // which dropped every other change on the page.
+    let mut refused: Vec<&'static str> = Vec::new();
     let custom_format_cutoff_score = match parse_optional_int(
         &form.custom_format_cutoff_score,
         existing_cfg.custom_format_cutoff_score,
     ) {
         Ok(v) => v,
         Err(_) => {
-            let err = "Upgrade Until Custom Format Score must be a whole number.".to_string();
-            return quality_response(&state, None, None, Some(err), is_htmx).await;
+            refused.push("Upgrade until Custom Format score must be a whole number.");
+            existing_cfg.custom_format_cutoff_score
         }
     };
     let custom_format_upgrade_increment = match parse_optional_int(
@@ -2261,10 +2374,30 @@ pub async fn settings_quality_submit(
     ) {
         Ok(v) if v >= 1 => v,
         _ => {
-            let err = "Minimum Custom Format Score Increment must be a whole number of 1 or more."
-                .to_string();
-            return quality_response(&state, None, None, Some(err), is_htmx).await;
+            refused
+                .push("Minimum Custom Format score increment must be a whole number of 1 or more.");
+            existing_cfg.custom_format_upgrade_increment
         }
+    };
+    // Blank is "no minimum" here, where blank keeps the stored value
+    // for the two above. A form without the field (a page left open
+    // across an upgrade) keeps it.
+    let custom_format_minimum_score = match form
+        .custom_format_minimum_score
+        .as_deref()
+        .map(str::trim)
+    {
+        None => existing_cfg.custom_format_minimum_score,
+        Some("") => i32::MIN,
+        Some(typed) => match typed.parse::<i32>() {
+            Ok(v) => v,
+            Err(_) => {
+                refused.push(
+                    "Minimum Custom Format score must be a whole number. Leave it blank for no minimum.",
+                );
+                existing_cfg.custom_format_minimum_score
+            }
+        },
     };
     let cfg = config::Config {
         preferred_groups: form.preferred_groups.trim().to_string(),
@@ -2283,6 +2416,7 @@ pub async fn settings_quality_submit(
         },
         custom_format_cutoff_score,
         custom_format_upgrade_increment,
+        custom_format_minimum_score,
         finished_series_quality: match form.finished_series_quality.as_str() {
             "same" | "prefer_bd" | "bd_only" => form.finished_series_quality,
             _ => "prefer_bd".to_string(),
@@ -2297,21 +2431,58 @@ pub async fn settings_quality_submit(
             .to_string(),
         ..existing_cfg
     };
+    // The order that was picked, for an answer that is not a save: the
+    // rows are otherwise marked from the stored column, so a refused
+    // save put the select back to the saved order and the pick was
+    // lost without a word.
+    let typed_sort = form
+        .search_default_sort
+        .as_deref()
+        .and_then(crate::handlers::search::SearchSort::from_slug);
+    if let Some(first) = refused.first() {
+        return quality_answer(
+            &state,
+            Some(cfg),
+            None,
+            Some(first.to_string()),
+            is_htmx,
+            typed_sort,
+        )
+        .await;
+    }
 
-    if let Err(e) = config::save_config(&state.db, &cfg).await {
+    let mut saved = config::save_config(&state.db, &cfg)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    // The Search page's order has its own column and writer
+    // (`config::set_search_default_sort`). Only a slug the page knows
+    // is stored, so the column never holds what the page cannot read.
+    if saved.is_ok()
+        && let Some(sort) = form
+            .search_default_sort
+            .as_deref()
+            .and_then(crate::handlers::search::SearchSort::from_slug)
+    {
+        saved = config::set_search_default_sort(&state.db, sort.slug())
+            .await
+            .map_err(|e| e.to_string());
+    }
+    if let Err(e) = saved {
         logger::error(
             &state.db,
             LogCategory::System,
             "Failed to save Quality settings",
-            &e.to_string(),
+            &e,
         )
         .await;
-        return quality_response(
+        return quality_answer(
             &state,
             Some(cfg),
             None,
             Some(format!("Failed to save: {}", e)),
             is_htmx,
+            typed_sort,
         )
         .await;
     }
@@ -2345,6 +2516,21 @@ async fn quality_response(
     error: Option<String>,
     is_htmx: bool,
 ) -> Response {
+    quality_answer(state, cfg, message, error, is_htmx, None).await
+}
+
+/// `quality_response` for an answer that has to show what was typed
+/// and not what is stored: `typed_sort` is the Search page order the
+/// form posted, which lives outside `Config` and so does not ride in
+/// `cfg`.
+async fn quality_answer(
+    state: &AppState,
+    cfg: Option<config::Config>,
+    message: Option<String>,
+    error: Option<String>,
+    is_htmx: bool,
+    typed_sort: Option<crate::handlers::search::SearchSort>,
+) -> Response {
     let cfg = match cfg {
         Some(c) => c,
         None => match config::get_config(&state.db).await {
@@ -2356,6 +2542,11 @@ async fn quality_response(
     if is_htmx {
         return Html(
             QualityFormPartial {
+                custom_format_min_score_display: min_score_display(cfg.custom_format_minimum_score),
+                search_sorts: match typed_sort {
+                    Some(sort) => crate::handlers::search::SearchSort::choices(sort),
+                    None => search_sort_choices(&state.db).await,
+                },
                 config: cfg,
                 message,
                 error,
@@ -2411,13 +2602,15 @@ pub async fn settings_integrations_submit(
             return integrations_response(&state, None, None, Some(err), is_htmx).await;
         }
     };
-    if let Some(err) = shim_key_error(
+    // A refusal is decided here and answered once the form's values are
+    // in `cfg` below, so the answer holds what was typed. It used to
+    // re-render the saved settings, dropping every other change on the
+    // page along with the one that was refused.
+    let mut refused = shim_key_error(
         form.sonarr_api_key.as_deref(),
         form.radarr_api_key.as_deref(),
         Some(&existing_cfg),
-    ) {
-        return integrations_response(&state, None, None, Some(err), is_htmx).await;
-    }
+    );
 
     // The legacy single-slot client passwords are no longer posted
     // (nothing reads them since the `download_clients` table); keep
@@ -2432,14 +2625,10 @@ pub async fn settings_integrations_submit(
     ) {
         Ok(key) => key,
         Err(e) => {
-            return integrations_response(
-                &state,
-                None,
-                None,
-                Some(format!("Media server: {e}")),
-                is_htmx,
-            )
-            .await;
+            if refused.is_none() {
+                refused = Some(format!("Media server: {e}"));
+            }
+            existing_cfg.jellyfin_api_key.clone()
         }
     };
     let cfg = config::Config {
@@ -2508,21 +2697,73 @@ pub async fn settings_integrations_submit(
         ),
         ..existing_cfg
     };
+    // The linked account's options as the form has them, for an answer
+    // that is not a save: they are another table's, so `cfg` does not
+    // carry them, and a refused save used to draw the boxes from the
+    // database, undoing what was ticked without a word.
+    let typed_prefs =
+        form.ext_prefs
+            .is_some()
+            .then(|| crate::models::external_accounts::ImportPreferences {
+                import_watching: form.ext_import_watching.is_some(),
+                import_planning: form.ext_import_planning.is_some(),
+                import_paused: form.ext_import_paused.is_some(),
+                import_dropped: form.ext_import_dropped.is_some(),
+                import_completed: form.ext_import_completed.is_some(),
+                skip_already_watched: form.ext_skip_already_watched.is_some(),
+            });
+    if let Some(err) = refused {
+        return integrations_render(
+            &state,
+            Some(cfg),
+            None,
+            None,
+            Some(err),
+            is_htmx,
+            typed_prefs,
+        )
+        .await;
+    }
 
-    if let Err(e) = config::save_config(&state.db, &cfg).await {
+    let mut saved = config::save_config(&state.db, &cfg)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    // The linked account's options, when the page showed them. Another
+    // table and another writer (`external_accounts::update_preferences`).
+    if let (true, Some(prefs)) = (saved.is_ok(), typed_prefs) {
+        saved = match crate::models::external_accounts::get_current(&state.db).await {
+            Ok(Some(account)) => {
+                crate::models::external_accounts::update_preferences(&state.db, account.id, prefs)
+                    .await
+            }
+            // Unlinked since the page was drawn: nothing to write to.
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
+    if let Err(e) = saved {
         logger::error(
             &state.db,
             LogCategory::System,
             "Failed to save Integrations settings",
-            &e.to_string(),
+            &e,
         )
         .await;
-        return integrations_response(
+        // The settings row may have been written before the options
+        // failed (two tables, two writers): the media server client
+        // has to follow what the database now holds either way.
+        let mut unused_notices = Vec::new();
+        let mut unused_warnings = Vec::new();
+        connect_media_server(&state, &cfg, &mut unused_notices, &mut unused_warnings).await;
+        return integrations_render(
             &state,
             Some(cfg),
             None,
+            None,
             Some(format!("Failed to save: {}", e)),
             is_htmx,
+            typed_prefs,
         )
         .await;
     }
@@ -2541,16 +2782,25 @@ pub async fn settings_integrations_submit(
     .await;
 
     let mut notices = vec!["Settings saved.".to_string()];
+    let mut warnings: Vec<String> = Vec::new();
 
-    // Side effect: Jellyfin connection test on save. Mirrors the
-    // legacy bulk handler so the user gets immediate feedback in the
-    // save toast about whether the credentials they just entered
-    // actually reach a Jellyfin server. Updates `state.jellyfin` so
-    // every other request that reads it sees the live (or cleared)
-    // client.
-    connect_media_server(&state, &cfg, &mut notices).await;
+    // Side effect: the media server is tried on save, so the user hears
+    // at once whether what they entered reaches a server: connected is
+    // part of the confirmation toast, a failure is a warning that stays
+    // on the page. Updates `state.jellyfin` so every other request that
+    // reads it sees the live (or cleared) client.
+    connect_media_server(&state, &cfg, &mut notices, &mut warnings).await;
 
-    integrations_response(&state, Some(cfg), Some(notices.join(" ")), None, is_htmx).await
+    integrations_render(
+        &state,
+        Some(cfg),
+        Some(notices.join(" ")),
+        (!warnings.is_empty()).then(|| warnings.join(" ")),
+        None,
+        is_htmx,
+        None,
+    )
+    .await
 }
 
 /// Render the Integrations response in either HTMX (subform partial)
@@ -2565,6 +2815,22 @@ async fn integrations_response(
     error: Option<String>,
     is_htmx: bool,
 ) -> Response {
+    integrations_render(state, cfg, message, None, error, is_htmx, None).await
+}
+
+/// `integrations_response` with the warning a save that went through
+/// can carry (see `SettingsTemplate::warning`), and, for an answer
+/// that is not a save, the linked account's import options as the form
+/// posted them (`typed_prefs`), drawn in place of the stored ones.
+async fn integrations_render(
+    state: &AppState,
+    cfg: Option<config::Config>,
+    message: Option<String>,
+    warning: Option<String>,
+    error: Option<String>,
+    is_htmx: bool,
+    typed_prefs: Option<crate::models::external_accounts::ImportPreferences>,
+) -> Response {
     let cfg = match cfg {
         Some(c) => c,
         None => match config::get_config(&state.db).await {
@@ -2578,15 +2844,24 @@ async fn integrations_response(
         // badge + prefs section. Fetch on the HTMX path only — the
         // non-HTMX path goes through `build_settings_template` which
         // does this in parallel with the rest of the fan-out.
-        let external_account = crate::models::external_accounts::get_current(&state.db)
+        let mut external_account = crate::models::external_accounts::get_current(&state.db)
             .await
             .ok()
             .flatten()
             .map(ExternalAccountView::from_model);
+        if let (Some(view), Some(typed)) = (external_account.as_mut(), typed_prefs) {
+            view.import_watching = typed.import_watching;
+            view.import_planning = typed.import_planning;
+            view.import_paused = typed.import_paused;
+            view.import_dropped = typed.import_dropped;
+            view.import_completed = typed.import_completed;
+            view.skip_already_watched = typed.skip_already_watched;
+        }
         return Html(
             IntegrationsFormPartial {
                 config: cfg,
                 message,
+                warning,
                 error,
                 external_account,
                 sync_exclusions: crate::models::sync_exclusions::list(&state.db)
@@ -2601,7 +2876,7 @@ async fn integrations_response(
 
     // Non-HTMX: shared template path. See `general_response` for the
     // `cfg_override` rationale.
-    let template = build_settings_template(
+    let mut template = build_settings_template(
         state,
         Some("integrations".to_string()),
         None,
@@ -2611,6 +2886,7 @@ async fn integrations_response(
         Some(cfg),
     )
     .await;
+    template.warning = warning;
     Html(template.render().unwrap_or_default()).into_response()
 }
 
@@ -2651,7 +2927,13 @@ pub async fn settings_groups_upsert(
     let notes = form.notes.unwrap_or_default();
     let notes = notes.trim();
 
-    match group_source_map::upsert_user_edit(&state.db, name, source, confidence, notes).await {
+    // The page it lands on says what happened. A save used to come back
+    // with no word either way, and a failed one was only in the log.
+    let outcome = match group_source_map::upsert_user_edit(
+        &state.db, name, source, confidence, notes,
+    )
+    .await
+    {
         Ok(_) => {
             logger::info(
                 &state.db,
@@ -2660,6 +2942,7 @@ pub async fn settings_groups_upsert(
                 source.as_str(),
             )
             .await;
+            format!("msg={}", urlencoding::encode(&format!("Saved {name}.")))
         }
         Err(e) => {
             logger::error(
@@ -2669,9 +2952,16 @@ pub async fn settings_groups_upsert(
                 &e.to_string(),
             )
             .await;
+            format!(
+                "err={}",
+                urlencoding::encode(&format!("Could not save {name}: {e}"))
+            )
         }
-    }
-    crate::handlers::responses::htmx_aware_redirect(is_htmx, "/settings?tab=groups")
+    };
+    crate::handlers::responses::htmx_aware_redirect(
+        is_htmx,
+        &format!("/settings?tab=groups&{outcome}"),
+    )
 }
 
 /// Delete a row from `group_source_map` by group name. Works on both seeded
@@ -2731,7 +3021,12 @@ pub async fn settings_groups_delete(
 /// Side effect of a save that can change the media server connection:
 /// test it, and make the live client the tested one or none. The
 /// result goes into the save toast.
-async fn connect_media_server(state: &AppState, cfg: &config::Config, notices: &mut Vec<String>) {
+async fn connect_media_server(
+    state: &AppState,
+    cfg: &config::Config,
+    notices: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
     let Some(client) = JellyfinClient::from_config(cfg) else {
         *state.jellyfin.write().await = None;
         return;
@@ -2761,7 +3056,7 @@ async fn connect_media_server(state: &AppState, cfg: &config::Config, notices: &
             logger::error(&state.db, LogCategory::Jellyfin, "Connection failed", &e).await;
             *state.jellyfin.write().await = None;
             // The client's messages are sentences already.
-            notices.push(format!(
+            warnings.push(format!(
                 "{server} connection failed: {}.",
                 e.trim_end_matches('.')
             ));
@@ -2952,5 +3247,45 @@ pub async fn sync_exclusion_delete(
         Ok(false) => (None, Some("That exclusion no longer exists.".to_string())),
         Err(e) => (None, Some(format!("Could not remove the exclusion: {e}"))),
     };
-    integrations_response(&state, None, message, error, is_htmx).await
+    if !is_htmx {
+        return integrations_response(&state, None, message, error, is_htmx).await;
+    }
+    // The field alone, with what happened as a toast. Swapping the
+    // whole Connections region here drew the saved settings over
+    // whatever the page had unsaved.
+    let linked = crate::models::external_accounts::get_current(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    let sync_exclusions = crate::models::sync_exclusions::list(&state.db)
+        .await
+        .unwrap_or_default();
+    let (exclusion_notice, exclusion_notice_kind) = match (message, error) {
+        (_, Some(error)) => (error, "error"),
+        (Some(message), None) => (message, "success"),
+        (None, None) => (String::new(), ""),
+    };
+    Html(
+        SyncExclusionsPartial {
+            show_sync_exclusions: linked || !sync_exclusions.is_empty(),
+            sync_exclusions,
+            exclusion_notice,
+            exclusion_notice_kind,
+        }
+        .render()
+        .unwrap_or_default(),
+    )
+    .into_response()
+}
+
+/// The Connections form's "Sync exclusions" field by itself: what
+/// "Allow again" swaps in.
+#[derive(Template)]
+#[template(path = "partials/settings/sync_exclusions.html")]
+struct SyncExclusionsPartial {
+    show_sync_exclusions: bool,
+    sync_exclusions: Vec<crate::models::sync_exclusions::SyncExclusion>,
+    exclusion_notice: String,
+    exclusion_notice_kind: &'static str,
 }

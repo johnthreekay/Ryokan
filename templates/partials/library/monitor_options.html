@@ -1,0 +1,15 @@
+{#- The rows of a monitor picker dialog: the Add New dialog and the
+    library's bulk dialog include this inside their own
+    `.monitor-option-list`. `monitor_choices` is
+    `models::monitoring::picker_choices`, the one list of modes, which
+    the series page's Episode monitoring menu renders too, so the three
+    cannot offer different modes. A row that cannot be picked (Sync
+    with no account linked) is disabled and says why in place of its
+    description. The including page's script marks the chosen row
+    `active` and reads its `data-mode`. -#}
+{% for c in monitor_choices %}
+<button type="button" class="monitor-option-btn" data-mode="{{ c.value }}"{% if !c.disabled_reason.is_empty() %} disabled{% endif %}>
+    <span class="monitor-option-label">{{ c.label }}</span>
+    <span class="monitor-option-desc">{% if c.disabled_reason.is_empty() %}{{ c.desc }}{% else %}{{ c.disabled_reason }}{% endif %}</span>
+</button>
+{% endfor %}

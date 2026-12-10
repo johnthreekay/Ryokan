@@ -1,7 +1,19 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 {# Per-page CSS now bundled in base.html — see comment there. #}
 
 {% block title %} - Library{% endblock %}
+
+{# The sidebar's Recycle Bin entry shows how many items the bin holds
+   while the library is open (the old toolbar icon's badge). #}
+{% block nav_recycle_count %}{% if recycle_count > 0 %}<span class="side-count" title="{{ recycle_count }} item{% if recycle_count != 1 %}s{% endif %} in the recycle bin">{{ recycle_count }}</span>{% endif %}{% endblock %}
+
+{# A search from the top bar keeps this page's sort, list and filter. #}
+{% block topbar_search_scope %}
+{% if sort_value != "recent" %}<input type="hidden" name="sort" value="{{ sort_value }}">{% endif %}
+{% if !custom_list_filter.is_empty() %}<input type="hidden" name="list" value="{{ custom_list_filter }}">{% endif %}
+{% if !status_filter.is_empty() %}<input type="hidden" name="filter" value="{{ status_filter }}">{% endif %}
+{% endblock %}
 
 {% block content %}
 {# Everything the sort controls re-render: the header (count, chips,
@@ -11,154 +23,103 @@
    so reload and back/forward keep the sort. The bulk toolbar and
    modals below stay put. #}
 <div id="library-page">
-<div class="page-header library-header">
-    {# ── Row 1: identity + primary. Title with ambient collection
-       counts on the left; search (the highest-frequency control) and
-       the page's one primary action on the right. Each row has ONE
-       flexible element (here: the search input) so resizing never
-       wraps controls into ambiguous positions. #}
-    <div class="library-identity-row">
-        <div class="library-title-group">
-            <h2>Anime Library</h2>
-            <span class="library-count">{{ total_count }} series{% if airing_count > 0 %} &middot; {{ airing_count }} airing{% endif %}</span>
+{# ── Page toolbar: the bar under the top bar (`.page-toolbar` in
+   topbar.css), kept as bare as Sonarr's. Left: Refresh all and Select.
+   Right: Sort and Filter, each a menu of plain links back to this
+   page (`MenuLink`, built in the handler), so the choice is in the URL
+   and survives a refresh. The links also carry `hx-get` + `hx-select`
+   so the grid swaps in place. The page has no visible title: the
+   sidebar says where you are, and the heading stays for screen
+   readers. Finding a series is the top bar search box's job. #}
+<div class="page-toolbar library-toolbar">
+    <h2 class="visually-hidden">Library</h2>
+    <button type="button" class="btn btn-flat btn-sm" id="library-refresh-all" onclick="refreshAllSeries(this)" title="Refresh metadata for every series">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        {# "Refresh selected" while series are selected (index.js). #}
+        <span id="library-refresh-label">Refresh all</span>
+    </button>
+    {# Bulk-select toggle (issue #125): a mode, not an action.
+       index.js owns the mode; this button gets .active + the "Cancel"
+       label swap while selecting. #}
+    <button type="button" id="bulk-select-toggle" class="btn btn-flat btn-sm bulk-select-toggle" onclick="toggleBulkSelectMode()" title="Select series">
+        <svg class="bulk-select-toggle-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="9 11 12 14 22 4"/>
+            <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+        </svg>
+        <span class="bulk-select-toggle-label">Select</span>
+    </button>
+    {# Shown only while selecting (index.js unhides it beside the
+       button that started the mode). Its label turns to "Unselect all"
+       once every card is ticked. #}
+    <button type="button" id="bulk-select-all" class="btn btn-flat btn-sm" onclick="toggleSelectAllVisible()" hidden>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 6 7 17 2 12"/><polyline points="22 10 13.5 18.5 12 17"/></svg>
+        <span id="bulk-select-all-label">Select all</span>
+    </button>
+    <div class="page-toolbar-end">
+        <div class="dropdown" data-menu>
+            <button type="button" class="btn btn-flat btn-sm" data-menu-trigger aria-haspopup="true" aria-expanded="false">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16"/><polyline points="3 8 7 4 11 8"/><path d="M17 20V4"/><polyline points="13 16 17 20 21 16"/></svg>
+                <span>Sort</span>
+            </button>
+            <div class="dropdown-menu dropdown-menu-end" hidden>
+                {% for l in sort_links %}
+                <a class="dropdown-item{% if l.active %} active{% endif %}" href="{{ l.href }}"{% if l.active %} aria-current="true"{% endif %}
+               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
+                {% endfor %}
+            </div>
         </div>
-        {# Search form: the server GET is the no-JS fallback; with JS,
-           liveLibrarySearch filters the rendered grid client-side and
-           mirrors ?search= into the URL via replaceState. Hidden
-           inputs carry scope + sort so a no-JS submit doesn't drop
-           them. Enter is prevented so the live filter stays canonical
-           when JS runs. Press / anywhere on the page to focus. #}
-        <form method="get" action="/" class="library-search-form">
-            {% if !custom_list_filter.is_empty() %}<input type="hidden" name="list" value="{{ custom_list_filter }}">{% endif %}
-            {% if sort_value.as_str() != "recent" %}<input type="hidden" name="sort" value="{{ sort_value }}">{% endif %}
-            <label for="library-search" class="visually-hidden">Search library</label>
-            <input type="search"
-                   id="library-search"
-                   name="search"
-                   placeholder="Search library&hellip;"
-                   title="Press / to search"
-                   class="library-search-input"
-                   value="{{ search_query }}"
-                   autocomplete="off"
-                   oninput="liveLibrarySearch(this)"
-                   onkeydown="if(event.key==='Enter'){event.preventDefault();}">
-        </form>
-        <button class="btn btn-primary library-add-btn" onclick="openAddModal()">+ Add Series</button>
-    </div>
-    {# ── Row 2: scope + presentation. Custom-list chips make the
-       active scope visible at a glance (the old closed dropdown hid
-       the one piece of state that changes what the whole grid means)
-       and replace the Clear pill outright: clearing is clicking
-       "All". Chip hrefs carry sort through because sort is
-       presentation, not a filter; search is deliberately NOT carried
-       because switching scope restarts browsing. The chip strip
-       scrolls horizontally when space runs out. #}
-    <div class="library-scope-row">
-        {% if !list_counts.is_empty() %}
-        <nav class="library-chips" aria-label="Filter by custom list">
-            <a class="library-chip{% if custom_list_filter.is_empty() %} active{% endif %}" href="/{% if sort_value.as_str() != "recent" %}?sort={{ sort_value }}{% endif %}">All <span class="library-chip-count">{{ total_count }}</span></a>
-            {% for (name, count) in list_counts %}
-            <a class="library-chip{% if name.as_str() == custom_list_filter.as_str() %} active{% endif %}" href="/?list={{ name|urlencode }}{% if sort_value.as_str() != "recent" %}&amp;sort={{ sort_value }}{% endif %}">{{ name }} <span class="library-chip-count">{{ count }}</span></a>
-            {% endfor %}
-        </nav>
-        {% else %}
-        {# No lists synced yet: a lone "All" chip would be noise, but
-           the row itself stays so sort + Select keep a stable
-           position. The spacer holds them against the right edge. #}
-        <div class="library-chips-spacer"></div>
-        {% endif %}
-        <div class="library-scope-tools">
-            {# Two-part sort: key select + direction toggle. Option
-               values are each key's DEFAULT direction (recent =
-               newest first, title = A to Z, score = high first) so
-               picking a key is one interaction; the arrow flips
-               within the key. librarySortParams in index.js
-               recomposes the canonical ?sort= value and preserves
-               ?list= + the live search text. #}
-            <label for="library-sort-key" class="visually-hidden">Sort</label>
-            <select id="library-sort-key" class="folder-select library-sort-key"
-                    hx-get="/"
-                    hx-trigger="change"
-                    hx-vals="js:{...librarySortParams('key', this)}"
-                    hx-target="#library-page"
-                    hx-select="#library-page"
-                    hx-swap="outerHTML"
-                    hx-push-url="true">
-                <option value="recent"{% if sort_key.as_str() == "recent" %} selected{% endif %}>Recently added</option>
-                <option value="title"{% if sort_key.as_str() == "title" %} selected{% endif %}>Title</option>
-                {% if !score_format.is_empty() %}
-                <option value="score"{% if sort_key.as_str() == "score" %} selected{% endif %}>My score</option>
+        <div class="dropdown" data-menu>
+            <button type="button" class="btn btn-flat btn-sm{% if filtered %} active{% endif %}" data-menu-trigger aria-haspopup="true" aria-expanded="false">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="3 4 21 4 14 12.5 14 19 10 21 10 12.5 3 4"/></svg>
+                <span>Filter</span>
+            </button>
+            <div class="dropdown-menu dropdown-menu-end" hidden>
+                {% for l in filter_links %}
+                <a class="dropdown-item{% if l.active %} active{% endif %}" href="{{ l.href }}"{% if l.active %} aria-current="true"{% endif %}
+               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
+                {% endfor %}
+                {% if !list_links.is_empty() %}
+                <div class="dropdown-sep" role="separator"></div>
+                {% for l in list_links %}
+                <a class="dropdown-item{% if l.active %} active{% endif %}" href="{{ l.href }}"{% if l.active %} aria-current="true"{% endif %}
+               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
+                {% endfor %}
                 {% endif %}
-            </select>
-            <button type="button"
-                    id="library-sort-dir"
-                    class="library-sort-dir"
-                    data-desc="{{ sort_desc }}"
-                    hx-get="/"
-                    hx-trigger="click"
-                    hx-vals="js:{...librarySortParams('dir', this)}"
-                    hx-target="#library-page"
-                    hx-select="#library-page"
-                    hx-swap="outerHTML"
-                    hx-push-url="true"
-                    title="{% if sort_desc %}Descending{% else %}Ascending{% endif %}"
-                    aria-label="Toggle sort direction">
-                <svg class="library-sort-dir-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
-            </button>
-            {# Bulk-select toggle (issue #125): a mode, not an action,
-               so it sits last among the quiet tools. index.js owns
-               the mode; this button gets .active + the "Cancel" label
-               swap while selecting. #}
-            <button type="button" id="bulk-select-toggle" class="btn btn-secondary btn-sm bulk-select-toggle" onclick="toggleBulkSelectMode()" title="Select series">
-                <svg class="bulk-select-toggle-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <polyline points="9 11 12 14 22 4"/>
-                    <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
-                </svg>
-                <span class="bulk-select-toggle-label">Select</span>
-            </button>
-            {% if recycle_count > 0 %}
-            {# Recycle bin (#123): a quiet icon control, same footprint as
-               the sort-direction toggle, shown only while the bin holds
-               something to get back. The badge is the count. #}
-            <a href="/library/recycle" class="library-sort-dir library-recycle-link" title="Recycle Bin: {{ recycle_count }} item{% if recycle_count != 1 %}s{% endif %}" aria-label="Recycle bin, {{ recycle_count }} item{% if recycle_count != 1 %}s{% endif %}">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
-                <span class="library-recycle-count" aria-hidden="true">{{ recycle_count }}</span>
-            </a>
-            {% endif %}
+                {% if !search_query.is_empty() %}
+                <div class="dropdown-sep" role="separator"></div>
+                <a class="dropdown-item" href="{{ search_clear_href }}"
+                   hx-get="{{ search_clear_href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">Search: &ldquo;{{ search_query }}&rdquo;<span class="dropdown-item-hint">Clear</span></a>
+                {% endif %}
+            </div>
         </div>
     </div>
 </div>
-
 {% if cards.is_empty() %}
 <div class="empty-state">
-    {% if !search_query.is_empty() || !custom_list_filter.is_empty() %}
+    {% if filtered %}
     {# Distinguish "filter excluded everything" from "library is
        genuinely empty." Keeps the user from thinking the library
        was wiped. #}
     <p>No series match your current filter.</p>
     <p class="form-hint">
-        {% if !search_query.is_empty() && !custom_list_filter.is_empty() %}
-        Filtered by list <strong>{{ custom_list_filter }}</strong> and search <strong>"{{ search_query }}"</strong>.
-        {% else if !search_query.is_empty() %}
-        No matches for <strong>"{{ search_query }}"</strong>.
-        {% else %}
-        Filtered by list <strong>{{ custom_list_filter }}</strong>.
-        {% endif %}
+        {% if !filter_label.is_empty() %}Filter: <strong>{{ filter_label }}</strong>. {% endif %}
+        {% if !custom_list_filter.is_empty() %}List: <strong>{{ custom_list_filter }}</strong>. {% endif %}
+        {% if !search_query.is_empty() %}Search: <strong>&ldquo;{{ search_query }}&rdquo;</strong>.{% endif %}
     </p>
     <div class="empty-state-actions">
-        <a class="btn btn-secondary" href="/{% if sort_value.as_str() != "recent" %}?sort={{ sort_value }}{% endif %}">Clear filters</a>
+        <a class="btn btn-secondary" href="{{ clear_href }}">Clear filters</a>
     </div>
     {% else %}
     <p>Your library is empty.</p>
-    <p class="form-hint">Add your first series to get Ryokan watching for new episodes. You can also browse releases directly on Nyaa via the Search tab.</p>
+    <p class="form-hint">Add your first series to get Ryokan watching for new episodes. You can also browse releases directly on Nyaa on the Search page.</p>
     <div class="empty-state-actions">
-        <button class="btn btn-primary" onclick="openAddModal()">Search AniList to add anime</button>
+        <a href="/library/add" class="btn btn-primary">Search AniList to add anime</a>
         <a class="btn btn-secondary" href="/search">Browse Nyaa</a>
     </div>
     {% endif %}
 </div>
 {% else %}
-<div class="library-grid" id="library-grid">
+<div class="library-grid{% if !card_score_format.is_empty() %} library-grid-scores{% endif %}" id="library-grid">
     {% for (s, prog) in cards %}
     <a href="/series/{{ s.id }}" class="series-card" id="series-{{ s.id }}">
         {# Bulk-select checkbox overlay (issue #125). Hidden until the
@@ -186,17 +147,18 @@
             <div class="series-cover-placeholder">No Image</div>
             {% endif %}
         </div>
-        {# Completeness bar: its own strip between poster and card
-           body (not overlaid on the artwork, which buried the color
-           against busy posters). One question — "do I have what's
-           aired?" — in three states that reuse the episode table's
-           vocabulary: green = every aired episode on disk, green
-           fill with red remainder = missing aired episodes, accent
-           pulse = download in flight. Airing status is NOT encoded
-           here; the RELEASING/FINISHED chip below already carries
-           it. Unmonitored series render the bar dimmed. #}
-        <div class="card-progress card-progress-{{ prog.state }}{% if !prog.monitored %} card-progress-unmonitored{% endif %}" title="{{ prog.label }}">
-            <div class="card-progress-fill" style="width: {{ prog.pct }}%"></div>
+        {# The bar under the poster, as on Sonarr's cards: the episode
+           count ("have / aired") on a color that says what state the
+           series is in (`CardProgress` lists the five). The fill is
+           how much of what has aired is here; it carries a second copy
+           of the count in dark text, which the fill clips (index.css
+           explains). No key is shown on the page; the tooltip spells
+           the state out. #}
+        <div class="card-progress card-progress-{{ prog.state }}" title="{{ prog.label }}" style="--pct: {{ prog.pct }}">
+            <span class="card-progress-count">{{ prog.downloaded }} / {{ prog.aired }}</span>
+            {% if prog.pct > 0 %}
+            <div class="card-progress-fill"><span class="card-progress-count" aria-hidden="true">{{ prog.downloaded }} / {{ prog.aired }}</span></div>
+            {% endif %}
         </div>
         <div class="series-info">
             <p class="series-title title-switcher" title="{{ s.title }}">
@@ -204,22 +166,16 @@
                 <span class="title-option" data-title-lang="romaji">{% if !s.title_romaji.is_empty() %}{{ s.title_romaji }}{% else if !s.title_english.is_empty() %}{{ s.title_english }}{% else if !s.title_native.is_empty() %}{{ s.title_native }}{% else %}{{ s.title }}{% endif %}</span>
                 <span class="title-option" data-title-lang="native">{% if !s.title_native.is_empty() %}{{ s.title_native }}{% else if !s.title_romaji.is_empty() %}{{ s.title_romaji }}{% else if !s.title_english.is_empty() %}{{ s.title_english }}{% else %}{{ s.title }}{% endif %}</span>
             </p>
-            <div class="series-meta">
-                <span class="tag tag-res">{% if !s.format.is_empty() %}{{ s.format.replace("_", " ") }}{% else %}TBA{% endif %}</span>
-                {% if let Some(eps) = s.episodes %}<span class="tag tag-res series-eps">{{ eps }} eps</span>{% endif %}
-                {# Numeric readout for the bar's missing state — the
-                   colorblind-safe fallback and the "how bad" answer.
-                   Complete/idle cards skip it; absence means nothing
-                   to act on. #}
-                {% if prog.state.as_str() == "missing" %}<span class="tag tag-progress-missing" title="{{ prog.label }}">{{ prog.downloaded }}/{{ prog.aired }}</span>{% endif %}
-                <span class="tag tag-status-{{ s.status|lowercase }}">{{ s.status.replace("_", " ") }}</span>
-                {# #62 — user's personal score from their linked
-                   AL/MAL account. Hidden when no account is linked or
-                   the user hasn't rated this series. #}
-                {% if let Some(you_score) = s.user_score_display(score_format.as_str()) %}
-                <span class="tag tag-user-score" title="Your score on AL/MAL">You: {{ you_score.render_html()|safe }}</span>
-                {% endif %}
-            </div>
+            {# #62: the user's own score from the linked account, shown
+               only while the grid is sorted by it ("My score"), so the
+               order can be read off the cards. Nothing for a series
+               with no score. `library-grid-scores` on the grid gives
+               every card the extra line, so the rows stay level. #}
+            {% if !card_score_format.is_empty() %}
+            {% if let Some(you_score) = s.user_score_display(card_score_format.as_str()) %}
+            <span class="tag tag-user-score" title="Your score on AL/MAL">You: {{ you_score.render_html()|safe }}</span>
+            {% endif %}
+            {% endif %}
         </div>
     </a>
     {% endfor %}
@@ -228,13 +184,16 @@
 </div>{# /#library-page #}
 
 {# Bulk action toolbar (issue #125). Mounted as soon as the user
-   enters bulk-select mode (see toggleBulkSelectMode in index.js).
+   enters bulk-select mode (see toggleBulkSelectMode in index.js): how
+   many are selected, what to do with them, and Done. Choosing what is
+   selected is the page toolbar's job (Select, and Select all beside
+   it), so this bar holds actions only and stays on one line.
    Two layouts share the same markup:
-   - Desktop: pill at the bottom of the viewport (default styling).
-   - Mobile: replaces the bottom mobile-tabbar with tab-shaped slots
-     (icon-on-top, label-below), driven by the @media block in
-     index.css. JS toggles `body.bulk-selecting` so the regular
-     mobile-tabbar can hide itself out of the way.
+   - Desktop: a bar at the bottom of the content area, as wide as its
+     own content.
+   - Mobile: a full-width row of tab-shaped slots (icon-on-top,
+     label-below) along the bottom of the viewport, driven by the
+     @media block in index.css.
    Each button carries an SVG icon — visible always, but on desktop
    it sits inline next to the label and on mobile it stacks above. #}
 <div id="bulk-action-toolbar" class="bulk-action-toolbar" aria-live="polite" hidden>
@@ -245,199 +204,67 @@
             </span>
             <span class="bulk-action-count-text"><span id="bulk-action-count-num">0</span> selected</span>
         </span>
-        <button type="button" class="bulk-action-btn bulk-action-btn-ghost" onclick="toggleSelectAllVisible()" id="bulk-action-select-all-btn">
-            <svg class="bulk-action-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
-            <span class="bulk-action-label">Select all</span>
-        </button>
-        <span class="bulk-action-divider" aria-hidden="true"></span>
-        <button type="button" class="bulk-action-btn bulk-action-btn-secondary" onclick="openBulkMonitorModal()" id="bulk-action-monitor-btn" disabled>
+        <button type="button" class="btn btn-sm btn-flat bulk-action-btn bulk-action-btn-secondary" onclick="openBulkMonitorModal()" id="bulk-action-monitor-btn" disabled>
             <svg class="bulk-action-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
             <span class="bulk-action-label">Set monitor mode</span>
         </button>
-        <button type="button" class="bulk-action-btn bulk-action-btn-danger" onclick="openBulkDeleteModal()" id="bulk-action-delete-btn" disabled>
+        <button type="button" class="btn btn-sm btn-flat btn-flat-danger bulk-action-btn bulk-action-btn-danger" onclick="openBulkDeleteModal()" id="bulk-action-delete-btn" disabled>
             <svg class="bulk-action-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/></svg>
             <span class="bulk-action-label">Delete</span>
         </button>
         <span class="bulk-action-divider" aria-hidden="true"></span>
-        <button type="button" class="bulk-action-btn bulk-action-btn-ghost" onclick="exitBulkSelectMode()">
+        <button type="button" class="btn btn-sm btn-flat bulk-action-btn bulk-action-btn-ghost" onclick="exitBulkSelectMode()">
             <svg class="bulk-action-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
             <span class="bulk-action-label">Done</span>
         </button>
     </div>
 </div>
 
-{# Bulk delete confirmation modal: the series page's remove modal
-   for many series at once. Files always go the way the recycle-bin
-   setting says (moved to the bin, or deleted), exactly like a single
-   remove; the copy states which. #}
-<div class="modal-backdrop" id="bulk-delete-modal" style="display:none" data-recycle-enabled="{% if recycle_enabled %}true{% else %}false{% endif %}" onclick="closeBulkDeleteModal(event)">
-    <div class="modal remove-series-modal" onclick="event.stopPropagation()">
-        <div class="modal-header remove-series-header">
-            <div class="remove-series-heading">
-                <div class="remove-series-icon" aria-hidden="true">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
-                        <line x1="12" y1="9" x2="12" y2="13"/>
-                        <line x1="12" y1="17" x2="12.01" y2="17"/>
-                    </svg>
-                </div>
-                <div class="remove-series-heading-text">
-                    <h3>Remove from library</h3>
-                    <p class="remove-series-subtitle"><span id="bulk-delete-count">0</span> series selected</p>
-                </div>
+{# Bulk delete dialog: three switches and two buttons. Remove the
+   series from Ryokan, delete their files, or both; and, when they are
+   being removed, keep them off the watch-list sync (Sonarr's "Add list
+   exclusion"). index.js keeps the third switch and the Delete button
+   in step with the first two, and puts the count in the heading. Files
+   go the way the recycle-bin setting says, and the Delete files row
+   says which. #}
+{%- let bulk_delete_attrs -%}data-recycle-enabled="{% if recycle_enabled %}true{% else %}false{% endif %}"{%- endlet %}
+{%- let bulk_delete_files_desc -%}{% if recycle_enabled %}Folders go to the recycle bin. Downloads leave the client.{% else %}Folders are deleted for good. Downloads leave the client.{% endif %}{%- endlet %}
+{% call ui::modal("bulk-delete-modal", "Delete series", box_class = "modal-sm", backdrop_attrs = bulk_delete_attrs) %}
+        <div class="modal-body">
+            <div class="setting-rows">
+                {% call ui::setting_row("Remove from Ryokan", "The series leave your library.") %}
+                    <input type="checkbox" id="bulk-delete-remove" checked onchange="syncBulkDeleteChoices()">
+                {% endcall %}
+                {% call ui::setting_row("Delete files", bulk_delete_files_desc) %}
+                    <input type="checkbox" id="bulk-delete-files" onchange="syncBulkDeleteChoices()">
+                {% endcall %}
+                {% call ui::setting_row("Add list exclusion", "Your watch-list sync and Future Seasons will not add them back.") %}
+                    <input type="checkbox" id="bulk-delete-exclude">
+                {% endcall %}
             </div>
-            <button type="button" class="btn-icon" onclick="closeBulkDeleteModal(event)" aria-label="Close">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
         </div>
-        <div class="modal-body remove-series-body">
-            <ul class="remove-series-consequences">
-                <li>Each series folder and its episode files {% if recycle_enabled %}will move to the recycle bin{% else %}will be deleted from disk{% endif %}.</li>
-                <li>Every torrent for these series will be removed from <strong>the download client</strong>.</li>
-                <li>Imported episodes will be gone from your <strong>media server</strong>.</li>
-            </ul>
-            {% if recycle_enabled %}
-            <p class="remove-series-final-warning">Files can be restored from the <a href="/library/recycle">Recycle Bin</a> page until they are purged. The library entries themselves are removed.</p>
-            {% else %}
-            <p class="remove-series-final-warning">This cannot be undone.</p>
-            {% endif %}
-            <label class="checkbox-row remove-series-exclude">
-                <input type="checkbox" id="bulk-delete-exclude">
-                <span>Keep them off my watch-list sync. Only matters with a linked AniList or MyAnimeList account. Undo on Settings → Connections.</span>
-            </label>
+        <div class="modal-footer modal-footer-end">
+            <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
+            <button type="button" id="bulk-delete-confirm-btn" class="btn btn-danger" onclick="confirmBulkDelete()">Remove</button>
         </div>
-        <div class="modal-footer remove-series-footer">
-            <button type="button" class="btn btn-secondary" onclick="closeBulkDeleteModal(event)">Cancel</button>
-            <button type="button" id="bulk-delete-confirm-btn" class="btn btn-danger" onclick="confirmBulkDelete()">Remove from library</button>
-        </div>
-    </div>
-</div>
+{% endcall %}
 
-{# Bulk monitor mode picker. Reuses the .modal primitives. Distinct
-   from the per-series #monitor-modal because the bulk flow needs to
-   collect a single mode choice for many series rather than one. #}
-<div class="modal-backdrop" id="bulk-monitor-modal" style="display:none" onclick="closeBulkMonitorModal(event)">
-    <div class="modal" onclick="event.stopPropagation()" style="max-width: 520px">
-        <div class="modal-header">
-            <h3>Set monitor mode</h3>
-            <button type="button" class="btn-icon" onclick="closeBulkMonitorModal(event)" aria-label="Close">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
-        </div>
+{# Bulk monitor mode picker: the same rows as the Add New dialog's
+   (`partials/library/monitor_options.html`), with nothing chosen
+   until one is clicked. #}
+{% call ui::modal("bulk-monitor-modal", "Set monitor mode") %}
         <div class="modal-body">
             <p class="form-hint" style="margin: 0 0 16px;">Apply the same monitor mode to <span id="bulk-monitor-count">0</span> selected series.</p>
-            <div class="monitor-options" id="bulk-monitor-options">
-                <button type="button" class="monitor-option-btn" data-mode="all">All episodes</button>
-                <button type="button" class="monitor-option-btn" data-mode="future">Future only</button>
-                <button type="button" class="monitor-option-btn" data-mode="missing">Missing</button>
-                <button type="button" class="monitor-option-btn" data-mode="existing">Existing</button>
-                <button type="button" class="monitor-option-btn" data-mode="none">None</button>
-                <button type="button" class="monitor-option-btn" data-mode="sync">Sync from AL/MAL</button>
+            <div class="monitor-option-list" id="bulk-monitor-options">
+                {% include "partials/library/monitor_options.html" %}
             </div>
         </div>
         <div class="modal-footer">
-            <button type="button" class="btn btn-secondary" onclick="closeBulkMonitorModal(event)">Cancel</button>
+            <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
             <button type="button" id="bulk-monitor-confirm-btn" class="btn btn-primary" onclick="confirmBulkMonitor()" disabled>Apply</button>
         </div>
-    </div>
-</div>
+{% endcall %}
 
-<div class="modal-backdrop" id="add-modal" style="display:none" onclick="closeAddModal(event)">
-    <div class="modal" onclick="event.stopPropagation()">
-        <div class="modal-header">
-            <h3>Add Series</h3>
-            <button class="btn-icon" onclick="closeAddModal()">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
-        </div>
-        <div class="modal-body">
-            {# Issue #166 — search-as-you-type. The input fires `hx-get`
-               with a 400ms debounce; the source toggle reuses the same
-               handler by triggering a synthetic `ryokan:search` event
-               on the input from `setSearchSource`. `hx-vals='js:'` pulls
-               the user's localStorage `titleLanguage` so the server
-               renders titles in the same language the rest of the page
-               is using (the JSON path ignores it for back-compat). #}
-            <div class="search-bar anilist-search-bar" style="margin-bottom:16px">
-                <input type="text" id="anilist-query" name="q"
-                    placeholder="Search AniList / MAL..."
-                    autofocus
-                    hx-get="/api/anilist/search"
-                    hx-trigger="keyup changed delay:400ms, ryokan:search"
-                    hx-target="#anilist-results"
-                    hx-swap="innerHTML"
-                    hx-vals='js:{source: window.currentSearchSource || "al", lang: localStorage.getItem("titleLanguage") || ""}'
-                    hx-indicator="#anilist-search-indicator">
-                <span id="anilist-search-indicator" class="anilist-search-spinner htmx-indicator" aria-hidden="true"></span>
-            </div>
-            <div class="search-source-toggle" role="group" aria-label="Search source" style="display:flex;gap:6px;margin-bottom:16px;font-size:12px;align-items:center">
-                <span style="color:var(--text-dim)">Source:</span>
-                <button type="button" class="btn btn-pill active" data-source="al" onclick="setSearchSource(this)">AniList</button>
-                <button type="button" class="btn btn-pill" data-source="mal" onclick="setSearchSource(this)">MAL</button>
-            </div>
-            <div id="anilist-results" class="anilist-results"></div>
-        </div>
-    </div>
-</div>
-
-<!-- Monitoring selection modal shown after adding a series -->
-<div class="modal-backdrop" id="monitor-modal" style="display:none">
-    <div class="modal modal-sm" onclick="event.stopPropagation()">
-        <div class="modal-header">
-            <h3>Monitor Episodes</h3>
-        </div>
-        <div class="modal-body">
-            <p style="margin-bottom:16px;color:var(--text-dim);font-size:14px">Choose which episodes to monitor for <strong id="monitor-series-title"></strong>.</p>
-            <div class="monitor-option-list">
-                <button class="monitor-option-btn active" data-mode="all" onclick="selectMonitorMode(this)">
-                    <span class="monitor-option-label">All Episodes</span>
-                    <span class="monitor-option-desc">Monitor every episode</span>
-                </button>
-                <button class="monitor-option-btn" data-mode="future" onclick="selectMonitorMode(this)">
-                    <span class="monitor-option-label">Future Episodes</span>
-                    <span class="monitor-option-desc">Only episodes that haven't aired yet</span>
-                </button>
-                <button class="monitor-option-btn" data-mode="missing" onclick="selectMonitorMode(this)">
-                    <span class="monitor-option-label">Missing Episodes</span>
-                    <span class="monitor-option-desc">Episodes not yet on disk</span>
-                </button>
-                <button class="monitor-option-btn" data-mode="none" onclick="selectMonitorMode(this)">
-                    <span class="monitor-option-label">None</span>
-                    <span class="monitor-option-desc">Don't monitor any episodes</span>
-                </button>
-            </div>
-            <div style="display:flex;gap:8px;margin-top:20px;justify-content:flex-end">
-                {# Issue #166 — `hx-vals='js:'` reads the module-scope
-                   selection state captured by selectMonitorMode +
-                   addSeries. On success the page reloads, so the new
-                   card shows and the dialog closes: the endpoint answers
-                   htmx with a `ryokan-monitoring-changed` event for the
-                   series page's in-place update (65b545e), not with the
-                   `HX-Refresh` this dialog used to rely on, which left
-                   it open over a "0 series" library. The
-                   `_pendingSeriesId == null` guard from the JS path
-                   moves into the helper: if no series is pending, the
-                   helper returns a no-op payload that the server 400s
-                   on, and the htmx error handler reloads to recover. #}
-                <button class="btn btn-primary" id="monitor-confirm-btn"
-                    hx-post="/api/library/monitoring"
-                    hx-vals='js:{...confirmMonitoringVals()}'
-                    hx-swap="none"
-                    hx-on::after:request="if (event.detail.ctx.response && event.detail.ctx.response.status < 400) window.location.reload()"
-                    hx-on::response:error="window.location.reload()">Confirm</button>
-            </div>
-        </div>
-    </div>
-</div>
-
-<script>
-// Server state handoff for index.js — synchronous inline so
-// `window.initialTitleLanguage` is set before any defer script runs.
-// Stays in the content block (not page_js) because it must execute
-// before index.js, but the order works either way: inline body
-// scripts run during parsing, defer scripts run after parsing.
-window.initialTitleLanguage = '{{ title_language }}';
-</script>
 {% endblock %}
 
 {% block page_js %}<script src="/static/js/index.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}

@@ -1,33 +1,80 @@
-{# Sticky confirm bar of the import preview (#122). Included by
-   import.html and returned out-of-band by every card action so the
-   file count and the button track the cards. `oob` marks the
-   standalone render. #}
+{# The bar at the bottom of the import review (#122). Included by
+   import.html and returned out-of-band by every row action and bar
+   action, so its count and its button track the rows. `oob` marks the
+   standalone render.
+
+   One line, holding only what is said nowhere else on the page: the
+   box that ticks or unticks every series with how many are ticked,
+   what the ticked new series are monitored as, how files reach the
+   media root, and the Import button with the number and size of the
+   files it writes. Both pick lists apply as soon as one of their
+   rows is chosen (Sonarr's import footer does the same); they are the
+   app's dropdown on a <details>, as on the rows, and open upward
+   because the bar sits at the bottom of the window. The series counts, the
+   Discard button and the folder are in the summary strip at the top
+   of the page, and are not repeated here. A second line appears only
+   when there is something to say: nothing to import, or why the last
+   confirm was refused.
+   The bar's forms post to `/bulk` and swap the review's list
+   (`#import-review`); the answer brings this bar back out-of-band. #}
 <div class="import-confirm" id="import-confirm"{% if oob %} hx-swap-oob="true"{% endif %}>
-    <div class="import-confirm-text">
-        {% if summary.writes > 0 %}
-        <strong>Import {{ summary.writes }} file{% if summary.writes != 1 %}s{% endif %} ({{ write_size }})</strong>
-        <span class="form-hint">{{ summary.new_series }} new series &middot; {{ summary.merge }} already in your library &middot; by {{ mode_label|lower }}{% if summary.replace > 0 %} &middot; {{ summary.replace }} upgrade{% if summary.replace != 1 %}s{% endif %}{% endif %}{% if summary.needs_attention > 0 %} &middot; {{ summary.needs_attention }} to check{% endif %}</span>
-        {% else %}
-        <strong>Nothing to import.</strong>
-        <span class="form-hint">Every file is excluded, already present, or unmatched.</span>
-        {% endif %}
-        {% if !error.is_empty() %}<span class="text-error import-confirm-error" role="alert">{{ error }}</span>{% endif %}
-    </div>
-    <div class="import-confirm-actions">
-        <form method="post" action="/system/import/{{ session_id }}/discard" class="import-inline-form">
-            <button type="submit" class="btn btn-secondary">Discard</button>
+    <div class="import-bar">
+        {# Ticked when every series is, empty when none is, and a dash
+           when only some are (`data-partial`, drawn by forms.css; the
+           box's `indeterminate` state is a property only script can
+           set, which import.js does for a screen reader). A click on
+           the dash ticks them all. #}
+        <form method="post" action="/library/import/{{ session_id }}/bulk" hx-post="/library/import/{{ session_id }}/bulk" hx-target="#import-review" hx-swap="innerHTML" class="import-inline-form import-bar-select">
+            <input type="hidden" name="action" value="{% if sel.all_selected %}select_none{% else %}select_all{% endif %}">
+            <label class="checkbox-row">
+                <input type="checkbox" id="import-select-all"{% if sel.all_selected %} checked{% endif %}{% if sel.partial %} data-partial{% endif %}{% if sel.selectable == 0 %} disabled{% endif %} onchange="this.form.requestSubmit()">
+                <span><strong>{{ sel.selected }}</strong> of {{ sel.selectable }} selected</span>
+            </label>
+            <button type="submit" class="btn btn-ghost btn-sm import-nojs-apply">{% if sel.all_selected %}Select none{% else %}Select all{% endif %}</button>
         </form>
+        <div class="import-bar-defaults">
+            <form method="post" action="/library/import/{{ session_id }}/bulk" hx-post="/library/import/{{ session_id }}/bulk" hx-target="#import-review" hx-swap="innerHTML" class="import-inline-form import-bar-field">
+                <input type="hidden" name="action" value="set_monitor">
+                <span class="import-bar-label" aria-hidden="true">Monitor</span>
+                <details class="dropdown import-pick" id="import-bar-monitor" data-value="{{ monitor_default }}">
+                    <summary class="dropdown-trigger" title="Which episodes Ryokan looks for in the series this import adds. Choosing one sets every ticked series."><span class="visually-hidden">Monitor: </span><span class="dropdown-label">{% for c in monitor_choices %}{% if monitor_default == c.value %}{{ c.label }}{% endif %}{% endfor %}</span></summary>
+                    <div class="dropdown-menu dropdown-menu-end dropdown-menu-up">
+                        {% for c in monitor_choices %}
+                        <button type="submit" name="monitor" value="{{ c.value }}" class="dropdown-item{% if monitor_default == c.value %} active{% endif %}" title="{% if c.disabled_reason.is_empty() %}{{ c.desc }}{% else %}{{ c.disabled_reason }}{% endif %}"{% if !c.disabled_reason.is_empty() %} disabled{% endif %}>{{ c.label }}</button>
+                        {% endfor %}
+                    </div>
+                </details>
+            </form>
+            <form method="post" action="/library/import/{{ session_id }}/bulk" hx-post="/library/import/{{ session_id }}/bulk" hx-target="#import-review" hx-swap="innerHTML" class="import-inline-form import-bar-field">
+                <input type="hidden" name="action" value="set_mode">
+                <span class="import-bar-label" aria-hidden="true">Files</span>
+                <details class="dropdown import-pick" id="import-bar-mode" data-value="{{ mode }}">
+                    <summary class="dropdown-trigger" title="How files reach the media root"><span class="visually-hidden">Files: </span><span class="dropdown-label">{% if mode == "copy" %}Copy{% else if mode == "move" %}Move{% else %}Hardlink{% endif %}</span></summary>
+                    <div class="dropdown-menu dropdown-menu-end dropdown-menu-up">
+                        <button type="submit" name="mode" value="hardlink" class="dropdown-item{% if mode == "hardlink" %} active{% endif %}" title="The original stays where it is and no extra space is used. Needs both folders on one disk.">Hardlink</button>
+                        <button type="submit" name="mode" value="copy" class="dropdown-item{% if mode == "copy" %} active{% endif %}" title="Uses twice the space.">Copy</button>
+                        <button type="submit" name="mode" value="move" class="dropdown-item{% if mode == "move" %} active{% endif %}" title="Removes the files from the source folder.">Move</button>
+                    </div>
+                </details>
+            </form>
+        </div>
         {# hx-post so the confirm bridge gates it via htmx:confirm. The
            success reply is an HX-Redirect to the importing state; a
            refusal comes back as this bar with the reason, which is why
            the form targets it. #}
-        <form method="post" action="/system/import/{{ session_id }}/confirm" class="import-inline-form"
-              hx-post="/system/import/{{ session_id }}/confirm" hx-target="#import-confirm" hx-swap="outerHTML"
+        <form method="post" action="/library/import/{{ session_id }}/confirm" class="import-inline-form import-bar-go"
+              hx-post="/library/import/{{ session_id }}/confirm" hx-target="#import-confirm" hx-swap="outerHTML"
               data-ryokan-confirm-title="Start the import?"
-              data-ryokan-confirm-body="{{ summary.writes }} file{% if summary.writes != 1 %}s{% endif %} will be {{ mode_past }} into the media root{% if summary.replace > 0 %}, and {{ summary.replace }} existing episode{% if summary.replace != 1 %}s{% endif %} will be replaced (the old files go to the recycle bin when one is configured){% endif %}. New series are monitored for future episodes only, so nothing is grabbed until you say so. You can cancel while it runs; files already imported stay."
+              data-ryokan-confirm-body="{{ summary.writes }} file{% if summary.writes != 1 %}s{% endif %} will be {{ mode_past }} into the media root{% if summary.replace > 0 %}, and {{ summary.replace }} existing episode{% if summary.replace != 1 %}s{% endif %} will be replaced (the old files go to the recycle bin when one is configured){% endif %}. You can cancel while it runs. Files already imported stay."
               data-ryokan-confirm-yes="Import"
               data-ryokan-confirm-no="Not yet">
-            <button type="submit" class="btn btn-primary"{% if summary.writes == 0 %} disabled{% endif %}>Import {{ summary.writes }} file{% if summary.writes != 1 %}s{% endif %}</button>
+            <button type="submit" class="btn btn-primary"{% if summary.writes == 0 %} disabled{% endif %}>Import {{ summary.writes }} file{% if summary.writes != 1 %}s{% endif %}{% if summary.writes > 0 %} ({{ write_size }}){% endif %}</button>
         </form>
     </div>
+    {% if summary.writes == 0 || !error.is_empty() %}
+    <div class="import-bar-note">
+        {% if !error.is_empty() %}<span class="text-error import-confirm-error" role="alert">{{ error }}</span>{% endif %}
+        {% if summary.writes == 0 %}<span class="form-hint"><strong>Nothing to import.</strong> Every file is excluded, already present, or unmatched.</span>{% endif %}
+    </div>
+    {% endif %}
 </div>

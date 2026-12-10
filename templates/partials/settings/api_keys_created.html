@@ -1,0 +1,44 @@
+{#- The answer to `POST /settings/api-keys/create`, swapped into the
+    create dialog's result step.
+
+    On success: the new key, to copy now, and out of band the list
+    with its card. On a validation error: nothing for the result step,
+    so the form stays on screen as it was. Either way the form's error
+    line comes along out of band, filled or emptied. -#}
+{% if let Some(key_text) = plaintext %}
+<div class="api-keys-reveal">
+    <p class="api-keys-form-hint" style="margin: 0 0 12px">Key created. Copy it now, or reveal it later with Show on its card.</p>
+    <div class="api-keys-reveal-key-row">
+        <input type="text"
+               id="api-keys-plaintext"
+               class="api-keys-reveal-key"
+               value="{{ key_text }}"
+               readonly
+               aria-label="Generated API key">
+        <button type="button"
+                class="btn btn-secondary api-keys-reveal-copy-btn"
+                id="api-keys-copy-btn">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span>Copy</span>
+        </button>
+    </div>
+    <p class="api-keys-reveal-copy-confirm" id="api-keys-copy-confirm" hidden>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+        Copied to clipboard.
+    </p>
+</div>
+<div class="modal-footer modal-footer-end">
+    <button type="button" class="btn btn-primary" id="api-keys-saved-btn" data-modal-close>
+        Done
+    </button>
+</div>
+{% endif %}
+{% if let Some(api_keys) = api_keys %}
+<div id="api-keys-list" class="api-keys-list" hx-swap-oob="true">
+{% include "partials/settings/api_keys_cards.html" %}
+</div>
+{% endif %}
+<div class="api-keys-form-error" id="api-keys-create-error" hx-swap-oob="true" role="alert"{% if error.is_none() %} hidden{% endif %}>
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+    <span class="api-keys-form-error-text">{% if let Some(message) = error %}{{ message }}{% endif %}</span>
+</div>

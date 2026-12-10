@@ -146,6 +146,54 @@ pub async fn tick_once_or_busy(state: &AppState) -> Result<String, String> {
     tick_once_inner(state, true).await
 }
 
+/// How many passes asked for by a monitor picker have started. A
+/// caller of `sync_after_choice` notes the count when it arrives and
+/// reads it again once it holds the sync lock: a higher count means a
+/// pass started after it arrived, and since the lock makes passes take
+/// turns, that pass has finished and read this caller's series.
+static CHOICE_PASSES_STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A monitor picker's "Sync from AL/MAL" was chosen for a series: run
+/// a full pass now, so the status the list has for it applies. The
+/// next supervised tick would not do it. That tick is a delta, the
+/// entry on the list has not changed, and the cursor filter drops it,
+/// so the choice would take effect only at the weekly full pass.
+///
+/// Waits for a tick in flight, which may already be past this series,
+/// and then runs its own. Choices made while one such pass is waiting
+/// share it: a caller that finds, once it has the lock, that a pass
+/// started after it arrived returns, since that pass has run and read
+/// its series too. (This was a "someone is waiting" flag, which told a
+/// second caller to rely on the first one's pass. When the second
+/// caller got the lock first it returned with no pass run yet, and the
+/// Add New flow then searched before its list had been applied.)
+/// Returns when the list has been applied,
+/// so the Add New flow can search afterwards; everyone else spawns
+/// it. Does nothing with no account linked, and a failure is logged,
+/// not returned: the choice itself was saved.
+pub async fn sync_after_choice(state: &AppState) {
+    use std::sync::atomic::Ordering;
+
+    if !has_linked_account(&state.db).await {
+        return;
+    }
+    let started_before = CHOICE_PASSES_STARTED.load(Ordering::SeqCst);
+    let _guard = EXTERNAL_SYNC_LOCK.lock().await;
+    if CHOICE_PASSES_STARTED.load(Ordering::SeqCst) > started_before {
+        return;
+    }
+    CHOICE_PASSES_STARTED.fetch_add(1, Ordering::SeqCst);
+    if let Err(err) = tick_once_inner(state, true).await {
+        logger::warn(
+            &state.db,
+            LogCategory::ExternalSync,
+            "Watch-list sync after a monitor choice failed",
+            &err,
+        )
+        .await;
+    }
+}
+
 /// True when the sync error string indicates the user's auth token
 /// is dead and re-linking is the fix (vs. transient rate-limits,
 /// network errors, or upstream 5xx). Matches the stable prefixes

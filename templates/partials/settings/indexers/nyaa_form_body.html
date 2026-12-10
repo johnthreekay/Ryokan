@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 {# Modal body for the built-in Nyaa card. Returned by `GET /settings/
    indexers/nyaa/edit-form` and swapped into `#indexer-modal-body`
    when the user clicks the Nyaa card. Posts to `/settings/indexers/
@@ -11,33 +12,22 @@
       hx-swap="outerHTML">
     <div class="modal-body">
         <div class="setting-rows">
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Enabled</span>
-                    <span class="setting-row-desc">Off skips Nyaa in automatic and interactive searches and stops its feed. The Search page still works.</span>
-                </span>
+            {% call ui::setting_row("Enabled", "Off skips Nyaa in searches and stops its feed. The Search page still works.") %}
                 <input type="checkbox" name="enabled" {% if config.nyaa_enabled %}checked{% endif %}>
-            </label>
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Enable RSS auto-sync</span>
-                    <span class="setting-row-desc">Poll the Nyaa anime feed on every RSS sync.</span>
-                </span>
+            {% endcall %}
+            {% call ui::setting_row("Enable RSS auto-sync") %}
                 <input type="checkbox" name="rss_enabled" {% if config.rss_enabled && !config.disable_nyaa_rss %}checked{% endif %}>
-            </label>
+            {% endcall %}
         </div>
 
-        <div class="form-group">
-            <label for="nyaa-categories">Categories</label>
+        {% call ui::field("Categories", for_id = "nyaa-categories", field_hint = "For automatic search and RSS. Interactive search shows every category.") %}
             <select id="nyaa-categories" name="categories">
                 <option value="english" {% if !config.allow_non_english %}selected{% endif %}>English-translated</option>
                 <option value="all" {% if config.allow_non_english %}selected{% endif %}>All anime</option>
             </select>
-            <span class="form-hint">Automatic search and RSS search this category. Interactive search always shows every category.</span>
-        </div>
+        {% endcall %}
 
-        <div class="form-group">
-            <label for="nyaa-dc">Download Client</label>
+        {% call ui::field("Download Client", for_id = "nyaa-dc") %}
             <select id="nyaa-dc" name="download_client_id">
                 <option value="">(use default)</option>
                 {# Torrent clients only: Nyaa items are torrents, so a
@@ -52,18 +42,15 @@
                 {% endif %}
                 {% endfor %}
             </select>
-            <span class="form-hint">Blank sends Nyaa grabs to the default torrent client.</span>
-        </div>
+        {% endcall %}
 
-        <div class="form-group">
-            <label for="nyaa-uploader">Restrict to Uploader</label>
+        {% call ui::field("Restrict to Uploader", for_id = "nyaa-uploader", field_hint = "Only take releases from this Nyaa account. A series can set its own.") %}
             <input id="nyaa-uploader" type="text" name="default_restrict_to_uploader" value="{{ config.default_restrict_to_uploader }}" placeholder="SubsPlease" autocomplete="off">
-            <span class="form-hint">Only take releases from this Nyaa account. A series can override this on its own page.</span>
-        </div>
+        {% endcall %}
     </div>
     <div class="modal-footer">
         <span style="margin-right:auto"></span>
-        <button type="button" class="btn btn-secondary" onclick="closeIndexerModal()">Cancel</button>
+        <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Save changes</button>
     </div>
 </form>

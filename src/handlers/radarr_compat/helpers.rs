@@ -3,7 +3,7 @@
 use axum::{Json, http::StatusCode};
 
 use crate::AppState;
-use crate::models::{config, metadata_cache, monitoring, series};
+use crate::models::{config, metadata_cache, series};
 use crate::services::{anibridge, anilist, media};
 
 use super::types::{RadarrImage, RadarrMovie, RadarrRatingValue, RadarrRatings};
@@ -183,7 +183,7 @@ pub(super) async fn build_radarr_movie_from_search(
     };
 
     let monitored = db_series
-        .map(|s| s.monitor_mode_enum() != monitoring::MonitorMode::None)
+        .map(|s| s.monitor_mode_enum().monitors_own_episodes())
         .unwrap_or(true);
 
     RadarrMovie {
@@ -235,7 +235,7 @@ pub(super) async fn build_radarr_movie_from_tracked(
 ) -> RadarrMovie {
     let disk_files = media::scan_series_folder(&cfg.media_root, &s.folder_name).await;
     let has_file = !disk_files.is_empty();
-    let monitored = s.monitor_mode_enum() != monitoring::MonitorMode::None;
+    let monitored = s.monitor_mode_enum().monitors_own_episodes();
 
     let path = if cfg.media_root.is_empty() {
         format!("/media/{}", s.folder_name)

@@ -17,30 +17,20 @@ import {
   test,
   expect,
   assertHtmxLoaded,
+  clickSidebarLink,
   exec,
   waitForJsTruthy,
-  waitForPath,
   withMessage,
 } from './harness.js';
 
+// Phone width, where the sidebar is a drawer: `clickSidebarLink` opens
+// it through the menu button before each click.
 async function setMobileViewport(page) {
   await page.setViewportSize({ width: 480, height: 800 });
 }
 
-/**
- * Click the boosted mobile-tabbar link at `href` and wait for the URL
- * to update. Useful for chained navigations where each step must
- * finish before the next click.
- */
-async function clickTabbarLink(page, href, expectedPath) {
-  const link = page.locator(`.mobile-tabbar a[href="${href}"]`).first();
-  await withMessage(link.waitFor({ state: 'attached', timeout: 5000 }), `link ${href}`);
-  await withMessage(link.click(), `click ${href}`);
-  await waitForPath(page, expectedPath, 5000);
-}
-
 // queue-poller-mounts: navigating into Downloads via the boosted
-// mobile-tabbar must start the queue poller. The page-lifecycle
+// sidebar must start the queue poller. The page-lifecycle
 // helper's `mount` should set `window.__downloadsQueuePoller` to a
 // non-null interval handle.
 //
@@ -68,7 +58,7 @@ test('boosted_nav_into_downloads_starts_queue_poller', async ({ page }) => {
 
   // Boost-nav to Downloads. The lifecycle mount fires on htmx.onLoad
   // and starts setInterval(loadQueue, 5000).
-  await withMessage(clickTabbarLink(page, '/downloads', '/downloads'), 'nav to downloads');
+  await withMessage(clickSidebarLink(page, '/downloads', '/downloads'), 'nav to downloads');
 
   // The mount runs in htmx.onLoad after the boosted swap settles. Poll
   // for the marker rather than fixed-sleep: settle timing varies under
@@ -103,7 +93,7 @@ test('boosted_nav_out_of_downloads_clears_queue_poller', async ({ page }) => {
   // Boost-nav to Library. The unmount fires (Downloads-queue `check()`
   // returns falsy after the swap), clearing the interval and nulling
   // the handle.
-  await withMessage(clickTabbarLink(page, '/', '/'), 'nav to library');
+  await withMessage(clickSidebarLink(page, '/', '/'), 'nav to library');
 
   // Poll for the unmount completion. Same shape as the mount-wait in
   // the previous test: converges fast and gives a clear timeout error
@@ -164,18 +154,18 @@ test('pingpong_nav_does_not_stack_pollers', async ({ page }) => {
 
   // 3 round trips + 1 final landing on /downloads
   for (let i = 0; i < 3; i++) {
-    await withMessage(clickTabbarLink(page, '/downloads', '/downloads'), 'nav to downloads');
+    await withMessage(clickSidebarLink(page, '/downloads', '/downloads'), 'nav to downloads');
     await withMessage(
       waitForJsTruthy(page, 'window.__downloadsQueuePoller != null', 3000),
       'poller mounted',
     );
-    await withMessage(clickTabbarLink(page, '/', '/'), 'nav to library');
+    await withMessage(clickSidebarLink(page, '/', '/'), 'nav to library');
     await withMessage(
       waitForJsTruthy(page, 'window.__downloadsQueuePoller === null', 3000),
       'poller cleared',
     );
   }
-  await withMessage(clickTabbarLink(page, '/downloads', '/downloads'), 'final nav to downloads');
+  await withMessage(clickSidebarLink(page, '/downloads', '/downloads'), 'final nav to downloads');
   await withMessage(
     waitForJsTruthy(page, 'window.__downloadsQueuePoller != null', 3000),
     'final poller mounted',
@@ -261,14 +251,13 @@ test('data_ts_rebinds_after_boosted_nav', async ({ app, page }) => {
   // DOMContentLoaded, which is not the path under test.
   await exec(page, "window.__dataTsBoostMarker = 'planted';");
 
-  // Downloads through the boosted tab bar (the queue tab, which renders
-  // no history rows), then the History tab link on that page.
-  await withMessage(clickTabbarLink(page, '/downloads', '/downloads'), 'nav to downloads');
-
-  const historyLink = page.locator('a[href="/downloads?tab=history"]').first();
-  await withMessage(historyLink.waitFor({ state: 'attached', timeout: 5000 }), 'history tab link');
-  await withMessage(historyLink.click(), 'click history');
-  await withMessage(waitForPath(page, '/downloads', 5000), 'url updated');
+  // Downloads through the boosted sidebar (Queue, which renders no
+  // history rows), then the sidebar's History entry.
+  await withMessage(clickSidebarLink(page, '/downloads', '/downloads'), 'nav to downloads');
+  await withMessage(
+    clickSidebarLink(page, '/downloads?tab=history', '/downloads'),
+    'nav to history',
+  );
   // Wait for the history table to render.
   await withMessage(
     page.locator('[data-ts]').first().waitFor({ state: 'attached', timeout: 5000 }),

@@ -16,6 +16,7 @@ import {
   test,
   expect,
   assertHtmxLoaded,
+  clickSidebarLink,
   exec,
   waitForJsTruthy,
   waitForPath,
@@ -23,25 +24,13 @@ import {
 } from './harness.js';
 
 async function setDesktopViewport(page) {
-  // Desktop width so the top-nav `.nav-links` is visible. The
-  // mobile-tabbar (display:none above 640px) doesn't matter for
-  // pentagon-nav coverage; the desktop nav already links to all
-  // five pages and is visible at 1280x900.
+  // Desktop width, where the sidebar is docked: it links to all five
+  // pages and needs no menu button at 1280x900.
   await page.setViewportSize({ width: 1280, height: 900 });
 }
 
 // Rust's `.expect(message)` on a helper's Result: the failure names
 // what was being checked, then the helper's own error.
-/**
- * Click a top-nav link and wait for the URL to update. Top nav uses
- * the desktop `.nav-links` slot, all five pages reachable.
- */
-async function clickTopNav(page, href, expectedPath) {
-  const link = page.locator(`.nav-links a[href="${href}"]`).first();
-  await withMessage(link.waitFor({ state: 'attached', timeout: 5000 }), `nav link ${href}`);
-  await withMessage(link.click(), `click ${href}`);
-  await waitForPath(page, expectedPath, 5000);
-}
 
 // pentagon-nav (full 5x4): every directed pair of the five top-level
 // pages, in both directions. With `<body hx-boost="true">` every
@@ -96,13 +85,13 @@ test('boost_navigates_pentagon_via_body_level_opt_in', async ({ page }) => {
       const here = new URL(page.url()).pathname;
       if (here !== originPath) {
         await withMessage(
-          clickTopNav(page, originPath, originPath),
+          clickSidebarLink(page, originPath, originPath),
           `nav to origin ${originLabel}`,
         );
       }
       // Now the discriminating boost-click: origin -> dest.
       await withMessage(
-        clickTopNav(page, destPath, destPath),
+        clickSidebarLink(page, destPath, destPath),
         `nav ${originLabel}→${destLabel}`,
       );
 
@@ -161,7 +150,7 @@ test('logout_button_opt_out_does_real_document_nav', async ({ page }) => {
 // the end-to-end behavior.
 //
 // Setup: legitimate session, then nuke it from the DB mid-session.
-// Click a boosted top-nav link. Expected: htmx receives a 200 +
+// Click a boosted sidebar link. Expected: htmx receives a 200 +
 // `HX-Redirect: /login` from the middleware, triggers a real
 // `window.location` navigation, and the login form renders. Without
 // the Phase C migration, the middleware's bare 303 would get
@@ -184,9 +173,9 @@ test('boosted_nav_to_protected_page_with_invalidated_session_lands_on_login', as
   await app.deleteSession();
   expect(await app.sessionValid(), 'the session is gone').toBe(false);
 
-  // Boost-click any top-nav link. Middleware refuses, returns
+  // Boost-click any sidebar link. Middleware refuses, returns
   // 200 + HX-Redirect: /login. htmx triggers real nav.
-  const settingsLink = page.locator('.nav-links a[href="/settings"]').first();
+  const settingsLink = page.locator('#app-sidebar a[href="/settings"]').first();
   await withMessage(
     settingsLink.waitFor({ state: 'attached', timeout: 5000 }),
     'settings link',
@@ -211,19 +200,19 @@ test('boosted_nav_to_protected_page_with_invalidated_session_lands_on_login', as
   // would still be present (it's in the swapped HTML); the URL+form-only
   // assertions above would pass even though boost was nesting.
   //
-  // What CAN'T survive a nested swap: the prior page's `<nav class="nav">`
-  // topbar. /login is a standalone template (`templates/login.html`,
+  // What CAN'T survive a nested swap: the prior page's `<header class="topbar">`
+  // top bar. /login is a standalone template (`templates/login.html`,
   // doesn't extend base.html) so it doesn't render the topbar. A real
   // nav to /login: topbar gone. A nested boost-follow would leave the
   // prior page's topbar in place because boost's default target is
   // body innerHTML and the topbar lives inside the body of the prior
   // page.
-  const topbarCount = await exec(page, "return document.querySelectorAll('nav.nav').length;");
+  const topbarCount = await exec(page, "return document.querySelectorAll('header.topbar').length;");
   const count = typeof topbarCount === 'number' ? topbarCount : 99;
   expect(
     count,
     'post-redirect /login must be a real document load: found ' +
-      `${count} nav.nav element(s) leftover from the prior page, ` +
+      `${count} header.topbar element(s) leftover from the prior page, ` +
       "which means the auth middleware's redirect was followed " +
       'via boost (fetch + inline swap) instead of `HX-Redirect` ' +
       "triggering a real window.location. Phase C's " +

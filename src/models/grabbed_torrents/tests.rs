@@ -874,6 +874,68 @@ async fn is_blocklisted_release_matches_hash_or_series_title() {
 }
 
 #[tokio::test]
+async fn states_for_hashes_reports_what_the_search_page_marks() {
+    let db = misgrab_pool().await;
+    let sid = misgrab_series(&db, 1, "Show").await;
+    record_grab(&db, "aaaa", "[G] Show - 01", sid, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    record_grab(&db, "bbbb", "[G] Show - 02", sid, &[2], false)
+        .await
+        .unwrap()
+        .unwrap();
+    mark_failed_by_hash_with_reason(&db, "bbbb", "client_error")
+        .await
+        .unwrap();
+
+    // Asked in any case, answered in lower case; a hash never grabbed
+    // and an empty one are simply not there.
+    let asked = [
+        "AAAA".to_string(),
+        "bbbb".to_string(),
+        "cccc".to_string(),
+        String::new(),
+    ];
+    let states = states_for_hashes(&db, &asked).await;
+    assert_eq!(states.get("aaaa").map(String::as_str), Some("pending"));
+    assert_eq!(states.get("bbbb").map(String::as_str), Some("failed"));
+    assert_eq!(states.len(), 2);
+
+    // A grab the user removed leaves nothing to say about the release.
+    sqlx::query("UPDATE grabbed_torrents SET state = 'removed' WHERE hash = 'aaaa'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        !states_for_hashes(&db, &["aaaa".to_string()])
+            .await
+            .contains_key("aaaa")
+    );
+    assert!(states_for_hashes(&db, &[]).await.is_empty());
+
+    // But a later removed grab does not lift a block an older row of
+    // the same release still holds: `is_blocklisted` goes on refusing
+    // it, so the page goes on saying so.
+    sqlx::query(
+        "INSERT INTO grabbed_torrents (hash, torrent_name, series_id, episode_numbers, state, is_batch)
+         VALUES ('bbbb', '[G] Show - 02', ?, '[2]', 'removed', 0)",
+    )
+    .bind(sid)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(is_blocklisted(&db, "bbbb").await.unwrap());
+    assert_eq!(
+        states_for_hashes(&db, &["bbbb".to_string()])
+            .await
+            .get("bbbb")
+            .map(String::as_str),
+        Some("failed")
+    );
+}
+
+#[tokio::test]
 async fn whitelist_by_hash_marks_all_rows_for_hash() {
     let db = misgrab_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;

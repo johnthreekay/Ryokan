@@ -1,29 +1,29 @@
+{% import "ui.html" as ui %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Ryokan - Login</title>
+    {% include "partials/shell/favicon.html" %}
     <link rel="stylesheet" href="/static/css/base.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/forms.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/pages/auth.css?v={{ crate::asset_version() }}">
 </head>
 <body class="auth-page">
     <div class="auth-container">
-        <h1 class="auth-brand">旅館 Ryokan</h1>
+        <h1 class="auth-brand">{% include "partials/shell/brand_mark.html" %}Ryokan</h1>
         <p class="auth-sub">Sign in to continue</p>
         {% if let Some(err) = error %}
             <div class="alert alert-error">{{ err }}</div>
         {% endif %}
         <form method="post" action="/login" class="auth-form">
-            <div class="form-group">
-                <label for="username">Username</label>
+            {% call ui::field("Username", for_id = "username") %}
                 <input type="text" name="username" id="username" required autofocus>
-            </div>
-            <div class="form-group">
-                <label for="password">Password</label>
+            {% endcall %}
+            {% call ui::field("Password", for_id = "password") %}
                 <input type="password" name="password" id="password" required>
-            </div>
+            {% endcall %}
             <button type="submit" class="btn btn-primary">Sign In</button>
         </form>
         <p class="auth-forgot"><a href="/forgot-password">Forgot password?</a></p>

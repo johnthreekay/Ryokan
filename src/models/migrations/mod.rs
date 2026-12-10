@@ -1997,6 +1997,45 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
+    // A stored summary is only replaced by the next run, so a task that
+    // has not run since a summary's wording changed (RSS sync, with RSS
+    // off) goes on showing the old line: on Scheduled Tasks from
+    // `scheduled_task_runs.last_detail`, and on System → RSS from the
+    // newest `rss_runs.detail`. Two rewrites of each, both of which
+    // touch nothing once no row holds the old form. The first matches
+    // with GLOB, which tells "matched" from "Matched": SQLite's LIKE
+    // does not, so it matched the new form as well and every start
+    // wrote every RSS run's row again (`rss_runs` is never pruned).
+    //
+    // The RSS summary is "Processed 75 items | Matched 0 | Grabbed 0 |
+    // Skipped 75" (the owner's wording). It was a dot list first, then
+    // a comma list, in lower case.
+    //
+    // Any other summary still holding a dot separator becomes the comma
+    // list those tasks write today.
+    for (table, column) in [
+        ("scheduled_task_runs", "last_detail"),
+        ("rss_runs", "detail"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table}
+             SET {column} = REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE({column},
+                 ' • matched ', ' | Matched '), ' • grabbed ', ' | Grabbed '), ' • skipped ', ' | Skipped '),
+                 ', matched ', ' | Matched '), ', grabbed ', ' | Grabbed '), ', skipped ', ' | Skipped ')
+             WHERE {column} GLOB 'Processed * items*'
+               AND ({column} GLOB '* matched *' OR {column} GLOB '* grabbed *' OR {column} GLOB '* skipped *')"
+        )))
+        .execute(db)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table}
+             SET {column} = REPLACE(REPLACE({column}, ' • ', ', '), ' · ', ', ')
+             WHERE {column} LIKE '% • %' OR {column} LIKE '% · %'"
+        )))
+        .execute(db)
+        .await?;
+    }
+
     // Backfill folder_name for any existing series that have an empty value.
     // Uses English title → Romaji → title, with filesystem-unsafe chars sanitized.
     let empty_folder_rows: Vec<(i64, String, String, String)> = sqlx::query_as(
@@ -3056,6 +3095,23 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
+    // Folders Library Import has scanned (`models::import_folders`),
+    // listed on its start page so a folder is scanned again with a
+    // click. The path is the key: one row per folder.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS import_folders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            follow_symlinks INTEGER NOT NULL DEFAULT 0,
+            include_hidden INTEGER NOT NULL DEFAULT 0,
+            last_scanned_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        "#,
+    )
+    .execute(db)
+    .await?;
+
     // Issue #228 — remove finished downloads from the client. The
     // switch is per client (Sonarr's "Remove Completed"), default on.
     // `client_removed_at` is stamped when post-processing removed an
@@ -3126,6 +3182,13 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .await
         .ok();
     sqlx::query("ALTER TABLE series ADD COLUMN only_groups TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+    // The Search page's order when its address names none: a
+    // `handlers::search::SearchSort` slug. `score` is what the page
+    // always did.
+    sqlx::query("ALTER TABLE config ADD COLUMN search_default_sort TEXT NOT NULL DEFAULT 'score'")
         .execute(db)
         .await
         .ok();

@@ -151,11 +151,16 @@ function syncDeleteFileButton(epNum) {
 // --- Relations carousel scroll buttons ---
 // The relations list is a horizontal-scroll flexbox. The native scrollbar is
 // styled thin and is easy to miss, so we flank the cards with chevron buttons
-// when the content actually overflows. At the scroll edges the buttons are
-// kept in layout (via visibility:hidden in CSS) so the cards don't jitter as
-// the user crosses the first or last position. For series whose relations
-// already fit in view, the `.no-scroll` class removes the buttons entirely so
-// short lists aren't padded with dead space.
+// when the content actually overflows. At the scroll edges a button is
+// kept in layout and only made invisible (`.is-edge`), so the cards don't
+// jump as the user crosses the first or last position. It used to be
+// given the `hidden` attribute with a rule to keep it in layout, but
+// base.css's `[hidden] { display: none !important }` beat that rule: the
+// button left the row, the track grew by its width, and every card jumped
+// 36px at each end (and a smooth scroll to the end stopped short, having
+// been aimed before the track changed size). For series whose relations
+// already fit in view, the `.no-scroll` class removes the buttons entirely
+// so short lists aren't padded with dead space.
 //
 // Mount via `ryokanRegisterPageInit` so the bind fires on htmx.onLoad
 // (after the body swap commits) rather than at script-load time. On a
@@ -185,17 +190,32 @@ var initRelationsCarousel = function (section) {
     if (section.dataset.ryokanRelationsBound === '1') return;
     section.dataset.ryokanRelationsBound = '1';
 
+    // Invisible and inert at its end of the row, but still taking its
+    // slot. `disabled` takes it out of the tab order too.
+    const setAtEdge = (btn, atEdge) => {
+        btn.classList.toggle('is-edge', atEdge);
+        btn.disabled = atEdge;
+    };
+
     const updateButtons = () => {
-        const scrollable = track.scrollWidth > track.clientWidth + EDGE_SLOP;
+        // Measured against the row, which does not change width, and not
+        // the track, which is two buttons narrower once they show: cards
+        // that fit the row get no arrows, whichever state it was in.
+        const scrollable = track.scrollWidth > row.clientWidth + EDGE_SLOP;
         if (!scrollable) {
             row.classList.add('no-scroll');
-            btnLeft.hidden = true;
-            btnRight.hidden = true;
             return;
         }
         row.classList.remove('no-scroll');
-        btnLeft.hidden = track.scrollLeft <= EDGE_SLOP;
-        btnRight.hidden = track.scrollLeft >= track.scrollWidth - track.clientWidth - EDGE_SLOP;
+        const atStart = track.scrollLeft <= EDGE_SLOP;
+        const atEnd = track.scrollLeft >= track.scrollWidth - track.clientWidth - EDGE_SLOP;
+        // An arrow that reaches its end while it has the focus hands
+        // it to the other one: disabling the focused button would drop
+        // a keyboard user's place to the top of the page.
+        if (atStart && document.activeElement === btnLeft && !atEnd) btnRight.focus();
+        if (atEnd && document.activeElement === btnRight && !atStart) btnLeft.focus();
+        setAtEdge(btnLeft, atStart);
+        setAtEdge(btnRight, atEnd);
     };
 
     const scrollByViewport = direction => {
@@ -222,6 +242,43 @@ var initRelationsCarousel = function (section) {
 
     updateButtons();
 };
+
+// The synopsis is cut to four lines by the stylesheet. This shows the
+// More button only when there is more to show, and measures again when
+// the column changes width, since a wider column may hold all of it.
+// Nothing here writes to an element that has an id: htmx puts such an
+// element's attributes back to the response's after a navigation from
+// one series page to another (templates/AGENTS.md).
+var initSynopsis = function () {
+    var box = document.querySelector('.detail-synopsis');
+    if (!box) return;
+    var body = box.querySelector('.synopsis-body');
+    var btn = box.querySelector('.synopsis-toggle');
+    if (!body || !btn) return;
+    var measure = function () {
+        if (box.classList.contains('is-open')) return;
+        btn.hidden = body.scrollHeight <= body.clientHeight + 1;
+    };
+    btn.addEventListener('click', function () {
+        var open = box.classList.toggle('is-open');
+        btn.textContent = open ? 'Less' : 'More';
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    if (typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(measure).observe(body);
+    }
+    measure();
+};
+
+if (typeof window.ryokanRegisterPageInit === 'function') {
+    window.ryokanRegisterPageInit('series-synopsis', {
+        check: () => !!document.querySelector('.detail-synopsis'),
+        mount: () => initSynopsis(),
+        unmount: () => {
+            // The observer goes with the element it watches.
+        },
+    });
+}
 
 if (typeof window.ryokanRegisterPageInit === 'function') {
     window.ryokanRegisterPageInit('series-relations-carousel', {
@@ -372,6 +429,21 @@ function syncEpisodeDataset(row, ep) {
     // (updateEpisodeRow's 'deleted' flip) restore the right state.
     if (typeof ep.unaired === 'boolean') {
         row.dataset.unaired = ep.unaired ? 'true' : 'false';
+    }
+    // The optional File name and Size columns (Table options) show the
+    // same two values the dialog reads from the title button.
+    if (typeof ep.size_display === 'string') {
+        const sizeCell = row.querySelector('.ep-col-size');
+        if (sizeCell) sizeCell.textContent = ep.size_display;
+    }
+    if (typeof ep.filename === 'string') {
+        const fileCell = row.querySelector('.ep-col-file');
+        if (fileCell) {
+            // The name sits in a block inside the cell (it carries the
+            // width limit and the ellipsis).
+            (fileCell.querySelector('.ep-file-name') || fileCell).textContent = ep.filename;
+            fileCell.title = ep.filename;
+        }
     }
     const titleBtn = row.querySelector('.ep-title-btn');
     if (!titleBtn) return;
@@ -656,7 +728,7 @@ function pollDownloadProgress() {
                         // bare percentage read as "still going" for as long
                         // as the torrent sat paused in the client.
                         const paused = kind === 'paused';
-                        const text = paused ? 'Paused · ' + pct + '%' : pct + '%';
+                        const text = paused ? 'Paused at ' + pct + '%' : pct + '%';
                         qualityCell.innerHTML = `<div class="dl-progress-wrap${paused ? ' dl-progress-paused' : ''}"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:${pct}%"></div></div><span class="dl-progress-text">${text}</span></div>`;
                     }
                 } else if (showingProgress) {

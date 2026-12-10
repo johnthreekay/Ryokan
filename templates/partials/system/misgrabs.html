@@ -1,13 +1,13 @@
+{% import "ui.html" as ui %}
 {# System → Misgrabs. Same shape as Downloads → Blocklist: an
    `rss-panel` card around an `rss-table`. A successful Restore or
    Dismiss swaps its own row away (static/js/misgrabs.js), so the empty
    state is always rendered and only hidden while rows exist; the JS
    reveals it once the table drains without a reload. #}
 <div class="rss-panel">
+    {# No title: the page toolbar names the section. #}
     <div class="cf-section">
-        <h3>Misgrabs</h3>
-        <p class="form-hint">Downloads whose files belong to a different series. Restore one that was right after all. Dismiss one to keep it blocklisted and clear it from this list.</p>
-        <div class="logs-empty" id="misgrab-empty-state" {% if !misgrab_entries.is_empty() %}hidden{% endif %}>No misgrabs detected. Every download is checked against the files the download client reports.</div>
+        <div class="logs-empty" id="misgrab-empty-state" {% if !misgrab_entries.is_empty() %}hidden{% endif %}>No misgrabs.</div>
         <div class="rss-table-wrap" id="misgrab-table" {% if misgrab_entries.is_empty() %}hidden{% endif %}>
             <table class="rss-table misgrab-table">
                 {# Fixed layout: the card is ~880px wide with the sidebar, so

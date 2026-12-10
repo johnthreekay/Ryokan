@@ -1,12 +1,12 @@
 //! Manual import wizard (#122).
 //!
-//! `GET /system/import` renders the wizard: the start form when no
+//! `GET /library/import` renders the wizard: the start form when no
 //! session is in the URL, the scanning / failed states while the
 //! preview job runs, and the per-series preview once it is ready.
-//! `POST /system/import` validates the start form and kicks off
+//! `POST /library/import` validates the start form and kicks off
 //! `services::manual_import::start_preview`, then redirects to the
 //! session URL. The override controls on each preview card post to
-//! `/system/import/{session}/group/{idx}` and get the re-rendered
+//! `/library/import/{session}/group/{idx}` and get the re-rendered
 //! card back (HTMX) or a redirect to the page (plain form POST).
 //!
 //! All filesystem and AniList work lives in `services::manual_import`;
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use askama::Template;
 use axum::{
     Form,
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     response::{Html, IntoResponse, Response},
 };
 use axum_htmx::HxRequest;
@@ -26,6 +26,7 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::handlers::responses::htmx_aware_redirect;
+use crate::models::monitoring::MonitorChoice;
 use crate::models::{config, series};
 use crate::services::anilist::AnimeEntry;
 use crate::services::manual_import::{
@@ -59,9 +60,12 @@ pub struct StartForm {
 #[derive(Deserialize, Default)]
 pub struct GroupActionForm {
     /// `skip` / `unskip` / `pick` / `unpick` / `research` /
-    /// `toggle_file` / `select_all` / `select_none`.
+    /// `toggle_file` / `select_all` / `select_none` / `set_monitor`.
     #[serde(default)]
     pub action: String,
+    /// `set_monitor`: a monitor picker's value for this series.
+    #[serde(default)]
+    pub monitor: String,
     #[serde(default)]
     pub candidate: Option<usize>,
     #[serde(default)]
@@ -73,6 +77,20 @@ pub struct GroupActionForm {
     pub id: Option<i64>,
 }
 
+/// A change to the whole review, from its bottom bar.
+#[derive(Deserialize, Default)]
+pub struct BulkActionForm {
+    /// `select_all` / `select_none` (which series are imported),
+    /// `set_monitor` (the monitor choice of every selected series),
+    /// `set_mode` (how files reach the media root).
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub monitor: String,
+    #[serde(default)]
+    pub mode: String,
+}
+
 #[derive(Deserialize, Default)]
 pub struct PickerQuery {
     #[serde(default)]
@@ -82,7 +100,6 @@ pub struct PickerQuery {
 /// Start-form echo so a validation error keeps what was typed.
 struct StartFormView {
     path: String,
-    mode: String,
     follow_symlinks: bool,
     include_hidden: bool,
 }
@@ -155,6 +172,55 @@ struct GroupCard {
     duplicate_of: String,
     /// Inline error from the last override action on this card.
     action_error: String,
+    /// The row's checkbox can be ticked: it has a match. A series
+    /// with none has nothing to import until one is found.
+    selectable: bool,
+    /// The row's monitor choice (`SeriesGroup.monitor`).
+    monitor: String,
+}
+
+/// A folder scanned before, on the start page.
+struct FolderView {
+    id: i64,
+    path: String,
+    follow_symlinks: bool,
+    include_hidden: bool,
+    /// SQLite timestamp text; base.js draws it as "3 days ago".
+    last_scanned_at: String,
+    /// The folder is still there for Ryokan to read.
+    exists: bool,
+    /// One line on what a scan of it would run into: whether it shares
+    /// a disk with the media root (so hardlinks work), or that it is
+    /// gone.
+    status: String,
+}
+
+/// What the review's bar counts: the series that can be ticked, and
+/// how many are. (What kind each is, and how many need a look, is the
+/// summary strip's to say.)
+#[derive(Clone, Default)]
+struct Selection {
+    /// Series with a match, ticked or not.
+    selectable: usize,
+    /// Of those, the ticked ones: what the import will take.
+    selected: usize,
+    all_selected: bool,
+    /// Some are ticked and some are not: the bar's box is drawn with
+    /// a dash, neither ticked nor empty.
+    partial: bool,
+}
+
+fn selection(session: &ImportSession) -> Selection {
+    let mut sel = Selection::default();
+    for g in session.groups.iter().filter(|g| g.pick.is_some()) {
+        sel.selectable += 1;
+        if !g.skipped {
+            sel.selected += 1;
+        }
+    }
+    sel.all_selected = sel.selectable > 0 && sel.selected == sel.selectable;
+    sel.partial = sel.selected > 0 && sel.selected < sel.selectable;
+    sel
 }
 
 /// A live session on the start page's "Recent scans" list.
@@ -188,14 +254,27 @@ struct UnmatchedView {
 struct GroupPartial {
     session_id: String,
     g: GroupCard,
+    /// The row's monitor select (`models::monitoring::picker_choices`).
+    monitor_choices: Vec<MonitorChoice>,
+}
+
+/// The review's list: the cross-filesystem warning and every series
+/// row. Included by the page, and returned whole by a bar action,
+/// which changes many rows at once.
+#[derive(Template)]
+#[template(path = "partials/system/import_review.html")]
+struct ReviewPartial {
+    session_id: String,
+    cross_fs_warning: bool,
+    write_size: String,
+    groups: Vec<GroupCard>,
+    monitor_choices: Vec<MonitorChoice>,
 }
 
 #[derive(Template)]
 #[template(path = "import.html")]
 struct ImportTemplate {
     page: String,
-    /// Active sidebar entry for the shared System sidebar partial.
-    tab: &'static str,
     title_language: String,
     media_root: String,
     /// `start` / `scanning` / `ready` / `importing` / `done` / `failed`.
@@ -211,7 +290,6 @@ struct ImportTemplate {
     form: StartFormView,
     session_id: String,
     root: String,
-    mode_label: &'static str,
     mode_past: &'static str,
     follow_symlinks: bool,
     include_hidden: bool,
@@ -226,9 +304,19 @@ struct ImportTemplate {
     unmatched: Vec<UnmatchedView>,
     /// Start page only: live sessions, newest first.
     recent: Vec<RecentView>,
+    /// Start page only: folders scanned before, newest first.
+    folders: Vec<FolderView>,
+    /// Start page only: free space where imported files land.
+    media_free: String,
     /// Always false on the page; the summary / confirm partials set
     /// it when rendered standalone for an out-of-band swap.
     oob: bool,
+    /// The review's bar and rows (the same names the partials use).
+    sel: Selection,
+    monitor_choices: Vec<MonitorChoice>,
+    monitor_default: String,
+    /// The session's `ImportMode` slug, for the bar's select.
+    mode: &'static str,
 }
 
 /// Summary strip, re-rendered out-of-band after every card action.
@@ -237,7 +325,6 @@ struct ImportTemplate {
 struct SummaryStripPartial {
     session_id: String,
     root: String,
-    mode_label: &'static str,
     stats: WalkStats,
     total_size: String,
     summary: SessionSummary,
@@ -249,13 +336,37 @@ struct SummaryStripPartial {
 #[template(path = "partials/system/import_confirm.html")]
 struct ConfirmBarPartial {
     session_id: String,
-    mode_label: &'static str,
     mode_past: &'static str,
     summary: SessionSummary,
     write_size: String,
     /// Why the last confirm was refused; shown in the bar.
     error: String,
     oob: bool,
+    sel: Selection,
+    monitor_choices: Vec<MonitorChoice>,
+    monitor_default: String,
+    mode: &'static str,
+}
+
+fn confirm_bar(
+    session: &ImportSession,
+    ctx: &RenderContext,
+    summary: SessionSummary,
+    error: String,
+    oob: bool,
+) -> ConfirmBarPartial {
+    ConfirmBarPartial {
+        session_id: session.id.clone(),
+        mode_past: session.mode.past_tense(),
+        write_size: human_bytes(summary.write_bytes),
+        summary,
+        error,
+        oob,
+        sel: selection(session),
+        monitor_choices: ctx.monitor_choices.clone(),
+        monitor_default: session.monitor_default.clone(),
+        mode: session.mode.as_str(),
+    }
 }
 
 /// The two out-of-band blocks for a Ready session, from a fresh
@@ -264,25 +375,15 @@ struct ConfirmBarPartial {
 fn oob_totals(session: &ImportSession, ctx: &RenderContext) -> String {
     let views = project_views(session, ctx);
     let summary = preview::summarize(session, &views);
-    let write_size = human_bytes(summary.write_bytes);
     let strip = SummaryStripPartial {
         session_id: session.id.clone(),
         root: session.root.display().to_string(),
-        mode_label: session.mode.label(),
         stats: session.stats.clone(),
         total_size: human_bytes(session.stats.total_bytes),
         summary: summary.clone(),
         oob: true,
     };
-    let bar = ConfirmBarPartial {
-        session_id: session.id.clone(),
-        mode_label: session.mode.label(),
-        mode_past: session.mode.past_tense(),
-        summary,
-        write_size,
-        error: String::new(),
-        oob: true,
-    };
+    let bar = confirm_bar(session, ctx, summary, String::new(), true);
     format!(
         "{}{}",
         strip.render().unwrap_or_default(),
@@ -363,6 +464,8 @@ struct RenderContext {
     episode_file_format: String,
     owned_folders: HashSet<String>,
     disk_folders: HashSet<String>,
+    /// The monitor picker's rows for the account linked now.
+    monitor_choices: Vec<MonitorChoice>,
 }
 
 async fn render_context(state: &AppState) -> RenderContext {
@@ -397,6 +500,7 @@ async fn render_context(state: &AppState) -> RenderContext {
         episode_file_format,
         owned_folders,
         disk_folders,
+        monitor_choices: crate::handlers::library::monitor_picker_choices(&state.db).await,
     }
 }
 
@@ -458,6 +562,8 @@ fn build_card(
         counts: view.counts,
         duplicate_of,
         action_error,
+        selectable: group.pick.is_some(),
+        monitor: group.monitor.clone(),
     }
 }
 
@@ -523,7 +629,6 @@ fn build_cards(session: &ImportSession, ctx: &RenderContext) -> (Vec<GroupCard>,
 fn empty_form() -> StartFormView {
     StartFormView {
         path: String::new(),
-        mode: "hardlink".to_string(),
         follow_symlinks: false,
         include_hidden: false,
     }
@@ -531,9 +636,9 @@ fn empty_form() -> StartFormView {
 
 fn base_template(ctx: &RenderContext) -> ImportTemplate {
     ImportTemplate {
-        // Reached from System → Import Library; highlight that nav entry.
-        page: "system".to_string(),
-        tab: "import",
+        // Its own `page` value: base.html lists it under Library and
+        // marks the entry active from this.
+        page: "library_import".to_string(),
         title_language: ctx.title_pref.clone(),
         media_root: ctx.media_root.clone(),
         step: "start",
@@ -545,7 +650,6 @@ fn base_template(ctx: &RenderContext) -> ImportTemplate {
         form: empty_form(),
         session_id: String::new(),
         root: String::new(),
-        mode_label: ImportMode::Hardlink.label(),
         mode_past: ImportMode::Hardlink.past_tense(),
         follow_symlinks: false,
         include_hidden: false,
@@ -558,7 +662,13 @@ fn base_template(ctx: &RenderContext) -> ImportTemplate {
         groups: Vec::new(),
         unmatched: Vec::new(),
         recent: Vec::new(),
+        folders: Vec::new(),
+        media_free: String::new(),
         oob: false,
+        sel: Selection::default(),
+        monitor_choices: ctx.monitor_choices.clone(),
+        monitor_default: manual_import::DEFAULT_MONITOR.to_string(),
+        mode: ImportMode::Hardlink.as_str(),
     }
 }
 
@@ -578,7 +688,79 @@ fn render(t: ImportTemplate) -> Html<String> {
 }
 
 fn session_url(id: &str) -> String {
-    format!("/system/import?session={id}")
+    format!("/library/import?session={id}")
+}
+
+/// `GET /system/import`: where the wizard lived until it moved under
+/// Library. A bookmark, or a link to a session still in a browser's
+/// history, goes on to the new address with its query (`?session=`)
+/// as it was.
+pub async fn moved(HxRequest(is_htmx): HxRequest, RawQuery(query): RawQuery) -> Response {
+    let url = match query.filter(|q| !q.is_empty()) {
+        Some(q) => format!("/library/import?{q}"),
+        None => "/library/import".to_string(),
+    };
+    htmx_aware_redirect(is_htmx, &url)
+}
+
+/// The folder picker's content: one folder's sub-folders, with a way
+/// up and a button that takes the folder shown.
+#[derive(Template)]
+#[template(path = "partials/system/import_browse.html")]
+struct BrowsePartial {
+    listing: manual_import::browse::FolderListing,
+    /// `hx-vals` for the "up" row, pre-serialized like `rows`.
+    parent_vals: Option<String>,
+    rows: Vec<BrowseRow>,
+    max_folders: usize,
+}
+
+struct BrowseRow {
+    name: String,
+    /// The row's `hx-vals`: `{"path": "<its folder>"}` as JSON, built
+    /// here so a quote or a backslash in a folder name is escaped as
+    /// JSON before the template escapes it as HTML.
+    vals: String,
+}
+
+#[derive(Deserialize, Default)]
+pub struct BrowseForm {
+    #[serde(default)]
+    path: String,
+}
+
+fn browse_vals(path: &str) -> String {
+    serde_json::json!({ "path": path }).to_string()
+}
+
+/// `POST /library/import/browse`: the Browse button beside "Folder to
+/// scan", and every row inside the picker it opens. Answers with the
+/// folders in `path` (or in the nearest folder above it that exists,
+/// with a line saying so), always 200: a folder that cannot be read is
+/// a note in the dialog, not an error htmx would decline to swap in.
+/// A POST so a path is never in a URL. The Browse button sits inside
+/// the start form, so the form's other fields ride along and are
+/// ignored.
+pub async fn browse(Form(form): Form<BrowseForm>) -> Html<String> {
+    let requested = form.path;
+    let listing =
+        tokio::task::spawn_blocking(move || manual_import::browse::list_folders(&requested))
+            .await
+            .unwrap_or_else(|_| manual_import::browse::list_folders(""));
+    let partial = BrowsePartial {
+        parent_vals: listing.parent.as_deref().map(browse_vals),
+        rows: listing
+            .folders
+            .iter()
+            .map(|f| BrowseRow {
+                name: f.name.clone(),
+                vals: browse_vals(&f.path),
+            })
+            .collect(),
+        max_folders: manual_import::browse::MAX_FOLDERS,
+        listing,
+    };
+    Html(partial.render().unwrap_or_default())
 }
 
 pub async fn page(State(state): State<AppState>, Query(q): Query<PageQuery>) -> Html<String> {
@@ -591,7 +773,7 @@ async fn render_session_page(state: &AppState, id: &str, notice: String) -> Html
     let ctx = render_context(state).await;
     let mut t = base_template(&ctx);
     if id.is_empty() {
-        t.recent = recent_sessions(state);
+        fill_start(state, &ctx, &mut t).await;
         return render(t);
     }
     let session = if session::is_valid_id(id) {
@@ -601,13 +783,12 @@ async fn render_session_page(state: &AppState, id: &str, notice: String) -> Html
     };
     let Some(session) = session else {
         t.error = "That preview has expired. Start a new scan.".to_string();
-        t.recent = recent_sessions(state);
+        fill_start(state, &ctx, &mut t).await;
         return render(t);
     };
 
     t.session_id = session.id.clone();
     t.root = session.root.display().to_string();
-    t.mode_label = session.mode.label();
     t.mode_past = session.mode.past_tense();
     t.follow_symlinks = session.follow_symlinks;
     t.include_hidden = session.include_hidden;
@@ -639,8 +820,10 @@ async fn render_session_page(state: &AppState, id: &str, notice: String) -> Html
             t.groups = cards;
             t.stats = session.stats.clone();
             t.total_size = human_bytes(session.stats.total_bytes);
-            t.cross_fs_warning =
-                session.mode == ImportMode::Hardlink && session.cross_fs == Some(true);
+            t.cross_fs_warning = cross_fs_warning(&session);
+            t.sel = selection(&session);
+            t.monitor_default = session.monitor_default.clone();
+            t.mode = session.mode.as_str();
             t.unmatched = session
                 .unmatched_files
                 .iter()
@@ -654,6 +837,69 @@ async fn render_session_page(state: &AppState, id: &str, notice: String) -> Html
         }
     }
     render(t)
+}
+
+/// Hardlink mode across filesystems: the import would copy, and the
+/// review says so.
+fn cross_fs_warning(session: &ImportSession) -> bool {
+    session.mode == ImportMode::Hardlink && session.cross_fs == Some(true)
+}
+
+/// The start page's lists: the scans still open, the folders scanned
+/// before with what a scan of each would run into, and the free space
+/// where imported files land. A few `stat`s, done off the request's
+/// thread: a folder on a mount that has gone away can take its time.
+async fn fill_start(state: &AppState, ctx: &RenderContext, t: &mut ImportTemplate) {
+    t.recent = recent_sessions(state);
+    let remembered = crate::models::import_folders::list(&state.db)
+        .await
+        .unwrap_or_default();
+    let media_root = ctx.media_root.clone();
+    let (folders, media_free) = tokio::task::spawn_blocking(move || {
+        let root = std::path::Path::new(&media_root);
+        let folders = remembered
+            .into_iter()
+            .map(|f| {
+                let path = std::path::Path::new(&f.path);
+                let exists = path.is_dir();
+                let status = if !exists {
+                    "Ryokan cannot see this folder any more.".to_string()
+                } else if media_root.is_empty() {
+                    String::new()
+                } else {
+                    match crate::services::recycle::same_filesystem(path, root) {
+                        Some(true) => {
+                            "On the same disk as the media root, so hardlinks work.".to_string()
+                        }
+                        Some(false) => {
+                            "On a different disk from the media root, so files are copied or moved."
+                                .to_string()
+                        }
+                        None => String::new(),
+                    }
+                };
+                FolderView {
+                    id: f.id,
+                    path: f.path,
+                    follow_symlinks: f.follow_symlinks,
+                    include_hidden: f.include_hidden,
+                    last_scanned_at: f.last_scanned_at,
+                    exists,
+                    status,
+                }
+            })
+            .collect::<Vec<_>>();
+        let free = if media_root.is_empty() {
+            None
+        } else {
+            crate::services::backup::free_bytes(root)
+        };
+        (folders, free.map(human_bytes).unwrap_or_default())
+    })
+    .await
+    .unwrap_or_default();
+    t.folders = folders;
+    t.media_free = media_free;
 }
 
 fn checkbox_on(v: &Option<String>) -> bool {
@@ -718,20 +964,24 @@ pub async fn start(
     match validate_start(&form, &ctx.media_root) {
         Ok(session) => {
             let id = session.id.clone();
+            // Remembered for the start page's list, as typed. A failed
+            // write only costs the shortcut.
+            let _ = crate::models::import_folders::remember(
+                &state.db,
+                &session.root.display().to_string(),
+                session.follow_symlinks,
+                session.include_hidden,
+            )
+            .await;
             manual_import::start_preview(&state, session).await;
             htmx_aware_redirect(is_htmx, &session_url(&id))
         }
         Err(msg) => {
             let mut t = base_template(&ctx);
+            fill_start(&state, &ctx, &mut t).await;
             t.error = msg;
-            t.recent = recent_sessions(&state);
             t.form = StartFormView {
                 path: form.path.trim().to_string(),
-                mode: if ImportMode::parse(&form.mode).is_some() {
-                    form.mode.trim().to_ascii_lowercase()
-                } else {
-                    "hardlink".to_string()
-                },
                 follow_symlinks: checkbox_on(&form.follow_symlinks),
                 include_hidden: checkbox_on(&form.include_hidden),
             };
@@ -760,7 +1010,18 @@ async fn apply_group_action(
         })
         .unwrap_or_else(|| Err("Preview session not found".to_string()))
     };
-    match form.action.as_str() {
+    // A row with no match has no monitor choice of its own yet: the
+    // bar's "set every ticked series" passed it by. When it gets its
+    // first match it takes what the bar shows, so the bar never names
+    // a mode the row beside it was not given. A row that was unticked
+    // while the bar was set is another matter: it keeps the choice it
+    // had, on purpose (`the_bar_ticks_every_row_and_sets_their_defaults`
+    // in the browser suite pins it), and its own select shows it.
+    let first_match = matches!(form.action.as_str(), "pick" | "pick_id")
+        && session::get(&state.import_sessions, session_id)
+            .and_then(|s| s.groups.get(idx).map(|g| g.pick.is_none()))
+            .unwrap_or(false);
+    let result = match form.action.as_str() {
         "skip" => set_group(&|g| g.skipped = true),
         "unskip" => set_group(&|g| g.skipped = false),
         "pick" => {
@@ -789,8 +1050,155 @@ async fn apply_group_action(
         }
         "select_all" => set_group(&|g| g.files.iter_mut().for_each(|f| f.selected = true)),
         "select_none" => set_group(&|g| g.files.iter_mut().for_each(|f| f.selected = false)),
+        "set_monitor" => {
+            let choice = monitor_choice(&form.monitor)?;
+            set_group(&|g| g.monitor = choice.to_string())
+        }
+        other => Err(format!("Unknown action {other}")),
+    };
+    if first_match && result.is_ok() {
+        let _ = session::update(&state.import_sessions, session_id, |s| {
+            let default = s.monitor_default.clone();
+            if let Some(g) = s.groups.get_mut(idx)
+                && g.pick.is_some()
+            {
+                g.monitor = default;
+            }
+        });
+    }
+    result
+}
+
+/// A monitor picker's value, checked against the picker's own list so
+/// a typo is refused and not read as Future Episodes.
+fn monitor_choice(raw: &str) -> Result<&'static str, String> {
+    let raw = raw.trim();
+    crate::models::monitoring::picker_choices(None)
+        .into_iter()
+        .map(|c| c.value)
+        .find(|v| *v == raw)
+        .ok_or_else(|| "Unknown monitor mode.".to_string())
+}
+
+/// Apply one change from the review's bar to the whole session.
+fn apply_bulk_action(
+    state: &AppState,
+    session_id: &str,
+    form: &BulkActionForm,
+) -> Result<(), String> {
+    let on_session = |f: &dyn Fn(&mut ImportSession)| -> Result<(), String> {
+        session::update(&state.import_sessions, session_id, |s| {
+            if s.status == SessionStatus::Ready {
+                f(s);
+                Ok(())
+            } else {
+                Err("This preview is no longer open for changes.".to_string())
+            }
+        })
+        .unwrap_or_else(|| Err("Preview session not found".to_string()))
+    };
+    match form.action.as_str() {
+        // Only a series with a match can be ticked; one without has
+        // nothing to import either way.
+        "select_all" => on_session(&|s| {
+            s.groups
+                .iter_mut()
+                .filter(|g| g.pick.is_some())
+                .for_each(|g| g.skipped = false)
+        }),
+        "select_none" => on_session(&|s| {
+            s.groups
+                .iter_mut()
+                .filter(|g| g.pick.is_some())
+                .for_each(|g| g.skipped = true)
+        }),
+        "set_monitor" => {
+            let choice = monitor_choice(&form.monitor)?;
+            on_session(&|s| {
+                s.monitor_default = choice.to_string();
+                s.groups
+                    .iter_mut()
+                    .filter(|g| g.pick.is_some() && !g.skipped)
+                    .for_each(|g| g.monitor = choice.to_string());
+            })
+        }
+        "set_mode" => {
+            let mode =
+                ImportMode::parse(&form.mode).ok_or_else(|| "Unknown import mode.".to_string())?;
+            on_session(&|s| s.mode = mode)
+        }
         other => Err(format!("Unknown action {other}")),
     }
+}
+
+/// `POST /library/import/{session}/bulk`: the review's bar. Select
+/// all or none, give every selected series a monitor choice, or change
+/// how files reach the media root (which used to be fixed before the
+/// scan: the cross-filesystem warning told the user to discard the
+/// preview and scan again to pick another). Under htmx the answer is
+/// the review's list again, since any of these touches many rows, plus
+/// the summary and the bar out of band. A refusal goes into the bar.
+pub async fn bulk_action(
+    State(state): State<AppState>,
+    HxRequest(is_htmx): HxRequest,
+    Path(session_id): Path<String>,
+    Form(form): Form<BulkActionForm>,
+) -> Response {
+    if !session::is_valid_id(&session_id) {
+        return htmx_aware_redirect(is_htmx, "/library/import");
+    }
+    if !session::exists(&state.import_sessions, &session_id) {
+        return htmx_aware_redirect(is_htmx, &session_url(&session_id));
+    }
+    let error = apply_bulk_action(&state, &session_id, &form)
+        .err()
+        .unwrap_or_default();
+    if !is_htmx {
+        return htmx_aware_redirect(false, &session_url(&session_id));
+    }
+    let Some(session) = session::get(&state.import_sessions, &session_id) else {
+        return htmx_aware_redirect(true, &session_url(&session_id));
+    };
+    if session.status != SessionStatus::Ready {
+        return htmx_aware_redirect(true, &session_url(&session_id));
+    }
+    let ctx = render_context(&state).await;
+    let (cards, views) = build_cards(&session, &ctx);
+    let summary = preview::summarize(&session, &views);
+    let review = ReviewPartial {
+        session_id: session.id.clone(),
+        cross_fs_warning: cross_fs_warning(&session),
+        write_size: human_bytes(summary.write_bytes),
+        groups: cards,
+        monitor_choices: ctx.monitor_choices.clone(),
+    };
+    let strip = SummaryStripPartial {
+        session_id: session.id.clone(),
+        root: session.root.display().to_string(),
+        stats: session.stats.clone(),
+        total_size: human_bytes(session.stats.total_bytes),
+        summary: summary.clone(),
+        oob: true,
+    };
+    let bar = confirm_bar(&session, &ctx, summary, error, true);
+    Html(format!(
+        "{}{}{}",
+        review.render().unwrap_or_default(),
+        strip.render().unwrap_or_default(),
+        bar.render().unwrap_or_default()
+    ))
+    .into_response()
+}
+
+/// `POST /library/import-folders/{id}/delete`: take a folder off the
+/// start page's list. Nothing on disk is touched.
+pub async fn forget_folder(
+    State(state): State<AppState>,
+    HxRequest(is_htmx): HxRequest,
+    Path(id): Path<i64>,
+) -> Response {
+    let _ = crate::models::import_folders::forget(&state.db, id).await;
+    htmx_aware_redirect(is_htmx, "/library/import")
 }
 
 pub async fn group_action(
@@ -803,7 +1211,7 @@ pub async fn group_action(
     // would panic on a control character); an expired one goes to
     // the page, which explains and offers a fresh start.
     if !session::is_valid_id(&session_id) {
-        return htmx_aware_redirect(is_htmx, "/system/import");
+        return htmx_aware_redirect(is_htmx, "/library/import");
     }
     if !session::exists(&state.import_sessions, &session_id) {
         return htmx_aware_redirect(is_htmx, &session_url(&session_id));
@@ -839,6 +1247,7 @@ pub async fn group_action(
     let partial = GroupPartial {
         session_id: session_id.clone(),
         g: card,
+        monitor_choices: ctx.monitor_choices.clone(),
     };
     // The card, then the summary strip and confirm bar out-of-band so
     // the totals follow every skip / tick / pick.
@@ -925,7 +1334,7 @@ pub async fn confirm(
     Path(session_id): Path<String>,
 ) -> Response {
     if !session::is_valid_id(&session_id) {
-        return htmx_aware_redirect(is_htmx, "/system/import");
+        return htmx_aware_redirect(is_htmx, "/library/import");
     }
     let Some(session) = session::get(&state.import_sessions, &session_id) else {
         return htmx_aware_redirect(is_htmx, &session_url(&session_id));
@@ -952,15 +1361,7 @@ pub async fn confirm(
         return htmx_aware_redirect(is_htmx, &session_url(&session_id));
     };
     if is_htmx {
-        let bar = ConfirmBarPartial {
-            session_id: session.id.clone(),
-            mode_label: session.mode.label(),
-            mode_past: session.mode.past_tense(),
-            write_size: human_bytes(summary.write_bytes),
-            summary,
-            error: msg,
-            oob: false,
-        };
+        let bar = confirm_bar(&session, &ctx, summary, msg, false);
         Html(bar.render().unwrap_or_default()).into_response()
     } else {
         render_session_page(&state, &session_id, msg)
@@ -977,7 +1378,7 @@ pub async fn cancel(
     Path(session_id): Path<String>,
 ) -> Response {
     if !session::is_valid_id(&session_id) {
-        return htmx_aware_redirect(is_htmx, "/system/import");
+        return htmx_aware_redirect(is_htmx, "/library/import");
     }
     session::update(&state.import_sessions, &session_id, |s| {
         if s.status == SessionStatus::Importing {
@@ -995,7 +1396,7 @@ pub async fn discard(
     if session::is_valid_id(&session_id) {
         session::remove(&state.import_sessions, &session_id);
     }
-    htmx_aware_redirect(is_htmx, "/system/import")
+    htmx_aware_redirect(is_htmx, "/library/import")
 }
 
 #[cfg(test)]

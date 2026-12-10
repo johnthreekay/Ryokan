@@ -1,47 +1,35 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 
 {% block title %} - Wanted{% endblock %}
 
 {% block content %}
-<div id="wanted-page">
-<div class="page-header wanted-page-header">
-    <h2>Wanted</h2>
-    <div class="wanted-actions">
-        <button type="button" class="btn btn-secondary" data-wanted-search="selected">Search selected</button>
-        <button type="button" class="btn btn-primary" data-wanted-search="all">Search all</button>
+{# Missing and Quality Cutoff Unmet are two sub-pages of Wanted in the
+   sidebar (the `nav_wanted_sub` block at the end of this file), as in
+   Sonarr; they were a pair of tabs over the list. The page toolbar
+   names the open one. Its one button searches every series on the
+   page, or only the ticked ones once any is ticked, and says which
+   (wanted.js keeps the label, as the library does for Refresh all).
+   wanted.js hears it by `data-wanted-search` from the document, and
+   reads which page this is off `#wanted-page`. #}
+<div class="page-toolbar">
+    <h2>{% if tab == "cutoff" %}Quality Cutoff Unmet{% else %}Missing{% endif %}</h2>
+    <div class="page-toolbar-end">
+        {# Ticks every row, or unticks them once all are ticked, and
+           says which (the library's Select all). Hidden while the
+           list is empty; wanted.js keeps both. #}
+        <button type="button" class="btn btn-flat btn-sm" id="wanted-select-all"{% if rows.is_empty() %} hidden{% endif %}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 6 7 17 2 12"/><polyline points="22 10 13.5 18.5 12 17"/></svg>
+            <span id="wanted-select-all-label">Select all</span>
+        </button>
+        <button type="button" class="btn btn-flat btn-sm" id="wanted-search-btn" data-wanted-search title="Search for every series on this page">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+            <span id="wanted-search-label">Search all</span>
+        </button>
     </div>
 </div>
 
-<div class="wanted-toolbar">
-    {# Same HTMX shape as the calendar's range tabs: each tab fetches
-       the list partial for its tab and swaps it into #wanted-list;
-       the bare href is the no-JS fallback. #}
-    <div class="wanted-tabs" role="tablist" aria-label="Wanted">
-        <a href="/wanted?tab=missing"
-           hx-get="/wanted?tab=missing"
-           hx-target="#wanted-list"
-           hx-swap="innerHTML"
-           hx-push-url="true"
-           class="wanted-tab {% if tab == "missing" %}active{% endif %}"
-           role="tab"
-           data-tab="missing"
-           aria-selected="{% if tab == "missing" %}true{% else %}false{% endif %}">Missing</a>
-        <a href="/wanted?tab=cutoff"
-           hx-get="/wanted?tab=cutoff"
-           hx-target="#wanted-list"
-           hx-swap="innerHTML"
-           hx-push-url="true"
-           class="wanted-tab {% if tab == "cutoff" %}active{% endif %}"
-           role="tab"
-           data-tab="cutoff"
-           aria-selected="{% if tab == "cutoff" %}true{% else %}false{% endif %}">Quality cutoff unmet</a>
-    </div>
-    <label class="checkbox-row wanted-select-all-row">
-        <input type="checkbox" id="wanted-select-all">
-        <span>Select all</span>
-    </label>
-</div>
-
+<div id="wanted-page" class="subpage" data-tab="{{ tab }}">
 <div id="wanted-list">
 {% include "partials/wanted/list.html" %}
 </div>
@@ -53,8 +41,7 @@
    series page's inline handlers. The "Search for" dropdown is the
    server-rendered menu from /wanted/search-menu: batch releases, the
    whole wanted set in one search (no batches), or one episode. #}
-<div class="modal-backdrop" id="wanted-isearch-modal" style="display:none">
-    <div class="modal modal-ep" role="dialog" aria-modal="true" aria-labelledby="wanted-isearch-title">
+{% call ui::modal_shell("wanted-isearch-modal", "wanted-isearch-title", box_class = "modal-ep") %}
         <div class="modal-header">
             <div class="wanted-isearch-heading">
                 <h3 id="wanted-isearch-title">Interactive search</h3>
@@ -64,13 +51,10 @@
                     <div id="wanted-isearch-pick"></div>
                 </div>
             </div>
-            <button class="btn-icon" type="button" data-wanted-isearch-close aria-label="Close">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
+            {{ ui::close_button() }}
         </div>
         <div class="modal-body is-modal-scroll" id="wanted-isearch-body"></div>
-    </div>
-</div>
+{% endcall %}
 
 <script>
 // Same flag the series page sets: a batch grab from the modal opens
@@ -83,3 +67,10 @@ window.GRAB_PREVIEW_MODE = {% if grab_preview_mode == "never" %}"never"{% else %
 
 {% block page_js %}<script src="/static/js/grab_picker.js?v={{ crate::asset_version() }}" defer></script>
 <script src="/static/js/wanted.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}
+
+{# The sidebar's Wanted section: this page knows which of the two is
+   open, so it fills base.html's `nav_wanted_sub` block itself. #}
+{% block nav_wanted_sub %}
+<a href="/wanted?tab=missing" class="side-link side-sub{% if tab != "cutoff" %} active{% endif %}"{% if tab != "cutoff" %} aria-current="page"{% endif %}>Missing</a>
+<a href="/wanted?tab=cutoff" class="side-link side-sub{% if tab == "cutoff" %} active{% endif %}"{% if tab == "cutoff" %} aria-current="page"{% endif %}>Quality Cutoff Unmet</a>
+{% endblock %}

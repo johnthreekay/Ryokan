@@ -225,9 +225,10 @@ struct SearchResultRow {
     entry: anilist::AnimeEntry,
     title: String,
     subtitle: String,
-    format_display: String,
-    episodes_display: String,
-    status_class: String,
+    /// The boxes under the title, the ones the series page shows for
+    /// the same facts: format, episode count and year, whichever of
+    /// them the provider knows.
+    tags: Vec<String>,
     status_label: String,
     external_href: Option<String>,
     source_label: &'static str,
@@ -236,6 +237,59 @@ struct SearchResultRow {
     /// reads it back via `JSON.parse(btn.dataset.entry)` to seed the
     /// monitor-mode modal without re-querying.
     data_entry_json: String,
+    /// The library row this result already is, if any. The result then
+    /// links to its page in place of the Add button: adding it again
+    /// went through the monitor picker, whose preselected "All
+    /// episodes" replaced the series' monitoring with a manual pin.
+    library_id: Option<i64>,
+}
+
+/// Which results are already in the library, by AniList id and by MAL
+/// id (a series added through the MAL fallback has no AniList id of
+/// its own to match on).
+///
+/// A MAL id is not a series identity (#292): AniList splits some MAL
+/// entries in two, so two library rows can share one. The rule is
+/// `series::get_by_mal_id_for_entry`'s. An AniList result is found by
+/// its AniList id, and by its MAL id only in a row added through the
+/// MAL fallback (`by_mal_fallback`). A MAL result has nothing but its
+/// MAL id and matches any row holding it (`by_mal`). With one map for
+/// both, Steel Ball Run's 2nd - 3rd STAGE showed as "In library" and
+/// linked to 1st STAGE's page, so it could not be added from Add New.
+#[derive(Default)]
+pub(crate) struct LibraryIds {
+    by_anilist: std::collections::HashMap<i64, i64>,
+    by_mal: std::collections::HashMap<i64, i64>,
+    by_mal_fallback: std::collections::HashMap<i64, i64>,
+}
+
+impl LibraryIds {
+    pub(crate) async fn load(db: &sqlx::SqlitePool) -> Self {
+        let mut ids = Self::default();
+        for s in crate::models::series::get_all(db).await.unwrap_or_default() {
+            if s.anilist_id > 0 {
+                ids.by_anilist.insert(s.anilist_id, s.id);
+            }
+            if let Some(mal) = s.mal_id {
+                ids.by_mal.insert(mal, s.id);
+                if s.anilist_id <= 0 {
+                    ids.by_mal_fallback.insert(mal, s.id);
+                }
+            }
+        }
+        ids
+    }
+
+    fn find(&self, entry: &anilist::AnimeEntry) -> Option<i64> {
+        if entry.id > 0 {
+            return self
+                .by_anilist
+                .get(&entry.id)
+                .or_else(|| entry.id_mal.and_then(|mal| self.by_mal_fallback.get(&mal)))
+                .copied();
+        }
+        entry.id_mal.and_then(|mal| self.by_mal.get(&mal)).copied()
+    }
 }
 
 #[derive(Template)]
@@ -279,9 +333,29 @@ fn pick_title<'a>(entry: &'a anilist::AnimeEntry, lang: &str) -> &'a str {
     }
 }
 
+/// A result card's boxes: the format, the episode count and the year,
+/// in the order the series page shows them, each only when known, so
+/// an unannounced count is left out and not shown as a question mark.
+fn result_tags(entry: &anilist::AnimeEntry) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::with_capacity(3);
+    if !entry.format.is_empty() {
+        tags.push(entry.format.replace('_', " "));
+    }
+    match entry.episodes {
+        Some(1) => tags.push("1 ep".to_string()),
+        Some(n) => tags.push(format!("{n} eps")),
+        None => {}
+    }
+    if let Some(year) = entry.season_year {
+        tags.push(year.to_string());
+    }
+    tags
+}
+
 fn build_search_results_partial(
     entries: Vec<anilist::AnimeEntry>,
     lang: &str,
+    library: &LibraryIds,
 ) -> AnilistSearchResultsPartial {
     let rows = entries
         .into_iter()
@@ -300,16 +374,7 @@ fn build_search_results_partial(
             } else {
                 entry.title_native.clone()
             };
-            let format_display = if entry.format.is_empty() {
-                "TBA".to_string()
-            } else {
-                entry.format.replace('_', " ")
-            };
-            let episodes_display = match entry.episodes {
-                Some(n) => format!("{n} eps"),
-                None => "?".to_string(),
-            };
-            let status_class = entry.status.to_lowercase();
+            let tags = result_tags(&entry);
             let status_label = if !entry.status_display.is_empty() {
                 entry.status_display.replace('_', " ")
             } else {
@@ -329,13 +394,13 @@ fn build_search_results_partial(
             // into `&quot;`, which the browser parses back to a literal
             // `"` inside the attribute — no manual escAttr needed.
             let data_entry_json = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
+            let library_id = library.find(&entry);
             SearchResultRow {
+                library_id,
                 entry,
                 title,
                 subtitle,
-                format_display,
-                episodes_display,
-                status_class,
+                tags,
                 status_label,
                 external_href,
                 source_label,
@@ -435,7 +500,8 @@ pub async fn anilist_search(
 
     if is_htmx {
         let lang = params.lang.as_deref().unwrap_or("english");
-        let partial = build_search_results_partial(results, lang);
+        let library = LibraryIds::load(&state.db).await;
+        let partial = build_search_results_partial(results, lang, &library);
         let html = partial
             .render()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

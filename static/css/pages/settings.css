@@ -1,9 +1,5 @@
 /* pages/settings.css — auto-split from style.css. */
 
-.settings-tabs {
-    margin-bottom: 24px;
-}
-
 .settings-tab-panel {
     display: none;
 }
@@ -12,207 +8,39 @@
     display: block;
 }
 
-/* Sidebar tab nav for the Settings page (replaces the horizontal
-   strip below 8 tabs — Connections, Download Clients, Indexers,
-   Quality, Custom Formats, Release Groups, General, API Keys, with
-   more queued for v1.8). Two-column grid: fixed-width sidebar on
-   the left, flexible content on the right. Below 900px the layout
-   collapses to a horizontal scroll strip identical in shape to the
-   prior `.system-tabs` mobile pattern, so mobile UX matches. */
-/* `.tabbed-page` breaks out of `.content`'s centered 1100px box
-   so the page header (Settings h2 + alerts) and the sidebar both
-   pin against the viewport's left edge. The h2 sits above the
-   sidebar in document flow with a matching left position so the
-   page reads as a single column rather than three different x
-   anchors. Below 900px the breakout resets so the page reverts to
-   `.content`'s normal centered single-block layout. */
-.tabbed-page {
-    /* Full-bleed escape from `.content`'s centered 1100px box.
-       `width: 100vw` forces the box to viewport-width; `position:
-       relative + left: 50% + margin-left: -50vw` re-anchors its
-       left edge to the viewport-left. More robust than the prior
-       `margin-left: calc(50% - 50vw)` shape, which depended on the
-       parent's content-box width matching the rendered width
-       (broke when `.content`'s padding wasn't accounted for).
-
-       The 1564px cap = 200 sidebar + 32 gap + 1052 content + 32 gap
-       + 200 phantom + 48 padding. Below the cap this behaves exactly
-       like the plain breakout; above it the whole unit centers so an
-       ultrawide monitor doesn't strand the sidebar at the far-left
-       edge, meters away from the content it controls. The margin
-       mirrors the width via max() (both negative, so max() picks the
-       smaller magnitude once the cap engages).
-
-       100vw includes the vertical scrollbar, so the uncapped shape
-       overhangs the client area by scrollbar-width; `html
-       { overflow-x: clip }` in base.css crops that overhang. */
-    width: min(100vw, 1564px);
-    position: relative;
-    left: 50%;
-    margin-left: max(-50vw, -782px);
-    padding-left: 24px;
-    padding-right: 24px;
+/* Settings and System pages. Their section lists render in the app
+   sidebar (base.html's `nav_settings_sub` / `nav_system_sub` blocks),
+   so the page itself is one column inside `.content`. The wrapper
+   class names are kept from the in-page sidebar layout this
+   replaced; only the two rules below still do anything. */
+/* Beside the toolbar's Save while the form holds an unsaved change. */
+.settings-unsaved {
+    margin-right: 8px;
+    font-size: 13px;
+    color: var(--yellow);
+    white-space: nowrap;
 }
 
-.tabbed-page-header {
-    margin-bottom: 16px;
+/* A setting that has no effect while another is off (settings.js,
+   `RYOKAN_SETTING_NEEDS`). Dimmed, not disabled: it can still be set
+   up beforehand, and a disabled field would not be posted. */
+.settings-form .form-group.is-off,
+.settings-form .setting-row.is-off {
+    opacity: 0.45;
 }
 
-.tabbed-layout {
-    display: grid;
-    /* Three columns: sidebar | content | phantom mirror. The
-       phantom column matches the sidebar's width so the grid is
-       horizontally symmetric, which means the middle column's
-       center sits at the viewport's center. Content gets
-       `justify-self: center` below to pin its visible area to
-       that viewport-center while leaving whitespace on each side
-       of its 1052px reading-width box.
-
-       Without the phantom column, the middle 1fr column would
-       extend from sidebar-end to viewport-right and centering
-       content within it would yield "centered to the right of
-       the sidebar" rather than "centered in viewport like the
-       old `.content` was". */
-    grid-template-columns: 200px 1fr 200px;
-    gap: 32px;
-    align-items: start;
+/* Settings' page toolbar is a name and at most a Save: one row, so it
+   stays pinned on a phone too, where a toolbar otherwise scrolls away
+   (topbar.css). The Save is the reason for the bar. */
+@media (max-width: 640px) {
+    .page-toolbar.settings-toolbar {
+        position: sticky;
+        top: var(--topbar-h);
+        flex-wrap: nowrap;
+    }
 }
-
-.tabbed-sidebar {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    /* Stick to just below the topbar (56px tall) so a long
-       settings panel can scroll without losing the nav. */
-    position: sticky;
-    top: 72px;
-    border-right: 1px solid var(--border);
-    padding-right: 12px;
-}
-
-.tabbed-side-tab {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
-    color: var(--text-dim);
-    text-decoration: none;
-    font-size: 14px;
-    font-weight: 500;
-    border-radius: var(--radius);
-    transition: color 0.15s, background 0.15s;
-    /* Wrap multi-word labels (Preferred Quality & Releases, Download
-       Clients) cleanly within the 200px column. White-space:normal
-       beats horizontal-overflow on the long labels. */
-    white-space: normal;
-    line-height: 1.35;
-}
-
-.tabbed-side-tab svg {
-    /* Don't shrink when the label wraps to two lines and the flex
-       container starts squeezing children. The 14px icon is the
-       smallest stable size. */
-    flex-shrink: 0;
-}
-
-.tabbed-side-tab:hover {
-    color: var(--text);
-    background: var(--bg-elevated);
-}
-
-.tabbed-side-tab.active {
-    color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.08);
-}
-
-.tabbed-side-tab:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-}
-
 .tabbed-content {
     min-width: 0;
-    /* Pin to 100% so the content always fills its 1052px cap,
-       not the intrinsic width of its children. Without this,
-       `justify-self: center` below makes the box default to
-       max-content sizing — fine on tabs whose forms have
-       full-width inputs (Connections, Quality, General all hit
-       the 1052 cap intrinsically), broken on tabs with
-       narrower intrinsic content like the Custom Formats card
-       grid (~840px), which would render at that narrower width
-       and look noticeably thinner than its siblings. */
-    width: 100%;
-    max-width: 1052px;
-    /* Center within the wide middle column. Combined with the
-       symmetric 3-column grid above, this puts the content's
-       horizontal center at the viewport's center — matching the
-       prior `.content` centered layout exactly, while the sidebar
-       stays pinned to viewport-left. */
-    justify-self: center;
-}
-
-@media (max-width: 900px) {
-    .tabbed-page {
-        /* Reset the desktop viewport-breakout so the page reverts
-           to `.content`'s centered single-block layout on phones.
-           Without this the page header would sit further left
-           than every other page header on mobile. */
-        width: auto;
-        position: static;
-        left: auto;
-        margin-left: 0;
-        margin-right: 0;
-        padding-left: 0;
-        padding-right: 0;
-    }
-    .tabbed-layout {
-        /* Drop back to a single block flow on mobile — sidebar
-           renders as a horizontal scroll strip at the top, content
-           takes the full row beneath it. Without this reset the
-           desktop two-column grid stayed active and squeezed the
-           content into a half-width column on phones. */
-        display: block;
-    }
-    .tabbed-sidebar {
-        /* Cancel the desktop sticky-flow so the sidebar joins the
-           document flow as a horizontal scroll strip at the top of
-           the page (matches the prior `.system-tabs` mobile shape
-           — no behavior regression for phones). */
-        position: static;
-        flex-direction: row;
-        gap: 2px;
-        overflow-x: auto;
-        overflow-y: visible;
-        -webkit-overflow-scrolling: touch;
-        scrollbar-width: none;
-        scroll-snap-type: x proximity;
-        width: auto;
-        max-height: none;
-        border-right: none;
-        border-bottom: 1px solid var(--border);
-        padding: 0 0 4px;
-        margin-bottom: 20px;
-        z-index: auto;
-    }
-    .tabbed-sidebar::-webkit-scrollbar {
-        display: none;
-    }
-    .tabbed-side-tab {
-        flex-shrink: 0;
-        scroll-snap-align: start;
-        padding: 10px 14px;
-        font-size: 13px;
-        border-radius: 0;
-        border-bottom: 2px solid transparent;
-        white-space: nowrap;
-    }
-    .tabbed-side-tab:hover {
-        background: transparent;
-    }
-    .tabbed-side-tab.active {
-        background: transparent;
-        border-bottom-color: var(--accent);
-    }
 }
 
 .settings-version {
@@ -294,27 +122,22 @@
     display: inline;
 }
 
-.settings-tab-panel .settings-form.group-upsert-form {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 16px;
-    max-width: 720px;
-    margin-bottom: 24px;
+/* The row's Edit and Delete sit side by side. */
+.group-source-table td:last-child > * {
+    vertical-align: middle;
 }
 
-.settings-tab-panel .settings-form.group-upsert-form button[type="submit"] {
-    grid-column: 1 / -1;
-    justify-self: start;
+/* A group's name while its row is edited: shown, not changeable (it is
+   the row's key). The other read-only fields in Settings are values to
+   copy and keep the field's own look. */
+#group-edit-form input[readonly] {
+    color: var(--text-dim);
+    background: transparent;
+    cursor: default;
 }
 
-@media (max-width: 720px) {
-    .settings-tab-panel .settings-form.group-upsert-form {
-        grid-template-columns: 1fr;
-    }
-}
-
-.cf-count-pill {
-    display: inline-block;
+#group-edit-form input[readonly]:focus {
+    border-color: var(--border);
 }
 
 .cf-defaults-subtitle {
@@ -324,28 +147,6 @@
     text-transform: uppercase;
     letter-spacing: 0.5px;
     margin: 0 0 10px;
-}
-
-.cf-min-score-form {
-    margin: 0;
-}
-
-.cf-min-score-group {
-    display: flex;
-    flex-direction: row;
-    gap: 8px;
-    align-items: center;
-    max-width: 360px;
-    margin: 0;
-}
-
-.cf-min-score-group input[type="number"] {
-    flex: 1 1 auto;
-    min-width: 0;
-}
-
-.cf-min-score-group .btn {
-    flex-shrink: 0;
 }
 
 .cf-editor-form {
@@ -443,35 +244,19 @@
 }
 
 .cf-import-status-badge {
-    display: inline-block;
     text-align: center;
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-    padding: 2px 8px;
-    border-radius: var(--radius-pill);
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text-dim);
 }
 
 .cf-import-status-badge.cf-import-status-new {
-    background: rgba(var(--green-rgb), 0.12);
-    color: var(--green);
-    border-color: rgba(var(--green-rgb), 0.3);
+    --tag-rgb: var(--green-rgb);
 }
 
 .cf-import-status-badge.cf-import-status-collision {
-    background: rgba(var(--yellow-rgb), 0.14);
-    color: var(--yellow);
-    border-color: rgba(var(--yellow-rgb), 0.35);
+    --tag-rgb: var(--yellow-rgb);
 }
 
 .cf-import-status-badge.cf-import-status-invalid {
-    background: rgba(var(--red-rgb), 0.12);
-    color: var(--red);
-    border-color: rgba(var(--red-rgb), 0.3);
+    --tag-rgb: var(--red-rgb);
 }
 
 .cf-import-name {
@@ -497,7 +282,7 @@
     word-break: break-word;
     background: rgba(var(--red-rgb), 0.06);
     padding: 4px 8px;
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     margin-top: 4px;
 }
 
@@ -596,29 +381,22 @@
 }
 
 .cf-pill {
-    display: inline-block;
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
+    vertical-align: top;
 }
 
 .cf-pill-required {
-    background: rgba(var(--green-rgb), 0.12);
-    color: var(--green);
-    border-color: rgba(var(--green-rgb), 0.3);
+    --tag-rgb: var(--green-rgb);
 }
 
 .cf-pill-negate {
-    background: rgba(var(--red-rgb), 0.12);
-    color: var(--red);
-    border-color: rgba(var(--red-rgb), 0.3);
+    --tag-rgb: var(--red-rgb);
 }
 
 .cf-pill-error {
-    background: rgba(var(--red-rgb), 0.2);
-    color: var(--red);
-    border-color: rgba(var(--red-rgb), 0.4);
+    --tag-rgb: var(--red-rgb);
 }
 
 .cf-pill-muted {
@@ -649,9 +427,6 @@
 .cf-card:hover .cf-origin-dot,
 .cf-card:focus-within .cf-origin-dot {
     opacity: 0;
-}
-
-.cf-card-add {
 }
 
 .cf-card-add:hover {
@@ -686,8 +461,6 @@
 .cf-origin-dot-import { background: var(--green); }
 
 .cf-origin-dot-manual { background: var(--text-dim); }
-
-
 
 .cf-trash-description {
     margin: 0 0 16px;
@@ -821,13 +594,6 @@
 /* Read-only display field inside a form-group. Visually feels like
    an input row (same padding / box) but styled as static text so
    the user doesn't expect to edit it. */
-.form-display {
-    display: inline-block;
-    padding: 8px 0;
-    color: var(--text);
-    font-size: 14px;
-    font-family: var(--font-body);
-}
 
 /* Indexer picker grid (Settings → Indexers) — clickable cards
    that pre-fill the Add form with a curated tracker template.
@@ -891,13 +657,11 @@
 }
 
 .indexer-catalog-card-pill-private {
-    background: rgba(var(--red-rgb), 0.16);
-    color: var(--red);
+    --tag-rgb: var(--red-rgb);
 }
 
 .indexer-catalog-card-pill-public {
-    background: rgba(var(--green-rgb), 0.16);
-    color: var(--green);
+    --tag-rgb: var(--green-rgb);
 }
 
 .indexer-catalog-card-blurb {
@@ -965,24 +729,6 @@
     font-size: 11px;
 }
 
-/* X close button at the top-left of the indexer pre-fill form.
-   Mirrors the modal-header close-button styling so the two
-   "leave this view" affordances read as the same control —
-   bg-elevated bubble, border, circular, accent on hover. */
-.indexer-seed-close {
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: 50%;
-    color: var(--text-dim);
-    margin-bottom: 12px;
-}
-
-.indexer-seed-close:hover {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--bg);
-}
-
 /* Notes panel shown above the pre-filled form when a seed has
    tracker-specific gotchas the user should read before saving
    (passkey-vs-apikey differences, category numbers, ratio-target
@@ -992,7 +738,7 @@
     padding: 12px 14px;
     background: rgba(var(--accent-rgb), 0.08);
     border-left: 3px solid var(--accent);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     font-size: 13px;
     color: var(--text);
     line-height: 1.55;
@@ -1090,9 +836,7 @@
 /* Default-flag pill alongside the name. Small green tag — a config
    flag that belongs with the identity, not the connection state. */
 .dc-default-pill {
-    text-transform: uppercase;
-    background: rgba(var(--green-rgb), 0.18);
-    color: var(--green);
+    --tag-rgb: var(--green-rgb);
     flex-shrink: 0;
 }
 
@@ -1106,10 +850,19 @@
     white-space: nowrap;
 }
 
-.dc-status-pill-loading  { background: rgba(var(--text-dim-rgb), 0.16); color: var(--text-dim); }
-.dc-status-pill-ok       { background: rgba(var(--green-rgb), 0.18); color: var(--green); }
-.dc-status-pill-err      { background: rgba(var(--red-rgb), 0.18); color: var(--red); cursor: help; }
-.dc-status-pill-disabled { background: rgba(var(--text-dim-rgb), 0.18); color: var(--text-dim); }
+.dc-status-pill-loading {
+    --tag-rgb: var(--text-dim-rgb);
+}
+.dc-status-pill-ok {
+    --tag-rgb: var(--green-rgb);
+}
+.dc-status-pill-err {
+    --tag-rgb: var(--red-rgb);
+    cursor: help;
+}
+.dc-status-pill-disabled {
+    --tag-rgb: var(--text-dim-rgb);
+}
 
 .dc-card-meta {
     display: flex;
@@ -1179,8 +932,7 @@
 /* Nyaa switched off: the built-in pill goes red so the card reads as
    off at a glance, not only from the dim status pill. */
 .dc-default-pill-off {
-    background: rgba(var(--red-rgb), 0.18);
-    color: var(--red);
+    --tag-rgb: var(--red-rgb);
 }
 
 /* Empty-state spans the grid so it doesn't sit awkwardly in a
@@ -1230,7 +982,7 @@
 }
 
 /* The modal-body container divs (#dc-modal-body, #indexer-modal-body)
-   sit between `.modal` (a column flex container with max-height: 80vh)
+   sit between `.modal` (a column flex container with max-height: 90vh)
    and the form. Without flex routing through them the form collapses
    to its content height and the bottom of a tall form (the indexer
    Add form has 11 fields in 7 rows) gets clipped by the modal's
@@ -1253,39 +1005,23 @@
 
 /* ── Multi-RSS status pills ───────────────────────────────────────
    Surfaces per-indexer + per-direct-feed RSS poll state on the
-   Indexers tab (Off / Idle / ✓ N items / ✗ Error). Same neutral
-   palette as the .badge family but pill-shaped + smaller so the
-   table rows don't grow taller. */
-.rss-pill {
-    display: inline-block;
-    font-size: 11px;
-    font-weight: 600;
-    padding: 2px 8px;
-    border-radius: var(--radius-pill);
-    white-space: nowrap;
-}
-
+   Indexers tab (Off / Idle / ✓ N items / ✗ Error). The label recipe
+   (badges.css); these are its colors. */
 .rss-pill-off {
-    background: rgba(var(--text-dim-rgb), 0.18);
-    color: var(--text-dim);
+    --tag-rgb: var(--text-dim-rgb);
 }
 
 .rss-pill-idle {
-    background: rgba(var(--blue-rgb), 0.16);
-    color: var(--blue);
+    --tag-rgb: var(--blue-rgb);
 }
 
 .rss-pill-ok {
-    background: rgba(var(--green-rgb), 0.16);
-    color: var(--green);
+    --tag-rgb: var(--green-rgb);
 }
 
 .rss-pill-error {
-    background: rgba(var(--red-rgb), 0.16);
-    color: var(--red);
+    --tag-rgb: var(--red-rgb);
 }
-
-
 
 /* ─── API Keys (issue #114) ──────────────────────────────────────
    Card-grid layout matching the Download Clients + Notification
@@ -1293,17 +1029,6 @@
    chips it grants, last-used / created meta, an enable/disable
    switch, and a corner × delete. The "+ Create API key" tile at
    the end opens the create modal. */
-.api-keys-section-header {
-    margin-bottom: 16px;
-}
-
-.api-keys-section-header .settings-section-hint {
-    margin: 4px 0 0;
-    color: var(--text-dim);
-    font-size: 13px;
-    line-height: 1.5;
-}
-
 .api-keys-list {
     margin-top: 4px;
 }
@@ -1370,26 +1095,17 @@
 
 .api-key-status-pill {
     flex-shrink: 0;
-    padding: 2px 8px;
-    border-radius: var(--radius-pill);
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    line-height: 1.4;
 }
 
 /* Match the notif/dc/indexer status pill palette so the page reads
    as one family of cards. the palette green on
    a 0.18-alpha tint, with the dim variant for disabled. */
 .api-key-status-pill-on {
-    color: var(--green);
-    background: rgba(var(--green-rgb), 0.18);
+    --tag-rgb: var(--green-rgb);
 }
 
 .api-key-status-pill-off {
-    color: var(--text-dim);
-    background: rgba(var(--text-dim-rgb), 0.18);
+    --tag-rgb: var(--text-dim-rgb);
 }
 
 .api-key-card-scopes {
@@ -1399,13 +1115,7 @@
 }
 
 .api-key-scope-chip {
-    padding: 2px 8px;
-    border-radius: var(--radius-sm);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.1);
-    border: 1px solid rgba(var(--accent-rgb), 0.2);
+    --tag-rgb: var(--accent-rgb);
 }
 
 .api-key-card-meta {
@@ -1523,7 +1233,7 @@
     height: 18px;
     background: var(--bg-elevated);
     border: 1px solid var(--border);
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-sm);
     transition: background 0.15s, border-color 0.15s;
 }
 
@@ -1534,7 +1244,7 @@
     width: 14px;
     height: 14px;
     background: var(--text-dim);
-    border-radius: var(--radius-pill);
+    border-radius: calc(var(--radius-sm) - 2px);
     transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.15s;
 }
 
@@ -1589,7 +1299,7 @@
 /* Both step containers (form / reveal) need to flex into the
    parent .modal's flex column AND own their own scroll area, so a
    long form (or a future reveal screen) doesn't push the
-   modal-footer off the bottom edge of the 80vh-capped modal.
+   modal-footer off the bottom edge of the 90vh-capped modal.
    `min-height: 0` is the load-bearing flex incantation that lets
    the child shrink below its intrinsic content size; without it
    `overflow-y: auto` does nothing because the child is sized to
@@ -1605,6 +1315,16 @@
        reads opaque. */
     display: flex;
     flex-direction: column;
+}
+
+/* One step shows at a time, and which one is read off the page: the
+   result step is empty until the server answers a create with the new
+   key (`.api-keys-reveal`), and from then on it shows and the form
+   does not. No script flips anything; settings.js only empties the
+   result step when the dialog opens again. */
+#api-keys-create-result-step:not(:has(> .api-keys-reveal)),
+#api-keys-create-modal:has(#api-keys-create-result-step > .api-keys-reveal) #api-keys-create-form-step {
+    display: none;
 }
 
 #api-keys-create-form-step > form {
@@ -1725,7 +1445,7 @@
 }
 
 .api-keys-scope-tile:hover {
-    border-color: var(--border-accent, var(--accent));
+    border-color: var(--border-accent);
     background: rgba(var(--accent-rgb), 0.04);
 }
 
@@ -1800,27 +1520,10 @@
 
 .api-keys-scope-tile-tag {
     margin-left: auto;
-    padding: 2px 7px;
-    border-radius: var(--radius-pill);
-    font-size: 10px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-dim);
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid var(--border);
-}
-
-.api-keys-scope-tile-tag-live {
-    color: var(--green);
-    background: rgba(var(--green-rgb), 0.1);
-    border-color: rgba(var(--green-rgb), 0.3);
 }
 
 .api-keys-scope-tile-tag-warn {
-    color: var(--yellow);
-    background: rgba(var(--yellow-rgb), 0.1);
-    border-color: rgba(var(--yellow-rgb), 0.3);
+    --tag-rgb: var(--yellow-rgb);
 }
 
 .api-keys-scope-tile-desc {
@@ -1832,27 +1535,6 @@
 /* ─── Plaintext reveal ─────────────────────────────────────────── */
 .api-keys-reveal {
     padding: 20px 24px 16px;
-}
-
-.api-keys-reveal-warning {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    padding: 12px 14px;
-    margin-bottom: 16px;
-    background: rgba(var(--yellow-rgb), 0.08);
-    border: 1px solid rgba(var(--yellow-rgb), 0.3);
-    border-left-width: 3px;
-    border-radius: var(--radius);
-    color: var(--text);
-    font-size: 13px;
-    line-height: 1.5;
-}
-
-.api-keys-reveal-warning svg {
-    color: var(--yellow);
-    flex-shrink: 0;
-    margin-top: 2px;
 }
 
 .api-keys-reveal-key-row {
@@ -1900,10 +1582,14 @@
     color: var(--green);
 }
 
-/* ── File naming (issue #124) ─────────────────────────────────────── */
+/* ── File naming (issue #124) ───────────────────────────────────────
+   Sizes here were in rem, which is 16px whatever the page's own text
+   size is, so they fell between the app's steps: the sample and the
+   token table at 13.6px, the Tokens line at 14.4px. They are the mono
+   field's 13px now, and the spacing is in px like everywhere else. */
 .naming-input-row {
     display: flex;
-    gap: 0.5rem;
+    gap: 8px;
     align-items: center;
 }
 .naming-input-row input {
@@ -1914,9 +1600,9 @@
 }
 .naming-preview {
     font-family: var(--font-mono);
-    font-size: 0.85rem;
+    font-size: 13px;
     color: var(--text-dim);
-    margin-top: 0.35rem;
+    margin-top: 6px;
     word-break: break-all;
 }
 .naming-preview:empty {
@@ -1927,27 +1613,44 @@
 }
 .naming-path {
     font-family: var(--font-mono);
-    font-size: 0.85rem;
+    font-size: 13px;
     color: var(--text);
     background: var(--bg-elevated);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    padding: 0.5rem 0.75rem;
+    padding: 8px 12px;
     word-break: break-all;
     min-height: 1.2em;
 }
+/* File naming in the setting list (forms.css): a template is longer
+   than the control column, so this card's rows are stacked: the name,
+   the field at the card's width, its sample, the hint. */
+.setting-list #naming-settings .form-group {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 6px;
+}
+
+.setting-list #naming-settings .form-group > * {
+    grid-column: 1;
+    grid-row: auto;
+}
+
+.setting-list #naming-settings .form-group > label {
+    padding-top: 0;
+}
+
 .naming-tokens summary {
     cursor: pointer;
     color: var(--text-dim);
-    font-size: 0.9rem;
+    font-size: 13px;
 }
 .naming-token-table {
-    margin-top: 0.5rem;
-    font-size: 0.85rem;
+    margin-top: 8px;
+    font-size: 13px;
     border-collapse: collapse;
 }
 .naming-token-table td {
-    padding: 0.2rem 0.75rem 0.2rem 0;
+    padding: 3px 12px 3px 0;
     vertical-align: top;
     color: var(--text-dim);
 }
@@ -1976,5 +1679,15 @@
 
 /* First-run library step (/setup/library): one column of settings
    cards, read top to bottom. */
-.setup-library { max-width: 760px; margin-inline: auto; }
+.setup-library { max-width: 760px; }
 .setup-library > .cf-section-desc { margin-bottom: 20px; }
+
+/* Settings → General → About: each kind of bundled thing (fonts, data,
+   libraries) on a line of its own in the Licenses row. */
+.license-line {
+    display: block;
+}
+
+.license-line + .license-line {
+    margin-top: 2px;
+}

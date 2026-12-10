@@ -172,7 +172,7 @@ async fn check_api_key(
     if expected.is_empty() || crate::services::sanitize::is_placeholder(&expected) {
         return Err(err_json(
             StatusCode::SERVICE_UNAVAILABLE,
-            "autobrr webhook is disabled — generate an API key in Settings → Connections",
+            "autobrr webhook is disabled — generate an API key in Settings → Indexers",
         ));
     }
     let provided = headers

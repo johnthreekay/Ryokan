@@ -1,5 +1,11 @@
 //! TTL sweep for stale `pending_grabs` rows (issue #83).
 //!
+//! The picker now cancels a preview itself whenever it is closed
+//! without Confirm, or its page goes away (`POST /api/grab/cancel`),
+//! so the rows this sweep still finds are the ones whose browser
+//! could not say so: it died, or lost the network. What follows is
+//! what happens to those.
+//!
 //! Implements plan decision #3's "auto-commit on walkaway" shape:
 //! when a modal's heartbeat lapses, the torrent is still a user-
 //! intended download (they hit Grab), so we resume it with every
@@ -28,9 +34,9 @@ use std::time::Duration;
 use crate::AppState;
 use crate::models::pending_grabs;
 
-/// Tick interval for the TTL sweep. Matches plan decision #3's "1
-/// minute TTL + 1 minute sweep" shape so the worst-case auto-commit
-/// latency is `HEARTBEAT_TTL_SECS + SWEEP_INTERVAL ≈ 2 minutes`.
+/// Tick interval for the TTL sweep. The worst-case auto-commit
+/// latency is `HEARTBEAT_TTL_SECS + SWEEP_INTERVAL`, about three and a
+/// half minutes (see the TTL's own comment for why it is 150 s).
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Run one sweep pass. Separate from the interval loop so tests can

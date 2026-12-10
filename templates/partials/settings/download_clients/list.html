@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 {# Card grid + add tile + shared edit/add modal. Each card click
    fetches the edit form into the modal body; the "+ Add" tile
    fetches the add form into the same body. Save returns the
@@ -123,18 +124,9 @@
        (Add or Edit). Initial render is the Add form so a section-
        partial swap (after a successful save) leaves the modal at
        display:none with the right body for the next Add click. #}
-    <div class="modal-backdrop" id="dc-modal" style="display:none"
-         role="dialog" aria-modal="true" aria-labelledby="dc-modal-title">
-        <div class="modal" style="max-width: 640px">
-            <div class="modal-header">
-                <h3 id="dc-modal-title">Add download client</h3>
-                <button class="btn-icon" type="button" onclick="closeDownloadClientModal()" aria-label="Close">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                </button>
-            </div>
+    {% call ui::modal("dc-modal", "Add download client", box_class = "modal-lg") %}
             <div id="dc-modal-body">
 {%~ include "partials/settings/download_clients/add_form_body.html" ~%}
             </div>
-        </div>
-    </div>
+    {% endcall %}
 </div>
