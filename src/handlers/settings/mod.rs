@@ -18,6 +18,7 @@ use crate::services::{
     jellyfin::{JellyfinClient, MediaServerKind},
     logger,
     source::Source,
+    theme,
 };
 
 pub mod autobrr_key;
@@ -146,6 +147,8 @@ struct SettingsTemplate {
     config: config::Config,
     /// Settings → General → File naming (#124).
     naming: NamingPanel,
+    /// Settings → General → Display → Theme.
+    theme_picker: theme::Picker,
     groups: Vec<group_source_map::GroupSourceEntry>,
     suggestions: Vec<group_source_map::GroupSuggestion>,
     custom_formats: Vec<CustomFormatView>,
@@ -719,6 +722,10 @@ pub struct GeneralForm {
     backup_retention_count: i64,
     #[serde(default)]
     backup_include_artwork: Option<String>,
+    /// The theme's id (`services::theme`). Not a field of `Config`:
+    /// absent keeps the one in force.
+    #[serde(default)]
+    theme: Option<String>,
 }
 
 fn default_backup_retention_count() -> i64 {
@@ -749,6 +756,8 @@ pub struct GeneralFormPartial {
     pub config: config::Config,
     /// Settings → General → File naming (#124).
     pub naming: NamingPanel,
+    /// Settings → General → Display → Theme.
+    pub theme_picker: theme::Picker,
     pub message: Option<String>,
     pub warning: Option<String>,
     pub error: Option<String>,
@@ -1095,6 +1104,7 @@ async fn build_settings_template(
         tab: normalize_settings_tab(tab),
         naming: naming_panel(&cfg),
         config: cfg,
+        theme_picker: theme::picker().await,
         groups,
         suggestions,
         custom_formats,
@@ -1784,6 +1794,7 @@ pub async fn settings_submit(
             tab: active_tab,
             naming: naming_panel(&cfg),
             config: cfg,
+            theme_picker: theme::picker().await,
             groups,
             suggestions,
             custom_formats,
@@ -1886,6 +1897,7 @@ pub async fn settings_submit(
         tab: active_tab,
         naming: naming_panel(&cfg),
         config: cfg,
+        theme_picker: theme::picker().await,
         groups,
         suggestions,
         custom_formats,
@@ -2068,6 +2080,16 @@ pub async fn settings_general_submit(
     // page. They were one message in one banner.
     let mut notices = vec!["Settings saved.".to_string()];
     let mut warnings: Vec<String> = Vec::new();
+    // The theme, when the form names another than the one in force. A
+    // name that is no theme (its file was taken out of the folder
+    // between the page and the save) is said and the old one stays.
+    if let Some(id) = form.theme.as_deref().map(str::trim)
+        && !id.is_empty()
+        && id != theme::current().id
+        && let Err(e) = theme::choose(&state.db, id).await
+    {
+        warnings.push(e);
+    }
     if !cfg.media_root.is_empty() && !std::path::Path::new(&cfg.media_root).is_dir() {
         warnings.push(format!(
             "The media root '{}' is not accessible.",
@@ -2302,6 +2324,7 @@ async fn general_render(
             GeneralFormPartial {
                 naming: naming_panel(&cfg),
                 config: cfg,
+                theme_picker: theme::picker().await,
                 message,
                 warning,
                 error,

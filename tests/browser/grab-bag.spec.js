@@ -1,7 +1,9 @@
 // Phase 1.5 grab-bag (issue #129) browser tests.
 //
-// Two patterns under test:
+// Three things under test:
 //
+// - **The Episodes column** of History and the Blocklist: a grab's
+//   episodes as labels, one a run.
 // - **Row removal** (blocklist-remove): same shape as the Phase 1
 //   settings deletes: confirm modal, click Yes, row stripped. Drives the
 //   real `/downloads?tab=blocklist` page so any drift between the row
@@ -76,6 +78,53 @@ test('blocklist_remove_swaps_row_out_in_browser', async ({ app, page }) => {
     'blockhash-1',
   );
   expect(remaining[0].n, 'row must actually be gone from the DB').toBe(0);
+});
+
+test('history_and_blocklist_show_episodes_as_labels', async ({ app, page }) => {
+  // The Episodes column is the labels the Wanted page and the Calendar
+  // use, one a run of episodes, and never a line of bare numbers.
+  const seriesId = await app.seed('series', { anilist_id: 9002, title: 'Label Anime' });
+  await app.sql(
+    'INSERT INTO grabbed_torrents (series_id, hash, torrent_name, episode_numbers, state) VALUES ' +
+      "(?, 'label-1', 'Label.Single', '[5]', 'imported'), " +
+      "(?, 'label-2', 'Label.Pack', '[1,2,3,4,5,6,7,8,9,10,11,12]', 'imported'), " +
+      "(?, 'label-3', 'Label.Picked', '[7,1,2,3]', 'pending'), " +
+      "(?, 'label-4', 'Label.Nothing', '[]', 'imported'), " +
+      "(?, 'label-5', 'Label.Blocked', '[3,4]', 'failed')",
+    seriesId,
+    seriesId,
+    seriesId,
+    seriesId,
+    seriesId,
+  );
+
+  await page.goto('/downloads?tab=history');
+  const cellOf = (table, name) =>
+    page.locator(`${table} tbody tr`, { hasText: name }).locator('.act-col-eps');
+  await expect(cellOf('#history-table', 'Label.Single').locator('.tag')).toHaveText(['E05']);
+  // A pack is one label, not twelve numbers.
+  await expect(cellOf('#history-table', 'Label.Pack').locator('.tag')).toHaveText(['E01-E12']);
+  // Episodes picked apart: a label each, in order, a run folded.
+  await expect(cellOf('#history-table', 'Label.Picked').locator('.tag')).toHaveText([
+    'E01-E03',
+    'E07',
+  ]);
+  // Nothing in the cell but its labels, and they stand apart.
+  await expect(cellOf('#history-table', 'Label.Picked')).toHaveText('E01-E03E07');
+  const gap = await cellOf('#history-table', 'Label.Picked').evaluate((cell) => {
+    const [a, b] = [...cell.querySelectorAll('.tag')].map((t) => t.getBoundingClientRect());
+    return Math.max(b.left - a.right, b.top - a.bottom);
+  });
+  // 4px, give or take a rounded fraction of a pixel.
+  expect(gap, 'the gap between two labels').toBeGreaterThanOrEqual(3.5);
+  // A grab that names no episode has an empty cell.
+  await expect(cellOf('#history-table', 'Label.Nothing').locator('.tag')).toHaveCount(0);
+  await expect(cellOf('#history-table', 'Label.Nothing')).toHaveText('');
+
+  await page.goto('/downloads?tab=blocklist');
+  await expect(cellOf('#blocklist-table', 'Label.Blocked').locator('.tag')).toHaveText([
+    'E03-E04',
+  ]);
 });
 
 test('jellyfin_test_renders_failure_message_in_browser', async ({ page }) => {

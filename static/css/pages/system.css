@@ -163,7 +163,7 @@
 }
 
 .log-badge-trace {
-    --tag-rgb: var(--text-dim-rgb);
+    --tag-color: var(--text-dim);
 }
 
 .rss-stat-row {
@@ -171,7 +171,7 @@
     justify-content: space-between;
     gap: 16px;
     padding: 6px 0;
-    border-bottom: 1px solid rgba(255,255,255,0.04);
+    border-bottom: 1px solid color-mix(in srgb, var(--text-bright) 4%, transparent);
 }
 
 .rss-stat-row span {
@@ -221,16 +221,16 @@
 }
 
 .rss-decision-grabbed {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
 }
 
 .rss-decision-rejected,
 .rss-decision-error {
-    --tag-rgb: var(--red-rgb);
+    --tag-color: var(--red);
 }
 
 .rss-decision-skipped {
-    --tag-rgb: var(--blue-rgb);
+    --tag-color: var(--blue);
 }
 
 /* The task table's columns (the results table's layout is fixed, so
@@ -509,10 +509,10 @@
     white-space: nowrap;
 }
 .notif-status-pill-ok {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
 }
 .notif-status-pill-disabled {
-    --tag-rgb: var(--text-dim-rgb);
+    --tag-color: var(--text-dim);
 }
 
 /* Kind badge — webhook / discord / script. Faint background tint so the
@@ -522,13 +522,13 @@
     flex-shrink: 0;
 }
 .notif-kind-pill-discord {
-    --tag-rgb: var(--blue-rgb);
+    --tag-color: var(--blue);
 }
 .notif-kind-pill-webhook {
-    --tag-rgb: var(--accent-rgb);
+    --tag-color: var(--accent);
 }
 .notif-kind-pill-script {
-    --tag-rgb: var(--orange-rgb);
+    --tag-color: var(--orange);
 }
 
 /* Corner × delete action. Test is modal-only; both DC and
@@ -556,7 +556,7 @@
 .notif-card-add:hover {
     color: var(--accent);
     border-color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.04);
+    background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 .notif-card-add-icon {
     font-size: 28px;

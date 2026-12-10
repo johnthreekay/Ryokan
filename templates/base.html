@@ -1,4 +1,5 @@
 {% import "ui.html" as ui %}
+{%- let theme = crate::services::theme::current() -%}
 <!DOCTYPE html>
 {# `data-title-language` rendered server-side onto <html> so the
    matching `.title-option[data-title-lang="X"]` CSS rule applies
@@ -10,7 +11,7 @@
    of always flashing English-then-real-language as it did before.
    Pattern borrowed from simple-login/app's `data-theme` cookie
    handoff: server is the authoritative source on cold load. #}
-<html lang="en"{% if !title_language.is_empty() %} data-title-language="{{ title_language }}"{% endif %}>
+<html lang="en" data-theme="{{ theme.id }}"{% if !title_language.is_empty() %} data-title-language="{{ title_language }}"{% endif %}>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -26,28 +27,13 @@
        forward (no localStorage snapshot), which is what the htmx 2
        history-cache-off flag used to ask for. #}
     <meta name="htmx-config" content='{"noSwap":[204,304,"4xx","5xx"],"defaultTimeout":0}'>
-    {# Tells the browser to use dark variants for the default UA chrome
-       (scrollbars, form controls, focus rings) before any of our CSS
-       loads. Without this hint, the user briefly sees white scrollbars
-       on a dark page during the flash window between first paint and
-       full external CSS application. #}
-    <meta name="color-scheme" content="dark">
     <title>Ryokan{% block title %}{% endblock %}</title>
     {% include "partials/shell/favicon.html" %}
-    {# Critical inline CSS — paint background + base text color + body
-       font on the *very first paint*, before any external stylesheet
-       has finished arriving. Five render-blocking `<link>` tags + a
-       body-opening inline script (the title-language guard below)
-       leave a perceptible gap where the page would otherwise paint
-       white-on-default-serif before flipping to its real dark theme.
-       Keep this block tiny (< 1 KB) — anything beyond bg+font is just
-       extra bytes blocking the network round-trip for the real CSS.
-       Values mirror `:root` in `static/css/base.css`; if you re-theme
-       the dark palette there, mirror the bg + text changes here too. #}
-    <style>
-        html { background: #0f0f13; color: #d4d4e0; color-scheme: dark; }
-        body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 15px; line-height: 1.5; }
-    </style>
+    {# The theme's color scheme, fill and text color, for the first
+       paint: five render-blocking `<link>` tags and a body-opening
+       inline script leave a gap in which the page would otherwise
+       paint white. #}
+    {% include "partials/shell/theme_first_paint.html" %}
     <link rel="stylesheet" href="/static/css/base.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/topbar.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/forms.css?v={{ crate::asset_version() }}">
@@ -84,6 +70,37 @@
     <link rel="stylesheet" href="/static/css/pages/series.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/pages/settings.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/pages/system.css?v={{ crate::asset_version() }}">
+    {% include "partials/shell/theme_stylesheet.html" %}
+    {# How much wider `100vw` is than the page, for the bars that run
+       the full width of it (`--bleed-w`, base.css). CSS has no name
+       for that, and browsers differ: `100vw` counts the window's
+       scrollbar in most of them, and leaves it out in Chrome since
+       145 when the scrollbar's column is always kept, as it is here.
+       So both are measured, off one element fixed across the window:
+       its width as `100vw`, and its width from edge to edge, which is
+       the page's. Here, after the stylesheets, so the answer is known
+       before anything is drawn; a zoom changes it and fires `resize`.
+       The head is not swapped by a boosted navigation, so this runs
+       once a page load and the value stays on `<html>`. #}
+    <script>
+    (function () {
+        var root = document.documentElement;
+        function measure() {
+            var probe = document.createElement('div');
+            probe.style.cssText = 'position:fixed;top:0;left:0;height:0;visibility:hidden;pointer-events:none;width:100vw';
+            root.appendChild(probe);
+            var unit = probe.getBoundingClientRect().width;
+            probe.style.width = 'auto';
+            probe.style.right = '0';
+            var page = probe.getBoundingClientRect().width;
+            root.removeChild(probe);
+            var over = unit - page;
+            root.style.setProperty('--scrollbar-w', (over > 0 && over < 40 ? over : 0) + 'px');
+        }
+        measure();
+        window.addEventListener('resize', measure);
+    })();
+    </script>
 </head>
 <body hx-boost:inherited="true">
     {# `hx-boost:inherited="true"` on `<body>` opts every plain `<a>`

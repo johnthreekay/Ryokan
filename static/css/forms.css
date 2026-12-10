@@ -85,22 +85,19 @@ summary:not(.score-badge) {
 }
 
 /* A control that stays smaller than the tap size where it sits (the X
-   on a toast, a tab inside the segmented control's frame, a score that
-   opens its breakdown) is pressed through a box of the tap size
-   centered on it. With a mouse the box is the control's own. A tick
+   on a toast, a score that opens its breakdown) is pressed through a
+   box of the tap size centered on it. With a mouse the box is the control's own. A tick
    box that has no label (Library Import's row and file boxes, each
    alone in a form that posts it) has the same box as its `::before`;
    the tick is its `::after`. */
 .ryokan-toast-close,
 .ryokan-toast-count,
-.calendar-range-tab,
 .score-details > summary {
     position: relative;
 }
 
 .ryokan-toast-close::after,
 .ryokan-toast-count::after,
-.calendar-range-tab::after,
 .score-details > summary::after,
 .import-row-check input[type="checkbox"]::before,
 .import-files input[type="checkbox"]::before {
@@ -201,6 +198,15 @@ summary:not(.score-badge) {
    ticked looked ready to press. Same treatment as `.btn-grab`. */
 .btn:disabled { opacity: 0.6; cursor: default; }
 
+/* A link drawn as a button has no `disabled`: while it has nowhere to
+   go it says so with `aria-disabled` and takes no press (the iCal
+   dialog's Subscribe before the feed's address is known). */
+a.btn[aria-disabled="true"] {
+    opacity: 0.6;
+    cursor: default;
+    pointer-events: none;
+}
+
 .btn-primary {
     background: var(--accent);
     color: var(--bg);
@@ -244,12 +250,12 @@ summary:not(.score-badge) {
 .btn-danger:hover { background: var(--red-hover); }
 
 .btn-danger-quiet {
-    background: rgba(var(--red-rgb), 0.12);
+    background: color-mix(in srgb, var(--red) 12%, transparent);
     color: var(--red);
-    border: 1px solid rgba(var(--red-rgb), 0.3);
+    border: 1px solid color-mix(in srgb, var(--red) 30%, transparent);
 }
 
-.btn-danger-quiet:hover { background: rgba(var(--red-rgb), 0.22); }
+.btn-danger-quiet:hover { background: color-mix(in srgb, var(--red) 22%, transparent); }
 
 .btn-success { background: var(--green); color: var(--bg); }
 
@@ -265,7 +271,7 @@ summary:not(.score-badge) {
    the destructive intent is obvious; full hover treatment too so
    the button doesn't look stuck in a non-interactive state. */
 .btn-grab.btn-cancel { border-color: var(--red); color: var(--red); }
-.btn-grab.btn-cancel:hover { background: rgba(var(--red-rgb), 0.15); }
+.btn-grab.btn-cancel:hover { background: color-mix(in srgb, var(--red) 15%, transparent); }
 
 /* A notice on a page: something is off, wrong or worth knowing, and
    stays so until it is dealt with (RSS is off, a client did not
@@ -410,12 +416,12 @@ summary:not(.score-badge) {
 .icon-btn:hover:not(:disabled),
 .monitor-all-btn:hover:not(:disabled) {
     color: var(--text-bright);
-    background: rgba(var(--text-bright-rgb), 0.08);
+    background: color-mix(in srgb, var(--text-bright) 8%, transparent);
 }
 
 .btn-icon-danger:hover {
     color: var(--red);
-    background: rgba(var(--red-rgb), 0.12);
+    background: color-mix(in srgb, var(--red) 12%, transparent);
 }
 
 .btn-icon:focus-visible,
@@ -458,7 +464,7 @@ summary:not(.score-badge) {
    it reads the same on whatever the bar is painted with. */
 .btn-flat:hover:not(:disabled),
 .btn-flat[aria-expanded="true"] {
-    background: rgba(var(--text-bright-rgb), 0.08);
+    background: color-mix(in srgb, var(--text-bright) 8%, transparent);
     color: var(--text-bright);
 }
 
@@ -473,6 +479,27 @@ summary:not(.score-badge) {
 .btn-flat[aria-pressed="true"],
 .btn-flat[aria-pressed="true"]:hover:not(:disabled) {
     color: var(--accent);
+}
+
+/* A flat button that has become the one thing to press (Settings'
+   Save while the form holds an unsaved change): the primary button's
+   fill, in the flat button's own box. It is a class beside `btn-flat`
+   and not `btn-primary` in its place, because the two are laid out
+   differently (a flat button at a bar's end is pulled into the bar's
+   padding, and keeps its narrow padding on a phone), so swapping one
+   for the other moved the button sideways as it turned. */
+.btn-flat.btn-flat-primary,
+.btn-flat.btn-flat-primary:hover:not(:disabled) {
+    background: var(--accent);
+    color: var(--bg);
+}
+
+.btn-flat.btn-flat-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+}
+
+.btn-flat.btn-flat-primary:focus-visible {
+    outline-offset: 2px;
 }
 
 /* A flat button that destroys something (the series page's Delete,
@@ -658,7 +685,7 @@ a.btn-flat-danger:hover { color: var(--red); }
 }
 
 .setting-row input[type="checkbox"][hx-post]:checked {
-    background: rgba(var(--accent-rgb), 0.2);
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
     border-color: var(--accent);
 }
 
@@ -1026,7 +1053,6 @@ a.btn-flat-danger:hover { color: var(--red); }
 
 .checkbox-row input[type="checkbox"],
 .setting-row input[type="checkbox"],
-.calendar-toggle-filter input[type="checkbox"],
 .cf-export-check input[type="checkbox"],
 .import-files input[type="checkbox"],
 .import-row-check input[type="checkbox"],
@@ -1056,7 +1082,6 @@ a.btn-flat-danger:hover { color: var(--red); }
 
 .checkbox-row input[type="checkbox"]:checked,
 .setting-row input[type="checkbox"]:checked,
-.calendar-toggle-filter input[type="checkbox"]:checked,
 .cf-export-check input[type="checkbox"]:checked,
 .import-files input[type="checkbox"]:checked,
 .import-row-check input[type="checkbox"]:checked,
@@ -1070,7 +1095,6 @@ a.btn-flat-danger:hover { color: var(--red); }
 
 .checkbox-row input[type="checkbox"]:checked::after,
 .setting-row input[type="checkbox"]:checked::after,
-.calendar-toggle-filter input[type="checkbox"]:checked::after,
 .cf-export-check input[type="checkbox"]:checked::after,
 .import-files input[type="checkbox"]:checked::after,
 .import-row-check input[type="checkbox"]:checked::after,
@@ -1456,7 +1480,7 @@ select::-ms-expand {
     background: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 8px 24px color-mix(in srgb, var(--shadow-color) 35%, transparent);
 }
 
 .dropdown-menu[hidden] { display: none; }

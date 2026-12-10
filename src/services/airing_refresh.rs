@@ -24,6 +24,7 @@
 //! the read side.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use sqlx::Row;
@@ -39,17 +40,24 @@ use crate::services::anilist::airing_schedules;
 /// out are typically TBA / placeholder and shift before they fire.
 const FORWARD_WINDOW_DAYS: i64 = 90;
 
-/// Past-window. Calendar's `this_week` view only needs +0 days,
-/// but allowing a small back-window means past episodes that
-/// shifted to "today" still render correctly when their original
-/// stamp was a few hours behind.
+/// How far back an ordinary sweep asks AniList. A day is enough to
+/// catch an episode whose time moved after it was stamped; what aired
+/// before that is in the table already and does not change.
 const BACKWARD_WINDOW_DAYS: i64 = 1;
 
-/// How long to retain past airings in the DB before pruning. Two
-/// weeks is enough for the calendar's "this week" / "next week"
-/// views to never see a hole, plus a buffer for anyone hitting a
-/// stale URL.
-const RETAIN_PAST_DAYS: i64 = 14;
+/// How long past airings are kept, and how far back the schedule is
+/// asked for when there is a past to fill in ([`LOOKED_BACK`]). The
+/// calendar pages back through weeks and months, so a year: the table
+/// holds four numbers a row, and a row goes with its series.
+const RETAIN_PAST_DAYS: i64 = 365;
+
+/// Set once a sweep of the whole library has asked for the kept year
+/// and got an answer. Until then (the first sweep after a start) the
+/// sweep asks that far back, which fills in the months before an
+/// upgrade, when two weeks were kept, and whatever a stretch of failed
+/// sweeps missed. In memory on purpose: a start is rare, and the wide
+/// question costs a few more pages of one query.
+static LOOKED_BACK: AtomicBool = AtomicBool::new(false);
 
 /// Process-wide lock so the supervised loop and a manual refresh
 /// trigger don't run side-by-side and double-stamp / 429 the AL
@@ -83,13 +91,53 @@ impl RefreshSummary {
 /// trigger handler), so internally we don't try_lock again.
 pub async fn refresh_all(db: &SqlitePool) -> Result<RefreshSummary, String> {
     let series = load_series_ids(db).await?;
-    refresh_inner(db, &series).await
+    let wide = !LOOKED_BACK.load(Ordering::Relaxed);
+    let summary = refresh_inner(db, &series, back_window(wide)).await?;
+    if wide && summary.al_failures == 0 {
+        LOOKED_BACK.store(true, Ordering::Relaxed);
+    }
+    Ok(summary)
+}
+
+/// The stretches of time one refresh asks AniList for, as the query's
+/// two bounds (both exclusive). The first is the usual one, a day back
+/// to [`FORWARD_WINDOW_DAYS`] ahead. A refresh that looks further back
+/// asks for the rest in slices of the same length, newest first, so no
+/// question is bigger than the usual one: `fetch_airing_schedules`
+/// gives up past 50 pages, and a year of a large library in one
+/// question would be over that on every sweep. A slice's upper bound
+/// is a second past the next one's lower bound, so an airing on the
+/// boundary is in exactly one of them.
+fn windows(now: i64, back_days: i64) -> Vec<(i64, i64)> {
+    const DAY: i64 = 86_400;
+    let slice = (BACKWARD_WINDOW_DAYS + FORWARD_WINDOW_DAYS) * DAY;
+    let recent = now - BACKWARD_WINDOW_DAYS.min(back_days) * DAY;
+    let oldest = now - back_days * DAY;
+    let mut out = vec![(recent, now + FORWARD_WINDOW_DAYS * DAY)];
+    let mut end = recent;
+    while end > oldest {
+        let start = (end - slice).max(oldest);
+        out.push((start, end + 1));
+        end = start;
+    }
+    out
+}
+
+/// Days before now a refresh asks AniList for.
+fn back_window(whole_past: bool) -> i64 {
+    if whole_past {
+        RETAIN_PAST_DAYS
+    } else {
+        BACKWARD_WINDOW_DAYS
+    }
 }
 
 /// Refresh airings for a single series. Used by the library add
 /// path so freshly-added series show up in the calendar without
-/// waiting for the next 12h tick. Quiet on AL failures — the
-/// background task will pick the series up on its next sweep.
+/// waiting for the next 12h tick. Asks for the whole kept past, so a
+/// series added mid-season is on the weeks it already aired in. Quiet
+/// on AL failures — the background task will pick the series up on
+/// its next sweep.
 pub async fn refresh_for_series(db: &SqlitePool, series_id: i64) -> Result<RefreshSummary, String> {
     let row: Option<i64> =
         sqlx::query_scalar("SELECT anilist_id FROM series WHERE id = ? AND anilist_id > 0")
@@ -110,6 +158,7 @@ pub async fn refresh_for_series(db: &SqlitePool, series_id: i64) -> Result<Refre
             id: series_id,
             anilist_id: anilist_id as i32,
         }],
+        back_window(true),
     )
     .await
 }
@@ -139,7 +188,11 @@ async fn load_series_ids(db: &SqlitePool) -> Result<Vec<SeriesRef>, String> {
     Ok(out)
 }
 
-async fn refresh_inner(db: &SqlitePool, series: &[SeriesRef]) -> Result<RefreshSummary, String> {
+async fn refresh_inner(
+    db: &SqlitePool,
+    series: &[SeriesRef],
+    back_days: i64,
+) -> Result<RefreshSummary, String> {
     let mut summary = RefreshSummary {
         series_scanned: series.len(),
         ..Default::default()
@@ -150,23 +203,22 @@ async fn refresh_inner(db: &SqlitePool, series: &[SeriesRef]) -> Result<RefreshS
         return Ok(summary);
     }
 
-    let now = crate::services::datetime::now_unix();
-    let from = now - BACKWARD_WINDOW_DAYS * 86_400;
-    let to = now + FORWARD_WINDOW_DAYS * 86_400;
-
+    // The usual window first, then the past a slice at a time. A
+    // slice that fails ends the asking, and what came back before it
+    // is still written: rows are upserted one by one, so a part of
+    // the answer is safe to keep.
     let ids: Vec<i32> = series.iter().map(|s| s.anilist_id).collect();
-    let schedules = match airing_schedules::fetch_airing_schedules(&ids, from, to).await {
-        Ok(s) => s,
-        Err(e) => {
-            // Surface the AL failure in the summary but don't abort
-            // the prune step — old rows should still age out even
-            // if we couldn't fetch new ones.
-            summary.al_failures = 1;
-            tracing::warn!(target: "ryokan::airing_refresh", "airingSchedules fetch failed: {e}");
-            summary.airings_pruned = prune(db).await.unwrap_or(0);
-            return Ok(summary);
+    let mut schedules = Vec::new();
+    for (from, to) in windows(crate::services::datetime::now_unix(), back_days) {
+        match airing_schedules::fetch_airing_schedules(&ids, from, to).await {
+            Ok(mut found) => schedules.append(&mut found),
+            Err(e) => {
+                summary.al_failures = 1;
+                tracing::warn!(target: "ryokan::airing_refresh", "airingSchedules fetch failed: {e}");
+                break;
+            }
         }
-    };
+    }
 
     // Group the flat schedule list by AL id so we can run one
     // upsert transaction per series.
@@ -256,6 +308,36 @@ mod tests {
         // No AL fetch, no upsert, no failure.
         assert_eq!(summary.airings_upserted, 0);
         assert_eq!(summary.al_failures, 0);
+    }
+
+    #[test]
+    fn a_refresh_looks_back_a_day_or_the_kept_year() {
+        assert_eq!(back_window(false), 1);
+        assert_eq!(back_window(true), RETAIN_PAST_DAYS);
+        // What is asked for is never older than what is kept, or the
+        // prune would take it out again in the same sweep.
+        assert!(back_window(true) <= RETAIN_PAST_DAYS);
+    }
+
+    #[test]
+    fn the_past_is_asked_for_in_slices() {
+        const DAY: i64 = 86_400;
+        let now = 1_800_000_000;
+        // An ordinary sweep is one question.
+        assert_eq!(windows(now, 1), vec![(now - DAY, now + 90 * DAY)]);
+        // The kept year is that question and four more, newest first,
+        // each as long as the first, reaching back to the year's edge.
+        let wide = windows(now, RETAIN_PAST_DAYS);
+        assert_eq!(wide.len(), 5);
+        assert_eq!(wide[0], (now - DAY, now + 90 * DAY));
+        assert_eq!(wide[1], (now - 92 * DAY, now - DAY + 1));
+        assert_eq!(wide[4].0, now - RETAIN_PAST_DAYS * DAY);
+        for pair in wide.windows(2) {
+            // Bounds are exclusive: the later slice starts after the
+            // second the earlier one ends before.
+            assert_eq!(pair[0].0 + 1, pair[1].1);
+            assert!(pair[1].1 - pair[1].0 <= 91 * DAY + 1);
+        }
     }
 
     #[test]

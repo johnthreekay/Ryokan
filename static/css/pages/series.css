@@ -19,12 +19,12 @@
     width: 44px;
     height: 44px;
     border-radius: 50%;
-    background: rgba(var(--red-rgb), 0.12);
+    background: color-mix(in srgb, var(--red) 12%, transparent);
     color: var(--red);
     display: flex;
     align-items: center;
     justify-content: center;
-    border: 1px solid rgba(var(--red-rgb), 0.3);
+    border: 1px solid color-mix(in srgb, var(--red) 30%, transparent);
 }
 
 .remove-series-heading-text {
@@ -105,8 +105,8 @@
 .remove-series-final-warning {
     margin: 0;
     padding: 10px 12px;
-    background: rgba(var(--red-rgb), 0.08);
-    border: 1px solid rgba(var(--red-rgb), 0.25);
+    background: color-mix(in srgb, var(--red) 8%, transparent);
+    border: 1px solid color-mix(in srgb, var(--red) 25%, transparent);
     border-radius: var(--radius);
     color: var(--red);
     font-weight: 600;
@@ -127,8 +127,8 @@
     /* Full-bleed across the area beside the sidebar. `--shell-inset`
        is the sidebar's width while it is docked and 0 once it is a
        drawer, where this is the plain viewport breakout again. */
-    width: calc(100vw - var(--shell-inset));
-    margin-left: calc(50% - (100vw - var(--shell-inset)) / 2);
+    width: var(--bleed-w);
+    margin-left: calc(50% - var(--bleed-w) / 2);
     height: 260px;
     overflow: hidden;
     margin-top: -32px;
@@ -153,7 +153,7 @@
 .detail-banner-gradient {
     position: absolute;
     inset: 0;
-    background: linear-gradient(to bottom, rgba(var(--bg-rgb),0.3) 0%, var(--bg) 100%);
+    background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 30%, transparent) 0%, var(--bg) 100%);
 }
 
 .detail-header {
@@ -172,7 +172,7 @@
 .detail-cover img {
     width: 100%;
     border-radius: var(--radius-sm);
-    box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+    box-shadow: 0 8px 32px color-mix(in srgb, var(--shadow-color) 50%, transparent);
 }
 
 .detail-info {
@@ -408,15 +408,15 @@
 }
 
 .season-badge-complete {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
 }
 
 .season-badge-partial {
-    --tag-rgb: var(--orange-rgb);
+    --tag-color: var(--orange);
 }
 
 .season-badge-missing {
-    --tag-rgb: var(--red-rgb);
+    --tag-color: var(--red);
 }
 
 .season-size {
@@ -605,7 +605,7 @@ html:not([data-ep-hide]) .ep-col-size {
 
 .col-grip:hover {
     color: var(--text-bright);
-    background: rgba(var(--text-bright-rgb), 0.08);
+    background: color-mix(in srgb, var(--text-bright) 8%, transparent);
 }
 
 .col-grip:focus-visible {
@@ -645,7 +645,7 @@ html:not([data-ep-hide]) .ep-col-size {
 /* The row being dragged, and the whole list while a drag is on: the
    grabbing cursor everywhere, and no text selection under it. */
 .col-item.is-dragging {
-    background: rgba(var(--accent-rgb), 0.12);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
     box-shadow: inset 2px 0 0 var(--accent);
 }
 
@@ -912,7 +912,7 @@ html:not([data-ep-hide]) .ep-col-size {
 }
 
 .relation-scroll-btn:hover {
-    background: rgba(var(--text-bright-rgb), 0.08);
+    background: color-mix(in srgb, var(--text-bright) 8%, transparent);
     color: var(--text-bright);
 }
 
@@ -970,7 +970,7 @@ html:not([data-ep-hide]) .ep-col-size {
     background: var(--bg-elevated);
     border: 1px solid var(--border-accent);
     border-radius: var(--radius-sm);
-    box-shadow: 0 0 0 1px rgba(255,255,255,0.02) inset;
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--text-bright) 2%, transparent) inset;
     transition: border-color 0.2s ease-out, box-shadow 0.2s ease-out;
 }
 
@@ -984,13 +984,13 @@ html:not([data-ep-hide]) .ep-col-size {
     pointer-events: none;
     opacity: 0;
     transition: opacity 0.25s ease-out;
-    background: linear-gradient(to top, rgba(var(--bg-rgb), 0.55) 0%, transparent 30%);
+    background: linear-gradient(to top, color-mix(in srgb, var(--bg) 55%, transparent) 0%, transparent 30%);
 }
 
 .relation-card:hover .relation-card-cover {
     border-color: var(--accent);
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35),
-                0 0 0 1px rgba(var(--accent-rgb), 0.18);
+    box-shadow: 0 8px 20px color-mix(in srgb, var(--shadow-color) 35%, transparent),
+                0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 .relation-card:hover .relation-card-cover::after { opacity: 1; }
@@ -1096,14 +1096,14 @@ html:not([data-ep-hide]) .ep-col-size {
 }
 
 .icon-btn.is-success {
-    border-color: rgba(var(--green-rgb), 0.45);
-    background: rgba(var(--green-rgb), 0.12);
+    border-color: color-mix(in srgb, var(--green) 45%, transparent);
+    background: color-mix(in srgb, var(--green) 12%, transparent);
     color: var(--green);
 }
 
 .icon-btn.is-error {
-    border-color: rgba(var(--red-rgb), 0.45);
-    background: rgba(var(--red-rgb), 0.12);
+    border-color: color-mix(in srgb, var(--red) 45%, transparent);
+    background: color-mix(in srgb, var(--red) 12%, transparent);
     color: var(--red);
 }
 
@@ -1118,7 +1118,7 @@ html:not([data-ep-hide]) .ep-col-size {
 }
 
 .icon-btn.is-manual-override:hover:not(:disabled) {
-    background: rgba(var(--red-rgb), 0.14);
+    background: color-mix(in srgb, var(--red) 14%, transparent);
     color: var(--red);
 }
 
@@ -1162,7 +1162,7 @@ html:not([data-ep-hide]) .ep-col-size {
 
 .ep-mon-btn:hover:not(:disabled) {
     color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.12);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
     opacity: 1;
 }
 
@@ -1196,7 +1196,7 @@ html:not([data-ep-hide]) .ep-col-size {
     display: inline-block;
     width: 12px;
     height: 12px;
-    border: 2px solid rgba(var(--accent-rgb), 0.25);
+    border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent);
     border-top-color: var(--accent);
     border-radius: 50%;
     animation: spin-ring 0.7s linear infinite;
@@ -1259,7 +1259,7 @@ html:not([data-ep-hide]) .ep-col-size {
 }
 
 .tag-quality-failed {
-    --tag-rgb: var(--accent-rgb);
+    --tag-color: var(--accent);
 }
 
 .ep-detail-two-col {
@@ -1305,7 +1305,7 @@ html:not([data-ep-hide]) .ep-col-size {
 
 .grab-history-table td {
     padding: 6px 8px;
-    border-bottom: 1px solid rgba(var(--border-rgb), 0.3);
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 30%, transparent);
     vertical-align: middle;
 }
 
@@ -1350,12 +1350,12 @@ html:not([data-ep-hide]) .ep-col-size {
    the page indefinitely; the error variant stays visible until the
    user retries (the next swap replaces it). */
 .save-status-pill-ok {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
     animation: save-status-pill-fade 2.5s linear forwards;
 }
 
 .save-status-pill-err {
-    --tag-rgb: var(--red-rgb);
+    --tag-color: var(--red);
 }
 
 @keyframes save-status-pill-fade {

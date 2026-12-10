@@ -654,6 +654,9 @@ async fn main() {
     // means the first lookup per series pays the round-trip again.
     services::auto_search::seadex_warm_cache_from_db(&db).await;
 
+    // The theme every page's shell is drawn in, from the saved setting.
+    services::theme::load(&db).await;
+
     // Prime the `users_exist` cache at startup so a running instance with
     // an existing admin account never pays the `SELECT COUNT(*) FROM users`
     // cost on the auth hot path.
@@ -740,6 +743,10 @@ async fn main() {
             "/login",
             get(handlers::auth::login_page).post(handlers::auth::login_submit),
         )
+        // A theme of the person's own, out of the data folder's
+        // `themes/`. With no session, because the sign-in page is
+        // drawn in the theme too.
+        .route("/themes/{file}", get(handlers::themes::custom_css))
         .route(
             "/setup",
             get(handlers::auth::setup_page).post(handlers::auth::setup_submit),

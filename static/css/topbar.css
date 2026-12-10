@@ -106,7 +106,7 @@ body {
     background: var(--bg-elevated);
     border: 1px solid var(--border-accent);
     border-radius: var(--radius);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 12px 32px color-mix(in srgb, var(--shadow-color) 45%, transparent);
 }
 
 .topbar-search-results:empty {
@@ -136,7 +136,7 @@ body {
 
 .tsr-item:hover,
 .tsr-item:focus-visible {
-    background: rgba(var(--accent-rgb), 0.08);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
     color: var(--text-bright);
     outline: none;
 }
@@ -192,6 +192,23 @@ body {
    own. */
 .nav-logout {
     flex-shrink: 0;
+    margin-right: var(--topbar-icon-pull);
+}
+
+/* The icon at either end of the top bar stands at the page's margin,
+   where the page toolbar's title and tools and the content's cards
+   start and end (24px; 16px on a phone). The button around the icon is
+   wider than it (32px, or the tap size), so it is pulled out past the
+   margin by half the difference, as a page toolbar's outermost flat
+   button is: what lines up is the thing that is drawn. The drawer
+   layout's bar had a padding of its own instead (12px) with the
+   buttons inside it, so the icons were 25px in under a finger and 19px
+   under a mouse whatever the page's margin was: in line with the page
+   on a tablet, and 9px inside it on a phone, where the title, the
+   tools and the cards all move out to 16px. */
+.topbar {
+    --topbar-icon: 18px;
+    --topbar-icon-pull: calc((var(--topbar-icon) - max(32px, var(--tap, 0px))) / 2);
 }
 
 /* A page's own toolbar: a bar across the area beside the sidebar,
@@ -211,8 +228,8 @@ body {
     align-items: center;
     gap: 8px 4px;
     min-height: var(--page-toolbar-h);
-    width: calc(100vw - var(--shell-inset));
-    margin: -32px 0 24px calc(50% - (100vw - var(--shell-inset)) / 2);
+    width: var(--bleed-w);
+    margin: -32px 0 24px calc(50% - var(--bleed-w) / 2);
     padding: 8px 24px;
     /* With the tap size a button in the bar is 44px, and the bar is
        still `--page-toolbar-h`: the padding gives way. Everything that
@@ -433,7 +450,7 @@ body {
 
 .side-link.active::before,
 .side-link.active-parent::before {
-    background: rgba(var(--accent-rgb), 0.08);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .side-link:focus-visible {
@@ -490,7 +507,8 @@ body {
     }
     .topbar {
         gap: 10px;
-        padding: 0 12px;
+        /* The page's margin (`.content`, `.page-toolbar`). */
+        padding: 0 24px;
     }
     .topbar .nav-brand {
         width: auto;
@@ -498,6 +516,7 @@ body {
     }
     .topbar .shell-menu-btn {
         display: inline-flex;
+        margin-left: var(--topbar-icon-pull);
     }
     /* The box is narrow here, so the dropdown takes the width of the
        page instead of the box's. */
@@ -546,7 +565,15 @@ body {
         position: fixed;
         inset: 0;
         z-index: 1000;
-        background: rgba(0, 0, 0, 0.55);
+        background: color-mix(in srgb, var(--scrim-color) 55%, transparent);
+    }
+}
+
+/* The page's margin on a phone (`.content` and `.page-toolbar` there),
+   after the drawer layout's rule so it wins. */
+@media (max-width: 640px) {
+    .topbar {
+        padding: 0 16px;
     }
 }
 

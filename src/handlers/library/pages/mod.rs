@@ -301,19 +301,10 @@ pub async fn index(
             // `downloaded` flag uses. The season filter mirrors
             // build_episodes: with a known episode count, only
             // season-1 / unseasoned files belong to the main list.
-            let mut have: std::collections::HashSet<i32> = std::collections::HashSet::new();
-            if let Some(files) = disk_map.get(&s.id) {
-                for f in files {
-                    if f.episode_number <= 0 {
-                        continue;
-                    }
-                    if total > 0 && matches!(f.season_number, Some(n) if n != 1) {
-                        continue;
-                    }
-                    // Every episode the file holds (issue #246).
-                    have.extend(f.episodes());
-                }
-            }
+            let mut have: std::collections::HashSet<i32> = disk_map
+                .get(&s.id)
+                .map(|files| media::main_list_episodes(files, total))
+                .unwrap_or_default();
             if let Some(eps) = completed_by_series.get(&s.id) {
                 have.extend(eps);
             }

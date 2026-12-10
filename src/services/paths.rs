@@ -94,6 +94,12 @@ pub fn reset_auth_sentinel() -> PathBuf {
     db_dir().join(RESET_AUTH_SENTINEL)
 }
 
+/// Where a person's own themes go: `themes/` in the data folder, one
+/// stylesheet a theme (`services::theme`).
+pub fn themes_dir() -> PathBuf {
+    data_dir().join("themes")
+}
+
 /// `var` as a path when set and non-blank, else `data_dir()/default_rel`.
 /// The shape every per-path override shares.
 pub fn override_or_data_path(var: &str, default_rel: &str) -> PathBuf {

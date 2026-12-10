@@ -27,6 +27,15 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const hostBinary =
   process.env.RYOKAN_E2E_HOST || path.join(repoRoot, 'target', 'debug', 'ryokan-e2e-host');
 
+/**
+ * The fixture host's data folder: where a test puts what the app reads
+ * off the disk (a theme of its own, in `themes/`). Under `target/`, so
+ * it is on disk, out of the checkout's own `data/`, and cleared with
+ * the build. Every worker's host shares it, so a test names its files
+ * for itself.
+ */
+export const dataDir = path.join(repoRoot, 'target', 'browser-e2e-data');
+
 /** Start the fixture host and resolve once it has printed its control URL. */
 function startHost() {
   if (!fs.existsSync(hostBinary)) {
@@ -40,7 +49,12 @@ function startHost() {
   // A key of its own: without one the host reads, or creates, the
   // checkout's `data/.ryokan-key` the first time a seed encrypts
   // something (the linked account's token).
-  const env = { ...process.env, RYOKAN_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64') };
+  fs.mkdirSync(dataDir, { recursive: true });
+  const env = {
+    ...process.env,
+    RYOKAN_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    RYOKAN_DATA_DIR: dataDir,
+  };
   const child = spawn(hostBinary, [], { cwd: repoRoot, env, stdio: ['pipe', 'pipe', 'inherit'] });
   return new Promise((resolve, reject) => {
     const lines = createInterface({ input: child.stdout });

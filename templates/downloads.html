@@ -44,6 +44,9 @@
 <div class="results-bar">
     <p class="results-count" id="history-count" data-total="{{ history.len() }}">{{ history.len() }} grab{% if history.len() != 1 %}s{% endif %}</p>
 </div>
+{# A grab's episodes are labels, one a run (`E05`, `E01-E12`:
+   `GrabbedTorrentWithSeries::episode_labels`), here and on the
+   Blocklist. A grab with none leaves the cell empty. #}
 <table class="results-table activity-table history-table" id="history-table">
     <thead>
         <tr>
@@ -67,7 +70,7 @@
                         <div class="dl-replaced-note dl-replaced-note-upgrade" title="Replaced {{ entry.replaces_count }} earlier grab{% if entry.replaces_count != 1 %}s{% endif %}">↑ upgraded {{ entry.replaces_count }} earlier grab{% if entry.replaces_count != 1 %}s{% endif %}</div>
                         {% endif %}
                     </td>
-                    <td class="act-col-eps">{% for ep in entry.episode_numbers %}{% if !loop.first %}, {% endif %}{{ ep }}{% endfor %}</td>
+                    <td class="act-col-eps">{% let labels = entry.episode_labels() %}{% if !labels.is_empty() %}<span class="act-eps">{% for label in labels %}<span class="tag">{{ label }}</span>{% endfor %}</span>{% endif %}</td>
                     <td class="act-col-status">
                         {% if entry.state == "imported" %}
                         <span class="log-badge log-badge-info">imported</span>
@@ -111,7 +114,7 @@
                     <td class="act-col-when"><span data-ts="{{ entry.grabbed_at }}" data-ts-rendered="1" title="{{ entry.grabbed_at }} UTC">{{ entry.grabbed_at_relative() }}</span></td>
                     <td class="act-col-series" title="{{ entry.series_title }}">{% if entry.series_id > 0 %}<a href="/series/{{ entry.series_id }}">{{ entry.series_title }}</a>{% else %}{{ entry.series_title }}{% endif %}</td>
                     <td class="act-col-release"><div class="dl-torrent-name" title="{{ entry.torrent_name }}">{{ entry.torrent_name }}</div>{% if !entry.failure_reason.is_empty() %}<span class="tag tag-res" title="Why it was blocklisted">{{ entry.failure_reason_label() }}</span>{% endif %}</td>
-                    <td class="act-col-eps">{% for ep in entry.episode_numbers %}{% if !loop.first %}, {% endif %}{{ ep }}{% endfor %}</td>
+                    <td class="act-col-eps">{% let labels = entry.episode_labels() %}{% if !labels.is_empty() %}<span class="act-eps">{% for label in labels %}<span class="tag">{{ label }}</span>{% endfor %}</span>{% endif %}</td>
                     <td class="act-col-actions">
                         <form method="post" action="/api/downloads/blocklist/remove"
                               hx-post="/api/downloads/blocklist/remove"

@@ -161,6 +161,9 @@ async fn create_app(
     State(host): State<Host>,
     Json(req): Json<CreateApp>,
 ) -> Result<Json<Value>, Failure> {
+    // The theme in force is the process's, not an app's: each app
+    // starts in the default, whatever the test before it chose.
+    ryokan::services::theme::reset_for_tests();
     let db = in_memory_pool().await;
     let user_id = seed_user(&db).await?;
     let session = ryokan::models::session::create_session(&db, user_id)

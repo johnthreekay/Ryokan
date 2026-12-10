@@ -13,6 +13,7 @@ pub(crate) mod secret_field;
 pub mod security_headers;
 pub mod settings;
 pub mod system;
+pub mod themes;
 pub mod wanted;
 
 pub mod api_keys;

@@ -452,6 +452,30 @@ pub async fn set_search_default_sort(db: &SqlitePool, slug: &str) -> Result<(), 
         .map(|_| ())
 }
 
+/// The id of the theme the interface is drawn in
+/// (`services::theme`); `default` with no row yet or an empty value. Not a
+/// field of [`Config`], like the Search page's default order above: one
+/// reader and one writer, so no Settings form has to carry it.
+pub async fn get_theme(db: &SqlitePool) -> String {
+    sqlx::query_scalar::<_, String>("SELECT theme FROM config WHERE id = 1")
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| crate::services::theme::DEFAULT_ID.to_string())
+}
+
+/// Store the theme's id. The config row has to exist: the one caller
+/// saves the General form first.
+pub async fn set_theme(db: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE config SET theme = ? WHERE id = 1")
+        .bind(id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// Get the singleton config row.
 /// The two config values the series-folder template needs at add time.
 /// `series::upsert` reads this itself so its fifteen call sites don't

@@ -50,10 +50,33 @@ async function setField(page, formId, name, value) {
   );
 }
 
-const unsavedShown = `(() => {
+// What the toolbar's Save says. With something to save it is filled in,
+// in the accent color, and a screen reader is told "Unsaved
+// changes" by the status element beside it, which has no box (the
+// words used to be drawn there). With nothing to save it is the flat
+// button it always was. Each is true only when all of it holds, so a
+// wait on either rides out the button's change of color.
+const saveState = `(() => {
+  const save = document.getElementById('settings-save');
   const mark = document.getElementById('settings-unsaved');
-  return !!mark && !mark.hidden;
+  if (!save || !mark) return 'missing';
+  if (mark.getBoundingClientRect().width > 1) return 'the words are drawn';
+  const probe = document.createElement('i');
+  probe.style.color = 'var(--accent)';
+  document.body.append(probe);
+  const accent = getComputedStyle(probe).color;
+  probe.remove();
+  const fill = getComputedStyle(save).backgroundColor;
+  const filled = save.classList.contains('btn-flat') && save.classList.contains('btn-flat-primary');
+  const flat = save.classList.contains('btn-flat') && !save.classList.contains('btn-flat-primary');
+  if (filled && mark.textContent === 'Unsaved changes' && fill === accent) return 'unsaved';
+  // Flat is no fill, or the faint block under a pointer that is still
+  // on the button after pressing it: anything but the accent.
+  if (flat && mark.textContent === '' && fill !== accent) return 'clean';
+  return 'between';
 })()`;
+const unsavedShown = `(${saveState} === 'unsaved')`;
+const cleanShown = `(${saveState} === 'clean')`;
 
 async function pressSave(page) {
   await page.locator('.settings-toolbar button[type="submit"]').click();
@@ -73,7 +96,7 @@ test('unsaved_mark_follows_the_form_and_a_save_says_so_in_a_toast', async ({ app
   await page.goto('/settings?tab=general');
   await assertHtmxLoaded(page);
 
-  expect(await page.evaluate(unsavedShown), 'nothing is unsaved on arrival').toBe(false);
+  expect(await page.evaluate(cleanShown), 'nothing is unsaved on arrival').toBe(true);
 
   const before = (await getConfig(app)).import_stall_hours;
   await setField(page, 'settings-general-form', 'import_stall_hours', String(before + 7));
@@ -81,7 +104,7 @@ test('unsaved_mark_follows_the_form_and_a_save_says_so_in_a_toast', async ({ app
 
   // Typed back to what is saved, there is nothing to save.
   await setField(page, 'settings-general-form', 'import_stall_hours', String(before));
-  await waitForJsTruthy(page, `!${unsavedShown}`);
+  await waitForJsTruthy(page, cleanShown);
 
   // Saved from the bottom of the page, where the form's own banner is
   // out of sight: the toast is what says it.
@@ -89,7 +112,7 @@ test('unsaved_mark_follows_the_form_and_a_save_says_so_in_a_toast', async ({ app
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await pressSave(page);
   await waitUntilSubstring(page, '#ryokan-toast-stack', 'Settings saved', 5000);
-  await waitForJsTruthy(page, `!${unsavedShown}`);
+  await waitForJsTruthy(page, cleanShown);
 
   await assertHtmxHandledInPlace(page, `${app.baseURL}/settings?tab=general`);
   expect((await getConfig(app)).import_stall_hours).toBe(before + 7);
@@ -121,7 +144,7 @@ test('leaving_with_unsaved_changes_asks_first', async ({ app, page }) => {
   await waitForConfirmModal(page);
   await page.locator('#ryokan-confirm-yes').click();
   await expect(page.locator('.settings-toolbar h2')).toHaveText('Quality & Releases');
-  expect(await page.evaluate(unsavedShown), 'the next section starts clean').toBe(false);
+  expect(await page.evaluate(cleanShown), 'the next section starts clean').toBe(true);
   expect((await getConfig(app)).import_stall_hours).toBe(before);
 });
 
@@ -183,7 +206,7 @@ test('minimum_score_and_search_order_save_with_the_quality_form', async ({ app, 
   await setField(page, 'settings-quality-form', 'custom_format_minimum_score', '');
   await pressSave(page);
   await waitForJsTruthy(page, `document.getElementById('custom_format_minimum_score').value === ''`);
-  await waitForJsTruthy(page, `!${unsavedShown}`);
+  await waitForJsTruthy(page, cleanShown);
   cfg = await getConfig(app);
   expect(cfg.custom_format_minimum_score).toBe(-2147483648);
 });
@@ -276,7 +299,7 @@ test('linked_account_import_options_save_with_the_form', async ({ app, page }) =
   expect(after.skip_already_watched, 'an option left alone keeps its value').toBe(
     before.skip_already_watched,
   );
-  await waitForJsTruthy(page, `!${unsavedShown}`);
+  await waitForJsTruthy(page, cleanShown);
 });
 
 // A link can name one setting: `/settings?tab=<section>#<control id>`.
@@ -344,3 +367,87 @@ test('a_link_to_one_setting_jumps_to_it', async ({ app, page }) => {
     'the save did not scroll back to the setting in the address',
   ).toBeLessThan(400);
 });
+
+// On a phone the bar with the Save stays under the top bar while the
+// form scrolls, as it does on a desk: the Save is the reason for the
+// bar. `position: sticky` was on it all along and it scrolled away all
+// the same, because the phone rules gave `body` an `overflow-x: hidden`,
+// which makes `body` a scroll container, one that never scrolls since
+// the page does. So this scrolls the page and reads where the bar is,
+// which a computed `position` does not say.
+test('settings_toolbar_stays_under_the_top_bar_on_a_phone', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 700 });
+  await page.goto('/settings?tab=general');
+  await assertHtmxLoaded(page);
+
+  const bars = () =>
+    page.evaluate(() => {
+      const box = (el) => {
+        const b = el.getBoundingClientRect();
+        return { top: b.top, bottom: b.bottom, left: b.left, right: b.right };
+      };
+      const save = document.getElementById('settings-save');
+      const at = save.getBoundingClientRect();
+      const hit = document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
+      return {
+        scrolled: window.scrollY,
+        topbar: box(document.querySelector('.topbar')),
+        toolbar: box(document.querySelector('.settings-toolbar')),
+        saveInReach: !!hit && (hit === save || save.contains(hit)),
+        wider: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    });
+
+  const atTop = await bars();
+  expect(atTop.toolbar.top, 'the bar starts right under the top bar').toBeCloseTo(atTop.topbar.bottom, 0);
+
+  // Far enough down that a bar which scrolls with the page is long gone.
+  await page.mouse.wheel(0, 900);
+  await expect.poll(async () => (await bars()).scrolled, 'the page scrolled').toBeGreaterThan(600);
+  const down = await bars();
+  expect(down.toolbar.top, 'the bar is still right under the top bar').toBeCloseTo(down.topbar.bottom, 0);
+  expect(down.saveInReach, 'Save can be pressed from down the form').toBe(true);
+  // What the `hidden` was there for still holds without it.
+  expect(down.wider, 'the page is no wider than the screen').toBeLessThanOrEqual(0);
+
+  // And a change made down here shows on the Save without scrolling up.
+  await setField(page, 'settings-general-form', 'import_stall_hours', '31');
+  await waitForJsTruthy(page, unsavedShown);
+  expect((await bars()).saveInReach).toBe(true);
+});
+
+// Save fills in where it stands. It first turned by swapping the flat
+// button's class for the primary one's, and the two are laid out
+// differently at a bar's end: it jumped 11px to the left at a desk, and
+// 19px on a phone, where it also grew 8px wider.
+for (const [where, size] of [
+  ['at_a_desk', { width: 1280, height: 800 }],
+  ['on_a_phone', { width: 375, height: 700 }],
+]) {
+  test(`save_fills_in_without_moving_${where}`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await page.goto('/settings?tab=general');
+    await assertHtmxLoaded(page);
+
+    const boxes = () =>
+      page.evaluate(() => {
+        const box = (el) => {
+          const b = el.getBoundingClientRect();
+          return [b.left, b.top, b.width, b.height].map((n) => Math.round(n * 100) / 100);
+        };
+        const save = document.getElementById('settings-save');
+        return {
+          button: box(save),
+          icon: box(save.querySelector('svg')),
+          label: box(save.querySelector('span')),
+          title: box(document.querySelector('.settings-toolbar h2')),
+        };
+      });
+
+    expect(await page.evaluate(cleanShown)).toBe(true);
+    const flat = await boxes();
+    await setField(page, 'settings-general-form', 'import_stall_hours', '31');
+    await waitForJsTruthy(page, unsavedShown);
+    expect(await boxes(), 'filled in, everything is where it was').toEqual(flat);
+  });
+}

@@ -102,6 +102,20 @@
         {% endcall %}
 
         {% call ui::card("Display") %}
+            {# The theme. The list is the four that ship and every
+               `.css` file in the data folder's `themes/`
+               (`services::theme`); saving puts the pick in force on
+               the spot (`ryokanApplyTheme`, through the hidden element
+               in general_form.html). No hint under it: what a theme
+               picker does is plain, and how to add one's own is the
+               docs' to say (docs/themes.md). #}
+            {% call ui::field("Theme", for_id = "theme") %}
+                <select name="theme" id="theme">
+                    {% for t in theme_picker.themes %}
+                    <option value="{{ t.id }}" {% if t.id == theme_picker.current %}selected{% endif %}>{{ t.label }}</option>
+                    {% endfor %}
+                </select>
+            {% endcall %}
             {% call ui::field("Preferred title language", for_id = "title_language") %}
                 <select name="title_language" id="title_language" onchange="syncTitleLanguagePreview(this.value)">
                     <option value="english" {% if config.title_language == "english" %}selected{% endif %}>English</option>

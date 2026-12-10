@@ -158,7 +158,7 @@
    background (group, resolution, source), and a hovered row made
    them disappear into it. */
 .results-table tbody tr:hover {
-    background: rgba(var(--text-bright-rgb), 0.04);
+    background: color-mix(in srgb, var(--text-bright) 4%, transparent);
 }
 
 /* Column widths, padding included (the table's layout is fixed). The
@@ -340,7 +340,7 @@
 }
 
 .results-table .sortable a:hover {
-    background: rgba(var(--text-bright-rgb), 0.08);
+    background: color-mix(in srgb, var(--text-bright) 8%, transparent);
     color: var(--text-bright);
 }
 

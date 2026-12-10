@@ -23,6 +23,11 @@
    #settings-general-region; keep it that way when adding
    `:inherited` anywhere near a form.) #}
 <div id="settings-general-region">
+    {# The theme in force, for the page that is already open: a save's
+       answer brings this element, and base.js (`ryokanApplyTheme`)
+       swaps the stylesheet in the `<head>`, which no swap reaches. #}
+    {% let theme_now = crate::services::theme::current() %}
+    <span hidden data-ryokan-theme="{{ theme_now.id }}" data-theme-href="{{ theme_now.href }}" data-theme-scheme="{{ theme_now.scheme }}"></span>
     {% if let Some(msg) = message %}
     <div data-ryokan-toast="success" data-ryokan-toast-title="General" hidden>{{ msg }}</div>
     {% endif %}

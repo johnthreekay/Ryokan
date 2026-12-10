@@ -126,6 +126,29 @@ pub async fn scan_series_folder(media_root: &str, folder_name: &str) -> Vec<Epis
         .unwrap_or_default()
 }
 
+/// The episodes of a series' main list that `files` hold: the have-set
+/// the library card, the Wanted page and the calendar count from a
+/// folder scan. A file numbered 0 or below holds none, and once the
+/// series' episode count is known (`known_total > 0`) a file of a
+/// season other than the first is another list's. Every episode of a
+/// multi-episode file counts (#246).
+pub fn main_list_episodes(
+    files: &[EpisodeFile],
+    known_total: i64,
+) -> std::collections::HashSet<i32> {
+    let mut have = std::collections::HashSet::new();
+    for f in files {
+        if f.episode_number <= 0 {
+            continue;
+        }
+        if known_total > 0 && matches!(f.season_number, Some(n) if n != 1) {
+            continue;
+        }
+        have.extend(f.episodes());
+    }
+    have
+}
+
 /// Batch variant of `scan_series_folder` for the library index's
 /// per-card completeness bars: one `spawn_blocking` hop for the whole
 /// library instead of one per series. Each entry is (series_id,

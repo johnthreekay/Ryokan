@@ -906,8 +906,8 @@ if (!window.__ryokanGroupDialogBound) {
 // Each is one form (`#settings-<tab>-form`) whose Save is in the page
 // toolbar. Three things follow the form's state, all from one refresh:
 //
-//  1. Unsaved changes. The toolbar says "Unsaved changes" while what
-//     the form would post differs from what it held when it arrived,
+//  1. Unsaved changes. The toolbar's Save is the filled button while
+//     what the form would post differs from what it held when it arrived,
 //     and leaving the page then asks first (a link in the app, or the
 //     browser's own prompt for a reload or a closed tab). Nothing said
 //     so before, and an edit was dropped without a word on the way to
@@ -963,11 +963,26 @@ var ryokanSettingName = function (control) {
     return name ? name.textContent.trim() : '';
 };
 
+// Whether the toolbar's Save says there is something to save: the
+// flat button filled in (`btn-flat-primary`, a state of the flat
+// button, so it turns where it stands), and the words for a screen
+// reader in the status element beside it. Set only when it changes, so
+// the button's one pulse (settings.css) plays once a change and not on
+// every keystroke after it.
+var ryokanSettingsMarkUnsaved = function (dirty) {
+    const save = document.getElementById('settings-save');
+    const mark = document.getElementById('settings-unsaved');
+    if (save && save.classList.contains('btn-flat-primary') !== dirty) {
+        save.classList.toggle('btn-flat-primary', dirty);
+    }
+    const words = dirty ? 'Unsaved changes' : '';
+    if (mark && mark.textContent !== words) mark.textContent = words;
+};
+
 var ryokanSettingsRefresh = function () {
     const form = ryokanSettingsForm();
-    const mark = document.getElementById('settings-unsaved');
     if (!form) {
-        if (mark) mark.hidden = true;
+        ryokanSettingsMarkUnsaved(false);
         return;
     }
     if (form.__ryokanSaved === undefined) {
@@ -987,7 +1002,7 @@ var ryokanSettingsRefresh = function () {
             form.__ryokanSaved = null;
         }
     }
-    if (mark) mark.hidden = !ryokanSettingsIsDirty();
+    ryokanSettingsMarkUnsaved(ryokanSettingsIsDirty());
 
     // What a switch turns off.
     const off = new Map();

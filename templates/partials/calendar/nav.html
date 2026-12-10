@@ -1,0 +1,20 @@
+{# The Calendar toolbar's left group: back, Today, forward, then the
+   page's name, which is the days shown. The arrows come first so they
+   stay where they are while the name changes length. Each is a link to
+   the page's own address that swaps the grid; the handler sends this
+   group again with the grid (`oob`), since its addresses are the new
+   page's. Ids let htmx put the focus back on the button that was
+   pressed. #}
+<div class="calendar-nav" id="calendar-nav"{% if oob %} hx-swap-oob="true"{% endif %}
+     hx-target:inherited="#calendar-grid" hx-swap:inherited="innerHTML" hx-push-url:inherited="true">
+    <a class="btn btn-flat btn-sm" id="calendar-prev" href="{{ cal.prev_url }}" hx-get="{{ cal.prev_url }}"
+       aria-label="Previous {{ cal.view }}" title="Previous {{ cal.view }}">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+    </a>
+    <a class="btn btn-flat btn-sm" id="calendar-today" href="{{ cal.today_url }}" hx-get="{{ cal.today_url }}">Today</a>
+    <a class="btn btn-flat btn-sm" id="calendar-next" href="{{ cal.next_url }}" hx-get="{{ cal.next_url }}"
+       aria-label="Next {{ cal.view }}" title="Next {{ cal.view }}">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+    </a>
+    <h2 id="calendar-title">{{ cal.title }}</h2>
+</div>

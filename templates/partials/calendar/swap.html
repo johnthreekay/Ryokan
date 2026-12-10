@@ -1,0 +1,7 @@
+{# What a press on a Calendar toolbar button gets
+   (`handlers::calendar::page`, a request whose target is
+   `#calendar-grid`): the grid, then the toolbar's two groups marked
+   `hx-swap-oob`, which htmx puts where their ids already stand. #}
+{%~ include "partials/calendar/grid.html" ~%}
+{%~ include "partials/calendar/nav.html" ~%}
+{%~ include "partials/calendar/views.html" ~%}

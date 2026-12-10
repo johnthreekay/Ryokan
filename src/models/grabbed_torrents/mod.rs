@@ -1730,6 +1730,12 @@ impl GrabbedTorrentWithSeries {
         crate::services::relative_time::humanize_sqlite_short_now(&self.grabbed_at)
     }
 
+    /// The grab's episodes as the labels of the History and Blocklist
+    /// tabs' Episodes column. See [`episode_run_labels`].
+    pub fn episode_labels(&self) -> Vec<String> {
+        episode_run_labels(&self.episode_numbers)
+    }
+
     /// Label for the Blocklist tab's reason tag; empty when the row
     /// carries no reason. Unknown reasons show as stored.
     pub fn failure_reason_label(&self) -> &str {
@@ -1740,6 +1746,44 @@ impl GrabbedTorrentWithSeries {
             other => other,
         }
     }
+}
+
+/// How many labels [`episode_run_labels`] writes before it counts the
+/// rest: two lines of the Episodes column.
+const EPISODE_LABELS_SHOWN: usize = 6;
+
+/// Episode numbers as the labels the Wanted page and the Calendar use
+/// (`E05`), one label a run of episodes: `E01-E12` for a pack, so a
+/// season is one label and not a line of numbers, and `E03`, `E07` for
+/// two picked apart. Sorted, each number once. Past
+/// [`EPISODE_LABELS_SHOWN`] labels the last one counts the episodes
+/// left out (`+14 more`), as the Wanted page does past its own limit.
+pub fn episode_run_labels(episodes: &[i32]) -> Vec<String> {
+    let mut sorted = episodes.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(i32, i32)> = Vec::new();
+    for ep in sorted {
+        match runs.last_mut() {
+            Some((_, end)) if *end + 1 == ep => *end = ep,
+            _ => runs.push((ep, ep)),
+        }
+    }
+    let mut labels: Vec<String> = Vec::new();
+    let mut left_out = 0_i64;
+    for (i, (start, end)) in runs.into_iter().enumerate() {
+        if i >= EPISODE_LABELS_SHOWN {
+            left_out += i64::from(end) - i64::from(start) + 1;
+        } else if start == end {
+            labels.push(format!("E{start:02}"));
+        } else {
+            labels.push(format!("E{start:02}-E{end:02}"));
+        }
+    }
+    if left_out > 0 {
+        labels.push(format!("+{left_out} more"));
+    }
+    labels
 }
 
 #[cfg(test)]

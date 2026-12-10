@@ -2,7 +2,7 @@
 
 This page describes each section under **Settings**, in the order of the sidebar. Settings opens on **General**.
 
-General, Connections and Quality & Releases each have a **Save** button at the top of the page. A change there takes effect when you press it. Until then the page says **Unsaved changes** beside the button, and Ryokan asks before you leave. The other sections are lists, where each add, edit or delete is saved as you make it. Nothing needs a restart.
+General, Connections and Quality & Releases each have a **Save** button at the top of the page. A change there takes effect when you press it. Until then the button is filled in to show there is something to save, and Ryokan asks before you leave. The other sections are lists, where each add, edit or delete is saved as you make it. Nothing needs a restart.
 
 A setting that is dimmed has no effect right now, because the setting it depends on is off. Hover over it to see which one. You can still change it.
 

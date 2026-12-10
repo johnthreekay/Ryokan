@@ -22,6 +22,7 @@ pub mod paths;
 pub mod sanitize;
 pub mod scoring;
 pub mod shutdown;
+pub mod theme;
 
 pub mod jellyfin;
 

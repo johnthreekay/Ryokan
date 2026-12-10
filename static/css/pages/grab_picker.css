@@ -136,7 +136,7 @@
 
 .grab-picker-file-list tbody tr:hover,
 .grab-picker-tree-file:hover {
-    background: rgba(var(--text-bright-rgb), 0.04);
+    background: color-mix(in srgb, var(--text-bright) 4%, transparent);
 }
 
 .grab-picker-file-list tbody tr {
@@ -230,7 +230,7 @@
 }
 
 .grab-picker-tree summary:hover {
-    background: rgba(var(--text-bright-rgb), 0.06);
+    background: color-mix(in srgb, var(--text-bright) 6%, transparent);
 }
 
 .grab-picker-tree summary:hover .grab-picker-tree-arrow {

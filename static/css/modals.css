@@ -3,7 +3,7 @@
 .modal-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0,0,0,0.7);
+    background: color-mix(in srgb, var(--scrim-color) 70%, transparent);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -277,7 +277,7 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-accent);
     border-radius: var(--radius);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+    box-shadow: 0 10px 28px color-mix(in srgb, var(--shadow-color) 50%, transparent);
     pointer-events: auto;
 }
 
@@ -410,7 +410,7 @@
    color; on any other card it only says how many times the toast was
    shown. */
 .ryokan-toast-count {
-    --tag-rgb: var(--accent-rgb);
+    --tag-color: var(--accent);
     flex: none;
     margin-left: auto;
     border: 0;
@@ -418,7 +418,7 @@
 }
 
 .ryokan-toast-count:disabled {
-    --tag-rgb: var(--text-dim-rgb);
+    --tag-color: var(--text-dim);
     cursor: default;
 }
 
@@ -545,7 +545,7 @@
 }
 
 .ryokan-toast-close:hover {
-    background: rgba(var(--text-bright-rgb), 0.08);
+    background: color-mix(in srgb, var(--text-bright) 8%, transparent);
     color: var(--text-bright);
 }
 
@@ -707,7 +707,7 @@
 .isearch-loading-spinner {
     width: 32px;
     height: 32px;
-    border: 3px solid rgba(var(--accent-rgb), 0.25);
+    border: 3px solid color-mix(in srgb, var(--accent) 25%, transparent);
     border-top-color: var(--accent);
     border-radius: 50%;
     animation: spin-ring 0.7s linear infinite;
@@ -755,7 +755,7 @@
 
 .interactive-search-table td {
     padding: 8px 10px;
-    border-bottom: 1px solid rgba(var(--border-rgb), 0.35);
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 35%, transparent);
     vertical-align: middle;
 }
 

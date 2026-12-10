@@ -158,52 +158,104 @@
 }
 
 :root {
-    /* Surfaces */
+    /* ── The theme ───────────────────────────────────────────────
+       Everything a theme sets, and nothing else in the stylesheets
+       names a color. These values are the default theme, a dark one; a
+       theme is a file that gives the same names other values
+       (static/css/themes/ for the ones that ship, the data folder's
+       themes/ for your own; docs/themes.md).
+
+       One value a color. A tint, a hover block, a label's fill, a
+       shadow: each is mixed from one of these where it is drawn
+       (`color-mix(in srgb, var(--accent) 12%, transparent)`), so a
+       theme never states a color twice and none can fall out of step.
+       They used to come in pairs, the hex and its three channels
+       (`--accent-rgb`), kept alike by hand. */
+
+    /* Which of the browser's own looks goes with it: scroll bars, the
+       date picker, a field's spelling marks. */
+    color-scheme: dark;
+
+    /* Surfaces: the page, what lies on it (cards, dialogs, the three
+       bars), and what lies on that (a notice, a table's heading row, a
+       menu). Then the two lines: a card's edge, and a stronger one for
+       an edge that has to show on any of the three. */
     --bg: #0f0f13;
     --bg-card: #16161d;
     --bg-elevated: #1e1e28;
     --border: #2a2a3a;
     --border-accent: #3a3a4f;
+
+    /* Text: what is read, what stands out (headings, names), and what
+       steps back (captions, hints). Tints of `--text-bright` are the
+       faint blocks under a hovered button or row, so it is the color
+       that contrasts most with the page. */
     --text: #d4d4e0;
     --text-bright: #e8e8f0;
     --text-dim: #7a7a96;
-    /* Palette. Every colored surface in the app derives from these;
-       nothing else in static/css names a hex or rgb value except the
-       black / white overlays used for scrims, shadows, and hairlines. */
+
+    /* The accent: links, the one thing a form is for, whatever is
+       selected or on. `-hover` is the same a step toward the text. */
     --accent: #cba6f7;
     --accent-hover: #d9bfff;
+
+    /* The palette: what a state or a kind is colored with. Each has to
+       read as text on the three surfaces, and under 15% of it as a
+       label's fill. Green is done and good, blue is information,
+       red is wrong or destructive (`-hover`: a solid red button under
+       the pointer), orange and yellow are warnings, lavender a second
+       accent for a kind beside the first. */
     --green: #7dd393;
     --blue: #7daed3;
-    --purple: #cba6f7;
     --red: #d37d7d;
     --red-hover: #c46a6a;
     --orange: #d3b07d;
     --yellow: #e0c97d;
-    --mauve: #cba6f7;
     --lavender: #b4a0ff;
-    /* The same colors as bare channel triples, for tints: write
-       `rgba(var(--accent-rgb), 0.12)` instead of restating the hex. */
-    --bg-rgb: 15, 15, 19;
-    --bg-card-rgb: 22, 22, 29;
-    --border-rgb: 42, 42, 58;
-    --text-bright-rgb: 232, 232, 240;
-    --text-dim-rgb: 122, 122, 150;
-    --accent-rgb: 203, 166, 247;
-    --green-rgb: 125, 211, 147;
-    --blue-rgb: 125, 174, 211;
-    --red-rgb: 211, 125, 125;
-    --orange-rgb: 211, 176, 125;
-    --yellow-rgb: 224, 201, 125;
-    --lavender-rgb: 180, 160, 255;
+
+    /* Signage: saturated colors for a slim state bar, after Sonarr's
+       color key. The palette above is tuned for text and washes out as
+       a bar 3px wide. The library card's count bar names them
+       (CardProgress); a Calendar entry's bar reads the same five under
+       Sonarr's episode key: green is downloaded there, blue not aired
+       yet, orange on the air, red missing, purple downloading. Not for
+       text or labels. */
+    --signal-continuing: #4c9be8;
+    --signal-ended: #2fce5f;
+    --signal-missing: #e5484d;
+    --signal-unmonitored: #f0a030;
+    --signal-downloading: #a06cf5;
+    /* What is written on one of them (the count on the library's
+       bar). The five are bright in every theme that ships, so this is
+       dark in every one of them: it is not the page's color, which on a
+       light theme is white. */
+    --signal-ink: #0f0f13;
+
+    /* What a shadow is cast in, and what dims the page behind a dialog
+       or the drawer. Black on a dark theme; a light one wants a softer
+       shadow than black gives. */
+    --shadow-color: #000000;
+    --scrim-color: #000000;
+
+    /* ── Derived ─────────────────────────────────────────────────
+       Not for a theme to set: they follow from the colors above. */
+
+    /* Older names for the accent, still read by a few rules. */
+    --purple: var(--accent);
+    --mauve: var(--accent);
     /* Standard tint backgrounds for pills and badges. */
-    --green-bg: rgba(var(--green-rgb), 0.1);
-    --blue-bg: rgba(var(--blue-rgb), 0.1);
-    --purple-bg: rgba(var(--accent-rgb), 0.1);
-    --mauve-bg: rgba(var(--accent-rgb), 0.12);
-    --red-bg: rgba(var(--red-rgb), 0.12);
-    --orange-bg: rgba(var(--orange-rgb), 0.12);
-    --yellow-bg: rgba(var(--yellow-rgb), 0.12);
-    --dim-bg: rgba(var(--text-dim-rgb), 0.15);
+    --green-bg: color-mix(in srgb, var(--green) 10%, transparent);
+    --blue-bg: color-mix(in srgb, var(--blue) 10%, transparent);
+    --purple-bg: color-mix(in srgb, var(--accent) 10%, transparent);
+    --mauve-bg: color-mix(in srgb, var(--accent) 12%, transparent);
+    --red-bg: color-mix(in srgb, var(--red) 12%, transparent);
+    --orange-bg: color-mix(in srgb, var(--orange) 12%, transparent);
+    --yellow-bg: color-mix(in srgb, var(--yellow) 12%, transparent);
+    --dim-bg: color-mix(in srgb, var(--text-dim) 15%, transparent);
+
+    /* ── Type and shape ──────────────────────────────────────────
+       A theme may set these too, though the ones that ship do not. */
+
     /* Noto Sans is self-hosted (see the @font-face block above); the
        rest of the stack only covers the swap window and glyphs the
        subsets lack (Cyrillic, Greek, rare kanji). */
@@ -217,7 +269,7 @@
        --radius-sm   small parts: labels, posters, bars, tick boxes,
                      switches, the block under a hovered flat button or
                      menu row, and tables;
-       --radius      controls (buttons, fields, the segmented control)
+       --radius      controls (buttons, fields, dropdown triggers)
                      and the boxes that sit inside a surface: a row
                      that is its own box, a notice, a menu, a toast;
        --radius-lg   surfaces: cards, panels, dialogs.
@@ -232,17 +284,6 @@
     --radius: 4px;
     --radius-lg: 4px;
 
-    /* Saturated colors for the library card's count bar only, one per
-       state of Sonarr's key (CardProgress). The pastel palette is tuned
-       for text on dark and washes out as a slim bar; these are signage.
-       Triples, because the bar uses each one solid for its fill and
-       faint for its track. Not for text or pills. */
-    --signal-continuing-rgb: 76, 155, 232;
-    --signal-ended-rgb: 47, 206, 95;
-    --signal-missing-rgb: 229, 72, 77;
-    --signal-unmonitored-rgb: 240, 160, 48;
-    --signal-downloading-rgb: 160, 108, 245;
-    
     --bp-phone: 640px;
     --bp-tablet: 900px;
     --bp-desktop: 1100px;
@@ -262,6 +303,18 @@
     --page-toolbar-h: 52px;
     --sidebar-w: 240px;
     --shell-inset: var(--sidebar-w);
+    /* How wide the area beside the docked sidebar is, for a bar that
+       runs across all of it (`.page-toolbar`, the series page's
+       `.detail-banner`). `100vw` counts the window's scrollbar, whose
+       column is always kept (`scrollbar-gutter` below), in every
+       browser but Chrome since 145, and nothing in CSS says which or
+       by how much: the script in base.html's head measures how far
+       `100vw` is over the page's width into `--scrollbar-w` (0 where
+       scrollbars lie over the page, as on a phone). Without it such a
+       bar was half a scrollbar too long at each end, so with a 15px
+       scrollbar a page toolbar's title stood 7.5px left of the content
+       under it and its last tool 7.5px right of it. */
+    --bleed-w: calc(100vw - var(--scrollbar-w, 0px) - var(--shell-inset));
 
     /* `--tap`, the tap size, is not set here on purpose: see the rule
        under this one. */
@@ -330,7 +383,8 @@
 }
 
 /* Absorb the scrollbar-width error inherent to the viewport-
- * breakout shape (`.detail-banner` on series pages): `100vw`
+ * breakout shape (`.detail-banner` on series pages) where the script
+ * that measures the scrollbar has not run (`--bleed-w` above): `100vw`
  * includes the vertical scrollbar, so
  * a full-bleed box's right edge lands ~8px past the client area and
  * mints a horizontal scrollbar on every page tall enough to scroll.
@@ -341,8 +395,15 @@
  * but leaves the page programmatically scrollable (focus jumps and
  * find-in-page could still shift it sideways); adding `body` clips
  * the overhang at the source so the scrollable-overflow region is
- * truly empty. The mobile media query below predates this rule and
- * keeps its stronger `hidden` form. */
+ * truly empty. The phone rule below used to say `hidden` for the same
+ * reason, from before this rule existed. That made `body` a scroll
+ * container there (`overflow-y` computes to `auto` beside a `hidden`
+ * x), one that never scrolls, since the page does: so nothing sticky
+ * stuck on a phone, and the Settings toolbar with its Save scrolled
+ * away with the page it is pinned over everywhere else. It also said
+ * `max-width: 100vw` on both, which Chrome 156 resolves on the root
+ * element to a scrollbar's width less than the window has: in a narrow
+ * desktop window the page stopped 15px short of its right edge. */
 html, body {
     overflow-x: clip;
 }
@@ -375,10 +436,6 @@ textarea {
 }
 
 @media (max-width: 640px) {
-    html, body {
-        overflow-x: hidden;
-        max-width: 100vw;
-    }
     body {
         font-size: 16px;
     }
@@ -608,7 +665,7 @@ pre {
     /* The lift a results row has under the pointer (`.results-table
        tbody tr:hover`, pages/search.css): the app's one way of saying
        "this row". It was a tint of the accent color. */
-    background: rgba(var(--text-bright-rgb), 0.04);
+    background: color-mix(in srgb, var(--text-bright) 4%, transparent);
     pointer-events: none;
     animation: jump-target 1.2s ease-out forwards;
 }
@@ -661,48 +718,6 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
 @keyframes spin {
     from { transform: rotate(0deg); }
     to { transform: rotate(360deg); }
-}
-
-/* Horizontal tabs are one segmented control (the Calendar's range);
-   a page with sections lists them in the sidebar instead (Settings,
-   System, Wanted). 32px items, same size as a toolbar field or a
-   small button. */
-.calendar-range-tabs {
-    display: inline-flex;
-    gap: 2px;
-    padding: 3px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-}
-
-.calendar-range-tab {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    /* 8px under the tap size: the frame's padding and border make up
-       the rest, and the tab is pressed through a box that reaches the
-       frame's edge (forms.css). */
-    min-height: calc(max(32px, var(--tap, 0px)) - 8px);
-    padding: 3px 12px;
-    border-radius: var(--radius-sm);
-    color: var(--text-dim);
-    text-decoration: none;
-    font-size: 13px;
-    font-weight: 500;
-    line-height: 18px;
-    white-space: nowrap;
-    transition: color 0.15s, background 0.15s;
-}
-
-.calendar-range-tab:hover {
-    color: var(--text);
-}
-
-.calendar-range-tab.active {
-    color: var(--accent);
-    background: var(--bg-card);
 }
 
 /* Page links under a list that comes in pages (the Search page's
@@ -890,7 +905,7 @@ input[type="file"]::file-selector-button:hover {
 }
 
 @keyframes log-flash {
-    0%   { background: rgba(var(--accent-rgb), 0.12); }
+    0%   { background: color-mix(in srgb, var(--accent) 12%, transparent); }
     100% { background: transparent; }
 }
 

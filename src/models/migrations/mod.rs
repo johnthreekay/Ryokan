@@ -3192,6 +3192,13 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // The theme the interface is drawn in: a `services::theme` id, the
+    // name of a built-in theme or of a file in the data folder's
+    // `themes/`. `default` is what the app always was.
+    sqlx::query("ALTER TABLE config ADD COLUMN theme TEXT NOT NULL DEFAULT 'default'")
+        .execute(db)
+        .await
+        .ok();
     // Before the switch, RSS refused every group off a non-empty
     // Preferred Group list. Turn the switch on once for an install that
     // has a list, so RSS goes on filtering; the other automatic paths

@@ -661,10 +661,14 @@ window.addEventListener('DOMContentLoaded', function () {
         // (cargo flips CWD around) so resolve via CARGO_MANIFEST_DIR.
         let static_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static");
 
-        let public = Router::new().route(
-            "/login",
-            get(crate::handlers::auth::login_page).post(crate::handlers::auth::login_submit),
-        );
+        let public = Router::new()
+            .route(
+                "/login",
+                get(crate::handlers::auth::login_page).post(crate::handlers::auth::login_submit),
+            )
+            // A theme of one's own, served with no session as `main.rs`
+            // wires it (`themes.spec.js`).
+            .route("/themes/{file}", get(crate::handlers::themes::custom_css));
 
         let protected = Router::new()
             .route("/__test/episode-monitor-fixture", get(fixture_page))
@@ -829,6 +833,7 @@ window.addEventListener('DOMContentLoaded', function () {
             // (`wanted-picker.spec.js`): its own script closes menus
             // on the same clicks that `base.js` opens the picker's with.
             .route("/wanted", get(crate::handlers::wanted::page))
+            .route("/calendar", get(crate::handlers::calendar::page))
             .route("/system", get(crate::handlers::system::system_page))
             // Phase D's logout-flow test follows the POST /logout
             // → 303 /login chain, so the logout handler needs to be
@@ -945,9 +950,23 @@ window.addEventListener('DOMContentLoaded', function () {
                 crate::handlers::auth::require_auth,
             ));
 
+        // The iCal feed behind its scoped-key check, as `main.rs` wires
+        // it: the Calendar's dialog writes its address, and
+        // `calendar.spec.js` fetches what that address answers.
+        let feed = Router::new()
+            .route(
+                "/api/calendar.ics",
+                get(crate::handlers::calendar::ical_feed),
+            )
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                crate::handlers::scoped_auth::require_calendar_scope,
+            ));
+
         Router::new()
             .merge(public)
             .merge(protected)
+            .merge(feed)
             .nest_service("/static", ServeDir::new(static_dir))
             .with_state(state)
     }

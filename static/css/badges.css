@@ -16,8 +16,8 @@
    rest are named for the page that uses them and kept so that no
    template or script changes. A new label is `.tag`.
 
-   Color: a modifier sets `--tag-rgb` to one of the palette's channel
-   triples and nothing else. The fill and the text both come from it
+   Color: a modifier sets `--tag-color` to one of the palette's colors
+   and nothing else. The fill and the text both come from it
    here, so the tint's strength is written once. With no modifier a
    label is the plain one, dim text on a dim tint, which shows on the
    page, on a card and on a card's header band alike (`.tag-res` is
@@ -36,7 +36,6 @@
 .notif-status-pill,
 .notif-kind-pill,
 .rss-pill,
-.calendar-episode-badge,
 .cf-pill,
 .cf-count-pill,
 .cf-import-status-badge,
@@ -46,12 +45,12 @@
 .save-status-pill,
 .import-status,
 .import-kind-badge {
-    --tag-rgb: var(--text-dim-rgb);
+    --tag-color: var(--text-dim);
     display: inline-block;
     padding: 2px 6px;
     border-radius: var(--radius-sm);
-    background: rgba(var(--tag-rgb), 0.15);
-    color: rgb(var(--tag-rgb));
+    background: color-mix(in srgb, var(--tag-color) 15%, transparent);
+    color: var(--tag-color);
     font-family: var(--font-mono);
     font-size: 11px;
     font-weight: 600;
@@ -72,7 +71,6 @@
 .notif-status-pill,
 .notif-kind-pill,
 .rss-pill,
-.calendar-episode-badge,
 .cf-import-status-badge,
 .api-key-status-pill,
 .api-keys-scope-tile-tag,
@@ -82,10 +80,10 @@
 
 /* The label by its own name, for a state on a page that has no hook
    class of its own (Scheduled Tasks). */
-.pill-off  { --tag-rgb: var(--text-dim-rgb); }
-.pill-info { --tag-rgb: var(--blue-rgb); }
-.pill-warn { --tag-rgb: var(--yellow-rgb); }
-.pill-err  { --tag-rgb: var(--red-rgb); }
+.pill-off  { --tag-color: var(--text-dim); }
+.pill-info { --tag-color: var(--blue); }
+.pill-warn { --tag-color: var(--yellow); }
+.pill-err  { --tag-color: var(--red); }
 
 /* The score is a label of one width for two and three digits, so a
    column of them is a column. */
@@ -94,11 +92,11 @@
     text-align: center;
 }
 
-.score-high { --tag-rgb: var(--green-rgb); }
+.score-high { --tag-color: var(--green); }
 
-.score-mid { --tag-rgb: var(--accent-rgb); }
+.score-mid { --tag-color: var(--accent); }
 
-.score-low { --tag-rgb: var(--red-rgb); }
+.score-low { --tag-color: var(--red); }
 
 /* v1.3.0 — score breakdown expander. Used by both the manual Nyaa
    search page and the per-series interactive search picker, so the
@@ -142,7 +140,7 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 4px 12px color-mix(in srgb, var(--shadow-color) 35%, transparent);
     /* 5 keeps the panel above normal table rows but below the sticky
        results-table thead th (z-index: 15 on the search page) — so
        scrolling past an open breakdown slides the panel under the
@@ -194,24 +192,24 @@
     font-size: 11px;
 }
 
-.tag-batch { --tag-rgb: var(--blue-rgb); }
+.tag-batch { --tag-color: var(--blue); }
 
-.tag-trusted { --tag-rgb: var(--green-rgb); }
+.tag-trusted { --tag-color: var(--green); }
 
 /* A pack whose title names no episodes: check its files in the picker. */
-.tag-unnumbered { --tag-rgb: var(--yellow-rgb); }
+.tag-unnumbered { --tag-color: var(--yellow); }
 /* Another franchise entry fits the release better (services::identify). */
-.tag-looks-like { --tag-rgb: var(--orange-rgb); }
+.tag-looks-like { --tag-color: var(--orange); }
 /* #330: the series' group filter turns the release away on automatic paths. */
-.tag-group-filter { --tag-rgb: var(--red-rgb); }
+.tag-group-filter { --tag-color: var(--red); }
 /* Issue #219: AniList isAdult. Sits beside the status tag on the series page. */
-.tag-adult { --tag-rgb: var(--red-rgb); }
+.tag-adult { --tag-color: var(--red); }
 
 /* A search result the library already has a grab for (Grabbed,
    Imported): the accent, as for anything that is the user's own. One
    on the blocklist is red. */
-.tag-yours { --tag-rgb: var(--accent-rgb); }
-.tag-blocklisted { --tag-rgb: var(--red-rgb); }
+.tag-yours { --tag-color: var(--accent); }
+.tag-blocklisted { --tag-color: var(--red); }
 
 .seed-count { color: var(--green); font-family: var(--font-mono); font-weight: 600; }
 
@@ -219,19 +217,19 @@
 
 .peer-sep { color: var(--text-dim); font-family: var(--font-mono); }
 
-.tag-score-green { --tag-rgb: var(--green-rgb); }
+.tag-score-green { --tag-color: var(--green); }
 
-.tag-score-purple { --tag-rgb: var(--accent-rgb); }
+.tag-score-purple { --tag-color: var(--accent); }
 
-.tag-score-yellow { --tag-rgb: var(--yellow-rgb); }
+.tag-score-yellow { --tag-color: var(--yellow); }
 
-.tag-score-red { --tag-rgb: var(--red-rgb); }
+.tag-score-red { --tag-color: var(--red); }
 
 /* #62 — the user's own AL/MAL score. The accent, as for anything that
    is the user's own, so it reads apart from the community score's
    bucket color beside it. */
 .tag-user-score {
-    --tag-rgb: var(--accent-rgb);
+    --tag-color: var(--accent);
     font-variant-numeric: tabular-nums;
     display: inline-flex;
     align-items: center;
@@ -249,24 +247,24 @@
 
 /* A file's quality, and the same for a grab still downloading. */
 .tag-quality,
-.tag-quality-grabbed { --tag-rgb: var(--accent-rgb); }
+.tag-quality-grabbed { --tag-color: var(--accent); }
 
-.log-badge-debug { --tag-rgb: var(--blue-rgb); }
+.log-badge-debug { --tag-color: var(--blue); }
 
-.log-badge-info { --tag-rgb: var(--green-rgb); }
+.log-badge-info { --tag-color: var(--green); }
 
-.log-badge-warn { --tag-rgb: var(--yellow-rgb); }
+.log-badge-warn { --tag-color: var(--yellow); }
 
-.log-badge-error { --tag-rgb: var(--red-rgb); }
+.log-badge-error { --tag-color: var(--red); }
 
 /* Source kinds in the Release Group Source Map, in the colors the rest
    of the app uses for a source (BD the accent, WEB green, DVD orange,
    HDTV blue; TV and unknown are the plain label). */
-.tag-src-bluray { --tag-rgb: var(--accent-rgb); }
-.tag-src-web    { --tag-rgb: var(--green-rgb); }
-.tag-src-dvd    { --tag-rgb: var(--orange-rgb); }
-.tag-src-hdtv   { --tag-rgb: var(--blue-rgb); }
+.tag-src-bluray { --tag-color: var(--accent); }
+.tag-src-web    { --tag-color: var(--green); }
+.tag-src-dvd    { --tag-color: var(--orange); }
+.tag-src-hdtv   { --tag-color: var(--blue); }
 
 /* A row the user edited in the same table; a seed row is the plain
    label. */
-.tag-origin-user { --tag-rgb: var(--accent-rgb); }
+.tag-origin-user { --tag-color: var(--accent); }

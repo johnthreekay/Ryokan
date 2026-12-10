@@ -13,12 +13,26 @@
    so the page itself is one column inside `.content`. The wrapper
    class names are kept from the in-page sidebar layout this
    replaced; only the two rules below still do anything. */
-/* Beside the toolbar's Save while the form holds an unsaved change. */
-.settings-unsaved {
-    margin-right: 8px;
-    font-size: 13px;
-    color: var(--yellow);
-    white-space: nowrap;
+/* The toolbar's Save while the form holds an unsaved change:
+   settings.js gives it the flat button's filled state
+   (`btn-flat-primary`, forms.css), and that is what says so. One ring
+   going out from it when it turns, to catch the eye that is on a field
+   further down, and then it holds still. Nothing here may change the
+   button's box: it turned with a margin of its own at first, and
+   jumped 11px to the left as it did. */
+.settings-toolbar .settings-save.btn-flat-primary {
+    animation: settings-save-call 900ms ease-out 1;
+}
+
+@keyframes settings-save-call {
+    from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent); }
+    to { box-shadow: 0 0 0 10px color-mix(in srgb, var(--accent) 0%, transparent); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .settings-toolbar .settings-save.btn-flat-primary {
+        animation: none;
+    }
 }
 
 /* A setting that has no effect while another is off (settings.js,
@@ -98,7 +112,7 @@
 .group-source-table td {
     background: transparent;
     padding: 8px 12px;
-    border-bottom: 1px solid rgba(var(--border-rgb), 0.4);
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
     vertical-align: middle;
     color: var(--text);
 }
@@ -130,7 +144,7 @@
         align-items: center;
         gap: 0 12px;
         padding: 0 0 10px 12px;
-        border-bottom: 1px solid rgba(var(--border-rgb), 0.4);
+        border-bottom: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
     }
     .group-source-table tbody tr:last-child {
         border-bottom: none;
@@ -167,7 +181,7 @@
 }
 
 .group-source-table tbody tr:hover {
-    background: rgba(var(--accent-rgb), 0.05);
+    background: color-mix(in srgb, var(--accent) 5%, transparent);
 }
 
 .group-source-table td:last-child {
@@ -309,15 +323,15 @@
 }
 
 .cf-import-status-badge.cf-import-status-new {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
 }
 
 .cf-import-status-badge.cf-import-status-collision {
-    --tag-rgb: var(--yellow-rgb);
+    --tag-color: var(--yellow);
 }
 
 .cf-import-status-badge.cf-import-status-invalid {
-    --tag-rgb: var(--red-rgb);
+    --tag-color: var(--red);
 }
 
 .cf-import-name {
@@ -341,7 +355,7 @@
     color: var(--red);
     font-family: var(--font-mono);
     word-break: break-word;
-    background: rgba(var(--red-rgb), 0.06);
+    background: color-mix(in srgb, var(--red) 6%, transparent);
     padding: 4px 8px;
     border-radius: var(--radius);
     margin-top: 4px;
@@ -381,7 +395,7 @@
 
 .cf-card-selected {
     border-color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.06);
+    background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 .cf-card-body {
@@ -449,15 +463,15 @@
 }
 
 .cf-pill-required {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
 }
 
 .cf-pill-negate {
-    --tag-rgb: var(--red-rgb);
+    --tag-color: var(--red);
 }
 
 .cf-pill-error {
-    --tag-rgb: var(--red-rgb);
+    --tag-color: var(--red);
 }
 
 .cf-pill-muted {
@@ -493,7 +507,7 @@
 .cf-card-add:hover {
     color: var(--accent);
     border-color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.04);
+    background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .cf-card-add-icon {
@@ -613,8 +627,8 @@
 }
 
 .ext-alert-error {
-    background: rgba(var(--red-rgb), 0.10);
-    border: 1px solid rgba(var(--red-rgb), 0.32);
+    background: color-mix(in srgb, var(--red) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--red) 32%, transparent);
 }
 
 .ext-alert-error strong {
@@ -622,8 +636,8 @@
 }
 
 .ext-alert-warn {
-    background: rgba(var(--orange-rgb), 0.10);
-    border: 1px solid rgba(var(--orange-rgb), 0.30);
+    background: color-mix(in srgb, var(--orange) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--orange) 30%, transparent);
 }
 
 .ext-alert-warn strong {
@@ -718,11 +732,11 @@
 }
 
 .indexer-catalog-card-pill-private {
-    --tag-rgb: var(--red-rgb);
+    --tag-color: var(--red);
 }
 
 .indexer-catalog-card-pill-public {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
 }
 
 .indexer-catalog-card-blurb {
@@ -797,7 +811,7 @@
 .indexer-seed-notes {
     margin: 12px 0 16px;
     padding: 12px 14px;
-    background: rgba(var(--accent-rgb), 0.08);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
     border-left: 3px solid var(--accent);
     border-radius: var(--radius);
     font-size: 13px;
@@ -897,7 +911,7 @@
 /* Default-flag pill alongside the name. Small green tag — a config
    flag that belongs with the identity, not the connection state. */
 .dc-default-pill {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
     flex-shrink: 0;
 }
 
@@ -912,17 +926,17 @@
 }
 
 .dc-status-pill-loading {
-    --tag-rgb: var(--text-dim-rgb);
+    --tag-color: var(--text-dim);
 }
 .dc-status-pill-ok {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
 }
 .dc-status-pill-err {
-    --tag-rgb: var(--red-rgb);
+    --tag-color: var(--red);
     cursor: help;
 }
 .dc-status-pill-disabled {
-    --tag-rgb: var(--text-dim-rgb);
+    --tag-color: var(--text-dim);
 }
 
 .dc-card-meta {
@@ -993,7 +1007,7 @@
 /* Nyaa switched off: the built-in pill goes red so the card reads as
    off at a glance, not only from the dim status pill. */
 .dc-default-pill-off {
-    --tag-rgb: var(--red-rgb);
+    --tag-color: var(--red);
 }
 
 /* Empty-state spans the grid so it doesn't sit awkwardly in a
@@ -1015,7 +1029,7 @@
 .dc-card-add:hover {
     color: var(--accent);
     border-color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.04);
+    background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .dc-card-add-icon {
@@ -1069,19 +1083,19 @@
    Indexers tab (Off / Idle / ✓ N items / ✗ Error). The label recipe
    (badges.css); these are its colors. */
 .rss-pill-off {
-    --tag-rgb: var(--text-dim-rgb);
+    --tag-color: var(--text-dim);
 }
 
 .rss-pill-idle {
-    --tag-rgb: var(--blue-rgb);
+    --tag-color: var(--blue);
 }
 
 .rss-pill-ok {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
 }
 
 .rss-pill-error {
-    --tag-rgb: var(--red-rgb);
+    --tag-color: var(--red);
 }
 
 /* ─── API Keys (issue #114) ──────────────────────────────────────
@@ -1162,11 +1176,11 @@
    as one family of cards. the palette green on
    a 0.18-alpha tint, with the dim variant for disabled. */
 .api-key-status-pill-on {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
 }
 
 .api-key-status-pill-off {
-    --tag-rgb: var(--text-dim-rgb);
+    --tag-color: var(--text-dim);
 }
 
 .api-key-card-scopes {
@@ -1176,7 +1190,7 @@
 }
 
 .api-key-scope-chip {
-    --tag-rgb: var(--accent-rgb);
+    --tag-color: var(--accent);
 }
 
 .api-key-card-meta {
@@ -1310,7 +1324,7 @@
 }
 
 .api-key-switch input:checked + .api-key-switch-track {
-    background: rgba(var(--accent-rgb), 0.2);
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
     border-color: var(--accent);
 }
 
@@ -1341,7 +1355,7 @@
 .api-key-card-add:hover {
     color: var(--accent);
     border-color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.04);
+    background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 .api-key-card-add-icon {
@@ -1472,8 +1486,8 @@
     gap: 8px;
     margin: 0 24px 12px;
     padding: 10px 12px;
-    background: rgba(var(--red-rgb), 0.08);
-    border: 1px solid rgba(var(--red-rgb), 0.3);
+    background: color-mix(in srgb, var(--red) 8%, transparent);
+    border: 1px solid color-mix(in srgb, var(--red) 30%, transparent);
     border-left-width: 3px;
     border-radius: var(--radius);
     color: var(--red);
@@ -1507,7 +1521,7 @@
 
 .api-keys-scope-tile:hover {
     border-color: var(--border-accent);
-    background: rgba(var(--accent-rgb), 0.04);
+    background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 /* When admin is checked, the other scope tiles render disabled
@@ -1545,7 +1559,7 @@
 
 .api-keys-scope-tile:has(input:checked) {
     border-color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.08);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .api-keys-scope-tile-body {
@@ -1584,7 +1598,7 @@
 }
 
 .api-keys-scope-tile-tag-warn {
-    --tag-rgb: var(--yellow-rgb);
+    --tag-color: var(--yellow);
 }
 
 .api-keys-scope-tile-desc {

@@ -124,18 +124,10 @@ pub fn build_missing_rows(
         if bound <= 0 {
             continue;
         }
-        let mut have: HashSet<i32> = HashSet::new();
-        if let Some(files) = disk.get(&s.id) {
-            for f in files {
-                if f.episode_number <= 0 {
-                    continue;
-                }
-                if total > 0 && matches!(f.season_number, Some(n) if n != 1) {
-                    continue;
-                }
-                have.extend(f.episodes());
-            }
-        }
+        let mut have: HashSet<i32> = disk
+            .get(&s.id)
+            .map(|files| media::main_list_episodes(files, total))
+            .unwrap_or_default();
         if let Some(eps) = completed.get(&s.id) {
             have.extend(eps);
         }

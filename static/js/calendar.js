@@ -1,40 +1,61 @@
-// /calendar page lifecycle (issue #116). HTMX-driven swap:
+// /calendar: the airing schedule as a week or a month.
 //
-//   1. Range tabs (this week / next week / month) carry hx-get
-//      against the same /calendar URL. The handler branches on
-//      HxRequest and returns the partials/calendar/list.html
-//      partial, which htmx swaps into #calendar-list. No JS
-//      involvement needed here — this file only re-applies post-
-//      swap hydrators (time, today-highlight, local filters).
+// The server draws all of it (`handlers::calendar::page`). The
+// toolbar's buttons are links to the page's own addresses that swap
+// `#calendar-grid`, and the handler sends the toolbar's two changing
+// groups with it, so nothing here follows a click. What is left for
+// the browser:
 //
-//   2. "Monitored only" toggle uses htmx.ajax() to fetch the
-//      same partial with the new query string, keeping the URL
-//      bar honest via the `push` option (hx-push-url semantics).
+//   1. Where a day begins. The server cuts the days at the offset
+//      from UTC in the `ryokan_tz` cookie, which this script keeps;
+//      when the grid was cut at another offset (a first visit, a
+//      clock change) it asks for the grid once more.
+//   2. The time of day on each entry, in the browser's own format.
+//   3. The series box, which hides the entries of every other series.
+//   4. The iCal dialog: the feed's address, written from the dialog's
+//      options and the picked key (read from /api/api-keys/{id}/reveal,
+//      cookie-auth gated, as on Settings).
 //
-//   3. iCal subscribe modal opens on the page toolbar's button and
-//      composes the subscription URL by fetching the picked
-//      key's plaintext via /api/api-keys/{id}/reveal (cookie-auth
-//      gated same as Settings).
-//
-// `var` at module scope per CLAUDE.md hx-boost re-execution rule.
+// Everything is bound to the page's own elements, and the grid is
+// watched for the swap with an observer on the grid itself, so nothing
+// is left on `document` once the page is gone. `var` at module scope
+// per the hx-boost re-execution rule (templates/AGENTS.md).
 
 (function () {
-    if (!document.getElementById('calendar-list')) return;
+    var grid = document.getElementById('calendar-grid');
+    if (!grid) return;
 
-    function activeRange() {
-        var t = document.querySelector('.calendar-range-tab.active');
-        return t ? t.dataset.range : 'this_week';
+    // ── Where a day begins ──────────────────────────────────────
+    // Minutes east of UTC, the sign the cookie's reader expects
+    // (getTimezoneOffset counts the other way).
+    var tzMinutes = -new Date().getTimezoneOffset();
+    document.cookie = 'ryokan_tz=' + tzMinutes + '; path=/; max-age=31536000; samesite=lax';
+
+    // Asked once per load of the page: with cookies refused the
+    // server would answer in UTC every time.
+    var askedAgain = false;
+
+    function cutElsewhere() {
+        var days = grid.querySelector('.calendar-days');
+        if (!days || askedAgain || !window.htmx) return false;
+        if (parseInt(days.dataset.tz, 10) === tzMinutes) return false;
+        askedAgain = true;
+        // The header is written out: htmx.ajax fills `HX-Target` from
+        // its source element (the body) before it reads `target`, and
+        // the handler answers with the whole page for any target but
+        // the grid.
+        window.htmx.ajax('GET', window.location.pathname + window.location.search, {
+            target: '#calendar-grid',
+            swap: 'innerHTML',
+            headers: { 'HX-Target': 'div#calendar-grid' },
+        });
+        return true;
     }
 
-    function monitoredOnly() {
-        var cb = document.getElementById('calendar-monitored-toggle');
-        return cb ? cb.checked : false;
-    }
-
+    // ── The time on each entry ──────────────────────────────────
     function fmtTime(unixTs) {
         try {
-            var d = new Date(unixTs * 1000);
-            return d.toLocaleTimeString(undefined, {
+            return new Date(unixTs * 1000).toLocaleTimeString(undefined, {
                 hour: 'numeric',
                 minute: '2-digit',
             });
@@ -43,75 +64,136 @@
         }
     }
 
-    function calendarUrl() {
-        var url = '/calendar?range=' + encodeURIComponent(activeRange());
-        if (monitoredOnly()) url += '&monitored=true';
-        return url;
-    }
-
-    // Patch each tab's `href` + `hx-get` to carry the current
-    // monitored-only state forward, so toggling monitored then
-    // clicking a range doesn't reset it.
-    function syncRangeTabHrefs() {
-        document.querySelectorAll('.calendar-range-tab').forEach(function (a) {
-            var url = '/calendar?range=' + encodeURIComponent(a.dataset.range);
-            if (monitoredOnly()) url += '&monitored=true';
-            a.setAttribute('href', url);
-            a.setAttribute('hx-get', url);
+    function writeTimes() {
+        grid.querySelectorAll('.calendar-entry-time[data-airing-at]').forEach(function (el) {
+            var ts = parseInt(el.dataset.airingAt, 10);
+            if (ts > 0) el.textContent = fmtTime(ts);
         });
     }
 
-    // ── Monitored-only toggle (HTMX swap) ───────────────────────
-    var monToggle = document.getElementById('calendar-monitored-toggle');
-    if (monToggle && window.htmx) {
-        monToggle.addEventListener('change', function () {
-            syncRangeTabHrefs();
-            // htmx.ajax with target+swap mirrors what hx-get would
-            // do declaratively, plus push for back/forward.
-            // `push` takes the hx-push-url vocabulary: the string
-            // 'true' pushes the request URL. A boolean true is read
-            // as a URL and pushes a page literally named /true.
-            window.htmx.ajax('GET', calendarUrl(), {
-                target: '#calendar-list',
-                swap: 'innerHTML',
-                push: 'true',
+    // ── The series box ──────────────────────────────────────────
+    // Matches any of a series' titles (the server puts them all in
+    // `data-series-name`, lower case). A day left with no entry is
+    // marked, which the list layout reads to leave the day out; in
+    // the grid a day keeps its place.
+    var box = document.getElementById('calendar-series-search');
+
+    function applyFilter() {
+        var query = box ? box.value.trim().toLowerCase() : '';
+        grid.querySelectorAll('.calendar-cell').forEach(function (cell) {
+            var entries = cell.querySelectorAll('.calendar-entry');
+            var shown = 0;
+            entries.forEach(function (entry) {
+                var hit = !query || (entry.dataset.seriesName || '').indexOf(query) !== -1;
+                entry.hidden = !hit;
+                if (hit) shown++;
             });
+            cell.classList.toggle('is-filtered', entries.length > 0 && shown === 0);
         });
     }
 
-    // ── iCal subscribe modal ────────────────────────────────────
+    if (box) box.addEventListener('input', applyFilter);
+
+    // ── A grid that just arrived ────────────────────────────────
+    function settle() {
+        if (cutElsewhere()) return;
+        writeTimes();
+        applyFilter();
+    }
+
+    settle();
+    new MutationObserver(settle).observe(grid, { childList: true });
+
+    // ── The View menu ───────────────────────────────────────────
+    // A pick from the menu takes the menu away with it: the handler
+    // sends the toolbar's group again, closed, and the row that had
+    // the focus is gone. The focus goes to the menu's new button, so
+    // the keyboard is not left on nothing. Watched where the group is
+    // replaced (its parent stays), since the grid's own swap can land
+    // before the group's.
+    var toolEnd = document.querySelector('.calendar-toolbar .page-toolbar-end');
+    var pickedView = false;
+    if (toolEnd) {
+        toolEnd.addEventListener('click', function (ev) {
+            var el = ev.target instanceof Element ? ev.target : null;
+            if (el && el.closest('#calendar-views .dropdown-item')) pickedView = true;
+        });
+        new MutationObserver(function () {
+            if (!pickedView) return;
+            pickedView = false;
+            var btn = document.getElementById('calendar-view-btn');
+            if (btn) btn.focus();
+        }).observe(toolEnd, { childList: true });
+    }
+
+    // ── The iCal dialog ─────────────────────────────────────────
+    // The feed's address is written here, from the dialog's three
+    // ticks and the picked key, the way Sonarr's dialog writes its
+    // own. A key's plaintext is asked for once and kept while the
+    // page is open, so a tick redraws the address at once.
 
     var icalBtn = document.getElementById('calendar-ical-btn');
     var modal = document.getElementById('calendar-subscribe-modal');
     var keyPicker = document.getElementById('calendar-subscribe-key');
     var urlInput = document.getElementById('calendar-subscribe-url');
     var copyBtn = document.getElementById('calendar-subscribe-copy-btn');
-    var copyConfirm = document.getElementById('calendar-subscribe-copy-confirm');
+    var webcal = document.getElementById('calendar-subscribe-webcal');
+    var unmonitoredBox = document.getElementById('calendar-ical-unmonitored');
+    var premieresBox = document.getElementById('calendar-ical-premieres');
+    var allDayBox = document.getElementById('calendar-ical-allday');
+    var keyTexts = {};
 
-    function refreshSubscribeUrl() {
-        if (!keyPicker || !urlInput) return;
-        var keyId = keyPicker.value;
-        if (!keyId) {
-            urlInput.value = '';
-            return;
+    function feedPath(key) {
+        var parts = [];
+        // The feed holds every series unless told otherwise (Sonarr's
+        // holds the monitored ones), so the unticked box is said in
+        // the address and a ticked one needs nothing.
+        if (!(unmonitoredBox && unmonitoredBox.checked)) parts.push('monitored=true');
+        if (premieresBox && premieresBox.checked) parts.push('seriesPremieresOnly=true');
+        if (allDayBox && allDayBox.checked) {
+            // With the day's own offset: the server knows no zone, and
+            // an all-day event has to land on the viewer's day.
+            parts.push('allDayEvents=true');
+            parts.push('tz=' + tzMinutes);
         }
-        urlInput.value = 'Loading...';
+        parts.push('apikey=' + encodeURIComponent(key));
+        return '/api/calendar.ics?' + parts.join('&');
+    }
+
+    function drawFeed(note) {
+        if (!keyPicker || !urlInput) return;
+        var key = keyTexts[keyPicker.value];
+        var ready = typeof key === 'string';
+        urlInput.value = ready ? window.location.origin + feedPath(key) : (note || 'Loading...');
+        if (copyBtn) copyBtn.disabled = !ready;
+        if (webcal) {
+            if (ready) {
+                webcal.setAttribute('href', 'webcal://' + window.location.host + feedPath(key));
+                webcal.removeAttribute('aria-disabled');
+            } else {
+                webcal.removeAttribute('href');
+                webcal.setAttribute('aria-disabled', 'true');
+            }
+        }
+    }
+
+    function loadKey() {
+        if (!keyPicker || !keyPicker.value) return;
+        var keyId = keyPicker.value;
+        drawFeed();
+        if (typeof keyTexts[keyId] === 'string') return;
         fetch('/api/api-keys/' + keyId + '/reveal', { credentials: 'same-origin' })
             .then(function (r) {
                 if (!r.ok) throw new Error('reveal failed');
                 return r.json();
             })
             .then(function (data) {
-                if (!data || !data.plaintext) {
-                    urlInput.value = '(failed to load key)';
-                    return;
-                }
-                urlInput.value = window.location.origin
-                    + '/api/calendar.ics?apikey='
-                    + encodeURIComponent(data.plaintext);
+                if (!data || !data.plaintext) throw new Error('no key');
+                keyTexts[keyId] = data.plaintext;
+                drawFeed();
             })
             .catch(function () {
-                urlInput.value = '(failed to load key)';
+                if (keyPicker.value === keyId) drawFeed('The key could not be read.');
             });
     }
 
@@ -119,162 +201,19 @@
     if (icalBtn && modal) {
         icalBtn.addEventListener('click', function () {
             window.ryokanModal.open(modal, icalBtn);
-            refreshSubscribeUrl();
+            loadKey();
         });
     }
-    if (keyPicker) keyPicker.addEventListener('change', refreshSubscribeUrl);
-
+    if (keyPicker) keyPicker.addEventListener('change', loadKey);
+    [unmonitoredBox, premieresBox, allDayBox].forEach(function (box) {
+        if (box) box.addEventListener('change', function () { drawFeed(); });
+    });
+    if (urlInput) {
+        urlInput.addEventListener('focus', function () { urlInput.select(); });
+    }
     if (copyBtn && urlInput) {
         copyBtn.addEventListener('click', function () {
-            if (!urlInput.value || urlInput.value.startsWith('(')) return;
-            navigator.clipboard.writeText(urlInput.value).then(function () {
-                if (copyConfirm) {
-                    copyConfirm.hidden = false;
-                    setTimeout(function () { copyConfirm.hidden = true; }, 2000);
-                }
-            }, function () {
-                urlInput.select();
-                urlInput.setSelectionRange(0, 99999);
-            });
-        });
-    }
-
-    // ── Per-cell time hydration ─────────────────────────────────
-    // Server renders a blank placeholder for both the list view
-    // (`.calendar-episode-time`) and the grid view's pills
-    // (`.calendar-month-pill-time`). We hydrate both shapes to
-    // the user's local-time format on first paint and after every
-    // HTMX swap.
-    function hydrateTimes(root) {
-        var sel = '.calendar-episode-time[data-airing-at], .calendar-month-pill-time[data-airing-at]';
-        (root || document).querySelectorAll(sel).forEach(function (el) {
-            var ts = parseInt(el.dataset.airingAt, 10);
-            if (ts > 0) el.textContent = fmtTime(ts);
-        });
-    }
-
-    // ── Today highlight + scroll-to-today ───────────────────────
-    // Both views key by `data-day-key` (UTC midnight). List view
-    // gets `.calendar-day-today`; grid view gets
-    // `.calendar-month-cell-today`. Server-side render already
-    // sets `is_today` on the right cell, so this is mainly the
-    // post-swap re-apply.
-    function applyTodayHighlight(root) {
-        var now = Math.floor(Date.now() / 1000);
-        var todayUtcMidnight = now - (((now % 86400) + 86400) % 86400);
-        var todayEl = null;
-        (root || document).querySelectorAll('.calendar-day, .calendar-month-cell').forEach(function (el) {
-            var dk = parseInt(el.dataset.dayKey, 10);
-            var isToday = dk === todayUtcMidnight;
-            if (el.classList.contains('calendar-day')) {
-                el.classList.toggle('calendar-day-today', isToday);
-            } else {
-                el.classList.toggle('calendar-month-cell-today', isToday);
-            }
-            if (isToday && !todayEl) todayEl = el;
-        });
-        return todayEl;
-    }
-
-    function maybeScrollToToday(todayEl) {
-        if (!todayEl || typeof todayEl.scrollIntoView !== 'function') return;
-        // Skip auto-scroll in grid view — the full month fits
-        // roughly one screen, and jumping to today's cell mid-grid
-        // hides the leading weeks. List view benefits from the
-        // jump because the day-grouped flow can be long.
-        if (todayEl.classList.contains('calendar-month-cell')) return;
-        // Defer to next frame so layout has settled.
-        requestAnimationFrame(function () {
-            todayEl.scrollIntoView({ behavior: 'auto', block: 'start' });
-            window.scrollBy({ top: -68, left: 0, behavior: 'auto' });
-        });
-    }
-
-    // ── Local filter: series-name search ────────────────────────
-    // Premiere status is now a passive visual indicator (badge in
-    // list view, ★ + accent border in grid view), not a filter.
-    var seriesSearchInput = document.getElementById('calendar-series-search');
-
-    function applyLocalFilters(root) {
-        var query = seriesSearchInput ? seriesSearchInput.value.trim().toLowerCase() : '';
-        var scope = root || document;
-
-        // List view — day-grouped sections.
-        scope.querySelectorAll('.calendar-day').forEach(function (day) {
-            var visibleCount = 0;
-            day.querySelectorAll('.calendar-episode').forEach(function (ep) {
-                var name = ep.dataset.seriesName || '';
-                var matches = !query || name.indexOf(query) !== -1;
-                ep.classList.toggle('calendar-episode-hidden', !matches);
-                if (matches) visibleCount++;
-            });
-            day.classList.toggle('calendar-day-hidden', visibleCount === 0);
-            var countEl = day.querySelector('.calendar-day-label-count');
-            if (countEl) {
-                var totalEps = day.querySelectorAll('.calendar-episode').length;
-                if (visibleCount < totalEps) {
-                    countEl.textContent = visibleCount + ' / ' + totalEps + ' eps';
-                } else {
-                    countEl.textContent = totalEps + (totalEps === 1 ? ' ep' : ' eps');
-                }
-            }
-        });
-
-        // Grid view — filter pills per cell. Cells stay in place
-        // (hiding them would break the 7-column rectangle); only
-        // non-matching pills get hidden.
-        scope.querySelectorAll('.calendar-month-pill').forEach(function (pill) {
-            var name = pill.dataset.seriesName || '';
-            var matches = !query || name.indexOf(query) !== -1;
-            pill.classList.toggle('calendar-episode-hidden', !matches);
-        });
-    }
-
-    if (seriesSearchInput) {
-        seriesSearchInput.addEventListener('input', function () { applyLocalFilters(); });
-    }
-
-    // Initial paint hydrators + first scroll-to-today.
-    hydrateTimes();
-    var initialToday = applyTodayHighlight();
-    applyLocalFilters();
-    maybeScrollToToday(initialToday);
-
-    // ── Re-hydrate after every HTMX swap of #calendar-list ──────
-    // The handler returns the same partial used for the initial
-    // render, but the DOM nodes are fresh — so the timestamps,
-    // today-highlight, and local filters all need re-applying.
-    // htmx 4 dispatches after:swap on the request's source element
-    // (the range tab, which sits outside the list), so the listener
-    // lives on body and matches the swap target by id; a listener
-    // on #calendar-list itself never fires for a tab click.
-    if (document.getElementById('calendar-list')) {
-        document.body.addEventListener('htmx:after:swap', function (ev) {
-            if (window.ryokanSwapTargetId(ev) !== 'calendar-list') return;
-            // Re-run the hydrators against the current list root so
-            // we don't pick up stale handles.
-            var root = document.getElementById('calendar-list') || document;
-            hydrateTimes(root);
-            applyTodayHighlight(root);
-            applyLocalFilters(root);
-            // Active-tab class follows the range that was requested:
-            // the clicked tab's data-range when a tab made the
-            // request, else the URL (the monitored toggle keeps the
-            // range, so the URL already carries it). htmx doesn't
-            // update `.active` on swap.
-            try {
-                var src = ev.detail && ev.detail.ctx && ev.detail.ctx.sourceElement;
-                var range = src && src.dataset && src.dataset.range;
-                if (!range) {
-                    var url = new URL(window.location.href);
-                    range = url.searchParams.get('range') || activeRange();
-                }
-                document.querySelectorAll('.calendar-range-tab').forEach(function (a) {
-                    var on = a.dataset.range === range;
-                    a.classList.toggle('active', on);
-                    a.setAttribute('aria-selected', on ? 'true' : 'false');
-                });
-            } catch (_) {}
+            window.ryokanCopy(urlInput.value, copyBtn);
         });
     }
 })();

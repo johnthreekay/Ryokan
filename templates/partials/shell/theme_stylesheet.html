@@ -1,0 +1,6 @@
+{# The theme's stylesheet, after every other so that its values are
+   the ones in force (they are all set on `:root`, and the later rule
+   wins). The default theme has none: its values are base.css's own.
+   `base.js` replaces this link when Settings saves another theme
+   (`ryokanApplyTheme`), since a `<head>` is not swapped. #}
+{% if !theme.href.is_empty() %}<link rel="stylesheet" id="theme-css" href="{{ theme.href }}">{% endif %}

@@ -51,8 +51,8 @@
 /* Mauve-tinted shadow ring on hover — matches the accent palette so
    the lift registers as more than a generic shadow. */
 .series-card:hover .series-cover {
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35),
-                0 0 0 1px rgba(var(--accent-rgb), 0.18);
+    box-shadow: 0 8px 20px color-mix(in srgb, var(--shadow-color) 35%, transparent),
+                0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 .series-card:hover .series-title { color: var(--accent); }
@@ -79,7 +79,7 @@
    which keeps the two copies exactly on top of each other. The
    template leaves the fill out at 0%, where that width has no value. */
 .card-progress {
-    --bar-rgb: var(--signal-continuing-rgb);
+    --bar-color: var(--signal-continuing);
     --pct: 0;
     position: relative;
     height: 16px;
@@ -87,7 +87,7 @@
        with the same barely rounded corner (not a pill). */
     margin: 6px 0 0;
     border-radius: var(--radius-sm);
-    background: rgba(var(--bar-rgb), 0.22);
+    background: color-mix(in srgb, var(--bar-color) 22%, transparent);
     overflow: hidden;
 }
 
@@ -114,20 +114,20 @@
     bottom: 0;
     left: 0;
     width: calc(var(--pct) * 1%);
-    background: rgb(var(--bar-rgb));
+    background: var(--bar-color);
     overflow: hidden;
 }
 
 .card-progress-fill .card-progress-count {
     width: calc(10000% / var(--pct));
-    color: var(--bg);
+    color: var(--signal-ink);
 }
 
-.card-progress-continuing { --bar-rgb: var(--signal-continuing-rgb); }
-.card-progress-ended { --bar-rgb: var(--signal-ended-rgb); }
-.card-progress-missing { --bar-rgb: var(--signal-missing-rgb); }
-.card-progress-missing-unmonitored { --bar-rgb: var(--signal-unmonitored-rgb); }
-.card-progress-downloading { --bar-rgb: var(--signal-downloading-rgb); }
+.card-progress-continuing { --bar-color: var(--signal-continuing); }
+.card-progress-ended { --bar-color: var(--signal-ended); }
+.card-progress-missing { --bar-color: var(--signal-missing); }
+.card-progress-missing-unmonitored { --bar-color: var(--signal-unmonitored); }
+.card-progress-downloading { --bar-color: var(--signal-downloading); }
 
 /* Something is in flight: the fill breathes. */
 .card-progress-downloading .card-progress-fill {
@@ -155,7 +155,7 @@
     pointer-events: none;
     opacity: 0;
     transition: opacity 0.25s ease-out;
-    background: linear-gradient(to top, rgba(var(--bg-rgb), 0.55) 0%, transparent 30%);
+    background: linear-gradient(to top, color-mix(in srgb, var(--bg) 55%, transparent) 0%, transparent 30%);
 }
 
 .series-card:hover .series-cover::after { opacity: 1; }
@@ -244,7 +244,7 @@
 
 .monitor-option-btn.active {
     border-color: var(--accent);
-    background: rgba(var(--accent-rgb), 0.08);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
     box-shadow: inset 3px 0 0 var(--accent);
     padding-left: 17px;
 }
@@ -308,10 +308,10 @@
        of cover-art brightness. backdrop-filter blurs the bit of cover
        behind the indicator, giving it a frosted-glass quality that
        matches the rest of the dark UI. */
-    background: rgba(var(--bg-rgb), 0.55);
+    background: color-mix(in srgb, var(--bg) 55%, transparent);
     backdrop-filter: blur(8px) saturate(120%);
     -webkit-backdrop-filter: blur(8px) saturate(120%);
-    border: 1.5px solid rgba(var(--text-bright-rgb), 0.35);
+    border: 1.5px solid color-mix(in srgb, var(--text-bright) 35%, transparent);
     border-radius: var(--radius-sm);
 
     transition:
@@ -352,14 +352,14 @@
    `:not(:checked)` is kept too as belt-and-suspenders for paths
    where `:checked` latches but `.selected` somehow didn't. */
 .library-grid.selecting .series-card:not(.selected):hover .series-card-select:not(:checked) {
-    border-color: rgba(var(--text-bright-rgb), 0.75);
-    background: rgba(var(--bg-rgb), 0.75);
+    border-color: color-mix(in srgb, var(--text-bright) 75%, transparent);
+    background: color-mix(in srgb, var(--bg) 75%, transparent);
 }
 
 .series-card-select:focus-visible {
     outline: none;
     border-color: var(--accent);
-    box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.35);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 /* Checked visual. Driven by BOTH `:checked` (the form-element state)
@@ -375,7 +375,7 @@
     background: var(--accent);
     border-color: var(--accent);
     /* A dark edge so the box stands off a bright poster. No glow. */
-    box-shadow: 0 0 0 2px rgba(var(--bg-rgb), 0.6);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--bg) 60%, transparent);
     /* Inline SVG check mark — using #0f0f13 (page bg) as the stroke
        color so the check reads as "carved out" rather than "drawn on
        top of." */
@@ -435,7 +435,7 @@
 .bulk-action-divider {
     width: 1px;
     height: 18px;
-    background: rgba(255, 255, 255, 0.08);
+    background: color-mix(in srgb, var(--text-bright) 8%, transparent);
     flex-shrink: 0;
 }
 
@@ -460,13 +460,13 @@
        drawer, and this is then plain 50%. */
     left: calc(var(--shell-inset) + (100% - var(--shell-inset)) / 2);
     transform: translateX(-50%) translateY(140%);
-    background: rgba(var(--bg-card-rgb), 0.92);
+    background: color-mix(in srgb, var(--bg-card) 92%, transparent);
     backdrop-filter: blur(16px) saturate(140%);
     -webkit-backdrop-filter: blur(16px) saturate(140%);
     border: 1px solid var(--border);
     border-radius: var(--radius);
     padding: 8px 12px;
-    box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.6);
+    box-shadow: 0 12px 32px -8px color-mix(in srgb, var(--shadow-color) 60%, transparent);
     z-index: 50;
     transition:
         transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1),
@@ -496,7 +496,7 @@
     letter-spacing: 0.01em;
     white-space: nowrap;
     padding-right: 6px;
-    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    border-right: 1px solid color-mix(in srgb, var(--text-bright) 8%, transparent);
     margin-right: 4px;
 }
 .bulk-action-count #bulk-action-count-num {
@@ -538,14 +538,14 @@
         width: auto;
         max-width: none;
         transform: translateY(100%);
-        background: rgba(var(--bg-rgb), 0.96);
+        background: color-mix(in srgb, var(--bg) 96%, transparent);
         backdrop-filter: blur(12px) saturate(140%);
         -webkit-backdrop-filter: blur(12px) saturate(140%);
         border: none;
         border-top: 1px solid var(--border);
         border-radius: 0;
         padding: 0;
-        box-shadow: 0 -8px 24px -8px rgba(0, 0, 0, 0.5);
+        box-shadow: 0 -8px 24px -8px color-mix(in srgb, var(--shadow-color) 50%, transparent);
         transition: transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
         opacity: 1;
     }
@@ -637,7 +637,7 @@
         color: var(--text-bright);
     }
     .bulk-action-btn-danger:hover {
-        background: rgba(var(--red-rgb), 0.12);
+        background: color-mix(in srgb, var(--red) 12%, transparent);
         color: var(--red);
     }
     .bulk-action-btn:active {
@@ -671,7 +671,7 @@
     width: 14px;
     height: 14px;
     margin-top: -7px;
-    border: 2px solid rgba(var(--accent-rgb), 0.25);
+    border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent);
     border-top-color: var(--accent);
     border-radius: 50%;
     opacity: 0;
@@ -768,7 +768,7 @@
 /* A result that is already in the library says so in the strip, in
    the accent the selected sidebar entry has. */
 .add-result-in-library {
-    background: rgba(var(--accent-rgb), 0.15);
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
     color: var(--accent);
 }
 

@@ -1392,3 +1392,33 @@ async fn a_row_the_reconcile_gave_up_on_does_not_lose_the_grab() {
     assert_eq!(grab.state, "pending");
     assert_eq!(grab.episode_numbers, vec![3]);
 }
+
+#[test]
+fn episodes_are_labels_one_a_run() {
+    let labels = |eps: &[i32]| episode_run_labels(eps);
+    assert_eq!(labels(&[]), Vec::<String>::new());
+    assert_eq!(labels(&[5]), vec!["E05"]);
+    // A pack is one label, whatever its length.
+    assert_eq!(
+        labels(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+        vec!["E01-E12"]
+    );
+    assert_eq!(labels(&[5, 6]), vec!["E05-E06"]);
+    // Episodes picked apart are a label each, runs among them folded.
+    assert_eq!(
+        labels(&[1, 2, 3, 7, 9, 10]),
+        vec!["E01-E03", "E07", "E09-E10"]
+    );
+    // Out of order and listed twice read the same.
+    assert_eq!(labels(&[3, 1, 2, 2, 7]), vec!["E01-E03", "E07"]);
+    // Three digits keep all three.
+    assert_eq!(labels(&[1150, 1151]), vec!["E1150-E1151"]);
+    // Past six labels the last counts the episodes left out, a run
+    // counted by its length.
+    assert_eq!(
+        labels(&[1, 3, 5, 7, 9, 11, 13, 20, 21, 22]),
+        vec!["E01", "E03", "E05", "E07", "E09", "E11", "+4 more"]
+    );
+    // Exactly six fit.
+    assert_eq!(labels(&[1, 3, 5, 7, 9, 11]).len(), 6);
+}

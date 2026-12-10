@@ -455,11 +455,11 @@
 }
 
 .import-kind-new {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
 }
 
 .import-kind-merge {
-    --tag-rgb: var(--blue-rgb);
+    --tag-color: var(--blue);
 }
 
 .import-action-error {
@@ -521,7 +521,7 @@
 }
 
 .import-tag-merge {
-    --tag-rgb: var(--blue-rgb);
+    --tag-color: var(--blue);
 }
 
 .import-tag-merge a {
@@ -530,7 +530,7 @@
 }
 
 .import-tag-warn {
-    --tag-rgb: var(--yellow-rgb);
+    --tag-color: var(--yellow);
 }
 
 /* Override pickers: alternatives row + re-search box. */
@@ -616,7 +616,7 @@
     z-index: 30;
     width: min(520px, 80vw);
     margin-top: 6px;
-    box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.6);
+    box-shadow: 0 12px 32px -8px color-mix(in srgb, var(--shadow-color) 60%, transparent);
 }
 
 .import-picker-search {
@@ -818,22 +818,22 @@
 }
 
 .import-status-import {
-    --tag-rgb: var(--green-rgb);
+    --tag-color: var(--green);
 }
 .import-status-replace {
-    --tag-rgb: var(--accent-rgb);
+    --tag-color: var(--accent);
 }
 .import-status-present {
-    --tag-rgb: var(--blue-rgb);
+    --tag-color: var(--blue);
 }
 .import-status-downloading {
-    --tag-rgb: var(--blue-rgb);
+    --tag-color: var(--blue);
 }
 .import-status-pinned {
-    --tag-rgb: var(--orange-rgb);
+    --tag-color: var(--orange);
 }
 .import-status-no-episode {
-    --tag-rgb: var(--yellow-rgb);
+    --tag-color: var(--yellow);
 }
 
 .import-have {
@@ -870,7 +870,7 @@
     border: 1px solid var(--border-accent);
     border-radius: var(--radius);
     background: var(--bg-elevated);
-    box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.25);
+    box-shadow: 0 -6px 18px color-mix(in srgb, var(--shadow-color) 25%, transparent);
 }
 
 /* One line: the box that ticks every series, the two choices that

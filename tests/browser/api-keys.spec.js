@@ -56,6 +56,8 @@ test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ app, pa
   const key = page.locator('#api-keys-plaintext');
   await expect(key).toBeVisible();
   await expect(key).toHaveValue(/^\S{64}$/);
+  // The line over it says that and no more.
+  await expect(page.locator('.api-keys-reveal .api-keys-form-hint')).toHaveText('Key created.');
   await expect(page.locator('#api-keys-create-form-step')).toBeHidden();
   await expect(error).toBeHidden();
   await expect(cards).toHaveCount(1);

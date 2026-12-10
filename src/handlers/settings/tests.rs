@@ -741,6 +741,7 @@ mod non_htmx_path {
                 backup_directory: String::new(),
                 backup_retention_count: 7,
                 backup_include_artwork: None,
+                theme: None,
             }),
         )
         .await
@@ -991,6 +992,7 @@ mod non_htmx_path {
             backup_directory: String::new(),
             backup_retention_count: 7,
             backup_include_artwork: None,
+            theme: None,
         };
         // An unchecked box is absent from the POST body: off.
         let _ = settings_general_submit(
@@ -1041,6 +1043,7 @@ mod non_htmx_path {
             backup_directory: String::new(),
             backup_retention_count: 7,
             backup_include_artwork: None,
+            theme: None,
         };
         for (submitted, expected) in [(36, 36), (0, 0), (-5, 0), (9000, 720)] {
             let _ = settings_general_submit(
@@ -1088,6 +1091,7 @@ mod non_htmx_path {
                 backup_directory: String::new(),
                 backup_retention_count: 7,
                 backup_include_artwork: None,
+                theme: None,
             }),
         )
         .await
@@ -1137,6 +1141,7 @@ mod non_htmx_path {
                 backup_directory: String::new(),
                 backup_retention_count: 7,
                 backup_include_artwork: None,
+                theme: None,
             }),
         )
         .await
@@ -1210,6 +1215,7 @@ mod non_htmx_path {
                 backup_directory: String::new(),
                 backup_retention_count: 7,
                 backup_include_artwork: None,
+                theme: None,
             }),
         )
         .await
@@ -1272,6 +1278,7 @@ mod non_htmx_path {
                 backup_directory: String::new(),
                 backup_retention_count: 7,
                 backup_include_artwork: None,
+                theme: None,
             }),
         )
         .await
@@ -1316,6 +1323,7 @@ mod non_htmx_path {
                 backup_directory: String::new(),
                 backup_retention_count: 7,
                 backup_include_artwork: None,
+                theme: None,
             }),
         )
         .await
@@ -2223,6 +2231,7 @@ mod non_htmx_path {
                 backup_directory: String::new(),
                 backup_retention_count: 7,
                 backup_include_artwork: None,
+                theme: None,
             }),
         );
         let quality = settings_quality_submit(
@@ -2298,6 +2307,7 @@ mod non_htmx_path {
                 backup_directory: String::new(),
                 backup_retention_count: 7,
                 backup_include_artwork: None,
+                theme: None,
             }),
         )
         .await
@@ -2359,6 +2369,7 @@ mod naming_templates {
             backup_directory: String::new(),
             backup_retention_count: 7,
             backup_include_artwork: None,
+            theme: None,
         }
     }
 

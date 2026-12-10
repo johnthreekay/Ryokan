@@ -1589,6 +1589,61 @@ if (typeof window.__ryokanRestoreToasts === 'function') {
     document.addEventListener('htmx:after:swap', run);
 })();
 
+// The theme. Every page arrives drawn in the saved one: the server
+// writes its stylesheet link, its color scheme and its first paint
+// into the `<head>` (`templates/partials/shell/theme_*.html`). But a
+// `<head>` is never swapped, so when Settings saves another theme the
+// answer names it in a hidden `[data-ryokan-theme]` element, and this
+// puts it in force where it stands: the id on `<html>`, the browser's
+// own look, and the theme's stylesheet in place of the last one. The
+// old stylesheet goes only once the new one has loaded, so the page is
+// never drawn in the default for the moment between.
+//
+// The same seam as the toasts over it: the function and the listeners
+// live on `window`, made once, since this file runs again with every
+// boosted page.
+(function () {
+    window.ryokanApplyTheme = function (theme) {
+        const root = document.documentElement;
+        const old = document.getElementById('theme-css');
+        const href = theme.href || '';
+        if (root.dataset.theme === theme.id && (old ? old.getAttribute('href') : '') === href) return;
+        root.dataset.theme = theme.id;
+        // The first paint's rule gave `<html>` the last theme's fill;
+        // from here on it follows the tokens.
+        root.style.background = 'var(--bg)';
+        root.style.color = 'var(--text)';
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta && theme.scheme) meta.setAttribute('content', theme.scheme);
+        if (!href) {
+            if (old) old.remove();
+            return;
+        }
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = href;
+        const settle = function () {
+            if (old && old.isConnected) old.remove();
+            link.id = 'theme-css';
+        };
+        link.addEventListener('load', settle);
+        link.addEventListener('error', settle);
+        document.head.appendChild(link);
+    };
+    window.__ryokanReadTheme = function () {
+        const el = document.querySelector('[data-ryokan-theme]');
+        if (!el) return;
+        window.ryokanApplyTheme({
+            id: el.getAttribute('data-ryokan-theme'),
+            href: el.getAttribute('data-theme-href') || '',
+            scheme: el.getAttribute('data-theme-scheme') || '',
+        });
+    };
+    if (window.__ryokanThemeBound) return;
+    window.__ryokanThemeBound = true;
+    document.addEventListener('htmx:after:swap', function () { window.__ryokanReadTheme(); });
+})();
+
 // Declarative confirm-on-submit. Any <form data-ryokan-confirm-title="...">
 // has its submit intercepted; the in-app ryokanConfirm modal is shown
 // with the configured copy, and the form only submits if the user

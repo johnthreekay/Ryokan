@@ -38,6 +38,15 @@
     width: 150px;
 }
 
+/* A grab's episodes: the Wanted page's and the Calendar's labels, one
+   a run, wrapping in the column. */
+.act-eps {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    vertical-align: middle;
+}
+
 .activity-table .act-col-status {
     width: 116px;
 }
@@ -182,9 +191,8 @@
         content: 'Grabbed ';
     }
 
-    .activity-table .act-col-eps:not(:empty)::before {
-        content: 'Episodes ';
-    }
+    /* No word before the episodes: their labels (`E05`) say what they
+       are, where a bare "5" needed "Episodes" in front of it. */
 
     /* History: the series and its status, then when and which. */
     .history-table .act-col-release { order: 1; }

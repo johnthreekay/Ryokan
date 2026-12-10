@@ -18,10 +18,15 @@
     <h2>{% if tab == "integrations" %}Connections{% else if tab == "downloads" %}Download Clients{% else if tab == "indexers" %}Indexers{% else if tab == "quality" %}Quality &amp; Releases{% else if tab == "custom_formats" %}Custom Formats{% else if tab == "groups" %}Release Groups{% else if tab == "api_keys" %}API Keys{% else if tab == "general" %}General{% else %}Settings{% endif %}</h2>
     {% if tab == "integrations" || tab == "quality" || tab == "general" %}
     <div class="page-toolbar-end">
-        {# Shown by settings.js while the form holds something Save has
-           not been pressed for. #}
-        <span class="settings-unsaved" id="settings-unsaved" role="status" hidden>Unsaved changes</span>
-        <button type="submit" form="settings-{{ tab }}-form" class="btn btn-flat btn-sm settings-save">
+        {# While the form holds something Save has not been pressed
+           for, settings.js fills this button in (`btn-flat-primary`,
+           in its own box, so it does not move), which is the whole
+           of what says so on the page: it used to be the words
+           "Unsaved changes" beside a button that looked as it always
+           did. The words are still said, to a screen reader, by the
+           status element beside it, which is not drawn. #}
+        <span class="visually-hidden" id="settings-unsaved" role="status"></span>
+        <button type="submit" form="settings-{{ tab }}-form" class="btn btn-flat btn-sm settings-save" id="settings-save">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
             <span>Save</span>
         </button>

@@ -20,9 +20,9 @@
 // What counts as a control's tap box is what a finger can press to
 // work it, which is not always the element's own box:
 // - a tick box or a radio inside a label is pressed through the label;
-// - a control that stays small where it sits (a tab inside the
-//   segmented control's frame, the X on a toast, a tick box with no
-//   label) carries a pseudo-element the tap size around it;
+// - a control that stays small where it sits (the X on a toast, a
+//   score that opens its breakdown, a tick box with no label) carries
+//   a pseudo-element the tap size around it;
 // - a library card in select mode is pressed anywhere on it.
 // A link in running text is not a control and keeps the text's size,
 // as does a release's name on the Search page.
@@ -140,6 +140,12 @@ async function seedAll(app) {
     episodes: [1],
     batch: false,
   });
+  // An episode airing now, so the Calendar has an entry to press.
+  await app.sql(
+    `INSERT INTO episode_airings (series_id, episode, airing_at)
+     VALUES (?, 4, strftime('%s', 'now'))`,
+    series,
+  );
   // Rows for the three System tables that are empty in a new app. Each
   // is a table of five or six columns that a phone shows as blocks
   // (`.table-stacks`); as tables they were wider than the screen.
@@ -179,6 +185,8 @@ const PAGES = [
   '/library/add',
   '/library/import',
   '/search',
+  '/calendar',
+  '/calendar?view=month',
   '/wanted',
   '/downloads',
   '/downloads?tab=history',
