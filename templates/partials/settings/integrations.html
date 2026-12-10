@@ -265,31 +265,12 @@
             {% endmatch %}
             {# Shown once the list has a use: an account is linked, or a
                series is already on it (an exclusion recorded before the
-               account was unlinked still needs its "Allow again"). #}
-            {% if external_account.is_some() || !sync_exclusions.is_empty() %}
-            {% call ui::field("Sync exclusions") %}
-                {% if sync_exclusions.is_empty() %}
-                <span class="form-hint" id="sync-exclusions">None yet. A series you remove and keep out of the sync is listed here.</span>
-                {% else %}
-                <span class="form-hint" id="sync-exclusions">Removed series that a sync will not add back.</span>
-                <ul class="sync-exclusions">
-                    {% for x in sync_exclusions %}
-                    {# A button, not a form: this partial sits inside the
-                       Integrations <form>, and a nested form would be
-                       dropped by the parser and its submit re-owned by
-                       the outer one (the autobrr regen button has the
-                       same story). Swaps the region like the outer form. #}
-                    <li class="sync-exclusion-row">
-                        <span class="sync-exclusion-title">{{ x.title }}</span>
-                        <button type="button" class="btn btn-ghost btn-sm"
-                                hx-post="/settings/sync-exclusions/{{ x.id }}/delete"
-                                hx-target="#settings-integrations-region"
-                                hx-swap="outerHTML">Allow again</button>
-                    </li>
-                    {% endfor %}
-                </ul>
-                {% endif %}
-            {% endcall %}
-            {% endif %}
+               account was unlinked still needs its "Allow again"). The
+               field is a partial of its own, which "Allow again"
+               answers with: see its comment. #}
+            {% let show_sync_exclusions = external_account.is_some() || !sync_exclusions.is_empty() %}
+            {% let exclusion_notice = "" %}
+            {% let exclusion_notice_kind = "" %}
+            {% include "partials/settings/sync_exclusions.html" %}
         </div>
 

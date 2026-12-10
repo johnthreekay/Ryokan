@@ -967,8 +967,9 @@ pub async fn is_known_hash(db: &SqlitePool, info_hash: &str) -> bool {
 /// The state of the newest grab of each of `hashes`: `pending`,
 /// `imported` or `failed` (the blocklist), keyed by the hash in lower
 /// case. A hash the table has never held is left out, and so is one
-/// whose newest grab is `removed` or `replaced`: the Search page marks
-/// its results from this, and those two leave nothing to say.
+/// whose newest grab is `removed` or `replaced` (unless an older grab
+/// of it is still on the blocklist): the Search page marks its results
+/// from this, and those two leave nothing to say.
 pub async fn states_for_hashes(
     db: &SqlitePool,
     hashes: &[String],
@@ -991,11 +992,17 @@ pub async fn states_for_hashes(
         query = query.bind(hash);
     }
     let mut states = std::collections::HashMap::new();
-    // Oldest first, so the newest grab of a hash is the one kept.
+    // Oldest first, so the newest grab of a hash is the one kept. A
+    // `removed` or `replaced` grab has nothing to say itself, but it
+    // does not lift a block an older row still holds: the release was
+    // shown with no tag while `is_blocklisted` (any `failed` row) went
+    // on refusing it on every automatic path. Unblocking turns the
+    // `failed` rows into `replaced`, so a release the user let back in
+    // loses the tag as before.
     for (hash, state) in query.fetch_all(db).await.unwrap_or_default() {
         if matches!(state.as_str(), "pending" | "imported" | "failed") {
             states.insert(hash, state);
-        } else {
+        } else if states.get(&hash).map(String::as_str) != Some("failed") {
             states.remove(&hash);
         }
     }

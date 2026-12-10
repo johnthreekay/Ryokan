@@ -10,6 +10,12 @@ Three places answer most questions:
 
 ## Downloads
 
+**Activity** in the sidebar has three pages:
+
+- **Queue** shows what is downloading.
+- **History** lists past grabs. Type in its search box or pick a state to filter the list.
+- **Blocklist** lists releases Ryokan will not grab again. The button on each row removes that release from the list.
+
 ### SAB downloads disappear from Ryokan but still download in SAB
 
 SABnzbd does not have the category Ryokan is set to use, so it put the download in its default category, where Ryokan does not look.

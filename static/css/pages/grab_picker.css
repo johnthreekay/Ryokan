@@ -14,6 +14,14 @@
     max-width: min(880px, calc(100vw - 48px));
 }
 
+/* Full screen on a phone, like every dialog (modals.css): the width
+   above took 48px off the sheet there, 24px of backdrop each side. */
+@media (max-width: 640px) {
+    .grab-picker-modal {
+        max-width: none;
+    }
+}
+
 .grab-picker-header-meta {
     display: flex;
     flex-direction: column;

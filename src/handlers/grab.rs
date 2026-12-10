@@ -179,19 +179,26 @@ pub(crate) fn file_extra_tags(
     let mut tags = Vec::new();
     if NOT_MEDIA.contains(&ext) {
         tags.push("file");
-    } else if words.first() == Some(&"sample") || words.last() == Some(&"sample") {
-        // `sample.mkv`, `show.s01e01.sample.mkv`, `sample-show.mkv`. In
-        // the middle of a name the word is a title's.
+    } else if words.first() == Some(&"sample")
+        || words.last() == Some(&"sample")
+        || sample_after_episode(&words)
+    {
+        // `sample.mkv`, `show.s01e01.sample.mkv`, `sample-show.mkv`,
+        // and the word anywhere after the episode number
+        // (`show.s01e01.sample.1080p-grp.mkv`, `Show - 01 (Sample)
+        // [1080p].mkv`). Before the number it is a title's.
         tags.push("sample");
     } else {
         // A creditless name the parser reads as no episode without
         // flagging it: a version or a letter glued on (`NCOP2v2`,
-        // `NCED01a`).
+        // `NCED01a`). The same for a plain opening or ending with a
+        // version (`OP1v2`), which the parser's `op<digits>` rule does
+        // not read.
         let glued = words.iter().any(|word| {
             ["ncop", "nced"].iter().any(|mark| {
                 word.strip_prefix(mark)
                     .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-            })
+            }) || versioned_credit(word)
         });
         if glued || crate::services::release_title::parse(&lower).extra {
             // Which kind: the parser flags the name, not the word. An
@@ -213,6 +220,41 @@ pub(crate) fn file_extra_tags(
         }
     }
     tags
+}
+
+/// `sample` as a word after the one that reads as the episode (a bare
+/// number, or `s01e01`): the release's own mark, not a word of the
+/// show's name. `words` are lower case.
+fn sample_after_episode(words: &[&str]) -> bool {
+    let is_episode = |word: &str| {
+        let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+        digits(word)
+            || word
+                .strip_prefix('s')
+                .and_then(|rest| rest.split_once('e'))
+                .is_some_and(|(season, episode)| digits(season) && digits(episode))
+    };
+    words
+        .iter()
+        .position(|word| is_episode(word))
+        .is_some_and(|at| words[at + 1..].contains(&"sample"))
+}
+
+/// `op1v2`, `ed02v3`: an opening or ending with a number and then a
+/// version, and nothing else in the word. A letter in the version's
+/// place is not taken for one, as it is after `ncop` / `nced`: `ed2k`
+/// is a word.
+fn versioned_credit(word: &str) -> bool {
+    let Some(rest) = word.strip_prefix("op").or_else(|| word.strip_prefix("ed")) else {
+        return false;
+    };
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return false;
+    }
+    rest[digits..]
+        .strip_prefix('v')
+        .is_some_and(|version| !version.is_empty() && version.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// The episodes a torrent file name parses to, series-relative: an
@@ -280,10 +322,15 @@ pub struct GrabConfirmResult {
     pub file_priority_errors: Vec<String>,
 }
 
-/// POST body for `/api/grab/cancel`.
+/// POST body for `/api/grab/cancel`: the preview by its id, or, for a
+/// page that is going away before the preview request has answered and
+/// so has no id yet, by the release's info hash.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct GrabCancelForm {
+    #[serde(default)]
     pub preview_id: String,
+    #[serde(default)]
+    pub info_hash: Option<String>,
 }
 
 /// Pluck the user-visible release title out of the `release_metadata_json`
@@ -1036,10 +1083,29 @@ pub async fn grab_cancel(
     State(state): State<AppState>,
     Json(form): Json<GrabCancelForm>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let row = pending_grabs::get(&state.db, &form.preview_id)
-        .await
+    // By id, or by the release's hash when the page left before the
+    // preview request answered (a closed or reloaded tab: no id ever
+    // reached it, and the walkaway sweep then grabbed every file of a
+    // release nobody confirmed). A cancel that lands while the add is
+    // still running finds the reserved row with nothing added yet and
+    // drops it; `grab_preview` then sees its row gone and takes back
+    // the torrent it has just added.
+    let by_hash = form
+        .info_hash
+        .as_deref()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 40 && h.chars().all(|c| c.is_ascii_hexdigit()));
+    let found = if !form.preview_id.is_empty() {
+        pending_grabs::get(&state.db, &form.preview_id).await
+    } else if let Some(hash) = by_hash {
+        pending_grabs::get_by_hash(&state.db, &hash).await
+    } else {
+        Ok(None)
+    };
+    let row = found
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or((StatusCode::NOT_FOUND, "preview not found".to_string()))?;
+    let preview_id = row.preview_id.clone();
 
     // Same multi-client lookup as confirm — cancel must hit the same
     // client the preview added the torrent to. Legacy NULL stamp →
@@ -1064,20 +1130,29 @@ pub async fn grab_cancel(
     // doesn't give us permission to delete data we didn't create.
     // The pending_grabs row is still dropped either way so the modal-
     // state doesn't linger.
+    //
+    // Nor when the release is already a recorded grab: a confirm that
+    // committed and then failed to drop this row (or the sweep
+    // committing it at the same moment) leaves the preview's row behind
+    // a grab that is real, and the cancel the picker sends on close
+    // deleted that grab's download, leaving its episodes marked grabbed
+    // with nothing coming.
+    let recorded = crate::models::grabbed_torrents::is_known_hash(&state.db, &row.info_hash).await;
     if row.we_added_torrent
+        && !recorded
         && let Some(client) = client_opt
         && let Err(e) = client.delete(&row.info_hash, true).await
     {
         tracing::warn!(
             target: "ryokan::handlers::grab",
-            preview_id = %form.preview_id,
+            preview_id = %preview_id,
             hash = %row.info_hash,
             error = %e,
             "download client delete failed during cancel; proceeding with pending-row cleanup"
         );
     }
 
-    pending_grabs::delete(&state.db, &form.preview_id)
+    pending_grabs::delete(&state.db, &preview_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
@@ -2146,6 +2221,199 @@ mod tests {
         assert_eq!(state, "replaced");
         assert_eq!(replaced_by, Some(99999));
     }
+
+    /// A client that takes everything and notes what it is asked to
+    /// delete.
+    #[derive(Default)]
+    struct DeleteRecordingClient {
+        deletes: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl DownloadClient for DeleteRecordingClient {
+        async fn test(&self) -> Result<String, String> {
+            Ok("ok".into())
+        }
+        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
+            Ok(AddOutcome::Added)
+        }
+        async fn add_torrent_with_file_filter(
+            &self,
+            _url: &str,
+            _hash: &str,
+            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        ) -> Result<SelectiveOutcome, String> {
+            Ok(SelectiveOutcome::FullDownload)
+        }
+        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+            Ok(vec![])
+        }
+        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+            Ok(vec![])
+        }
+        async fn pause(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn resume(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
+            self.deletes.lock().unwrap().push(hash.to_string());
+            Ok(())
+        }
+        async fn set_file_wanted(
+            &self,
+            _hash: &str,
+            _files: &[usize],
+            _wanted: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn sonarr_impl_name(&self) -> &'static str {
+            "qBittorrent"
+        }
+    }
+
+    async fn open_preview(state: &AppState) -> String {
+        let Json(created) = grab_preview(
+            State(state.clone()),
+            Json(GrabPreviewForm {
+                url: format!("magnet:?xt=urn:btih:{VALID_HASH}"),
+                info_hash: VALID_HASH.into(),
+                series_id: None,
+                release_metadata: serde_json::json!({"title": "[G] Show - 01-12"}),
+                indexer_id: None,
+            }),
+        )
+        .await
+        .expect("preview opens");
+        created.preview_id
+    }
+
+    /// A page that goes away before the preview request has answered
+    /// has no preview id to cancel by. It names the release instead.
+    /// Without this the reserved row stayed, nothing ever heartbeat
+    /// it, and the walkaway sweep grabbed every file of a release
+    /// nobody had confirmed.
+    #[tokio::test]
+    async fn cancel_by_info_hash_reaches_a_preview_that_has_no_id_yet() {
+        // While the add is still running: the row is reserved and
+        // nothing has been added, so there is nothing to delete.
+        let db = in_memory_pool().await;
+        let client = std::sync::Arc::new(DeleteRecordingClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        assert!(
+            pending_grabs::reserve(
+                &db,
+                "p-reserved",
+                VALID_HASH,
+                "qBittorrent",
+                None,
+                None,
+                "{}",
+                None
+            )
+            .await
+            .unwrap()
+        );
+        let _ = grab_cancel(
+            State(state.clone()),
+            Json(GrabCancelForm {
+                preview_id: String::new(),
+                info_hash: Some(VALID_HASH.to_uppercase()),
+            }),
+        )
+        .await
+        .expect("cancel by hash");
+        assert!(
+            pending_grabs::get(&db, "p-reserved")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(client.deletes.lock().unwrap().is_empty());
+
+        // After the add: the torrent this preview added goes with it.
+        let preview_id = open_preview(&state).await;
+        let _ = grab_cancel(
+            State(state.clone()),
+            Json(GrabCancelForm {
+                preview_id: String::new(),
+                info_hash: Some(VALID_HASH.into()),
+            }),
+        )
+        .await
+        .expect("cancel by hash");
+        assert!(
+            pending_grabs::get(&db, &preview_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(*client.deletes.lock().unwrap(), [VALID_HASH]);
+
+        // Neither an id nor a usable hash names nothing.
+        for info_hash in [None, Some("not-a-hash".to_string())] {
+            let res = grab_cancel(
+                State(state.clone()),
+                Json(GrabCancelForm {
+                    preview_id: String::new(),
+                    info_hash,
+                }),
+            )
+            .await;
+            assert!(
+                matches!(res, Err((StatusCode::NOT_FOUND, _))),
+                "got {res:?}"
+            );
+        }
+    }
+
+    /// A preview's row can outlive its own commit (the confirm recorded
+    /// the grab and then failed to drop the row, or the sweep committed
+    /// it at the same moment). The picker's cancel on close then found
+    /// a row that said "this preview added the torrent" and deleted
+    /// the download of a grab that was real, leaving its episodes
+    /// marked grabbed with nothing coming.
+    #[tokio::test]
+    async fn cancel_leaves_the_download_of_a_grab_that_was_recorded() {
+        let db = in_memory_pool().await;
+        let client = std::sync::Arc::new(DeleteRecordingClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        let preview_id = open_preview(&state).await;
+        let series = crate::test_support::seed_series(&db, 1, "Show").await;
+        crate::models::grabbed_torrents::record_grab(
+            &db,
+            VALID_HASH,
+            "[G] Show - 01-12",
+            series,
+            &[1, 2],
+            true,
+        )
+        .await
+        .unwrap();
+
+        let _ = grab_cancel(
+            State(state.clone()),
+            Json(GrabCancelForm {
+                preview_id: preview_id.clone(),
+                info_hash: None,
+            }),
+        )
+        .await
+        .expect("cancel");
+        assert!(
+            client.deletes.lock().unwrap().is_empty(),
+            "a recorded grab's download is not the preview's to delete"
+        );
+        // The row still goes, so the picker's state does not linger.
+        assert!(
+            pending_grabs::get(&db, &preview_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2172,6 +2440,9 @@ mod file_episode_tests {
             "show-nced01a.mkv",
             "[Group] Show - Creditless OP.mkv",
             "[Group] Show - ED02.mkv",
+            // A plain opening or ending with a version.
+            "[Group] Show - OP1v2.mkv",
+            "[Group] Show - ED02v3 [1080p].mkv",
         ] {
             assert_eq!(tags(name), ["credits"], "{name}");
         }
@@ -2182,6 +2453,9 @@ mod file_episode_tests {
         assert!(tags("[Group] Syncopation - 03.mkv").is_empty());
         assert_eq!(tags("Show/sample.mkv"), ["sample"]);
         assert_eq!(tags("Show/[Group] Show - 01.sample.mkv"), ["sample"]);
+        // After the episode number, with the release's tags behind it.
+        assert_eq!(tags("show.s01e01.sample.1080p-grp.mkv"), ["sample"]);
+        assert_eq!(tags("Show - 01 (Sample) [1080p].mkv"), ["sample"]);
         assert_eq!(tags("Show/readme.txt"), ["file"]);
         // A file can have two reasons: what it is, and where it sits.
         assert_eq!(
@@ -2199,6 +2473,8 @@ mod file_episode_tests {
             "Show/Extras/[Group] Show - OVA 01.mkv",
             // "Sample" inside a title is a word of the title.
             "Show/A Sample of Things - 03.mkv",
+            // Nor is a word that merely starts like a versioned ending.
+            "Show/[Group] Show - 04 - Ed2k Days.mkv",
         ] {
             assert!(tags(name).is_empty(), "{name}");
         }

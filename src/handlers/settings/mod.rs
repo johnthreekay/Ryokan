@@ -2431,8 +2431,24 @@ pub async fn settings_quality_submit(
             .to_string(),
         ..existing_cfg
     };
+    // The order that was picked, for an answer that is not a save: the
+    // rows are otherwise marked from the stored column, so a refused
+    // save put the select back to the saved order and the pick was
+    // lost without a word.
+    let typed_sort = form
+        .search_default_sort
+        .as_deref()
+        .and_then(crate::handlers::search::SearchSort::from_slug);
     if let Some(first) = refused.first() {
-        return quality_response(&state, Some(cfg), None, Some(first.to_string()), is_htmx).await;
+        return quality_answer(
+            &state,
+            Some(cfg),
+            None,
+            Some(first.to_string()),
+            is_htmx,
+            typed_sort,
+        )
+        .await;
     }
 
     let mut saved = config::save_config(&state.db, &cfg)
@@ -2460,12 +2476,13 @@ pub async fn settings_quality_submit(
             &e,
         )
         .await;
-        return quality_response(
+        return quality_answer(
             &state,
             Some(cfg),
             None,
             Some(format!("Failed to save: {}", e)),
             is_htmx,
+            typed_sort,
         )
         .await;
     }
@@ -2499,6 +2516,21 @@ async fn quality_response(
     error: Option<String>,
     is_htmx: bool,
 ) -> Response {
+    quality_answer(state, cfg, message, error, is_htmx, None).await
+}
+
+/// `quality_response` for an answer that has to show what was typed
+/// and not what is stored: `typed_sort` is the Search page order the
+/// form posted, which lives outside `Config` and so does not ride in
+/// `cfg`.
+async fn quality_answer(
+    state: &AppState,
+    cfg: Option<config::Config>,
+    message: Option<String>,
+    error: Option<String>,
+    is_htmx: bool,
+    typed_sort: Option<crate::handlers::search::SearchSort>,
+) -> Response {
     let cfg = match cfg {
         Some(c) => c,
         None => match config::get_config(&state.db).await {
@@ -2511,7 +2543,10 @@ async fn quality_response(
         return Html(
             QualityFormPartial {
                 custom_format_min_score_display: min_score_display(cfg.custom_format_minimum_score),
-                search_sorts: search_sort_choices(&state.db).await,
+                search_sorts: match typed_sort {
+                    Some(sort) => crate::handlers::search::SearchSort::choices(sort),
+                    None => search_sort_choices(&state.db).await,
+                },
                 config: cfg,
                 message,
                 error,
@@ -2662,8 +2697,32 @@ pub async fn settings_integrations_submit(
         ),
         ..existing_cfg
     };
+    // The linked account's options as the form has them, for an answer
+    // that is not a save: they are another table's, so `cfg` does not
+    // carry them, and a refused save used to draw the boxes from the
+    // database, undoing what was ticked without a word.
+    let typed_prefs =
+        form.ext_prefs
+            .is_some()
+            .then(|| crate::models::external_accounts::ImportPreferences {
+                import_watching: form.ext_import_watching.is_some(),
+                import_planning: form.ext_import_planning.is_some(),
+                import_paused: form.ext_import_paused.is_some(),
+                import_dropped: form.ext_import_dropped.is_some(),
+                import_completed: form.ext_import_completed.is_some(),
+                skip_already_watched: form.ext_skip_already_watched.is_some(),
+            });
     if let Some(err) = refused {
-        return integrations_response(&state, Some(cfg), None, Some(err), is_htmx).await;
+        return integrations_render(
+            &state,
+            Some(cfg),
+            None,
+            None,
+            Some(err),
+            is_htmx,
+            typed_prefs,
+        )
+        .await;
     }
 
     let mut saved = config::save_config(&state.db, &cfg)
@@ -2672,22 +2731,11 @@ pub async fn settings_integrations_submit(
         .map_err(|e| e.to_string());
     // The linked account's options, when the page showed them. Another
     // table and another writer (`external_accounts::update_preferences`).
-    if saved.is_ok() && form.ext_prefs.is_some() {
+    if let (true, Some(prefs)) = (saved.is_ok(), typed_prefs) {
         saved = match crate::models::external_accounts::get_current(&state.db).await {
             Ok(Some(account)) => {
-                crate::models::external_accounts::update_preferences(
-                    &state.db,
-                    account.id,
-                    crate::models::external_accounts::ImportPreferences {
-                        import_watching: form.ext_import_watching.is_some(),
-                        import_planning: form.ext_import_planning.is_some(),
-                        import_paused: form.ext_import_paused.is_some(),
-                        import_dropped: form.ext_import_dropped.is_some(),
-                        import_completed: form.ext_import_completed.is_some(),
-                        skip_already_watched: form.ext_skip_already_watched.is_some(),
-                    },
-                )
-                .await
+                crate::models::external_accounts::update_preferences(&state.db, account.id, prefs)
+                    .await
             }
             // Unlinked since the page was drawn: nothing to write to.
             Ok(None) => Ok(()),
@@ -2702,12 +2750,20 @@ pub async fn settings_integrations_submit(
             &e,
         )
         .await;
-        return integrations_response(
+        // The settings row may have been written before the options
+        // failed (two tables, two writers): the media server client
+        // has to follow what the database now holds either way.
+        let mut unused_notices = Vec::new();
+        let mut unused_warnings = Vec::new();
+        connect_media_server(&state, &cfg, &mut unused_notices, &mut unused_warnings).await;
+        return integrations_render(
             &state,
             Some(cfg),
             None,
+            None,
             Some(format!("Failed to save: {}", e)),
             is_htmx,
+            typed_prefs,
         )
         .await;
     }
@@ -2742,6 +2798,7 @@ pub async fn settings_integrations_submit(
         (!warnings.is_empty()).then(|| warnings.join(" ")),
         None,
         is_htmx,
+        None,
     )
     .await
 }
@@ -2758,11 +2815,13 @@ async fn integrations_response(
     error: Option<String>,
     is_htmx: bool,
 ) -> Response {
-    integrations_render(state, cfg, message, None, error, is_htmx).await
+    integrations_render(state, cfg, message, None, error, is_htmx, None).await
 }
 
 /// `integrations_response` with the warning a save that went through
-/// can carry (see `SettingsTemplate::warning`).
+/// can carry (see `SettingsTemplate::warning`), and, for an answer
+/// that is not a save, the linked account's import options as the form
+/// posted them (`typed_prefs`), drawn in place of the stored ones.
 async fn integrations_render(
     state: &AppState,
     cfg: Option<config::Config>,
@@ -2770,6 +2829,7 @@ async fn integrations_render(
     warning: Option<String>,
     error: Option<String>,
     is_htmx: bool,
+    typed_prefs: Option<crate::models::external_accounts::ImportPreferences>,
 ) -> Response {
     let cfg = match cfg {
         Some(c) => c,
@@ -2784,11 +2844,19 @@ async fn integrations_render(
         // badge + prefs section. Fetch on the HTMX path only — the
         // non-HTMX path goes through `build_settings_template` which
         // does this in parallel with the rest of the fan-out.
-        let external_account = crate::models::external_accounts::get_current(&state.db)
+        let mut external_account = crate::models::external_accounts::get_current(&state.db)
             .await
             .ok()
             .flatten()
             .map(ExternalAccountView::from_model);
+        if let (Some(view), Some(typed)) = (external_account.as_mut(), typed_prefs) {
+            view.import_watching = typed.import_watching;
+            view.import_planning = typed.import_planning;
+            view.import_paused = typed.import_paused;
+            view.import_dropped = typed.import_dropped;
+            view.import_completed = typed.import_completed;
+            view.skip_already_watched = typed.skip_already_watched;
+        }
         return Html(
             IntegrationsFormPartial {
                 config: cfg,
@@ -3179,5 +3247,45 @@ pub async fn sync_exclusion_delete(
         Ok(false) => (None, Some("That exclusion no longer exists.".to_string())),
         Err(e) => (None, Some(format!("Could not remove the exclusion: {e}"))),
     };
-    integrations_response(&state, None, message, error, is_htmx).await
+    if !is_htmx {
+        return integrations_response(&state, None, message, error, is_htmx).await;
+    }
+    // The field alone, with what happened as a toast. Swapping the
+    // whole Connections region here drew the saved settings over
+    // whatever the page had unsaved.
+    let linked = crate::models::external_accounts::get_current(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    let sync_exclusions = crate::models::sync_exclusions::list(&state.db)
+        .await
+        .unwrap_or_default();
+    let (exclusion_notice, exclusion_notice_kind) = match (message, error) {
+        (_, Some(error)) => (error, "error"),
+        (Some(message), None) => (message, "success"),
+        (None, None) => (String::new(), ""),
+    };
+    Html(
+        SyncExclusionsPartial {
+            show_sync_exclusions: linked || !sync_exclusions.is_empty(),
+            sync_exclusions,
+            exclusion_notice,
+            exclusion_notice_kind,
+        }
+        .render()
+        .unwrap_or_default(),
+    )
+    .into_response()
+}
+
+/// The Connections form's "Sync exclusions" field by itself: what
+/// "Allow again" swaps in.
+#[derive(Template)]
+#[template(path = "partials/settings/sync_exclusions.html")]
+struct SyncExclusionsPartial {
+    show_sync_exclusions: bool,
+    sync_exclusions: Vec<crate::models::sync_exclusions::SyncExclusion>,
+    exclusion_notice: String,
+    exclusion_notice_kind: &'static str,
 }

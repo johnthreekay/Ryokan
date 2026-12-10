@@ -1,9 +1,5 @@
 /* pages/settings.css — auto-split from style.css. */
 
-.settings-tabs {
-    margin-bottom: 24px;
-}
-
 .settings-tab-panel {
     display: none;
 }
@@ -1449,7 +1445,7 @@
 }
 
 .api-keys-scope-tile:hover {
-    border-color: var(--border-accent, var(--accent));
+    border-color: var(--border-accent);
     background: rgba(var(--accent-rgb), 0.04);
 }
 

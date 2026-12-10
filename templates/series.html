@@ -742,10 +742,14 @@
 {% call ui::modal("override-modal", "Override classification", box_class = "modal-sm", heading_id = "override-title") %}
         <div class="modal-body">
             <p class="form-hint" style="margin-top:0">Pin the source and resolution for this episode. Clear the override to let Ryokan classify it again.</p>
+            {# Two fields in the dialogs' own shape (`ui::field`). Their
+               captions were spans in a class no stylesheet had
+               (`form-label`), so they were plain page text beside a
+               toolbar-sized select. #}
             <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px">
-                <label class="form-row">
-                    <span class="form-label">Source</span>
-                    <select id="override-source" class="folder-select">
+                <div class="form-row">
+                {% call ui::field("Source", for_id = "override-source") %}
+                    <select id="override-source">
                         <option value="bluray_bdmv">BD-RAW</option>
                         <option value="bluray_remux">BD-Remux</option>
                         <option value="bluray">BD</option>
@@ -761,10 +765,9 @@
                            unusable (400 on explicit Apply). Clear override to
                            un-pin; re-classify to ask the classifier again. #}
                     </select>
-                </label>
-                <label class="form-row">
-                    <span class="form-label">Resolution</span>
-                    <select id="override-resolution" class="folder-select">
+                {% endcall %}
+                {% call ui::field("Resolution", for_id = "override-resolution") %}
+                    <select id="override-resolution">
                         <option value="2160p">2160p</option>
                         <option value="1080p">1080p</option>
                         <option value="720p">720p</option>
@@ -775,7 +778,8 @@
                            with 400, so the dropdown shouldn't advertise
                            it. Unknown-resolution rows pre-fill to 1080p. #}
                     </select>
-                </label>
+                {% endcall %}
+                </div>
                 <div id="override-status" class="form-hint"></div>
             </div>
         </div>

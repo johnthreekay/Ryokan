@@ -913,6 +913,26 @@ async fn states_for_hashes_reports_what_the_search_page_marks() {
             .contains_key("aaaa")
     );
     assert!(states_for_hashes(&db, &[]).await.is_empty());
+
+    // But a later removed grab does not lift a block an older row of
+    // the same release still holds: `is_blocklisted` goes on refusing
+    // it, so the page goes on saying so.
+    sqlx::query(
+        "INSERT INTO grabbed_torrents (hash, torrent_name, series_id, episode_numbers, state, is_batch)
+         VALUES ('bbbb', '[G] Show - 02', ?, '[2]', 'removed', 0)",
+    )
+    .bind(sid)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(is_blocklisted(&db, "bbbb").await.unwrap());
+    assert_eq!(
+        states_for_hashes(&db, &["bbbb".to_string()])
+            .await
+            .get("bbbb")
+            .map(String::as_str),
+        Some("failed")
+    );
 }
 
 #[tokio::test]

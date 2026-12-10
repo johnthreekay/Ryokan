@@ -464,22 +464,6 @@ a:hover {
     margin-top: 16px;
 }
 
-.series-overlay {
-    position: absolute;
-    top: 0;
-    right: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 6px;
-    opacity: 0;
-    transition: opacity 0.15s;
-}
-
-.series-card:hover .series-overlay {
-    opacity: 1;
-}
-
 /* A toast comes in from the edge its stack is on and leaves the same
    way: up from the bottom on a desktop, down from under the top bar on
    a phone (`--toast-shift`, set on the stack in modals.css). */
@@ -983,7 +967,7 @@ input[type="file"]::file-selector-button:hover {
    Downloads → History and System → RSS controls the odd ones out. */
 .rss-table-controls input,
 .rss-table-controls select {
-    background: var(--bg);
+    background-color: var(--bg);
     border: 1px solid var(--border);
     color: var(--text);
     border-radius: var(--radius);

@@ -7,9 +7,11 @@ The **System** page shows what Ryokan has been doing: logs, RSS activity, backgr
 Everything Ryokan does is logged here. When something did not work, this is the first place to look.
 
 - **Category**: one per part of Ryokan (Search, Grab, AniList, DownloadClient, PostProcess, and so on).
-- **Level**: trace, debug, info, warn or error. Ryokan only stores `info` and above unless you lower `RYOKAN_DB_LOG_LEVEL`. See [Environment variables](docker.md#environment-variables).
-- **Search**: matches text in the message and detail columns, so you can look for a release title or file name.
+- **Level**: trace, debug, info, warn or error. This is the lowest level shown, so Warn shows warnings and errors. Ryokan only stores `info` and above unless you lower `RYOKAN_DB_LOG_LEVEL`. See [Environment variables](docker.md#environment-variables).
+- **Search**: matches text in the message and detail columns, so you can look for a release title or file name. The list filters as you type.
 - **Live**: shows new entries as they arrive.
+- **Download**: saves the logs from today, the last 7 days, the last 30 days, or all of them.
+- **Clear**: deletes the logs.
 
 Entries are listed newest first, 200 to a page. Filters and the page number are kept in the address bar, so you can reload or share the link. Logs older than about 30 days are deleted.
 
@@ -88,7 +90,7 @@ Where Ryokan sends notifications.
 - **Webhook**: posts JSON to any URL, for ntfy, Apprise, n8n or your own receiver.
 - **Custom script**: runs a program on the machine Ryokan runs on, for jobs like re-encoding a file once it is imported. See [Custom scripts](#custom-scripts).
 
-For each one, choose which events it receives: Grabbed, Imported, Import failed, Classifier needs review, Indexer down, Download client unreachable, Re-link required. **Send test** sends a test event.
+For each one, choose which events it receives: Grabbed, Imported, Import failed, Misgrab detected, Needs review, Indexer down, Download client unreachable, Account re-link required, and Test. A new one starts with Grabbed, Imported, Import failed, Misgrab detected and Account re-link required ticked. **Send test** sends a test event.
 
 ??? info "Verifying webhook signatures"
     Set a secret and Ryokan signs each request so the receiver can check where it came from.
@@ -154,6 +156,15 @@ Opens this site.
 
 - **Force MAL/Tenrai fallback**: skip AniList and fetch metadata from MyAnimeList. Use it while AniList is rate-limiting you or down, and turn it off afterwards.
 - **Force Kitsu fallback**: the same, using Kitsu.
+
+These two change nothing until you press **Save** at the top of the page.
+
+The **Maintenance** card has four buttons. Each runs at once.
+
+- **Rebuild**: fetches fresh metadata for every series.
+- **Reconcile**: moves series added under a MAL or Kitsu id to their AniList entry when one exists.
+- **Classify**: tags files that have no source and resolution tag yet.
+- **Clear**: lets RSS grab episodes it has already grabbed.
 
 ---
 

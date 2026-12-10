@@ -247,10 +247,20 @@ struct SearchResultRow {
 /// Which results are already in the library, by AniList id and by MAL
 /// id (a series added through the MAL fallback has no AniList id of
 /// its own to match on).
+///
+/// A MAL id is not a series identity (#292): AniList splits some MAL
+/// entries in two, so two library rows can share one. The rule is
+/// `series::get_by_mal_id_for_entry`'s. An AniList result is found by
+/// its AniList id, and by its MAL id only in a row added through the
+/// MAL fallback (`by_mal_fallback`). A MAL result has nothing but its
+/// MAL id and matches any row holding it (`by_mal`). With one map for
+/// both, Steel Ball Run's 2nd - 3rd STAGE showed as "In library" and
+/// linked to 1st STAGE's page, so it could not be added from Add New.
 #[derive(Default)]
 pub(crate) struct LibraryIds {
     by_anilist: std::collections::HashMap<i64, i64>,
     by_mal: std::collections::HashMap<i64, i64>,
+    by_mal_fallback: std::collections::HashMap<i64, i64>,
 }
 
 impl LibraryIds {
@@ -262,18 +272,23 @@ impl LibraryIds {
             }
             if let Some(mal) = s.mal_id {
                 ids.by_mal.insert(mal, s.id);
+                if s.anilist_id <= 0 {
+                    ids.by_mal_fallback.insert(mal, s.id);
+                }
             }
         }
         ids
     }
 
     fn find(&self, entry: &anilist::AnimeEntry) -> Option<i64> {
-        let by_anilist = (entry.id > 0)
-            .then(|| self.by_anilist.get(&entry.id))
-            .flatten();
-        by_anilist
-            .or_else(|| entry.id_mal.and_then(|mal| self.by_mal.get(&mal)))
-            .copied()
+        if entry.id > 0 {
+            return self
+                .by_anilist
+                .get(&entry.id)
+                .or_else(|| entry.id_mal.and_then(|mal| self.by_mal_fallback.get(&mal)))
+                .copied();
+        }
+        entry.id_mal.and_then(|mal| self.by_mal.get(&mal)).copied()
     }
 }
 

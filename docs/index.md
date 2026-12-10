@@ -19,8 +19,13 @@ Guides:
 1. **[Quick start](quick-start.md)**: from installing Docker to a first episode.
 2. **[Docker installation](install.md)**: setting up a basic install of Ryokan.
 3. **[Configuration](configuration.md)**: what each Settings section does.
-4. **[Download clients](download-clients.md)**: setup notes for each client.
-5. **[External accounts](external-accounts.md)**: linking AniList/MAL.
+4. **[System](system.md)**: logs, scheduled tasks, backups and notifications.
+5. **[How releases are scored](scoring.md)**: how Ryokan picks one release over another.
+6. **[Calendar](calendar.md)**: when episodes air.
+7. **[Wanted](wanted.md)**: monitoring modes and the episodes Ryokan is still looking for.
+8. **[Importing an existing library](manual-import.md)**: bringing in files you already have.
+9. **[Download clients](download-clients.md)**: setup notes for each client.
+10. **[External accounts](external-accounts.md)**: linking AniList/MAL.
 
 ## When something is wrong
 

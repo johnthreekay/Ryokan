@@ -60,11 +60,22 @@ pub async fn upsert_row(state: &AppState, core: series::SeriesCore<'_>) -> Resul
 /// at once; each part logs its own failure and none is load-bearing
 /// (the periodic sweeps do the same work later).
 pub fn start_hydration(state: &AppState, tracked: &series::Series) {
+    drop(start_hydration_tracked(state, tracked));
+}
+
+/// The same, handing back the metadata task: it ends once the series'
+/// metadata is cached and its monitoring recomputed from it, which is
+/// what a caller that wants to search the monitored episodes has to
+/// wait for (the Add New handler).
+pub fn start_hydration_tracked(
+    state: &AppState,
+    tracked: &series::Series,
+) -> tokio::task::JoinHandle<()> {
     let id = tracked.id;
 
     let meta_state = state.clone();
     let meta_row = tracked.clone();
-    tokio::spawn(async move {
+    let metadata_task = tokio::spawn(async move {
         let db = &meta_state.db;
         let force_fallback = crate::models::config::get_config(db)
             .await
@@ -164,4 +175,6 @@ pub fn start_hydration(state: &AppState, tracked: &series::Series) {
             .await;
         }
     });
+
+    metadata_task
 }

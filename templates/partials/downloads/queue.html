@@ -7,7 +7,7 @@
     says so). The table is the Activity pages' (`.results-table
     activity-table`, set on the page with no panel around it); a row's
     actions are icon buttons, found by `data-dl-action`. -#}
-<div id="queue-alert" class="alert alert-warn" role="status"{% if queue_error.is_empty() %} style="display:none"{% endif %}>{{ queue_error }}{% if queue_pointer == "add" %} <a href="/settings?tab=downloads">Add one</a> to see its queue here.{% else if queue_pointer == "check" %} Check its details under <a href="/settings?tab=downloads">Download Clients</a>. The full error is in <a href="/system?tab=logs">System &rarr; Logs</a>.{% endif %}</div>
+<div id="queue-alert" class="alert alert-warn" role="status"{% if queue_error.is_empty() %} style="display:none"{% endif %}>{{ queue_error }}{% if queue_pointer == "add" %} <a href="/settings?tab=downloads">Add one</a> to see its queue here.{% else if queue_pointer == "check" %} Check the connection details under <a href="/settings?tab=downloads">Download Clients</a>. The full error is in <a href="/system?tab=logs">System &rarr; Logs</a>.{% endif %}</div>
 <div id="queue-container">
     {% if queue.is_empty() && !queue_error.is_empty() %}
     {# Nothing could be read: not the same as nothing queued. #}

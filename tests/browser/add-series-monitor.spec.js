@@ -14,7 +14,7 @@
 // nothing, that every way out of it sends nothing, which rows it
 // offers, and what it sends for the one that was picked.
 
-import { test, expect, exec, assertHtmxLoaded, withMessage } from './harness.js';
+import { test, expect, exec, assertHtmxLoaded, withMessage, clickSidebarLink } from './harness.js';
 
 const ENTRY = {
   id: 154587,
@@ -40,6 +40,16 @@ async function openAddPage(page, answer) {
   });
   await page.goto('/library/add');
   await withMessage(assertHtmxLoaded(page), 'htmx loaded');
+  await putResultOnPage(page);
+  return sent;
+}
+
+// One result card, in the markup the search partial renders
+// (`partials/library/anilist_search_results.html`): the entry is on
+// the card, the card is a `.series-card` like the library's (that
+// class is what the library's select mode listens for), and its poster
+// is the button that adds it (a card has no other control).
+async function putResultOnPage(page) {
   // add_series.js is deferred.
   await expect
     .poll(() => exec(page, "return typeof confirmAddSeries === 'function';").catch(() => false), {
@@ -48,14 +58,13 @@ async function openAddPage(page, answer) {
       message: 'add_series.js never loaded',
     })
     .toBe(true);
-  // A result card as the search partial renders it: the entry is on
-  // the card, and its poster is the button that adds it (a card has no
-  // other control).
   await exec(
     page,
     `
+        const grid = document.createElement('div');
+        grid.className = 'library-grid add-results-grid';
         const card = document.createElement('div');
-        card.className = 'add-result';
+        card.className = 'series-card add-result';
         card.dataset.entry = arguments[0];
         const btn = document.createElement('button');
         btn.id = 'result-add';
@@ -63,14 +72,17 @@ async function openAddPage(page, answer) {
         btn.className = 'add-result-cover';
         btn.setAttribute('aria-label', 'Add Frieren');
         btn.setAttribute('onclick', 'addSeries(154587, this)');
-        btn.style.cssText = 'width:120px;height:180px';
+        const cover = document.createElement('span');
+        cover.className = 'series-cover';
+        cover.innerHTML = '<span class="series-cover-placeholder">No Image</span>';
+        btn.appendChild(cover);
         card.appendChild(btn);
-        document.getElementById('anilist-results').appendChild(card);
+        grid.appendChild(card);
+        document.getElementById('anilist-results').appendChild(grid);
         return true;
         `,
     JSON.stringify(ENTRY),
   );
-  return sent;
 }
 
 const OK = {
@@ -259,4 +271,26 @@ test('a_search_is_kept_in_the_address_so_a_refresh_repeats_it', async ({ page })
   await box.fill('');
   await box.press('Backspace');
   await expect.poll(address, { timeout: 5000 }).toBe('/library/add');
+});
+
+
+// The library's select mode listens on the whole document for a click
+// on a `.series-card`, and stays switched on when the library is left
+// with it on. Add New's results are such cards, with no id, so every
+// click on a poster was swallowed there: nothing could be added until
+// the page was reloaded.
+test('select_mode_left_on_in_the_library_does_not_swallow_the_posters', async ({ app, page }) => {
+  await app.seed('series', { anilist_id: 21, title: 'One Piece' });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/');
+  await withMessage(assertHtmxLoaded(page), 'htmx loaded');
+  await page.locator('#bulk-select-toggle').click();
+  await expect(page.locator('#bulk-select-all')).toBeVisible();
+
+  // A boosted move, so the page's scripts and their state carry over.
+  await clickSidebarLink(page, '/library/add', '/library/add');
+  await putResultOnPage(page);
+  await page.locator('#result-add').click();
+  await expect(page.locator('#monitor-modal')).toBeVisible();
+  await expect(page.locator('#monitor-series-title')).toHaveText(ENTRY.title_english);
 });

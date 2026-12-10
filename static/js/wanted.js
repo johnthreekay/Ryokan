@@ -276,8 +276,15 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
     var MENU_GAP = 4;
     var MENU_MARGIN = 8;
 
+    // Only the menus this script opened (`openDropdown` marks them with
+    // their home). It used to shut every open `.dropdown-menu` on the
+    // page, and the click handler below runs after base.js's menu
+    // handler: on this page the file picker's Select, Deselect and
+    // View menus were opened by base.js and shut again here in the same
+    // click, so they never showed.
     function closeDropdowns() {
         document.querySelectorAll('.dropdown-menu:not([hidden])').forEach(function (menu) {
+            if (!menu.__dropdownHome) return;
             menu.hidden = true;
             ['position', 'top', 'left', 'maxHeight', 'minWidth', 'zIndex'].forEach(function (k) { menu.style[k] = ''; });
             var home = menu.__dropdownHome;

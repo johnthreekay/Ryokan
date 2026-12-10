@@ -1,0 +1,38 @@
+{% import "ui.html" as ui %}
+{#- The Connections form's "Sync exclusions" field. Included by the
+    form, and what "Allow again" answers with
+    (`settings::sync_exclusion_delete`): the button swaps this field
+    alone. It used to swap the whole Connections region with the saved
+    settings, which threw away every unsaved edit on the page without
+    a word, and its error ("That exclusion no longer exists") was read
+    by `settings.js` as a refused save, leaving "Unsaved changes" up
+    for good. What it has to say is a toast (the hidden
+    `data-ryokan-toast` element, which `base.js` shows when a swap
+    brings one). -#}
+{% if show_sync_exclusions %}
+{% call ui::field("Sync exclusions") %}
+    {% if !exclusion_notice.is_empty() %}<span data-ryokan-toast="{{ exclusion_notice_kind }}" data-ryokan-toast-title="Connections" hidden>{{ exclusion_notice }}</span>{% endif %}
+    {% if sync_exclusions.is_empty() %}
+    <span class="form-hint" id="sync-exclusions">None yet. A series you remove and keep out of the sync is listed here.</span>
+    {% else %}
+    <span class="form-hint" id="sync-exclusions">Removed series that a sync will not add back.</span>
+    <ul class="sync-exclusions">
+        {% for x in sync_exclusions %}
+        {# A button, not a form: this field sits inside the Connections
+           <form>, and a nested form would be dropped by the parser and
+           its submit re-owned by the outer one (the autobrr regen
+           button has the same story). #}
+        <li class="sync-exclusion-row">
+            <span class="sync-exclusion-title">{{ x.title }}</span>
+            <button type="button" class="btn btn-ghost btn-sm"
+                    hx-post="/settings/sync-exclusions/{{ x.id }}/delete"
+                    hx-target="closest .form-group"
+                    hx-swap="outerHTML">Allow again</button>
+        </li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+{% endcall %}
+{% else if !exclusion_notice.is_empty() %}
+<span data-ryokan-toast="{{ exclusion_notice_kind }}" data-ryokan-toast-title="Connections" hidden>{{ exclusion_notice }}</span>
+{% endif %}

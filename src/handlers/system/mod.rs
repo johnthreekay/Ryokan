@@ -302,12 +302,15 @@ pub async fn system_page(
         .as_deref()
         .and_then(|t| log::time_bound(t, false));
     let log_to = params.to.as_deref().and_then(|t| log::time_bound(t, true));
-    // A bound is `YYYY-MM-DD HH:MM:SS`; the field takes it to the
-    // minute with a `T`.
+    // A bound is `YYYY-MM-DD HH:MM:SS`; the page links carry it whole,
+    // with a `T`. Cut to the minute (for the two fields the page once
+    // had), a range given to the second was read back by `time_bound`
+    // as the end of that minute on every later page, so page 2 covered
+    // up to 59 seconds more than page 1.
     let for_field = |bound: &Option<String>| {
         bound
             .as_deref()
-            .map(|b| b[..16].replace(' ', "T"))
+            .map(|b| b.replace(' ', "T"))
             .unwrap_or_default()
     };
     let filter_from = for_field(&log_from);

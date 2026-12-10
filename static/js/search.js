@@ -127,7 +127,14 @@ function grabRelease(url, btn) {
             isBatch: isBatch,
             onConfirm: function () {
                 if (!cancelHashFromRow) return;
-                flipGrabButtonToCancel(btn, cancelHashFromRow, grabUrlFromRow);
+                // A result is on the page twice, as a table row and as
+                // a card for a narrow window, each with its own button.
+                // Only the one that was pressed used to change, so the
+                // other still offered Grab for a release already in
+                // the client.
+                grabButtonsFor(btn, cancelHashFromRow).forEach(function (b) {
+                    flipGrabButtonToCancel(b, cancelHashFromRow, grabUrlFromRow);
+                });
             },
         });
         return;
@@ -183,7 +190,9 @@ function grabRelease(url, btn) {
         // wouldn't match the row's hash.
         const cancelHash = hash || (row && row.dataset.infoHash) || '';
         if (cancelHash) {
-            flipGrabButtonToCancel(btn, cancelHash, url);
+            grabButtonsFor(btn, cancelHash).forEach(function (b) {
+                flipGrabButtonToCancel(b, cancelHash, url);
+            });
         } else {
             // Empty canonical id (rare — magnet add that returned
             // nothing). Fall back to the legacy "Sent" lock so the
@@ -256,6 +265,16 @@ function grabRelease(url, btn) {
             });
         }
     });
+}
+
+// Every Grab button of one release: the pressed one, and its twin in
+// the other of the two shapes a result is drawn in (table row, card).
+function grabButtonsFor(btn, hash) {
+    var buttons = /^[0-9a-f]+$/i.test(hash)
+        ? Array.from(document.querySelectorAll('[data-info-hash="' + hash + '"] .btn-grab'))
+        : [];
+    if (buttons.indexOf(btn) === -1) buttons.push(btn);
+    return buttons;
 }
 
 // Convert a Grab button into the post-grab Cancel state. Used by

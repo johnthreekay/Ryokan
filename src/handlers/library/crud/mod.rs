@@ -172,7 +172,18 @@ pub async fn add_series(
     };
 
     if let Ok(Some(tracked)) = series::get_by_id(&state.db, id).await {
-        library_add::start_hydration(&state, &tracked);
+        let hydrated = library_add::start_hydration_tracked(&state, &tracked);
+        // The add's search (and for the sync choice the list pass
+        // before it) waits for the hydration: what is monitored is
+        // only known once the episode count and the air dates are.
+        if added.created && matches!(chosen, Some(Ok(_))) {
+            follow_new_series(
+                &state,
+                id,
+                choice == Some(MONITOR_MODE_SYNC_SENTINEL),
+                hydrated,
+            );
+        }
     }
 
     // The row exists by now, so a mode that could not be saved is a
@@ -563,8 +574,17 @@ pub(super) async fn refresh_one_series(
                 .await;
                 // The relations were just read again: a Future Seasons
                 // series may have a sequel listed now. A no-op for
-                // every other mode.
-                future_seasons::check_series(&task_state, tracked.id).await;
+                // every other mode. Not waited for: the check takes
+                // `CHAIN_REFRESH_LOCK` and asks AniList about each
+                // stale chain entry, and while the 12-hour sweep holds
+                // that lock for every series this request sat behind
+                // it for minutes (the classify scan below is started
+                // and not awaited for the same reason).
+                let check_state = task_state.clone();
+                let checked_id = tracked.id;
+                tokio::spawn(async move {
+                    future_seasons::check_series(&check_state, checked_id).await;
+                });
             }
             Err(err) => {
                 logger::warn(
@@ -711,27 +731,14 @@ pub(crate) async fn apply_monitor_choice(
             "a watch-list sync is starting to apply the AL/MAL-derived monitor_mode",
         )
         .await;
-        let sync_state = state.clone();
-        tokio::spawn(async move {
-            crate::services::external_sync::sync_after_choice(&sync_state).await;
-            if !new_series {
-                return;
-            }
-            // The add's search, which for the other choices runs right
-            // after the add: here what is monitored is only known now.
-            let monitored =
-                monitoring::get_monitored_episode_numbers(&sync_state.db, series_id).await;
-            if monitored.is_ok_and(|eps| !eps.is_empty())
-                && search_follows_choice(&sync_state, true).await
-            {
-                let _ = auto_search_series(
-                    axum::extract::State(sync_state),
-                    axum::extract::Path(series_id),
-                    axum::extract::Query(AutoSearchQuery::default()),
-                )
-                .await;
-            }
-        });
+        // A new series' list pass, and the search after it, belong to
+        // `follow_new_series`, which waits for the hydration first.
+        if !new_series {
+            let sync_state = state.clone();
+            tokio::spawn(async move {
+                crate::services::external_sync::sync_after_choice(&sync_state).await;
+            });
+        }
         return Ok(ChoiceOutcome {
             summary,
             manual_override: false,
@@ -774,11 +781,18 @@ pub(crate) async fn apply_monitor_choice(
     // `auto_search_series` internally walks only monitored-and-missing
     // episodes, so narrowing transitions (`all → missing`) are a
     // natural no-op.
+    //
+    // Not for a new series: its count and air dates are not here yet
+    // (this runs before the hydration starts), so `monitored_count`
+    // is whatever the search result's card happened to carry. An
+    // airing show's card has no episode count, and Missing Episodes
+    // needs air dates: both came to zero and the add's search never
+    // ran. `follow_new_series` runs it once the hydration is done.
     let auto_grab = match origin {
-        ChoiceOrigin::NewSeries => true,
+        ChoiceOrigin::NewSeries => false,
         ChoiceOrigin::Change { auto_grab } => auto_grab,
     };
-    if summary.monitored_count > 0 && search_follows_choice(state, auto_grab).await {
+    if !new_series && summary.monitored_count > 0 && search_follows_choice(state, auto_grab).await {
         // Only the add flow has metadata hydration in flight, and it
         // is the caller that passes `auto_grab`. A pure monitoring
         // toggle on a series already tracked has nothing to wait for,
@@ -811,6 +825,42 @@ pub(crate) async fn apply_monitor_choice(
         summary,
         manual_override: true,
     })
+}
+
+/// What follows the Add New dialog's choice on a series the request
+/// created, once its hydration has finished (`hydrated` is the
+/// metadata task, which ends on a monitoring recompute with the
+/// episode count and air dates in hand): for the sync choice the
+/// watch-list pass that gives the series its mode, then the add's
+/// search of whatever is monitored. It used to be decided at request
+/// time, before any of that was known, which for an airing show under
+/// All Episodes or Missing Episodes meant no search at all. On `dev`
+/// the choice was a second request made seconds after the add, so the
+/// hydration had usually finished first.
+fn follow_new_series(
+    state: &AppState,
+    series_id: i64,
+    sync: bool,
+    hydrated: tokio::task::JoinHandle<()>,
+) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        // A hydration that panicked or failed leaves the request-time
+        // monitoring in place; the search still runs on that.
+        let _ = hydrated.await;
+        if sync {
+            crate::services::external_sync::sync_after_choice(&state).await;
+        }
+        let monitored = monitoring::get_monitored_episode_numbers(&state.db, series_id).await;
+        if monitored.is_ok_and(|eps| !eps.is_empty()) && search_follows_choice(&state, true).await {
+            let _ = auto_search_series(
+                axum::extract::State(state),
+                axum::extract::Path(series_id),
+                axum::extract::Query(AutoSearchQuery::default()),
+            )
+            .await;
+        }
+    });
 }
 
 /// Apply a monitor-mode change to one series + recompute the per-episode

@@ -1571,6 +1571,119 @@ mod non_htmx_path {
         assert_eq!(saved.external_sync_interval_minutes, 45);
     }
 
+    /// The same for the linked account's import options, which are
+    /// another table's: a refused save drew them from the database, so
+    /// a box ticked or unticked before the refusal went back without a
+    /// word and the next Save kept the old value.
+    #[tokio::test]
+    async fn integrations_save_refused_hands_back_the_import_options_as_ticked() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        link_an_account(&db).await;
+        let before = crate::models::external_accounts::get_current(&db)
+            .await
+            .expect("get_current")
+            .expect("account");
+        assert!(
+            before.import_watching && !before.import_dropped,
+            "the defaults this test turns over"
+        );
+        let state = build_test_app_state(db.clone(), None);
+
+        let mut form = integrations_form();
+        form.sonarr_api_key = Some("short".to_string());
+        form.ext_prefs = Some("1".to_string());
+        // Watching unticked, Dropped ticked: the reverse of what is stored.
+        form.ext_import_dropped = Some("on".to_string());
+        let resp = settings_integrations_submit(State(state), HxRequest(true), axum::Form(form))
+            .await
+            .into_response();
+        let body = body_string(resp).await;
+        assert!(
+            body.contains("The Sonarr API key must be at least"),
+            "refused"
+        );
+        let box_of = |name: &str| {
+            let at = body
+                .find(&format!(r#"name="{name}""#))
+                .unwrap_or_else(|| panic!("no {name} box in {body}"));
+            let end = at + body[at..].find('>').expect("tag end");
+            body[at..end].to_string()
+        };
+        assert!(
+            box_of("ext_import_dropped").contains("checked"),
+            "ticked stays ticked"
+        );
+        assert!(
+            !box_of("ext_import_watching").contains("checked"),
+            "unticked stays unticked"
+        );
+
+        let after = crate::models::external_accounts::get_current(&db)
+            .await
+            .expect("get_current")
+            .expect("account");
+        assert_eq!(
+            (after.import_watching, after.import_dropped),
+            (before.import_watching, before.import_dropped),
+            "nothing is saved"
+        );
+    }
+
+    /// "Allow again" answers with the exclusions field alone, and says
+    /// what happened as a toast. It used to answer with the whole
+    /// Connections form drawn from the saved settings, which threw away
+    /// whatever the page had unsaved; and its "no longer exists" was an
+    /// error banner the page's script took for a refused save.
+    #[tokio::test]
+    async fn allow_again_answers_with_the_exclusions_field_and_not_the_form() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let series = crate::test_support::seed_series(&db, 21, "One Piece").await;
+        let row = crate::models::series::get_by_id(&db, series)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::models::sync_exclusions::add(&db, row.anilist_id, row.mal_id, &row.title)
+            .await
+            .expect("exclude");
+        let id = crate::models::sync_exclusions::list(&db).await.unwrap()[0].id;
+        let state = build_test_app_state(db.clone(), None);
+
+        let body = body_string(
+            sync_exclusion_delete(
+                State(state.clone()),
+                HxRequest(true),
+                axum::extract::Path(id),
+            )
+            .await,
+        )
+        .await;
+        assert!(body.contains("Exclusion removed."), "{body}");
+        assert!(body.contains(r#"data-ryokan-toast="success""#), "{body}");
+        assert!(
+            !body.contains("settings-integrations-form"),
+            "not the form: {body}"
+        );
+        assert!(!body.contains("alert-error"), "{body}");
+        assert!(
+            crate::models::sync_exclusions::list(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Gone already: an error toast, and still no banner or form.
+        let body = body_string(
+            sync_exclusion_delete(State(state), HxRequest(true), axum::extract::Path(id)).await,
+        )
+        .await;
+        assert!(body.contains("That exclusion no longer exists."), "{body}");
+        assert!(body.contains(r#"data-ryokan-toast="error""#), "{body}");
+        assert!(!body.contains("alert-error"), "{body}");
+        assert!(!body.contains("settings-integrations-form"), "{body}");
+    }
+
     /// A refused save (a shim key under the minimum) answers with what
     /// was typed, not the saved settings: the refusal used to throw
     /// every other change on the page away.
@@ -1716,6 +1829,7 @@ mod non_htmx_path {
         let mut form = quality_form();
         form.custom_format_minimum_score = Some("lots".to_string());
         form.preferred_groups = "TypedGroup".to_string();
+        form.search_default_sort = Some("size".to_string());
         let resp = settings_quality_submit(State(state), HxRequest(true), axum::Form(form))
             .await
             .into_response();
@@ -1727,6 +1841,18 @@ mod non_htmx_path {
         assert!(
             body.contains("TypedGroup"),
             "the other fields come back as typed"
+        );
+        // The Search page order has a column and a writer of its own,
+        // so it is not in the settings the answer is built from: the
+        // select used to come back at the saved order.
+        assert!(
+            body.contains(r#"<option value="size" selected>"#),
+            "the order that was picked comes back: {body}"
+        );
+        assert_eq!(
+            config::get_search_default_sort(&db).await,
+            "score",
+            "and is not saved"
         );
         let saved = config::get_config(&db)
             .await

@@ -35,7 +35,13 @@ fn files_under(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) {
 fn section_templates(tab: &str) -> Option<&'static [&'static str]> {
     Some(match tab {
         "general" => &["general.html", "general_form.html"],
-        "integrations" => &["integrations.html", "integrations_form.html"],
+        "integrations" => &[
+            "integrations.html",
+            "integrations_form.html",
+            // The "Sync exclusions" field, a partial of its own that
+            // "Allow again" answers with.
+            "sync_exclusions.html",
+        ],
         "quality" => &["quality.html", "quality_form.html"],
         "downloads" => &["download_clients.html", "download_clients/"],
         "indexers" => &["indexers.html", "indexers/"],

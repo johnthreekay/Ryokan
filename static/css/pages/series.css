@@ -298,23 +298,6 @@
     white-space: normal;
 }
 
-.relation-card {
-    display: flex;
-    gap: 12px;
-    padding: 12px;
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    text-decoration: none;
-    color: var(--text);
-    transition: border-color 0.15s, transform 0.1s;
-}
-
-.relation-card:hover {
-    border-color: var(--accent);
-    transform: translateY(-1px);
-}
-
 /* ── Series toolbar ───────────────────────────────────────────────
    The page toolbar's buttons on this page. Delete is `.btn-flat-danger`
    (forms.css): an ordinary toolbar button until it is pointed at. */
@@ -1000,11 +983,6 @@ html:not([data-ep-hide]) .ep-col-size {
     gap: 6px;
     font-size: 11px;
     color: var(--text-dim);
-}
-
-.ep-col-actions {
-    width: 72px;
-    text-align: right;
 }
 
 .btn-episode-search {

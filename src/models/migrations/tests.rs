@@ -339,9 +339,34 @@ async fn migrate_rewrites_old_separators_in_stored_task_summaries() {
         .await
         .expect("seed rss run");
 
-    // Twice: the second pass finds nothing left to rewrite.
+    // Twice: the second pass finds nothing left to rewrite, and writes
+    // nothing. The trigger counts every row an UPDATE touches from
+    // here on: the rewrite once matched its own output (a LIKE that
+    // does not tell "matched" from "Matched") and wrote every row
+    // again on each start.
     migrate(&db).await.expect("second migrate");
+    sqlx::query("CREATE TABLE rewrite_count (n INTEGER NOT NULL)")
+        .execute(&db)
+        .await
+        .expect("counter table");
+    for table in ["rss_runs", "scheduled_task_runs"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER count_{table}_rewrites AFTER UPDATE ON {table} \
+             BEGIN INSERT INTO rewrite_count (n) VALUES (1); END"
+        )))
+        .execute(&db)
+        .await
+        .expect("counter trigger");
+    }
     migrate(&db).await.expect("third migrate");
+    let rewritten: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rewrite_count")
+        .fetch_one(&db)
+        .await
+        .expect("rewrite count");
+    assert_eq!(
+        rewritten, 0,
+        "a start with nothing to rewrite writes no row"
+    );
 
     let run: String = sqlx::query_scalar("SELECT detail FROM rss_runs ORDER BY id DESC LIMIT 1")
         .fetch_one(&db)

@@ -221,27 +221,29 @@
 }
 
 .rss-decision-grabbed {
-    background: rgba(var(--green-rgb), 0.14);
-    color: var(--green);
+    --tag-rgb: var(--green-rgb);
 }
 
 .rss-decision-rejected,
 .rss-decision-error {
-    background: rgba(var(--red-rgb), 0.12);
-    color: var(--red);
+    --tag-rgb: var(--red-rgb);
 }
 
 .rss-decision-skipped {
-    background: rgba(var(--blue-rgb), 0.12);
-    color: var(--blue);
+    --tag-rgb: var(--blue-rgb);
 }
 
-/* Scheduled-tasks: wrap the long Detail column so the "Run now" column
-   doesn't get pushed off-screen, and keep the button on a single line.
-   Mobile may still need horizontal scroll — accept that over squeezing
-   the table further. */
 /* The task table's columns (the results table's layout is fixed, so
-   the widths carry the padding): the result takes what is left. */
+   the widths carry the padding): the result takes what is left. The
+   table measures its own column (`.tasks-page`, static/AGENTS.md
+   "Layout by the room there is"), not the window: its fixed widths
+   came to 706px and it only changed shape at a 640px window, so in
+   between the Result column shrank to nothing (a 980px window with the
+   sidebar docked) and Run now went off the right edge (700px). */
+.tasks-page {
+    container: tasks / inline-size;
+}
+
 .task-table .task-name {
     width: 280px;
 }
@@ -286,11 +288,23 @@
     margin-left: 6px;
 }
 
-/* On a phone a task is a block, not a row squeezed into five columns
-   that had to be scrolled sideways: its name with Run now beside it,
-   then the schedule, the last run and what the run said. The heading
-   row is gone there, so the last run says what it is. */
-@media (max-width: 640px) {
+/* A middling column: the name and the schedule give some of their
+   width to the result. */
+@container tasks (max-width: 959px) {
+    .task-table .task-name {
+        width: 220px;
+    }
+
+    .task-table .task-schedule {
+        width: 150px;
+    }
+}
+
+/* In a narrow column a task is a block, not a row squeezed into five
+   columns: its name with Run now beside it, then the schedule, the
+   last run and what the run said. The heading row is gone there, so
+   the last run says what it is. */
+@container tasks (max-width: 759px) {
     .task-table thead {
         display: none;
     }
@@ -357,8 +371,10 @@
    button reachable. */
 .review-bulk-bar {
     position: sticky;
-    /* Under the fixed top bar, not behind it. */
-    top: var(--topbar-h);
+    /* Under the top bar and the page toolbar, which pins at the same
+       place and is drawn over this: at the top bar's height alone the
+       bar slid behind the toolbar as soon as the list scrolled. */
+    top: calc(var(--topbar-h) + var(--page-toolbar-h));
     z-index: 20;
     display: flex;
     flex-wrap: wrap;

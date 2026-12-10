@@ -382,6 +382,11 @@ export async function clickSidebarLink(page, href, expectedPath) {
   await withMessage(link.waitFor({ state: 'attached', timeout: 5000 }), `sidebar link ${href}`);
   await withMessage(link.click(), `click ${href}`);
   await waitForPath(page, expectedPath, 5000);
+  // A link to another tab of the page already open changes the query
+  // and not the path, so the wait above returned at once.
+  if (href.includes('?')) {
+    await waitForJsTruthy(page, `location.pathname + location.search === ${JSON.stringify(href)}`, 5000);
+  }
 }
 
 /** Wait until a JavaScript expression, evaluated in the page, is truthy. */

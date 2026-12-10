@@ -16,7 +16,7 @@ Each series has a monitoring mode. You pick it when you add the series. Change i
 | **Future Episodes** | Episodes that have not aired yet. |
 | **Missing Episodes** | Aired episodes that are not in your library. |
 | **Existing Episodes** | Only the episodes you already have. |
-| **Sync from AniList / MyAnimeList** | Whatever the series' status on your linked list says. See [Watch-list sync](external-accounts.md#watch-list-sync). It can only be picked while an account is linked. |
+| **Sync from AniList** or **Sync from MyAnimeList** | Whatever the series' status on your linked list says. See [Watch-list sync](external-accounts.md#watch-list-sync). Until an account is linked, the menu shows **Sync from AL/MAL**, greyed out. |
 | **Future Seasons** | None of this series' own episodes. When a sequel is announced or starts airing, Ryokan adds it to the library with **Future Episodes**. |
 | **None** | Nothing. |
 

@@ -34,9 +34,9 @@ use std::time::Duration;
 use crate::AppState;
 use crate::models::pending_grabs;
 
-/// Tick interval for the TTL sweep. Matches plan decision #3's "1
-/// minute TTL + 1 minute sweep" shape so the worst-case auto-commit
-/// latency is `HEARTBEAT_TTL_SECS + SWEEP_INTERVAL ≈ 2 minutes`.
+/// Tick interval for the TTL sweep. The worst-case auto-commit
+/// latency is `HEARTBEAT_TTL_SECS + SWEEP_INTERVAL`, about three and a
+/// half minutes (see the TTL's own comment for why it is 150 s).
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Run one sweep pass. Separate from the interval loop so tests can

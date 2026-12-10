@@ -78,10 +78,13 @@
 
 .calendar-day-label {
     /* Sticky so the day label stays visible while scrolling
-       through a long week. Top offset clears the fixed topbar
-       (56px) plus a gap. */
+       through a long week, under the top bar and the page toolbar
+       that pins below it. It stuck at 64px, which is inside the
+       toolbar's band, so a stuck label was hidden behind it. On a
+       phone the toolbar scrolls away (the rule at the end of this
+       file). */
     position: sticky;
-    top: 64px;
+    top: calc(var(--topbar-h) + var(--page-toolbar-h) + 8px);
     z-index: 5;
     margin: 0 0 12px;
     padding: 6px 0;
@@ -156,7 +159,7 @@
 }
 
 .calendar-episode:hover {
-    border-color: var(--border-accent, var(--accent));
+    border-color: var(--border-accent);
 }
 
 .calendar-episode-link {
@@ -507,5 +510,13 @@
     }
     .calendar-month-pill-time {
         display: inline;
+    }
+}
+
+/* The page toolbar is not pinned on a phone (topbar.css), so the day
+   label sticks under the top bar alone there. */
+@media (max-width: 640px) {
+    .calendar-day-label {
+        top: calc(var(--topbar-h) + 8px);
     }
 }

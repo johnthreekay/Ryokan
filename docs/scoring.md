@@ -114,7 +114,7 @@ Fansub groups often keep counting across seasons, so "Jujutsu Kaisen - 56" is se
 
 ## Search tips
 
-- The **Search** page searches Nyaa directly. Use the uploader field to find a specific group's releases. The category menu switches between English-translated releases and all anime, and the filter menu can limit results to trusted uploaders.
+- The **Search** page searches Nyaa directly. Use the uploader field to find a specific group's releases. The category menu picks all anime, English-translated releases, or raw releases, and the filter menu can limit results to trusted uploaders. Click a column heading, or pick from the **Sort** menu, to order the results. Picking the same one again reverses the order. The page numbers at the bottom move through the results.
 - Add "batch" to a query to find season packs, for example "Jujutsu Kaisen batch 1080p".
 - **Interactive search** on a series page searches Nyaa, your indexers and your feeds together and ranks the results. **Default custom query tokens** under Quality & Releases are added to it, and a series can set its own under **Custom query tokens** in its **Edit** dialog.
 

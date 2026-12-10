@@ -72,13 +72,12 @@
 </div>
 {% endmacro %}
 
-{#- The same dialog for one whose header is its own: the remove
-    dialogs' warning icon and subtitle, the search dialogs' "Search
-    for" picker, the monitor picker with no X at all. The block's
+{#- The same dialog for one whose header is its own: the series
+    page's remove dialog (a warning icon and subtitle), the Wanted
+    search dialog's "Search for" picker, the file picker. The block's
     content is everything inside the box, starting with its
     `.modal-header`; put `{{ ui::close_button() }}` at the end of that
-    header (the monitor picker has none, though Escape and a click
-    outside still dismiss it). `labelled_by` is the id of
+    header. `labelled_by` is the id of
     the heading inside that names the dialog. The other arguments are
     `modal`'s. -#}
 {% macro modal_shell(dialog_id, labelled_by, box_class = "", starts_open = false, backdrop_attrs = "") %}

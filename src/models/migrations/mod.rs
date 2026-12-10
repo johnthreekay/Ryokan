@@ -2002,7 +2002,10 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     // off) goes on showing the old line: on Scheduled Tasks from
     // `scheduled_task_runs.last_detail`, and on System → RSS from the
     // newest `rss_runs.detail`. Two rewrites of each, both of which
-    // touch nothing once no row holds the old form:
+    // touch nothing once no row holds the old form. The first matches
+    // with GLOB, which tells "matched" from "Matched": SQLite's LIKE
+    // does not, so it matched the new form as well and every start
+    // wrote every RSS run's row again (`rss_runs` is never pruned).
     //
     // The RSS summary is "Processed 75 items | Matched 0 | Grabbed 0 |
     // Skipped 75" (the owner's wording). It was a dot list first, then
@@ -2019,8 +2022,8 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
              SET {column} = REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE({column},
                  ' • matched ', ' | Matched '), ' • grabbed ', ' | Grabbed '), ' • skipped ', ' | Skipped '),
                  ', matched ', ' | Matched '), ', grabbed ', ' | Grabbed '), ', skipped ', ' | Skipped ')
-             WHERE {column} LIKE 'Processed % items%'
-               AND ({column} LIKE '% matched %' OR {column} LIKE '% grabbed %' OR {column} LIKE '% skipped %')"
+             WHERE {column} GLOB 'Processed * items*'
+               AND ({column} GLOB '* matched *' OR {column} GLOB '* grabbed *' OR {column} GLOB '* skipped *')"
         )))
         .execute(db)
         .await?;

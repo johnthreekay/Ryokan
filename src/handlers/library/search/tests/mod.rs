@@ -1575,6 +1575,71 @@ mod handler_endpoints {
         );
     }
 
+    /// #292: AniList splits some MAL entries in two, so a MAL id names
+    /// two series. One part in the library must not mark the other as
+    /// "In library" (it linked to the first part's page and could not
+    /// be added). A MAL-sourced result has only its MAL id, and still
+    /// finds the row that holds it.
+    #[tokio::test]
+    async fn a_split_sibling_sharing_a_mal_id_is_not_in_the_library() {
+        use crate::services::anilist::AnimeEntry;
+        use askama::Template;
+
+        let entry = |id: i64, id_mal: Option<i64>, title: &str, source: &str| AnimeEntry {
+            id,
+            id_mal,
+            title_romaji: title.into(),
+            title_english: title.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(12),
+            season_year: None,
+            source: source.into(),
+            average_score: None,
+        };
+        let db = crate::test_support::in_memory_pool().await;
+        let first = crate::test_support::seed_series(&db, 1001, "First Stage").await;
+        sqlx::query("UPDATE series SET mal_id = 61469 WHERE id = ?")
+            .bind(first)
+            .execute(&db)
+            .await
+            .unwrap();
+        let library = super::super::LibraryIds::load(&db).await;
+
+        let html = super::super::build_search_results_partial(
+            vec![
+                entry(1001, Some(61469), "First Stage", "al"),
+                entry(1002, Some(61469), "Second Stage", "al"),
+            ],
+            "english",
+            &library,
+        )
+        .render()
+        .expect("partial renders");
+        assert_eq!(html.matches("In library").count(), 1, "{html}");
+        assert!(html.contains("addSeries(1002, this)"), "{html}");
+        assert!(
+            html.contains(r#"aria-label="Open First Stage in your library""#),
+            "{html}"
+        );
+
+        // The same series as MAL's own search returns it.
+        let html = super::super::build_search_results_partial(
+            vec![entry(-61469, Some(61469), "First Stage", "mal")],
+            "english",
+            &library,
+        )
+        .render()
+        .expect("partial renders");
+        assert!(
+            html.contains(&format!(r#"href="/series/{first}""#)),
+            "{html}"
+        );
+    }
+
     #[test]
     fn htmx_partial_renders_expected_markers_and_data_entry() {
         use crate::services::anilist::AnimeEntry;

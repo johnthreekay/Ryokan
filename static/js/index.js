@@ -146,6 +146,34 @@ function syncRefreshAllButton() {
 
 // Draw the grid again from the server with the page's current choices,
 // the same in-place swap the Sort and Filter menus do.
+// The top bar's search form carries this page's sort, list and filter
+// as hidden fields, written when the page was rendered. A Sort or
+// Filter choice swaps `#library-page` only and puts the new choice in
+// the address, so the fields went stale: a search from the top bar
+// after sorting by title came back sorted by Recent. They follow the
+// address from here on (the address is pushed before the swap).
+function syncTopbarSearchScope() {
+    var box = document.getElementById('topbar-search-input');
+    var form = box && box.form;
+    if (!form) return;
+    var params = new URLSearchParams(window.location.search);
+    ['sort', 'list', 'filter'].forEach(function (key) {
+        var field = form.querySelector('input[type="hidden"][name="' + key + '"]');
+        var value = params.get(key);
+        if (value) {
+            if (!field) {
+                field = document.createElement('input');
+                field.type = 'hidden';
+                field.name = key;
+                form.insertBefore(field, document.getElementById('topbar-search-results'));
+            }
+            field.value = value;
+        } else if (field) {
+            field.remove();
+        }
+    });
+}
+
 function refreshLibraryGrid() {
     if (!window.htmx || !document.getElementById('library-page')) return;
     window.htmx.ajax('GET', window.location.pathname + window.location.search, {
@@ -506,7 +534,13 @@ if (!window.__ryokanBulkSelectInit) {
     // before us.
     document.addEventListener('click', function (ev) {
         if (!bulkSelectMode) return;
-        var card = ev.target.closest && ev.target.closest('.series-card');
+        // The library's own cards only. This listener lives for the
+        // whole tab, and the flag stays set when the library is left
+        // with select mode on (this script does not run on other
+        // pages to reset it). Add New's results are `.series-card`s
+        // too, with no id: every click on one was swallowed here, so
+        // its posters did nothing until a reload.
+        var card = ev.target.closest && ev.target.closest('#library-grid .series-card');
         if (!card) return;
         ev.preventDefault();
         ev.stopPropagation();
@@ -524,6 +558,7 @@ if (!window.__ryokanBulkSelectInit) {
         if (id !== 'library-page') return;
         // The toolbar is new too.
         syncRefreshAllButton();
+        syncTopbarSearchScope();
         if (bulkSelectMode) exitBulkSelectMode();
     });
 
@@ -670,6 +705,11 @@ function confirmBulkDelete() {
             });
         }
         renderBulkOutcome(outcome, 'Removed from library', action);
+        // Drawn again by the server, as after the other bulk actions:
+        // with every card on screen removed, the page was an empty
+        // grid without its "Your library is empty" or "No series
+        // match" line, which sits outside the cards.
+        if (!stillThere.length) refreshLibraryGrid();
     })
     .catch(function (e) {
         syncBulkDeleteChoices();

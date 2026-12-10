@@ -1013,7 +1013,10 @@ async fn apply_group_action(
     // A row with no match has no monitor choice of its own yet: the
     // bar's "set every ticked series" passed it by. When it gets its
     // first match it takes what the bar shows, so the bar never names
-    // a mode the row beside it was not given.
+    // a mode the row beside it was not given. A row that was unticked
+    // while the bar was set is another matter: it keeps the choice it
+    // had, on purpose (`the_bar_ticks_every_row_and_sets_their_defaults`
+    // in the browser suite pins it), and its own select shows it.
     let first_match = matches!(form.action.as_str(), "pick" | "pick_id")
         && session::get(&state.import_sessions, session_id)
             .and_then(|s| s.groups.get(idx).map(|g| g.pick.is_none()))

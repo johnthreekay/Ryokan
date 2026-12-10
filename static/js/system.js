@@ -140,9 +140,14 @@ function pollLogs() {
 
     // One request at a time: two sent from the same top row would each
     // bring the same new rows, and both sets would be put in.
+    // A request that never answers (the database held by a backup's
+    // VACUUM, a stalled proxy) used to leave the flag set for good, and
+    // Live did nothing until a reload. It is given 15 seconds.
     if (window.__ryokanLogsPolling) return;
     window.__ryokanLogsPolling = true;
-    fetch('/system/logs/rows?' + params.toString())
+    const abort = typeof AbortController === 'function' ? new AbortController() : null;
+    const giveUp = abort ? setTimeout(() => abort.abort(), 15000) : null;
+    fetch('/system/logs/rows?' + params.toString(), abort ? { signal: abort.signal } : undefined)
         .then(r => (r.ok ? r.text() : ''))
         .then(html => {
             // Asked for one panel, answered into another: a filter
@@ -156,7 +161,10 @@ function pollLogs() {
             const rows = Array.from(fresh.content.querySelectorAll('tr[data-id]'));
             const tbody = document.getElementById('log-tbody');
             if (!rows.length || !tbody) return;
-            const empty = document.querySelector('.logs-empty');
+            // "No log entries match." no longer holds. This looked for
+            // `.logs-empty`, the class the line had before the redesign,
+            // so the first live rows of an empty list appeared over it.
+            const empty = panel.querySelector('#logs-container > .empty-state');
             if (empty) empty.remove();
             // The highlight on a row that has just arrived fades by
             // itself; the class comes off once it has.
@@ -168,7 +176,10 @@ function pollLogs() {
             tbody.prepend(...rows);
         })
         .catch(() => {}) // Silently fail polling.
-        .then(() => { window.__ryokanLogsPolling = false; });
+        .then(() => {
+            if (giveUp) clearTimeout(giveUp);
+            window.__ryokanLogsPolling = false;
+        });
 }
 
 function startPolling() {

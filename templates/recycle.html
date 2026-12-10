@@ -106,7 +106,7 @@
                 {% for e in g.entries %}
                 <tr id="recycle-{{ e.entry_id }}" data-bytes="{{ e.size_bytes }}" data-bytes-label="{{ e.size }}">
                     <td class="recycle-series">{{ e.series_title }}</td>
-                    <td>{% if e.kind_is_folder %}<span class="badge">{{ e.label }}</span>{% else %}{{ e.label }}{% endif %}</td>
+                    <td>{% if e.kind_is_folder %}<span class="tag">{{ e.label }}</span>{% else %}{{ e.label }}{% endif %}</td>
                     <td><span class="recycle-path" title="{{ e.original_path }}">{{ e.original_path }}</span></td>
                     <td class="recycle-nowrap"><span data-ts="{{ e.recycled_at }}"></span></td>
                     <td class="recycle-nowrap">{{ e.purge_in }}</td>

@@ -8,9 +8,12 @@ A setting that is dimmed has no effect right now, because the setting it depends
 
 ## General
 
-### Library and imports
+### Media Library
 
 - **Media root path**: where imported episodes go. This is the path inside Ryokan's container. In the quick start, `/media/anime` is `/srv/media/anime` on the host.
+
+### Post-Processing
+
 - **Enable post-processing**: rename finished downloads, place them in the library, and write NFO files for Jellyfin. Needs a media root and a download client.
 - **File operation mode**:
     - `hardlink` (default): the library file and the download are the same data on disk, so the torrent keeps seeding and no extra space is used. Falls back to a copy when the two folders are on different filesystems.
@@ -27,7 +30,6 @@ A setting that is dimmed has no effect right now, because the setting it depends
     If none of those match and the download has only one video, every subtitle goes to that episode. When a download has several subtitles of the same kind, they are numbered.
 
 - **Give up on stuck imports after (hours)**: if a download has finished but Ryokan cannot find a video file to import after this long, the download is marked failed, you are notified, and the release goes on the blocklist under **Activity → Blocklist**. Remove it from there to allow it to be grabbed again. Default 24. `0` never gives up. The usual cause is that Ryokan cannot see the download folder. Nothing is given up on in the first 15 minutes after a restart, so a download folder that mounts late is not mistaken for a stuck import.
-- **Preferred title language**: `romaji`, `english` or `native`. Sets the title shown in the UI and used by the `{series.title}` naming token. Searches match all three whichever you pick.
 
 ### File naming
 
@@ -67,37 +69,12 @@ Things to know:
 - On Windows, a warning appears when the sample path is longer than 260 characters.
 - Quality and group come from the release that was grabbed. A manual quality override on an episode is used instead.
 
-### Backups
+### Grabbing
 
-- **Scheduled backups**: off by default. Daily or weekly, Ryokan saves its database and encryption key, and cached artwork if you tick it, to the backup folder. Manual backups and restores are under [System → Backup](system.md#backup).
-- **Backup folder**: a path inside Ryokan's container. Empty means a `backups` folder next to the database (`/data/backups` in Docker). A folder on another disk is safer.
-- **Backups to keep**: older scheduled backups are deleted after each new one. Default 7. Backups taken automatically before a restore are never deleted.
-
-!!! note
-    Copying `ryokan.db` yourself while Ryokan is running can miss recent changes. The built-in backup does not have that problem.
-
-### Recycle bin
-
-- **Recycle bin path**: empty by default, which makes deletes permanent. Set a folder (a path inside the container) and deleted episodes, removed series, and files replaced by an upgrade are moved there instead. Restore or delete them for good from **Library → Recycle Bin** in the sidebar.
-- **Purge after (days)**: recycled items older than this are deleted. Default 14. `0` keeps them until you empty the bin.
-
-Things to know:
-
-- Put the bin on the same filesystem as the media root. The move is then instant and keeps hardlinks to seeding torrents.
-- If Ryokan cannot write to the path, deletes are refused until you fix or clear it.
-- Restoring puts the files back. It does not re-add a torrent that was removed from the download client.
-
-### Searching and grabbing
-
-- **Enable automatic RSS sync**: check RSS feeds on a schedule and grab matching releases. Each indexer also has its own RSS switch under **Settings → Indexers**. While this one is off none of them is checked, and the Indexers section says so.
-- **RSS sync interval (minutes)**: default 15, minimum 1, maximum 60.
+- **Interactive file picker**: **Batches only** (default) opens the file picker when you grab a multi-file torrent. **Never** grabs everything with one click. Usenet releases always download whole.
 - **Search for monitored episodes when a series is added**: on by default.
 - **Search when monitoring is widened**: search for episodes that become monitored when you change a series' monitoring, for example from none to all. Off by default.
 - **Add the series to the library when grabbing from Search**: on by default. When off, a grab from the Search page goes to the download client and Ryokan does not track the series.
-- **Interactive file picker**: **Batches only** (default) opens the file picker when you grab a multi-file torrent. **Never** grabs everything with one click. Usenet releases always download whole.
-
-### Failed downloads
-
 - **Remove and blocklist detected misgrabs**: on by default. When the files in a download clearly belong to a different series, Ryokan removes the download, blocklists the release, notifies you and searches again. When off, the download stays in the client, is not imported, and is listed under System → Misgrabs.
 - **Search again after a failed download**: on by default. When the download client reports a download as failed, Ryokan blocklists the release, removes the download, notifies you and searches for another. It stops after three failures for one series in a day.
 
@@ -108,6 +85,39 @@ Nothing is marked failed in the first 15 minutes after a restart.
 A failed *import* is not retried either. The download itself is fine, so downloading it again would not help. Check the logs for what went wrong.
 
 Each download client has a **Remove failed downloads** box (on by default) that decides whether a failed download is also removed from that client.
+
+### RSS
+
+- **Enable automatic RSS sync**: check RSS feeds on a schedule and grab matching releases. Each indexer also has its own RSS switch under **Settings → Indexers**. While this one is off none of them is checked, and the Indexers section says so.
+- **RSS sync interval (minutes)**: default 15, minimum 1, maximum 60.
+
+### Display
+
+- **Preferred title language**: `romaji`, `english` or `native`. Sets the title shown in the UI and used by the `{series.title}` naming token. Searches match all three whichever you pick.
+
+### Backups
+
+- **Scheduled backups**: off by default. Daily or weekly, Ryokan saves its database and encryption key, and cached artwork if you tick it, to the backup folder. Manual backups and restores are under [System → Backup](system.md#backup).
+- **Backup folder**: a path inside Ryokan's container. Empty means a `backups` folder next to the database (`/data/backups` in Docker). A folder on another disk is safer.
+- **Backups to keep**: older scheduled backups are deleted after each new one. Default 7. Backups taken automatically before a restore are never deleted.
+
+!!! note
+    Copying `ryokan.db` yourself while Ryokan is running can miss recent changes. The built-in backup does not have that problem.
+
+### Recycle Bin
+
+- **Recycle bin path**: empty by default, which makes deletes permanent. Set a folder (a path inside the container) and deleted episodes, removed series, and files replaced by an upgrade are moved there instead. Restore or delete them for good from **Library → Recycle Bin** in the sidebar.
+- **Purge after (days)**: recycled items older than this are deleted. Default 14. `0` keeps them until you empty the bin.
+
+Things to know:
+
+- Put the bin on the same filesystem as the media root. The move is then instant and keeps hardlinks to seeding torrents.
+- If Ryokan cannot write to the path, deletes are refused until you fix or clear it.
+- Restoring puts the files back. It does not re-add a torrent that was removed from the download client.
+
+### About
+
+Shows the Ryokan version, with links to the licenses of the fonts, data and libraries Ryokan includes.
 
 ## Connections
 
@@ -171,7 +181,7 @@ These settings decide which release wins when several match an episode. [How rel
 - **Only grab from preferred groups**: RSS, automatic search, upgrades, batches and autobrr take a release only when it comes from a preferred group. Interactive search on a series page still lists the others, last. A series can have its own list instead, under **Only grab from groups** in its **Edit** dialog. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
 - **Preferred resolution / source**: releases below the resolution, or from the wrong source, are filtered out before scoring.
 - **Cutoff source / resolution**: once an episode has a file at or above the cutoff, Ryokan stops looking for a better one.
-- **Finished-series quality**: a second cutoff that applies once AniList marks the series as finished. A common setup is WEB while a show airs and BluRay afterwards.
+- **Finished series**: a second cutoff that applies once AniList marks the series as finished. A common setup is WEB while a show airs and BluRay afterwards.
 - **Propers and repacks**: what to do with a v2, PROPER or REPACK of a release you already have. See [Replacing a file you already have](scoring.md#replacing-a-file-you-already-have).
     - *Prefer and upgrade* (default): scores it higher, and replaces your file when it comes from the same group.
     - *Prefer, do not upgrade*: scores it higher only.
@@ -179,7 +189,8 @@ These settings decide which release wins when several match an episode. [How rel
 - **Minimum Custom Format score**: automatic searches ignore releases that score below this. They still appear in interactive search. Leave it blank for no minimum.
 - **Upgrade until Custom Format score**: a file that already meets the quality cutoff is still replaced by a release of the same quality with a higher Custom Format score, until the file's score reaches this number. The default, 0, turns this off for any file scoring 0 or more.
 - **Minimum Custom Format score increment**: how much higher the new release has to score for that kind of upgrade. Default 1.
-- **Audio preference**: subtitled, dubbed, or no preference. It changes scores but does not filter anything out.
+- **Audio preference**: prefer subtitled releases, or prefer dubbed ones. It changes scores but does not filter anything out.
+- **Automatic upgrade search**: once a day, Ryokan looks for better releases of the episodes you have.
 - **Enable SeaDex release boost**: gives a large score bonus to the releases [SeaDex](https://releases.moe) recommends. If you add a Custom Format that uses `SeaDexBest`, the Custom Format is used and this switch is ignored.
 - **Default custom query tokens**: words added to every search, such as `bd 1080p`. A series can set its own under **Custom query tokens** in its **Edit** dialog.
 - **Search page order**: the order the Search page starts in. **Best score** ranks each page of Nyaa's newest results by Ryokan's score. **Upload date** is Nyaa's own order, newest first. Seeders, leechers, downloads and size are there too. You can pick another order on the Search page at any time.

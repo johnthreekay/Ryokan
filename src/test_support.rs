@@ -825,6 +825,10 @@ window.addEventListener('DOMContentLoaded', function () {
                 get(crate::handlers::library::shell::search),
             )
             .route("/search", get(crate::handlers::search::search_page))
+            // The Wanted page, for the file picker's menus there
+            // (`wanted-picker.spec.js`): its own script closes menus
+            // on the same clicks that `base.js` opens the picker's with.
+            .route("/wanted", get(crate::handlers::wanted::page))
             .route("/system", get(crate::handlers::system::system_page))
             // Phase D's logout-flow test follows the POST /logout
             // → 303 /login chain, so the logout handler needs to be

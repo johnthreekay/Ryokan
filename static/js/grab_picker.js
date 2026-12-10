@@ -177,7 +177,22 @@
     // fetch would be cancelled with it.
     function cancelPreview(previewId, useBeacon) {
         if (!previewId) return;
-        const body = JSON.stringify({ preview_id: previewId });
+        postCancel(JSON.stringify({ preview_id: previewId }), useBeacon);
+    }
+
+    // The same for a preview whose request has not answered yet, so
+    // there is no id to name it by: the server finds it by the
+    // release's info hash. Only the page going away needs it. A
+    // dialog closed during the wait, or a boosted navigation, leaves
+    // this script running, and the answer cancels by id when it comes
+    // (`openGrabPicker`); a closed or reloaded tab hears no answer, and
+    // the preview it left was grabbed whole by the walkaway sweep.
+    function cancelPreviewByHash(infoHash, useBeacon) {
+        if (!infoHash) return;
+        postCancel(JSON.stringify({ info_hash: infoHash }), useBeacon);
+    }
+
+    function postCancel(body, useBeacon) {
         if (useBeacon && navigator.sendBeacon) {
             try {
                 if (navigator.sendBeacon('/api/grab/cancel', new Blob([body], { type: 'application/json' }))) return;
@@ -243,6 +258,8 @@
             confirmBtn.disabled = false;
             confirmBtn.textContent = 'Confirm';
         }
+        // Likewise the list a confirm in flight had frozen.
+        setListInert(false);
         return true;
     }
 
@@ -519,8 +536,10 @@
         // Nothing ticked is nothing to grab: Confirm would add a
         // torrent with every file skipped, and the walkaway sweep
         // reads a posted empty selection as a cancel.
+        // Not while Confirm's answer is on its way: the button is
+        // "Sending…" and off until that settles.
         const confirmBtn = $('grab-picker-confirm');
-        if (confirmBtn) {
+        if (confirmBtn && !session.confirming) {
             const none = session.wanted.size === 0;
             confirmBtn.disabled = none;
             confirmBtn.title = none ? 'Tick at least one file' : '';
@@ -644,16 +663,14 @@
 
     function pollPreview() {
         if (!session) return;
-        fetch(`/api/grab/preview/${encodeURIComponent(session.previewId)}`)
+        const forId = session.previewId;
+        fetch(`/api/grab/preview/${encodeURIComponent(forId)}`)
             .then(r => {
                 if (r.status === 404) {
-                    // The sweep committed or a cancel fired — bail
-                    // gracefully. Matches the plan's "modal should stop
-                    // polling and show 'already committed'" contract.
-                    renderStatus('This grab was already committed.', {
-                        hint: 'The release is downloading with its default file selection. Check the Downloads page to adjust priorities if needed.',
-                    });
-                    if (session.heartbeatTimer) clearInterval(session.heartbeatTimer);
+                    // The sweep committed or a cancel fired. The text
+                    // used to say the release was downloading, which a
+                    // cancel made untrue.
+                    previewGone(forId);
                     return null;
                 }
                 if (!r.ok) throw new Error(`preview fetch failed (${r.status})`);
@@ -698,18 +715,37 @@
             });
     }
 
+    // The server no longer holds this preview: the walkaway sweep took
+    // it (a tab left in the background long enough has its timers
+    // slowed past the heartbeat window), or another tab on the same
+    // release confirmed or cancelled it. Say so and take Confirm away.
+    // The heartbeat used to only stop itself here, on the word of a
+    // comment that the next poll would show the message, but polling
+    // ends once the list is on screen: the picker stayed up with a
+    // live Confirm over a grab that had already gone through.
+    function previewGone(forId) {
+        if (!session || session.previewId !== forId) return;
+        if (session.pollTimer) { clearTimeout(session.pollTimer); session.pollTimer = null; }
+        if (session.heartbeatTimer) { clearInterval(session.heartbeatTimer); session.heartbeatTimer = null; }
+        if (session.selectionTimer) { clearTimeout(session.selectionTimer); session.selectionTimer = null; }
+        session.gone = true;
+        renderStatus('This preview is no longer open.', {
+            hint: 'It was left too long, or it was confirmed or closed in another tab. If the release is in Activity → Queue, it was grabbed with the files that were ticked. If it is not there, close this and grab it again.',
+        });
+        const toolbar = $('grab-picker-toolbar');
+        if (toolbar) toolbar.style.display = 'none';
+        const footer = $('grab-picker-footer');
+        if (footer) footer.style.display = 'none';
+        const confirmBtn = $('grab-picker-confirm');
+        if (confirmBtn) confirmBtn.disabled = true;
+    }
+
     function sendHeartbeat() {
         if (!session) return;
-        fetch(`/api/grab/heartbeat/${encodeURIComponent(session.previewId)}`, { method: 'POST' })
+        const forId = session.previewId;
+        fetch(`/api/grab/heartbeat/${encodeURIComponent(forId)}`, { method: 'POST' })
             .then(r => {
-                if (r.status === 404 && session) {
-                    // Session was swept while we were staring. The next
-                    // poll will also 404 and trigger the "already
-                    // committed" message; stop the heartbeat timer so
-                    // we don't keep banging a 404 endpoint.
-                    clearInterval(session.heartbeatTimer);
-                    session.heartbeatTimer = null;
-                }
+                if (r.status === 404) previewGone(forId);
             })
             .catch(() => {/* transient network errors; next tick retries */});
     }
@@ -770,7 +806,15 @@
     // (`window.openGrabPicker` is reassigned the same way) rather
     // than the first visit's stale closure.
     window.__ryokanGrabPickerFlush = function () {
-        if (!session) return;
+        if (!session) {
+            // Still waiting for the preview to answer: there is no id
+            // yet, and this page will not be here for the answer.
+            if (opening) {
+                cancelPreviewByHash(opening.infoHash, true);
+                opening = null;
+            }
+            return;
+        }
         abandonSession(true);
         resetSession();
         // A page the browser brings back from its cache must not show
@@ -786,10 +830,20 @@
         });
     }
 
+    // While Confirm's answer is on its way the list is not to be
+    // changed: what was ticked at the press is what was sent.
+    function setListInert(on) {
+        ['grab-picker-body', 'grab-picker-toolbar'].forEach(id => {
+            const el = $(id);
+            if (el) el.inert = !!on;
+        });
+    }
+
     function confirmGrab() {
-        if (!session) return;
+        if (!session || session.confirming || session.gone) return;
         const confirmBtn = $('grab-picker-confirm');
         if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = 'Sending…'; }
+        setListInert(true);
         const wantedIndices = Array.from(session.wanted).sort((a, b) => a - b);
         // Read now: the dialog can be closed while this is being sent,
         // which drops the session, and the answer still has to be
@@ -840,18 +894,31 @@
                     body: `${wantedIndices.length} of ${fileCount} files queued`,
                 });
             }
-            if (session && session.previewId === previewId) session.confirmed = true;
-            closeModal();
+            // Only this session's dialog is closed. The dialog can be
+            // shut while this was being sent and another release's
+            // picker opened since: closing "the" dialog then shut that
+            // one and cancelled its preview.
+            if (session && session.previewId === previewId) {
+                session.confirmed = true;
+                setListInert(false);
+                closeModal();
+            }
             if (typeof onConfirm === 'function') {
                 try { onConfirm(data); } catch (e) { console.error('[grab-picker] onConfirm threw:', e); }
             }
         })
         .catch(err => {
-            if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.textContent = 'Confirm'; }
             if (session && session.previewId === previewId) {
                 // Still open: Confirm can be pressed again, and a
-                // close is a cancel again.
+                // close is a cancel again. The button is this
+                // session's to give back; after a close it may be
+                // another picker's.
                 session.confirming = false;
+                setListInert(false);
+                if (confirmBtn) {
+                    confirmBtn.textContent = 'Confirm';
+                    confirmBtn.disabled = session.wanted.size === 0;
+                }
             } else {
                 // The dialog was closed while this was being sent.
                 // The message below says the grab failed, so the
@@ -896,7 +963,7 @@
         // answer came: a heartbeat with no dialog, which kept the
         // pending grab alive and made every later Grab on the page
         // return at "one modal at a time".
-        const attempt = {};
+        const attempt = { infoHash };
         opening = attempt;
         renderHeader(ctx);
         renderStatus('Adding torrent and waiting for metadata…', { spinner: true });
@@ -932,14 +999,23 @@
         })
         .then(data => {
             // Closed meanwhile: the preview that has just been made
-            // is cancelled like one closed a moment later.
+            // is cancelled like one closed a moment later. Unless the
+            // same release has been opened again since: the server
+            // hands a second request for a release the first one's
+            // preview, so this late answer names the live picker's
+            // own id, and cancelling it took the torrent from under
+            // the list on screen.
             if (opening !== attempt) {
-                cancelPreview(data && data.preview_id, false);
+                const id = data && data.preview_id;
+                const live = (session && (session.previewId === id || session.infoHash === attempt.infoHash))
+                    || (opening && opening.infoHash === attempt.infoHash);
+                if (!live) cancelPreview(id, false);
                 return;
             }
             opening = null;
             session = {
                 previewId: data.preview_id,
+                infoHash: attempt.infoHash,
                 files: [],
                 wanted: new Set(),
                 view: 'flat',

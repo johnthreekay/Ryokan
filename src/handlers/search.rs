@@ -142,6 +142,34 @@ pub struct SearchQuery {
     p: String,
 }
 
+impl SearchQuery {
+    /// The query string as its pairs, the first value of each key. The
+    /// handler takes the pairs and not this struct, because a derived
+    /// `Deserialize` refuses a key that comes twice (`?query=a&query=b`
+    /// was a 400, "duplicate field"), and these addresses are never to
+    /// answer with one. A key this page does not know is ignored.
+    fn from_pairs(pairs: Vec<(String, String)>) -> Self {
+        let mut q = Self::default();
+        let mut seen = std::collections::HashSet::new();
+        for (key, value) in pairs {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            match key.as_str() {
+                "query" => q.query = Some(value),
+                "category" => q.category = value,
+                "filter" => q.filter = value,
+                "uploader" => q.uploader = value,
+                "sort" => q.sort = value,
+                "dir" => q.dir = value,
+                "p" => q.p = value,
+                _ => {}
+            }
+        }
+        q
+    }
+}
+
 /// One search as its address states it: what `SearchQuery` reads into,
 /// and what every link on the results page is built from.
 struct SearchRequest {
@@ -486,6 +514,14 @@ struct SearchTemplate {
     /// "Results 76 to 150 of 1,000".
     range: String,
     pager: Option<Pager>,
+    /// The page of results asked for, and the first page's address
+    /// when this is a later one (empty on the first). A later page
+    /// with nothing on it says so and links back: the page links are
+    /// drawn with the results, so an address past the end (a bookmark,
+    /// a search whose results shrank) read "No results for ..." with
+    /// no way to the ones there are.
+    result_page: i32,
+    first_page_url: String,
     /// The results the library has already taken, by info hash in
     /// lower case (`grabbed_torrents::states_for_hashes`).
     grab_marks: std::collections::HashMap<String, GrabMark>,
@@ -526,6 +562,8 @@ impl SearchTemplate {
             },
             range: String::new(),
             pager: None,
+            result_page: 1,
+            first_page_url: String::new(),
             grab_marks: std::collections::HashMap::new(),
         }
     }
@@ -572,6 +610,12 @@ impl SearchTemplate {
                 response.has_next,
             ),
             pager: Pager::new(req, response.has_next, response.total),
+            result_page: req.page,
+            first_page_url: if req.page > 1 {
+                req.url(req.sort, req.ascending, 1)
+            } else {
+                String::new()
+            },
             results: response.results,
             query: req.query.clone(),
             searched: true,
@@ -725,8 +769,9 @@ async fn build_opts(
 /// when the address names none.
 pub async fn search_page(
     State(state): State<AppState>,
-    Query(query): Query<SearchQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Html<String> {
+    let query = SearchQuery::from_pairs(pairs);
     let (grab_preview_mode, title_language, default_sort) = tokio::join!(
         load_grab_preview_mode(&state),
         crate::models::config::get_title_language(&state.db),
@@ -1993,5 +2038,57 @@ mod page_tests {
         .expect("search page renders");
         assert!(html.contains("Nyaa could not be searched"), "{html}");
         assert!(!html.contains("results-table"), "{html}");
+    }
+
+    /// The notes promise an address is never a 400. A key that comes
+    /// twice was one ("duplicate field"), because the handler took the
+    /// struct and a derived `Deserialize` refuses the repeat. It takes
+    /// the pairs now, read through the same extractor here.
+    #[test]
+    fn a_repeated_key_is_read_once_and_never_refused() {
+        let uri: axum::http::Uri = "/search?query=a&query=b&p=2&p=9&junk=1&sort=size"
+            .parse()
+            .unwrap();
+        let Query(pairs) =
+            Query::<Vec<(String, String)>>::try_from_uri(&uri).expect("pairs always read");
+        let q = SearchQuery::from_pairs(pairs);
+        assert_eq!(q.query.as_deref(), Some("a"));
+        assert_eq!(q.p, "2");
+        assert_eq!(q.sort, "size");
+        let req = SearchRequest::from_query(q, SearchSort::Score).expect("a search");
+        assert_eq!((req.page, req.sort), (2, SearchSort::Size));
+
+        // No query at all is still the blank page, not a search.
+        let uri: axum::http::Uri = "/search?p=3".parse().unwrap();
+        let Query(pairs) = Query::<Vec<(String, String)>>::try_from_uri(&uri).unwrap();
+        assert!(
+            SearchRequest::from_query(SearchQuery::from_pairs(pairs), SearchSort::Score).is_none()
+        );
+    }
+
+    /// A page past the last one has no rows, and so no page links
+    /// (they are drawn with the results). It says which page it is and
+    /// links to the first, where the search's results are; the first
+    /// page with nothing on it keeps the "No results" wording.
+    #[test]
+    fn a_page_past_the_end_links_back_to_the_first() {
+        let req = request(&[("p", "40"), ("sort", "size")]);
+        let html = page(&req, Vec::new(), false, None);
+        assert!(html.contains("Nothing on page 40"), "{html}");
+        // The address as the page escapes it into the attribute.
+        let (before, _) = html
+            .split_once(r#"">Back to the first page</a>"#)
+            .expect("the link back");
+        let href = before.rsplit_once(r#"<a href=""#).expect("its href").1;
+        assert_eq!(
+            href.replace("&#38;", "&").replace("&amp;", "&"),
+            req.url(req.sort, req.ascending, 1)
+        );
+        assert!(!html.contains("Try a shorter query"), "{html}");
+
+        let first = request(&[]);
+        let html = page(&first, Vec::new(), false, None);
+        assert!(html.contains("No results for"), "{html}");
+        assert!(!html.contains("Back to the first page"), "{html}");
     }
 }

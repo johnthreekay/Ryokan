@@ -17,10 +17,10 @@
 
 <div class="subpage search-page">
 {# A GET, so a results page's address states its search: a refresh
-   repeats it, Back and Forward walk it, and it can be linked. The Sort
-   list beside the results is one of this form's fields (`form=`), so a
-   new search keeps the order; the page number is not, so it starts
-   again at the first page. #}
+   repeats it, Back and Forward walk it, and it can be linked. The
+   order in force rides along as hidden `sort` / `dir` fields, so a new
+   search keeps it; the page number does not, so it starts again at
+   the first page. #}
 <form method="get" action="/search" class="search-bar release-search" id="search-form">
     <input type="text" name="query" id="search-query" placeholder="Search for anime releases..." aria-label="Search for anime releases" value="{{ query }}"{% if !searched %} autofocus{% endif %}>
     {# The filters are one group, so they stay together: beside the
@@ -60,6 +60,13 @@
            user off rewording a query that was never run. #}
         <div class="alert alert-error" role="alert">
             Nyaa could not be searched: {{ search_error }}. Try again in a moment.
+        </div>
+    {% else if results.is_empty() && !first_page_url.is_empty() %}
+        {# A page past the last one. The search itself may well have
+           results, so the hint about rewording it does not apply. #}
+        <div class="empty-state">
+            <p>Nothing on page {{ result_page }} for &ldquo;{{ query }}&rdquo;.</p>
+            <p class="form-hint"><a href="{{ first_page_url }}">Back to the first page</a></p>
         </div>
     {% else if results.is_empty() %}
         <div class="empty-state">

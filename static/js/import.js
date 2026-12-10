@@ -61,9 +61,20 @@ ryokanRegisterPageInit('import-progress', {
 // document-level listeners are replaced with the page's script.
 if (!window.__importPickerFocusBound) {
     window.__importPickerFocusBound = true;
+    // Only for one the user has just opened (a click on its summary,
+    // which a key press on it also is). A row with no match is
+    // rendered open, and a browser fires `toggle` for a `details` that
+    // arrives open: the page jumped to the last such row and selected
+    // its text on load and after every bar action.
+    window.__importPickerOpenedAt = 0;
+    document.addEventListener('click', function (ev) {
+        var t = ev.target;
+        if (t && t.closest && t.closest('details.import-picker > summary')) window.__importPickerOpenedAt = Date.now();
+    }, true);
     document.addEventListener('toggle', function (ev) {
         var d = ev.target;
         if (!d || !d.matches || !d.matches('details.import-picker') || !d.open) return;
+        if (Date.now() - window.__importPickerOpenedAt > 1000) return;
         var input = d.querySelector('input[type="search"]');
         if (input) { try { input.focus(); input.select(); } catch (_) {} }
     }, true);

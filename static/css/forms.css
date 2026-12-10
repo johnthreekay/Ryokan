@@ -49,7 +49,7 @@
 .form-group select,
 .form-group textarea {
     padding: 10px 12px;
-    background: var(--bg);
+    background-color: var(--bg);
     border: 1px solid var(--border);
     border-radius: var(--radius);
     color: var(--text);
@@ -309,7 +309,7 @@
 
 .search-bar select {
     padding: 10px 30px 10px 12px; /* right: chevron room */
-    background: var(--bg);
+    background-color: var(--bg);
     border: 1px solid var(--border);
     border-radius: var(--radius);
     color: var(--text);
@@ -674,6 +674,16 @@ a.btn-flat-danger:hover { color: var(--red); }
  * `:not(.modal *)`. */
 .setting-list .cf-section {
     container: setting-card / inline-size;
+}
+
+/* Not a card that holds a dialog (Settings → Indexers, whose dialog
+   is rendered inside its card so the card's swap brings it along).
+   Until late 2024 browsers treated a query container as the containing
+   block of a `position: fixed` descendant, which kept such a dialog
+   and its backdrop inside the card. That card has no setting rows to
+   measure. */
+.setting-list .cf-section:has(.modal-backdrop) {
+    container: none;
 }
 
 .setting-list .setting-rows:not(.modal *) {

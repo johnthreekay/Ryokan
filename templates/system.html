@@ -117,6 +117,7 @@
 <div class="logs-page">
 <form method="get" action="/system" class="search-bar logs-search" id="logs-filter-form"
       hx-get="/system" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true"
+      hx-sync="this:replace"
       hx-on::config:request="dropEmptyLogParams(event)">
     <input type="hidden" name="tab" value="logs">
     <input type="text" id="filter-search" name="search" placeholder="Search logs..." aria-label="Search logs" value="{{ filter_search }}" autocomplete="off" oninput="filterLogsSoon()">
@@ -283,6 +284,7 @@
         {% if scheduled_tasks.is_empty() %}
         <div class="empty-state"><p>No scheduled tasks.</p></div>
         {% else %}
+        <div class="tasks-page">
             <table class="results-table task-table">
                 <thead>
                     <tr>
@@ -312,6 +314,7 @@
                     {% endfor %}
                 </tbody>
             </table>
+        </div>
         {% endif %}
 {% else if tab == "review" %}
 <div class="rss-panel">
@@ -380,7 +383,7 @@
                         <td>
                             <a href="/series/{{ entry.series_id }}" class="review-series-link" style="display:flex;align-items:center;gap:10px;text-decoration:none;color:inherit">
                                 {% if !entry.cover_url.is_empty() %}
-                                <img src="{{ entry.cover_url }}" alt="" loading="lazy" style="width:32px;height:46px;object-fit:cover;border-radius:2px">
+                                <img src="{{ entry.cover_url }}" alt="" loading="lazy" style="width:32px;height:46px;object-fit:cover;border-radius:var(--radius-sm)">
                                 {% endif %}
                                 {# Title-switcher pattern (matches library cards
                                    + relations cards). The active variant is
@@ -428,7 +431,9 @@
        page toolbar (`form="debug-settings-form"`), as a Settings section
        is. The maintenance actions are outside it: each button posts to
        its own endpoint and runs at once. #}
-    <form id="debug-settings-form" method="post" action="/system" class="settings-form">
+    {# The action names the tab: a boosted post puts its address in the
+       bar, and at plain `/system` a refresh after a save opened Logs. #}
+    <form id="debug-settings-form" method="post" action="/system?tab=debug" class="settings-form">
         {% call ui::card("Provider fallback") %}
             <p class="cf-section-desc">Skip AniList and use a fallback provider. For testing only.</p>
             <div class="setting-rows">

@@ -163,6 +163,10 @@ function toggleMonitorAll(dbId, currentlyAllMonitored) {
         setMonitorAllButton(dbId, newState);
         setMonitoredCount(`${data.monitored_count || 0} monitored`);
         setMonitorModeValue(newMode);
+        // The menu's "in force" hint belongs to the sync choice. This
+        // is a mode chosen by hand, so it goes: it used to stay on its
+        // old row beside the newly active one.
+        showModeInForce(newMode, newMode);
         const pinned = document.getElementById('monitor-pinned');
         if (pinned) pinned.hidden = !monitorModeCanSync();
     })

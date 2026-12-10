@@ -471,6 +471,16 @@
     width: 100%;
 }
 
+/* A phone gets the full-screen sheet every dialog is there. The
+   sheet's rule (`.modal { max-width: none }`, further up) is as
+   specific as the one above and comes first, so this dialog kept its
+   96vw and showed a strip of backdrop down each side. */
+@media (max-width: 640px) {
+    .modal-ep {
+        max-width: none;
+    }
+}
+
 /* Centered spinner + hint text for the interactive-search modal's two
    loading states (per-episode search at series_interactive_search.js
    ::openInteractiveSearch, batch at ::openInteractiveBatchSearch).

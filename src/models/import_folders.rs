@@ -17,13 +17,19 @@ pub struct ImportFolder {
     pub last_scanned_at: String,
 }
 
-/// Remember a scan of `path`, or refresh the row it already has.
+/// Remember a scan of `path`, or refresh the row it already has. A
+/// trailing slash is not part of the folder's name: `/mnt/anime/` and
+/// `/mnt/anime` were two rows for one folder.
 pub async fn remember(
     db: &SqlitePool,
     path: &str,
     follow_symlinks: bool,
     include_hidden: bool,
 ) -> Result<(), sqlx::Error> {
+    let path = match path.trim_end_matches('/') {
+        "" if path.starts_with('/') => "/",
+        trimmed => trimmed,
+    };
     sqlx::query(
         "INSERT INTO import_folders (path, follow_symlinks, include_hidden) VALUES (?, ?, ?) \
          ON CONFLICT(path) DO UPDATE SET follow_symlinks = excluded.follow_symlinks, \
@@ -72,6 +78,17 @@ pub async fn forget(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
 mod tests {
     use super::*;
 
+    /// The root is the one path whose name is its slash.
+    #[tokio::test]
+    async fn the_root_folder_keeps_its_slash() {
+        let db = crate::test_support::in_memory_pool().await;
+        remember(&db, "/", false, false).await.unwrap();
+        remember(&db, "//", false, false).await.unwrap();
+        let rows = list(&db).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].path, "/");
+    }
+
     #[tokio::test]
     async fn a_folder_is_remembered_once_and_its_options_follow_the_last_scan() {
         let db = crate::test_support::in_memory_pool().await;
@@ -80,6 +97,10 @@ mod tests {
         remember(&db, "/mnt/anime", false, false).await.unwrap();
         remember(&db, "/mnt/other", true, false).await.unwrap();
         remember(&db, "/mnt/anime", false, true).await.unwrap();
+        // A trailing slash is the same folder (it was a second row),
+        // and the root keeps its one.
+        remember(&db, "/mnt/anime/", false, true).await.unwrap();
+        remember(&db, "/mnt/other//", true, false).await.unwrap();
 
         let rows = list(&db).await.unwrap();
         assert_eq!(rows.len(), 2, "one row per path: {rows:?}");

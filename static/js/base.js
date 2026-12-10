@@ -96,6 +96,16 @@ function bindModalKeys(kind, handler) {
     window.ryokanConfirm = function (opts) {
         opts = opts || {};
         return new Promise(function (resolve) {
+            // One question at a time. A second one asked while the
+            // first is still open answers the first with No: it was
+            // overwritten here and never answered at all, which left
+            // its request waiting for good.
+            if (current) {
+                const earlier = current.resolve;
+                current = null;
+                answer = null;
+                earlier({ok: false, extras: {}});
+            }
             current = {resolve: resolve, extras: opts.extras || []};
             titleEl.textContent = opts.title || 'Confirm';
             bodyEl.textContent = opts.body || 'Are you sure?';
@@ -648,6 +658,13 @@ function bindModalKeys(kind, handler) {
             if (r.sticky && r.progressId && window.ryokanProgressToast) {
                 base.progressId = r.progressId;
                 window.ryokanProgressToast(base);
+            } else if (r.sticky && r.busy) {
+                // A spinner for work this page was waiting on (Refresh
+                // and scan). The request that would have ended it went
+                // with the old page, so brought back it spun until
+                // someone closed it. The server finishes the work
+                // either way.
+                return;
             } else {
                 base.sticky = !!r.sticky;
                 base.duration = duration;
@@ -972,6 +989,15 @@ if (typeof window.__ryokanRestoreToasts === 'function') {
     });
     document.addEventListener('htmx:after:swap', later);
     document.addEventListener('htmx:after:settle', later);
+    // A link to the very address the page is on (the same setting
+    // again, after scrolling away): the address does not change, so
+    // `check` saw nothing new and left the row under the bars, where
+    // htmx's own scroll to the fragment puts it. Forget the address
+    // and the swap that follows jumps again.
+    document.addEventListener('click', function (ev) {
+        const link = ev.target instanceof Element ? ev.target.closest('a[href]') : null;
+        if (link && link.hash && link.href === location.href) seen = null;
+    });
     // Back and Forward put the page where it was: note the address,
     // do not jump.
     window.addEventListener('popstate', function () { seen = location.href; });
@@ -1011,6 +1037,7 @@ if (typeof window.__ryokanRestoreToasts === 'function') {
     const promoted = window.__ryokanPromotedFlash
         || (window.__ryokanPromotedFlash = new WeakSet());
     window.__ryokanPromoteFlashToasts = function () {
+        let shown = false;
         document.querySelectorAll('[data-ryokan-toast]').forEach(function (el) {
             if (promoted.has(el)) return;
             promoted.add(el);
@@ -1021,7 +1048,22 @@ if (typeof window.__ryokanRestoreToasts === 'function') {
             // About 60 ms a character, between the usual 4 s and 12 s.
             const duration = Math.min(12000, Math.max(4000, body.length * 60));
             window.ryokanToast({kind: kind, title: title, body: body, log: false, duration: duration});
+            shown = true;
         });
+        // A message that came with the address (`?msg=` after a
+        // redirect) is said once: take it out of the address, or Back
+        // to this page fetches it again and says "Saved" for a save
+        // made a while ago (twice, as it happened), and a reload shows
+        // it beside the toast that was restored.
+        if (!shown) return;
+        try {
+            const url = new URL(location.href);
+            let changed = false;
+            ['msg', 'err', 'message', 'error'].forEach(function (key) {
+                if (url.searchParams.has(key)) { url.searchParams.delete(key); changed = true; }
+            });
+            if (changed) history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+        } catch (_) { /* an address that will not parse is left alone */ }
     };
     if (window.__ryokanFlashToastsBound) return;
     window.__ryokanFlashToastsBound = true;
@@ -1451,7 +1493,14 @@ window.ryokanCopy = function (text, btn) {
         if (body) body.innerHTML = '';
         open(m);
         if (body && window.htmx) {
-            window.htmx.ajax('GET', url, { target: '#' + m.id + '-body', swap: 'innerHTML' });
+            // The dialog's own body is the request's source, and a new
+            // load replaces one still out. With no source htmx queues
+            // every such request on `document.body`, one running and
+            // one waiting, and drops the rest: three rows opened in
+            // quick succession left the third dialog empty, or showed
+            // the second row's form under the third row's heading.
+            body.setAttribute('hx-sync', 'this:replace');
+            window.htmx.ajax('GET', url, { source: body, target: body, swap: 'innerHTML' });
         }
         return m;
     }
@@ -1648,9 +1697,14 @@ window.ryokanCopy = function (text, btn) {
     function sidebarEl() {
         return document.getElementById('app-sidebar');
     }
+    // The sidebar is a drawer at 900px and under (topbar.css). Opened
+    // there and then widened past it (a tablet turned on its side),
+    // the class stayed on a sidebar that was docked again: the first
+    // Escape in a dialog went to "closing" it, and "/" stood down.
+    const drawerWidth = window.matchMedia('(max-width: 900px)');
     function isOpen() {
         const bar = sidebarEl();
-        return !!bar && bar.classList.contains('is-open');
+        return !!bar && drawerWidth.matches && bar.classList.contains('is-open');
     }
     function setOpen(open) {
         const bar = sidebarEl();
@@ -1669,6 +1723,10 @@ window.ryokanCopy = function (text, btn) {
             toggle.focus();
         }
     }
+
+    drawerWidth.addEventListener('change', function (evt) {
+        if (!evt.matches) setOpen(false);
+    });
 
     document.addEventListener('click', function (evt) {
         const target = evt.target instanceof Element ? evt.target : null;
@@ -1789,10 +1847,17 @@ window.ryokanCopy = function (text, btn) {
     // An answer that arrives after the box was left (a click elsewhere
     // within the typing delay, or while the request was out) must not
     // open the dropdown again over whatever the user moved on to.
+    // Nor one that arrives after Escape: the key emptied the dropdown
+    // and the answer to the last keystroke filled it again a moment
+    // later, with the focus still in the box. The next keystroke asks
+    // again.
     document.addEventListener('htmx:after:swap', function (evt) {
         if (window.ryokanSwapTargetId(evt) !== 'topbar-search-results') return;
         const box = document.querySelector('.topbar-search');
-        if (box && !box.contains(document.activeElement)) closeSearch();
+        if (window.__ryokanSearchDismissed || (box && !box.contains(document.activeElement))) closeSearch();
+    });
+    document.addEventListener('input', function (evt) {
+        if (evt.target instanceof Element && evt.target.closest('.topbar-search')) window.__ryokanSearchDismissed = false;
     });
     document.addEventListener('keydown', function (evt) {
         // Keys pressed while an input method is composing (choosing
@@ -1806,6 +1871,7 @@ window.ryokanCopy = function (text, btn) {
         if (evt.key === 'Escape') {
             // Already claimed (an open menu closed on this key).
             if (evt.defaultPrevented) return;
+            window.__ryokanSearchDismissed = true;
             if (!rows.length) return;
             closeSearch();
             const input = box.querySelector('input');
@@ -2071,7 +2137,10 @@ window.ryokanCopy = function (text, btn) {
             closeList();
         } else if (key === 'Enter' || key === ' ') {
             ev.preventDefault();
-            if (open.at >= 0) choose(open.at); else closeList();
+            // The marked row can be one that is off (a placeholder
+            // that is the select's current value): Enter then did
+            // nothing and the list stayed open.
+            if (open.at >= 0 && !open.rows[open.at].off) choose(open.at); else closeList();
         } else if (key === 'ArrowDown' || key === 'ArrowUp') {
             ev.preventDefault();
             if (ev.altKey) { closeList(); return; }

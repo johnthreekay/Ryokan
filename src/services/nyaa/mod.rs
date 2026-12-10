@@ -212,8 +212,7 @@ impl SearchResult {
     /// Nyaa publishes timestamps as `YYYY-MM-DD HH:MM` UTC; the search
     /// page renders only the date in the cell with the full UTC
     /// datetime on hover (`partials/search/rows.html`, which renders
-    /// the first page and every "Load more" page alike; no script
-    /// touches the cell).
+    /// every page of results; no script touches the cell).
     /// Falls back to the full string when shorter than 10 chars
     /// (defensive — a malformed cell still shows something readable).
     pub fn upload_date_short(&self) -> &str {

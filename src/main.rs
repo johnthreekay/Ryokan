@@ -1014,8 +1014,8 @@ async fn main() {
         .route("/api/grab/confirm", post(handlers::grab::grab_confirm))
         .route("/api/grab/cancel", post(handlers::grab::grab_cancel))
         .route("/api/search/page", get(handlers::search::search_page_api))
-        // The Search page's "Load more": the same search, answered
-        // with rendered rows and cards.
+        // The download queue as JSON, for other callers; the Activity
+        // page draws its own rows (`/downloads/queue` below).
         .route("/api/torrents", get(handlers::search::get_torrents))
         .route("/downloads", get(handlers::downloads::downloads_page))
         // The queue's rows again, for the page's five-second poll.
@@ -1610,6 +1610,9 @@ async fn main() {
         .merge(radarr_routes)
         .merge(calendar_routes)
         .merge(webhook_routes)
+        // An address no route has: a page saying so for a browser, the
+        // bare 404 for everything else.
+        .fallback(handlers::responses::not_found)
         .layer(compression)
         .layer(axum::middleware::from_fn_with_state(
             handlers::security_headers::SecurityHeaders::from_env(),

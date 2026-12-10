@@ -97,7 +97,7 @@ When in doubt, add the assertion and **mutation-test it**: revert the correspond
 **A check has to read something only the code under test can produce.** Three tests carried over from the Rust suite passed with their feature broken, and mutation is how that showed:
 
 - `data_ts_rebinds_after_boosted_nav` looked for humanized timestamp text after a boosted nav, but the server already renders that text. It now pins the browser's clock three days ahead (`page.clock.setFixedTime`): the server writes "just now" and only the page's own refresh can produce "3d ago".
-- The two stylesheet tests in `boost-phase-a` read rules that a shared sheet also satisfied (`.cf-section` had moved into `base.css`; a `.btn-pill` is also a `.btn`, which is rounded 6px without `pages/index.css`). Each now reads a value only its page's sheet gives: `.tabbed-page-header` computing to a 16px bottom margin, and `.bulk-select-toggle-icon` computing to `flex-shrink: 0`.
+- The two stylesheet tests in `boost-phase-a` read rules that a shared sheet also satisfied (`.cf-section` had moved into `base.css`; a `.btn-pill` is also a `.btn`, which is rounded 6px without `pages/index.css`). Each now reads a value only its page's sheet gives: `.page-toolbar.settings-toolbar` computing to `position: sticky` at phone width (only `pages/settings.css` pins it there), and `.bulk-select-toggle-icon` computing to `flex-shrink: 0`.
 
 ## CI-enforced lints
 
