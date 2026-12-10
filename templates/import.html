@@ -208,7 +208,7 @@
 
 {% if !report.groups.is_empty() %}
 <div class="rss-table-wrap">
-    <table class="rss-table import-report-table">
+    <table class="rss-table import-report-table table-stacks">
         <thead>
             <tr>
                 <th>Folder</th>
@@ -222,17 +222,17 @@
         <tbody>
         {% for g in report.groups %}
             <tr class="{% if !g.errors.is_empty() %}import-report-row-error{% endif %}">
-                <td><span class="import-path" title="{{ g.parsed_title }}">{{ g.parsed_title }}</span></td>
-                <td>{% if let Some(series_id) = g.series_id %}<a href="/series/{{ series_id }}">{{ g.series_title }}</a>{% else %}{{ g.series_title }}{% endif %}{% if !g.folder_name.is_empty() %} <span class="form-hint"><code>{{ g.folder_name }}</code></span>{% endif %}</td>
+                <td class="stack-line"><span class="import-path" title="{{ g.parsed_title }}">{{ g.parsed_title }}</span></td>
+                <td class="stack-first">{% if let Some(series_id) = g.series_id %}<a href="/series/{{ series_id }}">{{ g.series_title }}</a>{% else %}{{ g.series_title }}{% endif %}{% if !g.folder_name.is_empty() %} <span class="form-hint"><code>{{ g.folder_name }}</code></span>{% endif %}</td>
                 <td class="import-nowrap">{% if g.series_id.is_none() %}<span class="import-status">Untouched</span>{% else if g.created %}<span class="import-status import-status-import">Created</span>{% else %}<span class="import-status import-status-present">Merged</span>{% endif %}</td>
-                <td class="import-nowrap">{{ g.written }}</td>
-                <td class="import-nowrap">{{ g.replaced }}</td>
-                <td class="import-nowrap">{{ g.skipped }}</td>
+                <td class="import-nowrap" data-label="Imported">{{ g.written }}</td>
+                <td class="import-nowrap" data-label="Replaced">{{ g.replaced }}</td>
+                <td class="import-nowrap" data-label="Skipped">{{ g.skipped }}</td>
             </tr>
             {% for e in g.errors %}
             <tr class="import-report-error">
                 <td></td>
-                <td colspan="5"><span class="text-error">{{ e }}</span></td>
+                <td colspan="5" class="stack-line"><span class="text-error">{{ e }}</span></td>
             </tr>
             {% endfor %}
         {% endfor %}

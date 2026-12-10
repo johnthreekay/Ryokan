@@ -98,6 +98,17 @@
     min-height: 32px;
 }
 
+/* With the tap size the label is that wide: it reaches out to the
+   dialog's edge and a little over the gap after it, so the box stays
+   over the rows' boxes and the bar's buttons stay where they are. */
+@media (max-width: 640px), (pointer: coarse) {
+    .grab-picker-all {
+        width: var(--tap);
+        margin: 0 -8px 0 -12px;
+        padding-left: 12px;
+    }
+}
+
 /* The tick boxes in the list and the tree are the shared recipe
    (forms.css names `.grab-picker-file-list` and `.grab-picker-tree`
    in its list), the same box as "Select all" above them. */
@@ -347,8 +358,9 @@
     vertical-align: top;
 }
 
-/* On a phone a row is tapped, so one line of it is 44px tall. */
-@media (max-width: 640px) {
+/* Where a row is pressed with a finger (the condition `--tap` is set
+   under, base.css), one line of it is 44px tall. */
+@media (max-width: 640px), (pointer: coarse) {
     .grab-picker-file-list td {
         padding: 12px 12px 11px;
     }

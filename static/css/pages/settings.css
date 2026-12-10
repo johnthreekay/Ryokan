@@ -107,6 +107,65 @@
     border-bottom: none;
 }
 
+/* On a phone a row is a block: the group and the row's buttons on one
+   line, what is known about it under them. As a table it was wider
+   than the screen, and the buttons were the part scrolled out of
+   sight. The list is on the page itself there, not in a panel that
+   scrolls inside it. */
+@media (max-width: 640px) {
+    .group-table-wrap {
+        max-height: none;
+        overflow: visible;
+    }
+    .group-source-table,
+    .group-source-table tbody {
+        display: block;
+    }
+    .group-source-table thead {
+        display: none;
+    }
+    .group-source-table tr {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0 12px;
+        padding: 0 0 10px 12px;
+        border-bottom: 1px solid rgba(var(--border-rgb), 0.4);
+    }
+    .group-source-table tbody tr:last-child {
+        border-bottom: none;
+    }
+    /* The line break after the name and the buttons. */
+    .group-source-table tr::before {
+        content: "";
+        order: 2;
+        flex: 0 0 100%;
+    }
+    .group-source-table td {
+        order: 3;
+        padding: 0;
+        border: none;
+    }
+    .group-source-table td:empty {
+        display: none;
+    }
+    .group-source-table td:first-child {
+        order: 0;
+        flex: 1 1 0;
+        min-width: 0;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--text-bright);
+        overflow-wrap: anywhere;
+    }
+    .group-source-table td:last-child {
+        order: 1;
+        display: flex;
+        align-items: center;
+        min-height: var(--tap, auto);
+    }
+}
+
 .group-source-table tbody tr:hover {
     background: rgba(var(--accent-rgb), 0.05);
 }
@@ -166,6 +225,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    min-height: var(--tap, auto);
     font-size: 13px;
     color: var(--text);
     cursor: pointer;
@@ -197,6 +257,7 @@
     display: flex;
     align-items: center;
     gap: 10px;
+    min-height: var(--tap, auto);
     padding: 6px 0;
     font-size: 13px;
     cursor: pointer;

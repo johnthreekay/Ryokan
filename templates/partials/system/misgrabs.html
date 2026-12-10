@@ -9,7 +9,7 @@
     <div class="cf-section">
         <div class="logs-empty" id="misgrab-empty-state" {% if !misgrab_entries.is_empty() %}hidden{% endif %}>No misgrabs.</div>
         <div class="rss-table-wrap" id="misgrab-table" {% if misgrab_entries.is_empty() %}hidden{% endif %}>
-            <table class="rss-table misgrab-table">
+            <table class="rss-table misgrab-table table-stacks">
                 {# Fixed layout: the card is ~880px wide with the sidebar, so
                    the columns share it by share instead of letting a long
                    file name push the actions off the edge. #}
@@ -34,13 +34,13 @@
                 <tbody>
                     {% for entry in misgrab_entries %}
                     <tr id="misgrab-row-{{ entry.id }}" data-grab-id="{{ entry.id }}">
-                        <td class="misgrab-when"><span data-ts="{{ entry.verified_at }}" data-ts-rendered="1" title="{{ entry.verified_at }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(entry.verified_at) }}</span></td>
+                        <td class="misgrab-when" data-label="Detected"><span data-ts="{{ entry.verified_at }}" data-ts-rendered="1" title="{{ entry.verified_at }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(entry.verified_at) }}</span></td>
                         <td class="misgrab-series">{% if entry.series_id > 0 %}<a href="/series/{{ entry.series_id }}">{{ entry.series_title }}</a>{% else %}{{ entry.series_title }}{% endif %}</td>
-                        <td>
+                        <td class="stack-first">
                             <div class="dl-torrent-name" title="{{ entry.torrent_name }}">{{ entry.torrent_name }}</div>
                             {% if !entry.episode_numbers.is_empty() %}<div class="rss-release-meta">Episode{% if entry.episode_numbers.len() != 1 %}s{% endif %} {% for ep in entry.episode_numbers %}{% if !loop.first %}, {% endif %}{{ ep }}{% endfor %}</div>{% endif %}
                         </td>
-                        <td class="misgrab-files-cell">
+                        <td class="misgrab-files-cell stack-line">
                             {% if entry.files_sample.is_empty() %}
                             <span class="rss-release-meta">No file list recorded</span>
                             {% else %}
@@ -54,7 +54,7 @@
                             {% for note in entry.notes %}<div class="rss-release-meta">{{ note }}</div>{% endfor %}
                         </td>
                         <td class="misgrab-status">{{ entry.status_label() }}</td>
-                        <td class="misgrab-actions">
+                        <td class="misgrab-actions stack-last">
                             <div class="misgrab-actions-wrap">
                             <form method="post" action="/api/library/misgrabs/{{ entry.id }}/restore" class="inline-form"
                                   hx-post="/api/library/misgrabs/{{ entry.id }}/restore"

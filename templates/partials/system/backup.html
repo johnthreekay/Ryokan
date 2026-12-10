@@ -41,7 +41,7 @@
         <div class="logs-empty">No backups in the folder yet.</div>
         {% else %}
         <div class="rss-table-wrap">
-            <table class="rss-table backup-table">
+            <table class="rss-table backup-table table-stacks">
                 <thead>
                     <tr>
                         <th>File</th>
@@ -53,13 +53,13 @@
                 <tbody>
                     {% for f in b.files %}
                     <tr>
-                        <td>
+                        <td class="stack-first">
                             <div>{{ f.name }}</div>
                             {% if f.pre_restore %}<div class="rss-release-meta">Taken automatically before a restore. Never pruned.</div>{% endif %}
                         </td>
-                        <td><span class="task-time">{{ f.when }}</span></td>
+                        <td data-label="Made"><span class="task-time">{{ f.when }}</span></td>
                         <td>{{ f.size }}</td>
-                        <td class="backup-row-actions">
+                        <td class="backup-row-actions stack-last">
                             <a class="btn btn-secondary btn-sm" href="/api/backup/files/{{ f.name }}" hx-boost="false">Download</a>
                             <form method="post" action="/api/backup/files/{{ f.name }}/delete" class="inline-form"
                                   data-ryokan-confirm-title="Delete this backup?"

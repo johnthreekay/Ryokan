@@ -262,6 +262,24 @@
     --page-toolbar-h: 52px;
     --sidebar-w: 240px;
     --shell-inset: var(--sidebar-w);
+
+    /* `--tap`, the tap size, is not set here on purpose: see the rule
+       under this one. */
+}
+
+/* The tap size: how tall a control is at the least where a finger
+   presses it, and how wide when it has no label to make it wider.
+   44px on a phone-sized window and on any touch screen. With a mouse
+   the token does not exist, so a recipe's `min-height: var(--tap,
+   auto)` is no floor at all and the control keeps the size its recipe
+   gives it (in a sum the fallback is `0px`). A recipe never writes the
+   44 itself, and a control drawn smaller on purpose (a 16px tick box)
+   is pressed through its label, which takes the size (`static/AGENTS.md`,
+   "Tap size"). */
+@media (max-width: 640px), (pointer: coarse) {
+    :root {
+        --tap: 44px;
+    }
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -661,7 +679,12 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
 .calendar-range-tab {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 6px;
+    /* 8px under the tap size: the frame's padding and border make up
+       the rest, and the tab is pressed through a box that reaches the
+       frame's edge (forms.css). */
+    min-height: calc(max(32px, var(--tap, 0px)) - 8px);
     padding: 3px 12px;
     border-radius: var(--radius-sm);
     color: var(--text-dim);
@@ -697,7 +720,7 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
 }
 
 .pager .pager-page {
-    min-width: 32px;
+    min-width: max(32px, var(--tap, 0px));
     padding-left: 8px;
     padding-right: 8px;
     font-variant-numeric: tabular-nums;
@@ -707,6 +730,7 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    min-width: var(--tap, auto);
     padding-left: 6px;
     padding-right: 6px;
 }
@@ -801,6 +825,7 @@ input[type="file"],
     color: var(--text-dim);
     border: 1px solid var(--border);
     border-radius: var(--radius);
+    min-height: var(--tap, auto);
     padding: 6px 12px;
     font-size: 14px;
     max-width: 100%;
@@ -955,6 +980,111 @@ input[type="file"]::file-selector-button:hover {
     letter-spacing: 0.04em;
 }
 
+/* ── A table that is a list of blocks on a phone ─────────────────
+   `.table-stacks` on a table: at phone width its heading row goes and
+   each row is a block, a wrapping line of its cells. A cell says where
+   it stands with a class: `.stack-first` is the row's name, on a line
+   of its own at the top; `.stack-line` has a line of its own where it
+   falls; `.stack-last` is the row's buttons, on the last line. A cell
+   that cannot be read without its heading (a date, a count) carries
+   the heading as `data-label`, which is written before the value. The
+   other cells share a line.
+
+   A table of six or seven columns in a phone-wide panel scrolls
+   sideways, and what is at its far end, the row's buttons mostly, is
+   out of sight. The selectors start `table.table-stacks.table-stacks`
+   so that a cell here outranks a page's own rules for its columns
+   (widths by `nth-child`); a page that has to differ adds its table's
+   class to that. */
+.stack-caption {
+    display: none;
+}
+
+@media (max-width: 640px) {
+    /* The list is on the page itself, not in a panel that scrolls
+       inside it. */
+    .rss-table-wrap:has(> .table-stacks) {
+        max-height: none;
+        overflow: visible;
+    }
+    table.table-stacks.table-stacks {
+        display: block;
+        width: auto;
+        min-width: 0;
+    }
+    table.table-stacks.table-stacks thead {
+        display: none;
+    }
+    table.table-stacks.table-stacks tbody {
+        display: block;
+    }
+    table.table-stacks.table-stacks tbody tr {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px 14px;
+        padding: 12px;
+        border-bottom: 1px solid var(--border);
+    }
+    table.table-stacks.table-stacks tbody tr:last-child {
+        border-bottom: 0;
+    }
+    table.table-stacks.table-stacks td {
+        display: block;
+        width: auto;
+        min-width: 0;
+        max-width: none;
+        padding: 0;
+        border: 0;
+        background: none;
+        text-align: left;
+        overflow-wrap: anywhere;
+    }
+    table.table-stacks.table-stacks td:empty {
+        display: none;
+    }
+    table.table-stacks.table-stacks td[data-label]::before {
+        content: attr(data-label) " ";
+        color: var(--text-dim);
+    }
+    table.table-stacks.table-stacks td.stack-first {
+        order: -1;
+        flex: 0 0 100%;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--text-bright);
+    }
+    /* The dim line under a name is not part of the name. */
+    table.table-stacks.table-stacks td.stack-first .rss-release-meta {
+        font-weight: 400;
+    }
+    table.table-stacks.table-stacks td.stack-line {
+        flex: 0 0 100%;
+    }
+    table.table-stacks.table-stacks td.stack-last {
+        order: 9;
+        flex: 0 0 100%;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding-top: 4px;
+    }
+    table.table-stacks.table-stacks td.stack-last .btn {
+        margin-left: 0;
+    }
+    /* A name or a path that the table cut to one line with an ellipsis
+       has the block's width here, and wraps. */
+    table.table-stacks.table-stacks :is(.recycle-path, .import-path, .dl-torrent-name) {
+        max-width: none;
+        overflow: visible;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    .stack-caption {
+        display: inline;
+    }
+}
+
 .rss-table-controls {
     display: flex;
     gap: 12px;
@@ -985,6 +1115,19 @@ input[type="file"]::file-selector-button:hover {
 
 .rss-table-controls input {
     flex: 1 1 320px;
+}
+
+/* On a phone the box and the list each take a line: side by side the
+   box kept its 320px and the list was left with its arrow and no
+   words. */
+@media (max-width: 640px) {
+    .rss-table-controls {
+        flex-wrap: wrap;
+    }
+    .rss-table-controls input,
+    .rss-table-controls select {
+        flex: 1 1 100%;
+    }
 }
 
 @keyframes spin-ring {

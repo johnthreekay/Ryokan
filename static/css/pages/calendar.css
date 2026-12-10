@@ -54,6 +54,7 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    min-height: var(--tap, auto);
     color: var(--text-dim);
     font-size: 13px;
     cursor: pointer;
@@ -455,6 +456,17 @@
     }
     .calendar-range-tabs {
         justify-content: stretch;
+    }
+    .calendar-filters {
+        flex-wrap: nowrap;
+    }
+    .calendar-series-search {
+        flex: 1 1 0;
+        width: auto;
+        min-width: 0;
+    }
+    .calendar-toggle-filter {
+        flex-shrink: 0;
     }
     .calendar-range-tab {
         flex: 1 1 auto;

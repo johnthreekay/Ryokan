@@ -182,7 +182,7 @@
     align-items: center;
     gap: 10px;
     width: 100%;
-    min-height: 36px;
+    min-height: max(36px, var(--tap, 0px));
     padding: 6px 10px;
     border: 0;
     border-radius: var(--radius-sm);
@@ -240,6 +240,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    min-height: var(--tap, auto);
     padding: 8px 12px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -659,6 +660,7 @@
     align-items: center;
     gap: 10px;
     width: 100%;
+    min-height: var(--tap, auto);
     padding: 5px 8px;
     border: 0;
     border-radius: var(--radius-sm);
@@ -918,7 +920,7 @@
 }
 
 .import-bar-field .dropdown-item {
-    min-height: 36px;
+    min-height: max(36px, var(--tap, 0px));
     font-size: 14px;
 }
 
@@ -992,6 +994,85 @@
     }
     .import-row-monitor {
         flex: 1 1 100%;
+    }
+    /* A label that holds a sentence ("In your library as ...") wraps
+       with it: on one line it ran off the card. */
+    .import-tag-merge,
+    .import-tag-warn {
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    /* The file table: a file is a block, its box at the left, its name
+       on the first line, what Ryokan read from it and what it will do
+       on the second, and where it goes on the third. As a seven-column
+       table it was 900px wide in a 300px panel, with everything but
+       the start of the name scrolled out of sight. The heading row
+       keeps its All and None buttons and nothing else. */
+    .import-files {
+        display: block;
+        min-width: 0;
+    }
+    .import-files thead,
+    .import-files tbody,
+    .import-files thead tr {
+        display: block;
+    }
+    .import-files thead th {
+        display: none;
+    }
+    .import-files thead th.import-col-check {
+        display: block;
+        width: auto;
+        padding: 4px;
+    }
+    .import-files tbody tr {
+        position: relative;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px 10px;
+        padding: 12px 12px 12px var(--tap);
+        border-bottom: 1px solid var(--border);
+    }
+    .import-files tbody tr:last-child {
+        border-bottom: 0;
+    }
+    .import-files tbody td {
+        width: auto;
+        max-width: none;
+        padding: 0;
+        border: 0;
+        background: none;
+    }
+    .import-files tbody td:empty {
+        display: none;
+    }
+    .import-files tbody td.import-col-check {
+        position: absolute;
+        top: 0;
+        left: 0;
+        display: grid;
+        place-items: center;
+        width: var(--tap);
+        height: var(--tap);
+    }
+    .import-files tbody td:nth-child(2),
+    .import-files tbody td:nth-child(6) {
+        flex: 0 0 100%;
+        width: auto;
+        min-width: 0;
+        max-width: none;
+    }
+    .import-files tbody td:nth-child(6) {
+        order: 9;
+    }
+    .import-files .import-path {
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    .import-files tbody td:nth-child(6) .import-path::before {
+        content: "\2192\00a0";
+        color: var(--text-dim);
     }
     .import-row-monitor .dropdown,
     .import-row-monitor .dropdown-trigger {

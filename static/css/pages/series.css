@@ -244,7 +244,12 @@
 /* A link in the text's own size, not a button: it sits under a
    paragraph, and a 32px block there read as an action on the series. */
 .synopsis-toggle {
-    margin-top: 2px;
+    /* The tap size where there is one, without the line taking more
+       room: the box grows evenly over and under it. */
+    min-width: var(--tap, auto);
+    min-height: var(--tap, auto);
+    margin-block: calc(2px + (20px - max(20px, var(--tap, 0px))) / 2) calc((20px - max(20px, var(--tap, 0px))) / 2);
+    text-align: left;
     padding: 0;
     border: 0;
     background: none;
@@ -316,7 +321,7 @@
     }
     .series-toolbar .btn-flat {
         position: relative;
-        min-width: 40px;
+        min-width: max(40px, var(--tap, 0px));
         justify-content: center;
     }
     /* A running job says so in words: the label comes back while the
@@ -695,75 +700,153 @@ html:not([data-ep-hide]) .ep-col-size {
     .detail-cover { width: 120px; }
     .detail-title { font-size: 20px; }
     .detail-banner { height: 160px; margin-bottom: -40px; }
-    .season-header { padding: 12px 14px; }
+    /* The four buttons are the tap size here, and the heading still
+       has to fit beside them: no room between them (each has its own
+       inside its box), and the count goes under the name before
+       anything is pushed off the edge. */
+    .season-header { padding: 4px 6px 4px 14px; gap: 8px; }
+    .season-header-left { min-width: 0; flex-wrap: wrap; row-gap: 2px; }
+    /* `.season-header` in front: the base rule comes later in the file. */
+    .season-header .season-header-actions { gap: 0; padding-right: 0; flex-shrink: 0; }
     .episode-table { font-size: 12px; }
     .episode-table thead { display: none; }
     .episode-table tbody,
     .episode-table { display: block; width: 100%; }
+    /* A row is two lines of the tap size. The first is what a finger
+       reads and presses most: the bookmark, the number and the title,
+       which has the rest of the row's width. The second is the facts
+       (the status icon under the bookmark, then quality, air date and
+       size) with the three actions at its end. The file name, when it
+       is turned on, has a line of its own between the two. The row
+       used to end on a third line that held nothing but the actions.
+
+       It is a wrapping flex row and not a grid, because the facts are
+       not the same width from row to row and a 360px screen has no
+       room to spare: the air date is the part that gives way (it goes
+       when it does not fit whole), and if the rest still does not fit
+       the actions take a line of their own. Each cell is placed by
+       `order`, since Table options moves the cells about in the
+       markup. */
     .episode-table tr {
-        display: grid;
-        grid-template-columns: auto auto auto 1fr auto;
-        grid-template-areas:
-            "mon status num title quality"
-            ". . . file size"
-            "actions actions actions actions actions";
+        display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        gap: 4px 8px;
-        padding: 8px 4px;
         border-bottom: 1px solid var(--border);
+    }
+    /* The break after the first line. */
+    .episode-table tr::before {
+        content: "";
+        order: 3;
+        flex: 0 0 100%;
     }
     .episode-table td {
         padding: 0;
         border: none;
         vertical-align: middle;
     }
-    .ep-col-status { grid-area: status; width: auto; }
-    .ep-col-num { grid-area: num; width: auto; text-align: left; }
-    /* `.episode-table` in front: the base rule for this cell comes
-       later in the file and would otherwise win. The bookmark's size
-       below, the same. */
-    .episode-table .ep-col-monitor { grid-area: mon; width: auto; }
-    .ep-col-title {
-        grid-area: title;
+    /* `.episode-table td` in front of each: the base rules for some of
+       these cells come later in the file and would otherwise win. */
+    .episode-table td.ep-col-monitor {
+        order: 0;
+        flex: 0 0 var(--tap);
+        width: auto;
+    }
+    .episode-table td.ep-col-num {
+        order: 1;
+        flex: 0 0 auto;
+        width: auto;
+        min-width: 28px;
+        padding-right: 8px;
+        text-align: center;
+    }
+    .episode-table td.ep-col-title {
+        order: 2;
+        flex: 1 1 0;
         min-width: 0;
+        padding-right: 8px;
         overflow-wrap: break-word;
         word-break: normal;
     }
-    .ep-col-aired { display: none; }
-    .ep-col-file { grid-area: file; max-width: none; min-width: 0; }
-    .ep-col-size { grid-area: size; width: auto; text-align: right; }
-    /* The phone row is a fixed grid: it has no air date and its cells
-       sit by area name, so the air date's box and every grip would do
-       nothing here. The half of the hint about order goes too. */
-    .table-options-modal [data-col-option="aired"],
-    .table-options-order-hint,
-    .col-grip { display: none; }
-    .col-item-label { padding-left: 14px; }
-    .ep-col-quality {
-        grid-area: quality;
-        width: auto;
+    .episode-table td.ep-col-file {
+        order: 4;
+        flex: 0 0 100%;
+        max-width: none;
         min-width: 0;
-        text-align: right;
+        padding: 0 8px 4px var(--tap);
+    }
+    .episode-table .ep-file-name {
+        max-width: none;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    .episode-table td.ep-col-status {
+        order: 5;
+        flex: 0 0 var(--tap);
+        width: auto;
+        text-align: center;
+    }
+    .episode-table td.ep-col-quality {
+        order: 6;
+        flex: 0 0 auto;
+        width: auto;
+        padding-right: 10px;
         white-space: nowrap;
     }
-    .episode-table .ep-col-actions {
-        grid-area: actions;
+    /* The air date takes the room that is left, and shows only when it
+       fits whole: the cell is one line tall, and a date too wide for
+       it wraps to a second line that the cell cuts off. */
+    .episode-table td.ep-col-aired {
+        order: 7;
+        flex: 1 1 0;
         width: auto;
-        text-align: right;
-        padding-top: 6px;
-        white-space: normal;
-        justify-self: stretch;
+        min-width: 0;
+        height: 18px;
+        line-height: 18px;
+        overflow: hidden;
+    }
+    html:not([data-ep-hide~="aired"]) .episode-table td.ep-col-aired {
+        display: flex;
+        flex-wrap: wrap;
+    }
+    .episode-table td.ep-col-aired::before {
+        content: "";
+        width: 0;
+        height: 100%;
+    }
+    .episode-table td.ep-col-size {
+        order: 8;
+        flex: 0 0 auto;
+        width: auto;
+        padding-right: 10px;
+        text-align: left;
+    }
+    .episode-table td.ep-col-actions {
+        order: 9;
+        flex: 0 0 auto;
+        width: auto;
+        margin-left: auto;
+        white-space: nowrap;
+    }
+    html:not([data-ep-hide~="actions"]) .episode-table td.ep-col-actions {
+        display: flex;
     }
     .episode-table .ep-col-actions .icon-btn {
         display: inline-flex;
-        min-width: 40px;
-        min-height: 40px;
-        width: 40px;
-        height: 40px;
         padding: 0;
-        margin: 0 0 0 6px;
+        margin: 0;
     }
-    .episode-table .ep-mon-btn { width: 36px; height: 36px; }
+    /* The phone row is not a table row: its cells sit by `order`, so
+       the grips would do nothing here. The half of the hint about
+       order goes too. */
+    .table-options-order-hint,
+    .col-grip { display: none; }
+    .col-item-label { padding-left: 14px; }
+}
+
+/* Where a finger scrolls the row, the two arrows are in its way: each
+   would be the tap size, a quarter of a phone's width between them. */
+@media (pointer: coarse) {
+    .relation-scroll-btn { display: none; }
 }
 
 .season-body {
@@ -814,8 +897,8 @@ html:not([data-ep-hide]) .ep-col-size {
 /* The arrows beside the cards: flat like the other icon buttons, a
    faint square under the pointer. */
 .relation-scroll-btn {
-    flex: 0 0 28px;
-    height: 28px;
+    flex: 0 0 max(28px, var(--tap, 0px));
+    height: max(28px, var(--tap, 0px));
     padding: 0;
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
@@ -1056,6 +1139,8 @@ html:not([data-ep-hide]) .ep-col-size {
     justify-content: center;
     width: 28px;
     height: 28px;
+    min-width: var(--tap, auto);
+    min-height: var(--tap, auto);
     padding: 0;
     border: none;
     border-radius: var(--radius-sm);
@@ -1094,6 +1179,7 @@ html:not([data-ep-hide]) .ep-col-size {
     text-align: left;
     display: block;
     width: 100%;
+    min-height: var(--tap, auto);
 }
 
 .ep-title-btn .ep-title-name {

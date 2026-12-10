@@ -289,6 +289,11 @@ function bindModalKeys(kind, handler) {
     // server. Pass `log: false` to opt out of persistence (e.g. purely
     // decorative toasts).
     //
+    // Toasts that say the same kind of thing share a pile (further
+    // down): one card showing the newest, the edges of the older ones
+    // under it, and a count. The same toast again makes no new card at
+    // all; the one on screen counts it.
+    //
     // Toasts follow the user across pages. base.js re-executes on every
     // boosted swap and the stack element is part of the swapped body,
     // so the live toasts are kept on `window.__ryokanToastRuntime`
@@ -305,6 +310,9 @@ function bindModalKeys(kind, handler) {
         live: [],
         restored: false,
     });
+    // Piles by key (see `pileKey`). On the runtime, like the live set:
+    // a pile and its element outlive this copy of the script.
+    runtime.piles = runtime.piles || {};
 
     // Looked up on every use: a module-scope snapshot goes stale after
     // a body swap (templates/AGENTS.md).
@@ -352,6 +360,7 @@ function bindModalKeys(kind, handler) {
                     category: e.category || null,
                     sticky: e.sticky,
                     busy: e.busy,
+                    times: e.times,
                     // Armed: absolute deadline. Paused (hovered): what
                     // is left. Sticky: neither.
                     expiresAt: !e.sticky && e.timer ? e.timerStart + e.remaining : null,
@@ -376,6 +385,84 @@ function bindModalKeys(kind, handler) {
         save();
     }
 
+    // ── The stack's room ─────────────────────────────────────────
+    // The stack never lies over anything it could hide. In the docked
+    // sidebar its room is what is left under the last entry, and the
+    // sidebar ends where the stack begins (`--toast-area`, topbar.css),
+    // so an entry is never under a toast: it was, System first, as soon
+    // as there were more toasts than the foot of the sidebar had room
+    // for. Where the entries leave less than `TOAST_FLOOR` (two cards),
+    // the stack takes that much all the same and the entries scroll
+    // over it.
+    // Floating under the top bar its room is the stylesheet's.
+    //
+    // More toasts than its room holds, and the stack scrolls, the
+    // newest in view. (For a day it tucked the oldest away behind a
+    // "3 more" line instead; the owner wanted them all there to scroll
+    // to.)
+    const TOAST_FLOOR = 150;
+
+    function isDocked() {
+        return !!(window.matchMedia && window.matchMedia('(min-width: 901px)').matches);
+    }
+
+    function stackLimit(stack) {
+        const nav = isDocked() ? document.getElementById('app-sidebar') : null;
+        if (!nav) {
+            stack.style.maxHeight = '';
+            return;
+        }
+        // Where the entries end, measured from the sidebar's top
+        // whatever it is scrolled to, and its own padding under them.
+        let last = nav.lastElementChild;
+        while (last && !last.offsetHeight) last = last.previousElementSibling;
+        const top = nav.getBoundingClientRect().top;
+        const end = last ? last.getBoundingClientRect().bottom - top + nav.scrollTop : 0;
+        const under = parseFloat(getComputedStyle(nav).paddingBottom) || 0;
+        const limit = Math.max(Math.floor(window.innerHeight - top - end - under), TOAST_FLOOR);
+        stack.style.maxHeight = limit + 'px';
+    }
+
+    // Give the stack its room, and end the sidebar where it begins.
+    function sizeStack() {
+        const stack = getStack();
+        if (!stack) return;
+        stackLimit(stack);
+        // Room for its scrollbar is always kept, out of its own margin
+        // (modals.css), so a bar coming or going leaves every card the
+        // width it was: without it a pile that opened past the stack's
+        // room made all the cards narrower in the middle of moving. How
+        // much room that is, is read off the stack itself; a box made
+        // to ask the browser answered 0 where the stack kept 10px.
+        const box = getComputedStyle(stack);
+        const kept = stack.offsetWidth - stack.clientWidth
+            - (parseFloat(box.borderLeftWidth) || 0) - (parseFloat(box.borderRightWidth) || 0);
+        stack.style.setProperty('--toast-bar', Math.max(0, kept) + 'px');
+        const docked = isDocked();
+        const area = docked && stack.querySelector('.ryokan-toast') ? stack.offsetHeight : 0;
+        document.documentElement.style.setProperty('--toast-area', area + 'px');
+        // A rule over the stack while something is cut off at its top:
+        // its own toasts, or the sidebar's entries. Held at the height
+        // it had (`togglePile`), it keeps the rule it had: a closing
+        // pile's cards are still being cut off there.
+        if (stack.classList.contains('is-holding')) return;
+        const nav = docked ? document.getElementById('app-sidebar') : null;
+        stack.classList.toggle('is-cut', stack.scrollHeight > stack.clientHeight + 1
+            || !!(nav && nav.scrollHeight > nav.clientHeight + 1));
+    }
+    // The newest copy of this script's, for what outlives a copy: the
+    // watchers below.
+    window.__ryokanSizeToasts = sizeStack;
+    if (!runtime.watching) {
+        runtime.watching = true;
+        window.addEventListener('resize', function () { window.__ryokanSizeToasts(); });
+        if (typeof ResizeObserver === 'function') {
+            // A toast's text changes, a card leaves: the stack is a
+            // different height, and the sidebar ends somewhere else.
+            runtime.observer = new ResizeObserver(function () { window.__ryokanSizeToasts(); });
+        }
+    }
+
     // `instant` takes it away with no leaving animation: for a toast
     // that is being replaced by its own successor (a page re-attaching
     // to a job that already has one). Says whether one was on screen.
@@ -384,15 +471,372 @@ function bindModalKeys(kind, handler) {
         entry.dismissed = true;
         if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
         forget(entry);
+        const pile = entry.pile;
         if (instant) {
             if (entry.el.parentNode) entry.el.parentNode.removeChild(entry.el);
+            syncPile(pile);
+            sizeStack();
             return true;
         }
         entry.el.classList.add('ryokan-toast-leaving');
+        syncPile(pile);
         setTimeout(function () {
             if (entry.el.parentNode) entry.el.parentNode.removeChild(entry.el);
+            syncPile(pile);
+            sizeStack();
         }, 200);
         return true;
+    }
+
+    // ── Piles ────────────────────────────────────────────────────
+    // Toasts that say the same kind of thing are one pile: a card
+    // showing the newest, the edges of up to two older ones under it
+    // (drawn by the stylesheet from `data-count`), and a count. Five
+    // grabs in a row were five cards down the sidebar. A press on the
+    // card or on its count opens the pile into its cards, and another
+    // closes it; the X on a closed pile dismisses all of it.
+    //
+    // What piles is a plain report: an `info` or `success` toast with
+    // nothing to press and no job behind it, keyed by its category
+    // (toasts with none share one pile). An error or a warning never
+    // goes under another card, a running job is its own card, and a
+    // toast with a button keeps its button in reach.
+    function pileKey(entry) {
+        if (entry.sticky || entry.busy || entry.progressId || entry.hasActions) return null;
+        if (entry.kind !== 'info' && entry.kind !== 'success') return null;
+        return entry.category || 'general';
+    }
+
+    // The count at the end of a card's title: on the card that stands
+    // for a pile, how many toasts are in it, and that is the button
+    // that opens it. On any other card, how many times it was shown.
+    function paintCount(entry, n, opensPile, open) {
+        const b = entry.countEl;
+        // A toast made by the copy of this script before piles (a tab
+        // left open over an upgrade) has no count to paint.
+        if (!b) return;
+        b.hidden = !(n > 1);
+        b.textContent = String(n);
+        b.disabled = !opensPile;
+        if (opensPile) {
+            b.setAttribute('aria-expanded', open ? 'true' : 'false');
+            b.title = open ? 'Show the newest only' : 'Show all ' + n;
+            b.setAttribute('aria-label', n + ' notifications. ' + b.title);
+        } else {
+            b.removeAttribute('aria-expanded');
+            b.title = 'Shown ' + n + ' times';
+            b.setAttribute('aria-label', b.title);
+        }
+        paintTitleRow(entry);
+    }
+
+    // The title's row is there for a title, or for a count to stand in.
+    function paintTitleRow(entry) {
+        const shown = !!entry.titleEl.textContent || !!(entry.countEl && !entry.countEl.hidden);
+        entry.titleRow.style.display = shown ? '' : 'none';
+    }
+
+    // Redraw a pile from its members: who is on top, the counts, the
+    // edges. An empty one goes once its last card has left the page.
+    function syncPile(pile) {
+        if (!pile) return;
+        pile.members = pile.members.filter(function (e) { return !e.dismissed; });
+        const n = pile.members.length;
+        if (!n) {
+            if (!pile.el.children.length) {
+                if (pile.el.parentNode) pile.el.parentNode.removeChild(pile.el);
+                if (runtime.piles[pile.key] === pile) delete runtime.piles[pile.key];
+            }
+            return;
+        }
+        if (n < 2) pile.open = false;
+        pile.el.classList.toggle('is-open', pile.open);
+        pile.el.dataset.count = String(Math.min(n, 3));
+        const top = pile.members[n - 1];
+        let total = 0;
+        pile.members.forEach(function (e) { total += e.times; });
+        pile.members.forEach(function (e) {
+            const onTop = e === top;
+            e.el.classList.toggle('is-under', !onTop);
+            paintCount(e, onTop && n > 1 ? total : e.times, onTop && n > 1, pile.open);
+        });
+    }
+
+    // Put a toast where it belongs, as the newest: on its pile, which
+    // moves to the newest place with it, or straight into the stack.
+    function place(entry) {
+        const stack = getStack();
+        const key = pileKey(entry);
+        const was = entry.pile;
+        if (was && was.key !== key) {
+            entry.pile = null;
+            was.members = was.members.filter(function (e) { return e !== entry; });
+        }
+        // Stamped on whatever goes into the stack, so the order can be
+        // put back when the stack is rebuilt (`carryOver`).
+        runtime.placed = (runtime.placed || 0) + 1;
+        if (!key) {
+            entry.el.dataset.placed = String(runtime.placed);
+            if (stack) stack.appendChild(entry.el);
+            entry.el.classList.remove('is-under');
+            paintCount(entry, entry.times, false, false);
+            syncPile(was);
+        } else {
+            let pile = runtime.piles[key];
+            if (!pile) {
+                pile = runtime.piles[key] = {key: key, el: document.createElement('div'), members: [], open: false};
+                pile.el.className = 'ryokan-toast-pile';
+                pile.el.dataset.pile = key;
+            }
+            pile.members = pile.members.filter(function (e) { return e !== entry; });
+            pile.members.push(entry);
+            entry.pile = pile;
+            pile.el.appendChild(entry.el);
+            pile.el.dataset.placed = String(runtime.placed);
+            if (stack) stack.appendChild(pile.el);
+            if (was && was !== pile) syncPile(was);
+            syncPile(pile);
+        }
+        sizeStack();
+        // The newest is the lowest. A stack with more than its room
+        // holds scrolls to it.
+        if (stack) stack.scrollTop = stack.scrollHeight;
+    }
+
+    // A toast and the ones piled with it.
+    function mates(entry) {
+        return entry.pile ? entry.pile.members.slice() : [entry];
+    }
+
+    function togglePile(pile) {
+        if (!pile || pile.members.length < 2) return;
+        const stack = getStack();
+        // Where every card is drawn now, before anything moves: in the
+        // middle of the last opening or closing, if it is pressed again
+        // in a hurry, so the cards turn round from where they are.
+        const before = stack && motionAllowed() ? cardRects(stack) : null;
+        if (stack) stopPileMotion(stack);
+        // Held from the press before this one: it is let go of here,
+        // and this press holds it again if it has to.
+        if (stack && stack.classList.contains('is-holding')) {
+            runtime.holding = (runtime.holding || 0) + 1;
+            stack.style.minHeight = '';
+            stack.classList.remove('is-holding');
+        }
+        // Where the pressed pile's card stands in the window. In a
+        // stack that scrolls, it is kept there (below).
+        const card = pile.members[pile.members.length - 1].el;
+        const stood = card.getBoundingClientRect().top;
+        // To the part of a pixel: held a rounded height, the stack's
+        // edge moved by the rest.
+        const tall = stack ? stack.getBoundingClientRect().height : 0;
+        pile.el.classList.remove('is-closing');
+        pile.open = !pile.open;
+        // Opened to be read: none of them runs out in the next moment.
+        if (pile.open) {
+            pile.members.forEach(function (e) {
+                if (e.sticky || e.dismissed) return;
+                const left = e.timer ? e.remaining - (Date.now() - e.timerStart) : e.remaining;
+                if (e.timer) { clearTimeout(e.timer); e.timer = null; }
+                e.remaining = Math.max(left, 6000);
+                armTimer(e);
+            });
+        }
+        syncPile(pile);
+        // A stack the change made shorter is held at the height it had
+        // until its cards have got to where they now belong: they are
+        // still drawn where they stood, in the taller box, and the
+        // stack goes on cutting them off at the edge it had (so one
+        // scrolled out of sight over it comes back in under that edge,
+        // not down across the sidebar).
+        let held = 0;
+        if (stack && before && stack.getBoundingClientRect().height < tall - 0.5) {
+            runtime.holding = (runtime.holding || 0) + 1;
+            held = runtime.holding;
+            stack.style.minHeight = tall + 'px';
+            stack.classList.add('is-holding');
+        }
+        sizeStack();
+        // The card that was pressed stays where it is: a stack that
+        // scrolls is moved by as much as the layout moved the card.
+        if (stack) stack.scrollTop += card.getBoundingClientRect().top - stood;
+        const played = before ? playPileMotion(stack, pile, before) : [];
+        if (!held) return;
+        Promise.all(played.map(function (a) { return a.finished.catch(function () {}); })).then(function () {
+            // Pressed again meanwhile: that press holds it now, or not.
+            if (runtime.holding !== held) return;
+            const now = getStack();
+            if (now) {
+                now.style.minHeight = '';
+                now.classList.remove('is-holding');
+            }
+            sizeStack();
+        });
+    }
+
+    // ── A pile opening and closing ───────────────────────────────
+    // The page is laid out as it will be at once (`syncPile`), and the
+    // cards are then moved from where they stood to where they now
+    // are. Nothing moves for someone who has asked for less motion.
+    //
+    // The cards behind the pile's card are its edges. Closed, the edges
+    // are two strips the stylesheet draws; in motion each card stands
+    // in for its strip: opening, it starts as that strip (the strip's
+    // width, showing as far past the pile's card) and grows into its
+    // place, and closing it ends as the strip, at which moment the
+    // drawn ones take over. So there is never a frame with nothing
+    // behind the pile's card, and no card is ever see-through. It was
+    // otherwise: the edges went on the first frame and the cards faded
+    // in after them, and on closing the cards had faded out before the
+    // edges faded back, a blink at each end.
+    //
+    // Everything keeps one time and one curve, the cards and whatever
+    // stood beside the pile and has to make room or take it up, so
+    // nothing overtakes anything. The curve starts gently: on one that
+    // starts at full speed a card stood still and was 60px further on
+    // the next frame.
+    const PILE_MOTION = 'ryokan-pile';
+    // The strips' measures (modals.css): each shows 5px past the one
+    // before it and is 6px narrower at either side.
+    const EDGE_STEP = 5;
+    const EDGE_INSET = 6;
+
+    function motionAllowed() {
+        return typeof Element.prototype.animate === 'function'
+            && !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    }
+
+    function cardRects(stack) {
+        const rects = new Map();
+        stack.querySelectorAll('.ryokan-toast').forEach(function (el) {
+            const r = el.getBoundingClientRect();
+            if (r.width && r.height) rects.set(el, r);
+        });
+        return rects;
+    }
+
+    function stopPileMotion(stack) {
+        stack.querySelectorAll('.ryokan-toast').forEach(function (el) {
+            if (!el.getAnimations) return;
+            el.getAnimations().forEach(function (a) { if (a.id === PILE_MOTION) a.cancel(); });
+        });
+    }
+
+    // The transform that makes a card, laid out at `now`, stand as the
+    // strip of the given depth (1 is the nearest) behind the pile's
+    // card at `front`: the strip's width, its far edge that much past
+    // the card's, and no taller than the card that hides the rest.
+    function asEdge(now, front, depth, below) {
+        const level = Math.min(depth, 2);
+        const sx = Math.max(now.width - 2 * EDGE_INSET * level, 1) / now.width;
+        const sy = Math.min(1, front.height / now.height);
+        const tall = now.height * sy;
+        const cy = below
+            ? front.bottom + EDGE_STEP * level - tall / 2
+            : front.top - EDGE_STEP * level + tall / 2;
+        const dx = (front.left + front.width / 2) - (now.left + now.width / 2);
+        const dy = cy - (now.top + now.height / 2);
+        return 'translate(' + dx + 'px, ' + dy + 'px) scale(' + sx + ', ' + sy + ')';
+    }
+
+    function playPileMotion(stack, pile, before) {
+        const top = pile.members[pile.members.length - 1];
+        const under = pile.members.slice(0, -1);
+        const home = before.get(top.el);
+        if (!home) return [];
+        const opening = pile.open;
+        // Which side of its card the pile's edges are on: under it
+        // where the pile opens downward, over it in the sidebar.
+        const below = getComputedStyle(pile.el).flexDirection === 'column-reverse';
+        const shift = function (was, now) {
+            return 'translate(' + (was.left - now.left) + 'px, ' + (was.top - now.top) + 'px) scale(1, 1)';
+        };
+        const still = 'translate(0px, 0px) scale(1, 1)';
+        const clock = opening
+            ? {duration: 320, easing: 'cubic-bezier(0.3, 0.2, 0.2, 1)', id: PILE_MOTION}
+            : {duration: 260, easing: 'cubic-bezier(0.4, 0, 0.2, 1)', id: PILE_MOTION};
+        // Closing, the cards going back are no longer part of the
+        // layout, so the pile keeps them drawn on its card
+        // (`is-closing`) until they stand as its edges; then the drawn
+        // edges are shown and they go.
+        if (!opening) pile.el.classList.add('is-closing');
+        // Where everything is laid out now, read before anything is set
+        // moving: a card that is already moving answers with where it
+        // is drawn.
+        const after = cardRects(stack);
+        const played = [];
+        // What was drawn before and still is, the pile's own card too,
+        // glides to where the new layout put it.
+        stack.querySelectorAll('.ryokan-toast').forEach(function (el) {
+            if (under.some(function (e) { return e.el === el; })) return;
+            const was = before.get(el);
+            const now = after.get(el);
+            if (!was || !now) return;
+            if (Math.abs(was.left - now.left) < 0.5 && Math.abs(was.top - now.top) < 0.5) return;
+            played.push(el.animate([{transform: shift(was, now)}, {transform: still}], clock));
+        });
+        pile.motion = (pile.motion || 0) + 1;
+        const turn = pile.motion;
+        // The nearest to the pile's card first: it is the first strip.
+        const nearest = under.slice().reverse();
+        if (opening) {
+            const front = home;
+            nearest.forEach(function (e, i) {
+                const now = after.get(e.el);
+                if (!now) return;
+                // Turned round in mid-flight, it goes on from where it is.
+                const was = before.get(e.el);
+                const from = was ? shift(was, now) : asEdge(now, front, i + 1, below);
+                played.push(e.el.animate([{transform: from}, {transform: still}], clock));
+            });
+        } else {
+            const front = after.get(top.el);
+            const going = [];
+            nearest.forEach(function (e, i) {
+                const was = before.get(e.el);
+                const now = after.get(e.el);
+                if (!was || !now || !front) return;
+                going.push(e.el.animate(
+                    [{transform: shift(was, now)}, {transform: asEdge(now, front, i + 1, below)}],
+                    {duration: clock.duration, easing: clock.easing, fill: 'forwards', id: PILE_MOTION},
+                ));
+            });
+            Promise.all(going.map(function (a) { return a.finished.catch(function () {}); })).then(function () {
+                // Pressed again meanwhile: that press took it from here.
+                if (pile.motion !== turn) return;
+                pile.el.classList.remove('is-closing');
+                going.forEach(function (a) { a.cancel(); });
+            });
+            going.forEach(function (a) { played.push(a); });
+        }
+        return played;
+    }
+
+    // The X: one card, or the whole of a closed pile.
+    function closeFrom(entry) {
+        const pile = entry.pile;
+        if (!pile || pile.open || pile.members.length < 2) {
+            dismiss(entry);
+            return;
+        }
+        pile.members.slice().forEach(function (e) { dismiss(e, e !== entry); });
+    }
+
+    // The toast on screen that already says exactly this, if any. A
+    // running job and a toast with a button are never "the same again".
+    function findRepeat(kind, opts, hasActions) {
+        if (opts.busy || opts.progressId || hasActions) return null;
+        const title = opts.title || '';
+        const body = opts.body || '';
+        if (!title && !body) return null;
+        const category = opts.category || null;
+        for (let i = runtime.live.length - 1; i >= 0; i--) {
+            const e = runtime.live[i];
+            if (e.dismissed || e.busy || e.progressId || e.hasActions) continue;
+            if (e.kind === kind && (e.category || null) === category
+                && e.titleEl.textContent === title && e.bodyEl.textContent === body) return e;
+        }
+        return null;
     }
 
     function setKind(entry, kind) {
@@ -414,7 +858,7 @@ function bindModalKeys(kind, handler) {
         if (patch.kind) setKind(entry, patch.kind);
         if (patch.title != null) {
             entry.titleEl.textContent = patch.title;
-            entry.titleRow.style.display = patch.title ? '' : 'none';
+            paintTitleRow(entry);
         }
         if (patch.body != null) {
             entry.bodyEl.textContent = patch.body;
@@ -459,6 +903,37 @@ function bindModalKeys(kind, handler) {
             persistToast(kind, opts.category, opts.title, opts.body);
         }
 
+        // Optional action buttons (`opts.action` or `opts.actions: [...]`),
+        // e.g. "Undo" after a recycle-bin delete.
+        const actionList = (Array.isArray(opts.actions) ? opts.actions : (opts.action ? [opts.action] : []))
+            .filter(function (a) { return a && a.label; });
+
+        // The same toast again: the one on screen counts it, starts its
+        // time over and comes to the front. No second card. (Each
+        // showing is still its own row in the log, above.)
+        const again = findRepeat(kind, opts, actionList.length > 0);
+        if (again) {
+            again.times = (again.times || 1) + (Number(opts.times) > 0 ? Number(opts.times) : 1);
+            if (again.timer) { clearTimeout(again.timer); again.timer = null; }
+            again.sticky = again.sticky || sticky;
+            again.remaining = duration;
+            place(again);
+            // The pulse that says so is a class the card loses once it
+            // has played, like the one it came in with: an element put
+            // back in a page plays an animation it still carries, and
+            // the card pulsed again on every navigation.
+            again.el.classList.remove('ryokan-toast-again');
+            void again.el.offsetWidth;
+            again.el.classList.add('ryokan-toast-again');
+            clearTimeout(again.againTimer);
+            again.againTimer = setTimeout(function () {
+                again.el.classList.remove('ryokan-toast-again');
+            }, 650);
+            armTimer(again);
+            save();
+            return handleFor(again);
+        }
+
         const toast = document.createElement('div');
         toast.className = 'ryokan-toast ryokan-toast-' + kind;
         // It comes in once. The class goes when the animation is done,
@@ -490,6 +965,13 @@ function bindModalKeys(kind, handler) {
         titleEl.className = 'ryokan-toast-title';
         titleEl.textContent = opts.title || '';
         titleRow.appendChild(titleEl);
+        // How many this card stands for (`paintCount`): hidden at one.
+        const countEl = document.createElement('button');
+        countEl.type = 'button';
+        countEl.className = 'ryokan-toast-count';
+        countEl.hidden = true;
+        countEl.disabled = true;
+        titleRow.appendChild(countEl);
         if (!opts.title) titleRow.style.display = 'none';
         content.appendChild(titleRow);
         const bodyEl = document.createElement('div');
@@ -504,6 +986,7 @@ function bindModalKeys(kind, handler) {
             titleRow: titleRow,
             titleEl: titleEl,
             bodyEl: bodyEl,
+            countEl: countEl,
             spinner: spinner,
             kind: kind,
             category: opts.category || null,
@@ -514,19 +997,21 @@ function bindModalKeys(kind, handler) {
             timer: null,
             dismissed: false,
             progressId: opts.progressId || null,
+            // How many times it was shown, whether it has a button, and
+            // the pile it is on (`place`).
+            times: Number(opts.times) > 0 ? Number(opts.times) : 1,
+            hasActions: actionList.length > 0,
+            pile: null,
         };
         setBusy(entry, opts.busy);
 
-        // Optional action buttons (`opts.action` or `opts.actions: [...]`),
-        // e.g. "Undo" after a recycle-bin delete. The click handler gets a
-        // small handle so it can repaint or dismiss the toast; the button
-        // removes itself on first click so it can't fire twice.
-        const actionList = Array.isArray(opts.actions) ? opts.actions : (opts.action ? [opts.action] : []);
+        // The click handler gets a small handle so it can repaint or
+        // dismiss the toast; the button removes itself on first click so
+        // it can't fire twice.
         if (actionList.length) {
             const actionsEl = document.createElement('div');
             actionsEl.className = 'ryokan-toast-actions';
             actionList.forEach(function (a) {
-                if (!a || !a.label) return;
                 const b = document.createElement('button');
                 b.type = 'button';
                 b.className = 'btn btn-sm ' + (a.primary ? 'btn-primary' : 'btn-secondary');
@@ -551,23 +1036,33 @@ function bindModalKeys(kind, handler) {
         close.className = 'ryokan-toast-close';
         close.setAttribute('aria-label', 'Dismiss');
         close.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>';
-        close.addEventListener('click', function () { dismiss(entry); });
+        close.addEventListener('click', function () { closeFrom(entry); });
         toast.appendChild(close);
 
         runtime.live.push(entry);
-        const stack = getStack();
-        if (stack) {
-            stack.appendChild(toast);
-            // The newest is the lowest. A stack long enough to scroll
-            // shows it, not the oldest.
-            stack.scrollTop = stack.scrollHeight;
-        }
+        place(entry);
 
-        toast.addEventListener('mouseenter', function () { pauseTimer(entry); });
-        toast.addEventListener('mouseleave', function () { armTimer(entry); });
+        // A press on a card that stands for a pile, or on its count,
+        // opens the pile; on a card of an open pile, closes it. Not a
+        // press on the X or on a button of the toast's own.
+        toast.addEventListener('click', function (ev) {
+            const pressed = ev.target.closest('button, a');
+            if (pressed && pressed !== countEl) return;
+            togglePile(entry.pile);
+        });
+        // Under the pointer nothing runs out: not the card, and not the
+        // ones piled under it, which would change the card's count and
+        // edges while it is being read.
+        toast.addEventListener('mouseenter', function () { mates(entry).forEach(pauseTimer); });
+        toast.addEventListener('mouseleave', function () { mates(entry).forEach(armTimer); });
         armTimer(entry);
         save();
 
+        return handleFor(entry);
+    };
+
+    // What a caller holds of a toast.
+    function handleFor(entry) {
         return {
             dismiss: function (instant) { return dismiss(entry, instant === true); },
             // Mutate the live toast in place. Used by ryokanProgressToast
@@ -594,11 +1089,16 @@ function bindModalKeys(kind, handler) {
                 if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
                 entry.sticky = finalDuration <= 0;
                 entry.remaining = finalDuration;
+                // A job that has ended is a plain report now, and goes
+                // on its category's pile as the newest.
+                if (!entry.dismissed && pileKey(entry) !== (entry.pile ? entry.pile.key : null)) {
+                    place(entry);
+                }
                 armTimer(entry);
                 save();
             },
         };
-    };
+    }
 
     // Boosted swap: the previous body took the old stack with it. Put
     // every live toast back, timers and followers untouched. Runs now
@@ -608,13 +1108,29 @@ function bindModalKeys(kind, handler) {
     function carryOver() {
         const stack = getStack();
         if (!stack) return;
+        // What sits in the stack is a toast or the pile it is on. They
+        // go back in the order they stood in, which is not the order
+        // the toasts were made in once a pile has come to the front.
+        const nodes = [];
         runtime.live.forEach(function (e) {
-            if (e.dismissed || e.el.parentNode === stack) return;
+            if (e.dismissed) return;
+            const node = e.pile ? e.pile.el : e.el;
+            if (node.parentNode === stack || nodes.indexOf(node) >= 0) return;
             // Already on screen a moment ago: it is put back as it was,
             // not brought in again.
-            e.el.classList.remove('ryokan-toast-entering');
-            stack.appendChild(e.el);
+            e.el.classList.remove('ryokan-toast-entering', 'ryokan-toast-again');
+            nodes.push(node);
         });
+        nodes.sort(function (a, b) {
+            return (Number(a.dataset.placed) || 0) - (Number(b.dataset.placed) || 0);
+        });
+        nodes.forEach(function (node) { stack.appendChild(node); });
+        if (runtime.observer && runtime.observed !== stack) {
+            runtime.observer.disconnect();
+            runtime.observer.observe(stack);
+            runtime.observed = stack;
+        }
+        sizeStack();
     }
     carryOver();
     if (!runtime.onLoadBound && window.htmx && typeof window.htmx.onLoad === 'function') {
@@ -652,6 +1168,7 @@ function bindModalKeys(kind, handler) {
                 title: r.title || '',
                 body: r.body || '',
                 category: r.category || undefined,
+                times: r.times,
                 log: false,
                 restored: true,
             };

@@ -90,7 +90,7 @@
 <section class="recycle-group" data-date="{{ g.date }}">
     <h3>{{ g.date }}</h3>
     <div class="rss-table-wrap">
-        <table class="rss-table recycle-table">
+        <table class="rss-table recycle-table table-stacks">
             <thead>
                 <tr>
                     <th>Series</th>
@@ -105,13 +105,13 @@
             <tbody>
                 {% for e in g.entries %}
                 <tr id="recycle-{{ e.entry_id }}" data-bytes="{{ e.size_bytes }}" data-bytes-label="{{ e.size }}">
-                    <td class="recycle-series">{{ e.series_title }}</td>
+                    <td class="recycle-series stack-first">{{ e.series_title }}</td>
                     <td>{% if e.kind_is_folder %}<span class="tag">{{ e.label }}</span>{% else %}{{ e.label }}{% endif %}</td>
-                    <td><span class="recycle-path" title="{{ e.original_path }}">{{ e.original_path }}</span></td>
-                    <td class="recycle-nowrap"><span data-ts="{{ e.recycled_at }}"></span></td>
-                    <td class="recycle-nowrap">{{ e.purge_in }}</td>
+                    <td class="stack-line"><span class="recycle-path" title="{{ e.original_path }}">{{ e.original_path }}</span></td>
+                    <td class="recycle-nowrap" data-label="Deleted"><span data-ts="{{ e.recycled_at }}"></span></td>
+                    <td class="recycle-nowrap" data-label="Purges">{{ e.purge_in }}</td>
                     <td class="recycle-nowrap">{{ e.size }}</td>
-                    <td class="recycle-actions">
+                    <td class="recycle-actions stack-last">
                         <button type="button" class="btn btn-secondary btn-sm" onclick="recycleRestore('{{ e.entry_id }}', this)">Restore</button>
                         <button type="button" class="btn btn-danger btn-sm" onclick="recycleDeleteNow('{{ e.entry_id }}', this)">Delete now</button>
                     </td>

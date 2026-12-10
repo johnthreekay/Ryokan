@@ -768,11 +768,6 @@
         overflow-wrap: break-word;
         margin-top: 4px;
     }
-    /* The box and the two lists at one touch height. */
-    .logs-search > input[type="text"],
-    .logs-search-filters select {
-        min-height: 44px;
-    }
 }
 
 /* ── Needs Review table ───────────────────────────────────────────
@@ -800,9 +795,63 @@
     text-align: right;
 }
 
+/* The series link is the row's way to the series: the tap size where
+   there is one (with no cover it was one line of text tall). */
+.review-series-link {
+    min-height: var(--tap, auto);
+}
+
 .review-table .review-col-release {
     max-width: 360px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+/* Needs Review on a phone (the `.table-stacks` blocks, base.css): the
+   row's box stands before the series on the first line, and the
+   heading row stays for its one cell that does something, the box
+   that ticks every row, which gets its words there. */
+@media (max-width: 640px) {
+    table.table-stacks.table-stacks.review-table thead,
+    table.table-stacks.table-stacks.review-table thead tr {
+        display: block;
+    }
+    table.table-stacks.table-stacks.review-table thead th {
+        display: none;
+    }
+    table.table-stacks.table-stacks.review-table thead th.review-col-select {
+        display: block;
+        width: auto;
+        padding: 0 12px;
+        text-align: left;
+    }
+    /* The box stands at the block's top left, in a column of its own
+       that the rest of the block is indented by. */
+    table.table-stacks.table-stacks.review-table tbody tr {
+        position: relative;
+        padding-left: calc(var(--tap) + 12px);
+    }
+    table.table-stacks.table-stacks.review-table td.review-col-select {
+        position: absolute;
+        top: 8px;
+        left: 8px;
+    }
+    table.table-stacks.table-stacks.review-table td.review-col-release {
+        white-space: normal;
+    }
+    /* The bar is five controls on four lines here, too much to keep
+       pinned over a phone's list: it scrolls away with the page. Its
+       two lists share a line and each button has one. */
+    .review-bulk-bar {
+        position: static;
+    }
+    .review-bulk-bar .review-bulk-count,
+    .review-bulk-bar .btn {
+        flex: 0 0 100%;
+    }
+    .review-bulk-bar select {
+        flex: 1 1 calc(50% - 5px);
+        min-width: 0;
+    }
 }

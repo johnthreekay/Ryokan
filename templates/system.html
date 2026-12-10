@@ -237,7 +237,7 @@
             </select>
         </div>
         <div class="rss-table-wrap">
-            <table class="rss-table" id="rss-decision-table">
+            <table class="rss-table table-stacks" id="rss-decision-table">
                 <thead>
                     <tr>
                         <th>Time</th>
@@ -252,12 +252,12 @@
                     <tr data-rss-decision="{{ entry.decision }}" data-rss-text="{{ entry.series_title }} {{ entry.title }} {{ entry.group_name }} {{ entry.reason }}">
                         <td>{{ entry.created_at }}</td>
                         <td>{% if entry.series_title.is_empty() %}—{% else %}{{ entry.series_title }}{% endif %}</td>
-                        <td>
+                        <td class="stack-first">
                             <div>{{ entry.title }}</div>
                             <div class="rss-release-meta">{% if !entry.group_name.is_empty() %}[{{ entry.group_name }}]{% endif %}{% if entry.is_batch %} batch{% endif %}</div>
                         </td>
                         <td><span class="log-badge rss-decision-badge rss-decision-{{ entry.decision }}">{{ entry.decision }}</span></td>
-                        <td class="rss-reason-cell"><div class="rss-reason-text">{{ entry.reason }}</div></td>
+                        <td class="rss-reason-cell stack-line"><div class="rss-reason-text">{{ entry.reason }}</div></td>
                     </tr>
                     {% endfor %}
                 </tbody>
@@ -354,12 +354,13 @@
             <button type="button" class="btn btn-secondary" id="review-bulk-clear">Clear selection</button>
         </div>
         <div class="review-list">
-            <table class="review-table">
+            <table class="review-table table-stacks">
                 <thead>
                     <tr>
                         <th class="review-col-select">
                             <label class="checkbox-row" style="margin:0;display:inline-flex">
                                 <input type="checkbox" id="review-select-all" aria-label="Select all" checked>
+                                <span class="stack-caption">Select all</span>
                             </label>
                         </th>
                         <th>Series</th>
@@ -380,7 +381,7 @@
                                 <input type="checkbox" class="review-row-check" aria-label="Select row" checked>
                             </label>
                         </td>
-                        <td>
+                        <td class="stack-first">
                             <a href="/series/{{ entry.series_id }}" class="review-series-link" style="display:flex;align-items:center;gap:10px;text-decoration:none;color:inherit">
                                 {% if !entry.cover_url.is_empty() %}
                                 <img src="{{ entry.cover_url }}" alt="" loading="lazy" style="width:32px;height:46px;object-fit:cover;border-radius:var(--radius-sm)">
@@ -398,17 +399,17 @@
                                 </p>
                             </a>
                         </td>
-                        <td>{{ entry.episode_number }}</td>
+                        <td data-label="Episode">{{ entry.episode_number }}</td>
                         <td>
                             <span class="tag tag-quality">{{ entry.quality_tag }}</span>
                         </td>
-                        <td class="review-col-release" title="{{ entry.release_title }}">
+                        <td class="review-col-release stack-line" title="{{ entry.release_title }}">
                             {{ entry.release_title }}
                             {% if !entry.release_group.is_empty() %}
                             <span class="form-hint">{{ entry.release_group }}</span>
                             {% endif %}
                         </td>
-                        <td class="review-col-confidence">
+                        <td class="review-col-confidence" data-label="Confidence">
                             {{ "{:.0}%"|format(entry.classification_confidence * 100.0) }}
                         </td>
                     </tr>

@@ -65,6 +65,50 @@
     border-color: var(--accent);
 }
 
+/* Every field takes the tap size where there is one (`--tap`,
+   base.css), whichever recipe drew it: a form's 41px field, a
+   toolbar's 32px one, a dropdown's trigger. Not a tick box or a radio,
+   which is pressed through its label, and not a textarea, which is
+   taller already. A `<summary>` is a line of text that opens what is
+   under it, and is centered in the taller box; one drawn as a label
+   (a score that opens its breakdown) keeps the label's size and is
+   pressed through a box, below. */
+input:not([type="checkbox"], [type="radio"], [type="file"], [type="hidden"], [type="range"]),
+select,
+.dropdown-trigger,
+summary:not(.score-badge) {
+    min-height: var(--tap, auto);
+}
+
+summary:not(.score-badge) {
+    align-content: center;
+}
+
+/* A control that stays smaller than the tap size where it sits (the X
+   on a toast, a tab inside the segmented control's frame, a score that
+   opens its breakdown) is pressed through a box of the tap size
+   centered on it. With a mouse the box is the control's own. A tick
+   box that has no label (Library Import's row and file boxes, each
+   alone in a form that posts it) has the same box as its `::before`;
+   the tick is its `::after`. */
+.ryokan-toast-close,
+.ryokan-toast-count,
+.calendar-range-tab,
+.score-details > summary {
+    position: relative;
+}
+
+.ryokan-toast-close::after,
+.ryokan-toast-count::after,
+.calendar-range-tab::after,
+.score-details > summary::after,
+.import-row-check input[type="checkbox"]::before,
+.import-files input[type="checkbox"]::before {
+    content: "";
+    position: absolute;
+    inset: calc((100% - max(100%, var(--tap, 0px))) / 2);
+}
+
 .form-group textarea {
     resize: vertical;
     min-height: 120px;
@@ -144,6 +188,12 @@
     text-decoration: none;
     text-align: center;
     color: var(--bg);
+    /* The tap size, where there is one (`--tap`, base.css). A `<button>`
+       centers its label in the taller box by itself; `align-content`
+       does it for a link drawn as a button. */
+    min-width: var(--tap, auto);
+    min-height: var(--tap, auto);
+    align-content: center;
 }
 
 /* A disabled button says so. With no rule here it kept its full color
@@ -338,6 +388,8 @@
     justify-content: center;
     width: 32px;
     height: 32px;
+    min-width: var(--tap, auto);
+    min-height: var(--tap, auto);
     padding: 0;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
@@ -456,6 +508,10 @@ a.btn-flat-danger:hover { color: var(--red); }
     display: inline-flex;
     align-items: center;
     gap: 10px;
+    /* The label is what a finger presses, so it takes the tap size:
+       the width too, for a box with no words beside it. */
+    min-width: var(--tap, auto);
+    min-height: var(--tap, auto);
     font-size: 14px;
     font-weight: 500;
     color: var(--text);
@@ -495,6 +551,7 @@ a.btn-flat-danger:hover { color: var(--red); }
     align-items: flex-start;
     justify-content: space-between;
     gap: 24px;
+    min-height: var(--tap, auto);
     padding: 12px 0;
     color: var(--text);
     text-transform: none;
@@ -502,13 +559,15 @@ a.btn-flat-danger:hover { color: var(--red); }
 }
 
 /* A lone row keeps the rhythm of the fields around it: the padding is
-   only what parts a row from the next. */
+   only what parts a row from the next. Where there is a tap size the
+   row keeps its padding: it is the label a finger presses, and the
+   padding is what makes it that tall. */
 .setting-row:first-child {
-    padding-top: 0;
+    padding-top: min(12px, var(--tap, 0px));
 }
 
 .setting-row:last-child {
-    padding-bottom: 0;
+    padding-bottom: min(12px, var(--tap, 0px));
 }
 
 .setting-row + .setting-row {
@@ -1127,18 +1186,8 @@ a.btn-flat-danger:hover { color: var(--red); }
 
 @media (max-width: 640px) {
     .btn-sm {
-        min-height: 40px;
         padding: 8px 14px;
         font-size: 14px;
-    }
-    .btn-ghost,
-.btn-icon,
-.btn-icon-danger {
-        min-width: 44px;
-        min-height: 44px;
-    }
-    .checkbox-row {
-        padding: 8px 0;
     }
 }
 
@@ -1455,7 +1504,7 @@ details.dropdown > summary::-webkit-details-marker {
 }
 
 .select-menu-lg .dropdown-item {
-    min-height: 36px;
+    min-height: max(36px, var(--tap, 0px));
 }
 
 .select-menu .dropdown-item:hover {
@@ -1494,7 +1543,7 @@ a.dropdown-item {
     justify-content: space-between;
     gap: 12px;
     width: 100%;
-    min-height: 32px;
+    min-height: max(32px, var(--tap, 0px));
     padding: 0 10px;
     background: transparent;
     border: 0;
