@@ -1,36 +1,38 @@
 # Importing an existing library
 
-If you already have anime on disk, Ryokan can take it over without downloading anything again. **Library → Library Import** scans a folder, matches each show against AniList, shows you what it would do, and then places the files in your media root.
+If you already have anime on disk, Ryokan can take it over without downloading anything again. **Library → Library Import** scans a folder, matches each show against AniList, shows you what it would do, and places the files in your media root.
 
 ## Before you start
 
-- Set a media root under **Settings → General**. The wizard does not start without one.
-- Choose a folder **outside** the media root. Ryokan will not scan its own media root.
+- Set a media root under **Settings → General**.
+- Choose a folder **outside** the media root.
 - In Docker, mount the folder into the container and type the path as the container sees it, such as `/library`.
 
 ## Scanning
 
 The start form asks for:
 
-- **Folder to scan**, or **Another folder** once a folder is listed under **Scanned before**: a full path. Subfolders are included, up to eight levels deep. **Browse** lists the folders Ryokan can see, so you can pick one instead of typing it. You can also type or paste a path at the top of that window, and the list follows what you type. In Docker these are the folders inside the container, which is why a path from the host may not be there.
+- **Folder to scan**, or **Another folder** once a folder is listed under **Scanned before**: a full path. Subfolders are included, up to eight levels deep. **Browse** lists the folders Ryokan can see, so you can pick one instead of typing it. In Docker these are the folders inside the container.
 - **Follow symlinks**: off by default.
 - **Include hidden files and folders**: off by default.
 
-A folder you have scanned is listed under **Scanned before**. Click it to scan it again with the same options. Each one says whether it is on the same disk as your media root, which is what hardlinks need, and the line above the list shows how much space the media root has free. The × takes a folder off the list and touches nothing on disk.
+Folders you've scanned are listed under **Scanned before**. Click one to scan it again with the same options. Each one shows whether it's on the same disk as your media root, which hardlinks need. The × takes a folder off the list without touching anything on disk.
 
-How the files reach your media root is chosen later, on the preview.
+You choose how the files reach your media root later, on the preview.
 
 Only video files are imported (`.mkv`, `.mp4`, `.avi`, `.wmv`, `.webm`, `.m4v`, `.ts`), along with `.strm` files (see the [FAQ](faq.md#can-a-strm-file-stand-in-for-an-episode)).
 
-Each show needs one AniList lookup, and AniList allows about thirty a minute, so a library with hundreds of shows takes a few minutes to scan. You can leave the page. **Library → Library Import** lists them under **Scans still open**, and a finished preview is kept for two hours after you last used it.
+A library with hundreds of shows takes a few minutes to scan. You can leave the page meanwhile. **Library → Library Import** lists your scans under **Scans still open**, and Ryokan keeps a finished preview for two hours after you last use it.
 
 ## Reading the preview
 
-The preview has one row per series. The checkbox at its left says whether the series is imported.
+The preview has one row per series. The checkbox at its left controls whether the series is imported.
+
+![The import preview: three matched series, the first one's file table open, and the bar at the bottom](images/import-preview.webp)
 
 - **New series** (green): found on AniList and not in your library. Importing adds it.
 - **Already in library** (blue): matches a series you already have.
-- **No match** (gray): AniList found nothing for the name Ryokan read. Its search box is open in the row. Its checkbox cannot be ticked until it has a match.
+- **No match** (gray): AniList found nothing for the name Ryokan read. You can't tick its checkbox until it has a match.
 - **Skipped**: you unticked the series.
 
 Under the title, **From "..."** is the name Ryokan read from your files.
@@ -42,32 +44,34 @@ Two badges are worth checking:
 
 ### The file table
 
-The line under each row counts its files and says what happens to them, for example "12 files (38 GB): 2 to import, 10 already have." Click it to list them. Each file shows its episode number, its quality, where it would go, and what the import would do with it:
+Click the line under each row, for example "12 files (38 GB): 2 to import, 10 already have.", to list its files and what the import would do with each:
 
 | Action | Meaning |
 |---|---|
-| Import | You do not have this episode. |
+| Import | You don't have this episode. |
 | Replace | You have it at a lower quality. The import replaces your file. |
 | Already have | You have it at the same or better quality. Nothing happens. |
 | Downloading | A download for this episode is in progress. |
 | Pinned | Your existing file has a manual quality override and is never replaced. |
-| No episode number | Ryokan could not read an episode number. The file is not imported. |
+| No episode number | Ryokan couldn't read an episode number, so the file isn't imported. |
 | Excluded | You unticked it. |
 | Already on disk | A different file with the same name is already at the destination. It is left alone. |
 | Duplicate name | Another file in this import has the same destination name. Only the first is written. |
-| Special | An OVA or special belonging to a TV series. It goes into the series' `Specials` folder and is not counted as an episode. |
+| Special | An OVA or special belonging to a TV series. It goes into the series' `Specials` folder and isn't counted as an episode. |
 
 Files keep their original names. They are placed in `<media root>/<series folder>/<season folder>/`.
 
 ### How Ryokan reads names
 
-**Series name.** Taken from the file name: `[SubsPlease] Sousou no Frieren - 05 (1080p).mkv` is *Sousou no Frieren*. If the file name has no title, as in `01.mkv` or `S01E05.mkv`, Ryokan uses the folder above it, skipping folders like `Season 01` and `Specials`.
+**Series name.** Ryokan takes it from the file name: `[SubsPlease] Sousou no Frieren - 05 (1080p).mkv` is *Sousou no Frieren*. If the file name has no title, as in `01.mkv` or `S01E05.mkv`, Ryokan uses the folder above it, skipping folders like `Season 01` and `Specials`.
 
-**Episode number.** Read the same way as everywhere else in Ryokan. A file holding several episodes, such as `Title - 05-06.mkv`, is recorded for each of them.
+Files with no series name in the file name or in any folder above them are listed at the bottom of the preview under **Files with no series hint**. Rename them, or move them into a folder named after the show, and scan again.
 
-**Season.** Read from `S02E01`, from a marker in the title (`S2`, `Season 2`, `2nd Season`, `II`), or from a `Season 3` folder. A year in the name, as in `Hunter x Hunter (2011)`, helps pick the right remake.
+**Episode number.** A file holding several episodes, such as `Title - 05-06.mkv`, is recorded for each of them.
 
-AniList lists each season as a separate entry, so each season becomes its own series in Ryokan with episodes numbered from 1. This affects the preview in a few ways:
+**Season.** Ryokan reads it from `S02E01`, from a marker in the title (`S2`, `Season 2`, `2nd Season`, `II`), or from a `Season 3` folder. A year in the name, as in `Hunter x Hunter (2011)`, helps pick the right remake.
+
+Each AniList season is its own series in Ryokan, with episodes numbered from 1. So in the preview:
 
 - A later season gets its own row.
 - Episode numbers can change. If one AniList entry covers what your library calls seasons 1 and 2, `S02E05` becomes **E17** of that entry, with a **was E05** note.
@@ -83,39 +87,37 @@ Ryokan only does this renumbering for matches it made itself. If you pick a matc
 - A series' checkbox excludes the whole series or brings it back.
 - In the file list, the checkbox on each file includes or excludes that file. **All** and **None** set every file.
 
-## The bar at the bottom
+## The bar at the bottom of the preview
 
-- **N of M selected**: how many series are ticked. Its checkbox ticks or unticks them all, and shows a dash when only some are ticked.
-- **Monitor**: what the series this import adds are monitored as. Changing it sets every ticked series at once. A new series also has its own choice at the right of its row, which you can change afterwards. The modes are explained under [What is monitored](wanted.md#what-is-monitored). The starting choice is **Future Episodes**, so importing does not start downloads for episodes you are missing.
-- **Files**: how the files reach your media root. It applies as soon as you change it.
-    - **Hardlink**: the original stays where it is and no extra space is used. This only works when both folders are on the same disk. If they are not, the preview warns you and the files are copied.
+- **N of M selected**: how many series are ticked. Its checkbox ticks or unticks them all.
+- **Monitor**: how the series this import adds are monitored. Changing it sets every ticked series together. A new series also has its own choice at the right of its row. The modes are explained under [What is monitored](wanted.md#what-is-monitored). The default is **Future Episodes**, so importing doesn't start downloads for episodes you are missing.
+- **Files**: how the files reach your media root.
+    - **Hardlink**: the original stays where it is and no extra space is used. This only works when both folders are on the same disk. If they aren't, the preview warns you and the files are copied.
     - **Copy**: uses twice the space.
     - **Move**: removes the files from the source folder.
 
-Files with no series name in the file name or in any folder above them are listed at the bottom under **Files with no series hint**. Rename them, or move them into a folder named after the show, and scan again.
-
 ## Importing
 
-The **Import** button says how many files will be written and how much space they take. Click it and confirm. The import runs in the background and the page shows its progress. You can leave and come back through **Library → Library Import**.
+The **Import** button shows how many files will be written and how much space they take. Click it and confirm. You can leave the page and come back through **Library → Library Import**.
 
 What the import does:
 
-- **New series** are added the way **Add New** adds them, monitored as you chose in the bar or on their row. You can change that later with **Episode monitoring** in the series page's toolbar.
+- **New series** are added the way **Add New** adds them, monitored as you chose in the bar or on their row.
 - **Series already in your library** keep their monitoring and folder.
 - **Replaced files** go to the recycle bin if you have one, and are deleted otherwise.
 - Each imported episode gets a quality tag, and NFO files and artwork are written for Jellyfin.
 
 **Cancel import** stops after the current file. Files already imported stay imported.
 
-When it finishes, a report lists each series with the number of files imported, replaced and skipped, and any errors.
+When it finishes, a report lists what was imported, replaced and skipped for each series, and any errors.
 
 ### Running it again
 
-You can scan the same folder again. Episodes that were imported show as **Already have**, and only files you excluded or added since are new.
+You can scan the same folder again. Episodes that were imported show as **Already have**.
 
 ## Limits
 
 - Only one import runs at a time.
-- Files without an episode number are never imported. Rename them so the number can be read.
-- Files are not renamed to your naming templates.
-- The quality in the preview is read from the file name. After the import, Ryokan inspects the file itself, so the quality on the series page can be more specific.
+- Files without an episode number are never imported. Rename them first.
+- Files aren't renamed to match your naming templates.
+- The quality in the preview is read from the file name. The series page can show a more specific quality after the import.

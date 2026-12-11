@@ -45,17 +45,17 @@ Then let your own user run Docker without `sudo`:
 sudo usermod -aG docker $USER
 ```
 
-You'll have to log out and log back in for that to take effect. Check that it works:
+Log out and back in for that to take effect. Check that it works:
 
 ```sh
 docker run --rm hello-world
 ```
 
-It should print "Hello from Docker!" along with the steps it took to generate the message.
+It should print "Hello from Docker!".
 
 ## 2. Choose your stack
 
-The defaults are a good start if you have no preference. You can always come back and change them later.
+The defaults are a good start if you have no preference.
 
 <form id="stack-form" class="stack-form" autocomplete="off">
 <div class="sf-group">
@@ -232,7 +232,7 @@ Start the stack from the folder that holds the file:
 docker compose up -d
 ```
 
-The first start downloads every app, which can take a few minutes. `docker compose ps` should then list each one as running.
+`docker compose ps` should then list each one as running.
 
 The addresses below use `localhost`. If the server is another machine, use its name or IP address in place of `localhost`.
 
@@ -263,7 +263,7 @@ Each client needs to save into `/srv/media/downloads`. <span data-when="mode:har
 
 1. Open <http://localhost:8112> and log in with the default password `deluge`. Change it when Deluge asks.
 2. Go to **Preferences → Downloads** and set **Download to** to `/srv/media/downloads`.
-3. Go to **Preferences → Network**. Under Incoming Port, untick **Use Random Port** and set the port to <code data-v="peer-deluge">6881</code>. This is the port the stack opens for Deluge.
+3. Go to **Preferences → Network**. Under Incoming Port, untick **Use Random Port** and set the port to <code data-v="peer-deluge">6881</code>.
 4. Click **Apply**.
 
 </div>
@@ -282,7 +282,7 @@ Each client needs to save into `/srv/media/downloads`. <span data-when="mode:har
 
 ### rTorrent
 
-rTorrent's image saves to its own folder, so its config file needs two changes. Open `/srv/docker/rutorrent/rtorrent/.rtorrent.rc` in an editor.
+rTorrent's config file needs two changes. Open `/srv/docker/rutorrent/rtorrent/.rtorrent.rc` in an editor.
 
 1. Add this line:
 
@@ -356,21 +356,29 @@ Open <http://localhost:32400/web> and sign in with your Plex account.
 1. Give the server a name.
 2. Add a library of the type **TV Shows**, and give it the folder `/srv/media/anime`.
 
-Then find your token for Ryokan. Once the library has something in it, open any episode, click **⋯ → Get Info → View XML**, and look at the address of the page that opens. It ends in `X-Plex-Token=`. The value after it is the token. Until then, leave the media server fields in the next step empty and add them later.
+Then find your token for Ryokan. Plex keeps it in its settings file, and this command prints it:
+
+```sh
+docker exec plex grep -o 'PlexOnlineToken="[^"]*"' "/config/Library/Application Support/Plex Media Server/Preferences.xml"
+```
+
+The answer should look like `PlexOnlineToken="AbCdEf1234GhIjKl5678"`. Copy the part between the quotes and keep note of it for step 6.
+
+An empty answer means the server is not linked to your Plex account yet. Put a new claim token into `PLEX_CLAIM` in the file and run `docker compose up -d` again.
 
 </div>
 
 <div markdown data-when="server:any">
 
-The library stays empty until Ryokan imports its first episode.
+
 
 </div>
 
 ## 6. First login to Ryokan
 
-Open <http://localhost:8978>. Ryokan asks you to create an account. Choose a username and a password of 8 to 72 characters. Ryokan has a single user, and this is it.
+Open <http://localhost:8978>. Make an account and choose a username and password.
 
-Next it asks where finished episodes should go:
+Next, Ryokan will ask where finished episodes should go:
 
 | Field | Value |
 |---|---|
@@ -379,7 +387,7 @@ Next it asks where finished episodes should go:
 
 <div markdown data-when="server:jellyfin">
 
-The media server fields on the same page are optional, but filling them in means new episodes show up in Jellyfin straight away:
+The media server fields are optional. Fill them in so new episodes show up in Jellyfin straight away:
 
 | Field | Value |
 |---|---|
@@ -391,7 +399,7 @@ The media server fields on the same page are optional, but filling them in means
 
 <div markdown data-when="server:emby">
 
-The media server fields on the same page are optional, but filling them in means new episodes show up in Emby straight away:
+The media server fields are optional. Fill them in so new episodes show up in Emby straight away:
 
 | Field | Value |
 |---|---|
@@ -403,7 +411,7 @@ The media server fields on the same page are optional, but filling them in means
 
 <div markdown data-when="server:plex">
 
-The media server fields on the same page are optional, but filling them in means new episodes show up in Plex straight away:
+The media server fields are optional. Fill them in so new episodes show up in Plex straight away:
 
 | Field | Value |
 |---|---|
@@ -415,7 +423,7 @@ The media server fields on the same page are optional, but filling them in means
 
 Click **Save and continue**.
 
-You can change any of this later under **Settings → General** and **Settings → Connections**. If you click **Skip for now** instead, Ryokan does not import finished downloads. To start importing later, fill in the **Media root path** under **Settings → General** and turn on **Enable post-processing** there.
+You can change any of this later in **Settings → General** and **Settings → Connections**. If you click **Skip for now** instead, Ryokan does not import finished downloads. To start importing later, fill in the **Media root path** under **Settings → General** and turn on **Enable post-processing** there.
 
 ## 7. Add your download client to Ryokan
 
@@ -488,27 +496,27 @@ In Ryokan, go to **Settings → Download Clients → Add download client**. Pick
 
 </div>
 
-Click **Test**. It should say Connected, with a version number. If it does not, see [Download clients](download-clients.md). Then click **Add**.
+Click **Test**. It should say Connected, with a version number. If it doesn't, see [Download clients](download-clients.md). Then click **Add**.
 
-The first torrent client you add becomes the default for torrents, and the first Usenet client the default for Usenet.
+The first torrent client you add becomes the default for torrents, and the same goes for Usenet.
 
 !!! tip "If the client is not part of this stack"
     The addresses above are names that only work between the apps in this stack. For a client running anywhere else, use the address you would type in a browser, for example `http://192.168.1.100:8080`.
 
-## 8. Add a show and watch it land
+## 8. Add an anime
 
-Click **Library** in the sidebar, then **Add New** under it. Type a title and click the poster of the show you want. A window asks which episodes to monitor. Pick one and click **Add** there. The show is now marked **In library** and you stay on the page, so you can add another. Nothing is added if you close the window instead. The choices are explained under [What is monitored](wanted.md#what-is-monitored).
+Click **Library** in the sidebar, then **Add New** under it. Type a title and click the poster of the show you want. A window asks which episodes to monitor. Pick one and click **Add** there. The show is now marked **In library**. Nothing is added if you close the window instead. The choices are explained under [What is monitored](wanted.md#what-is-monitored).
 
-The search box in the top bar is a shortcut. As you type, it lists the matching series already in your library, and its last row opens **Add New** with the same text. Press **/** to jump to it from any page.
+The search box in the top bar lists the matching series in your library as you type, and its last row opens **Add New** with the same text. Press **/** to jump to it from any page.
 
 Click the show's poster to open its page. At the right of each episode row, the list icon (**Interactive search**) lists the available releases, best first, each with a **Grab** button. The magnifying glass (**Auto search**) grabs the best one for you. **Search monitored episodes** in the toolbar at the top does the same for every monitored episode.
 
-When the download finishes:
 
-1. Ryokan places the file in `/srv/media/anime`, under `<show name>/Season 01/`. <span data-when="mode:hardlink">The file is hardlinked, so it takes no extra space and the client keeps seeding.</span><span data-when="mode:copy">The file is copied, so the client keeps seeding its own copy.</span><span data-when="mode:move">The file is moved out of the downloads folder, and Ryokan removes the finished download from the client.</span>
-2. The media server shows the episode straight away if you connected it in step 6. Otherwise it appears after the server's next library scan.
 
-That is a working install. The sections below are for the extras you picked, and for things you can add later.
+
+
+
+
 
 <div markdown data-when="requests:seerr">
 
@@ -516,7 +524,7 @@ That is a working install. The sections below are for the extras you picked, and
 
 Seerr talks to Ryokan the way it would talk to Sonarr and Radarr. Ryokan plays both parts.
 
-**In Ryokan**, go to **Settings → Connections**. Under both Seerr sections, turn on **Enable Sonarr API** and **Enable Radarr API**, click **Generate** beside each API Key, and save. Both are off, with no key, on a new install.
+**In Ryokan**, go to **Settings → Connections**. Under both Seerr sections, turn on **Enable Sonarr API** and **Enable Radarr API**, click **Generate** beside each API Key, and save.
 
 **In Seerr**, open <http://localhost:5055> and go through its setup. <span data-when="server:jellyfin">When it asks for your media server, the hostname is `jellyfin` and the port is `8096`.</span><span data-when="server:emby">When it asks for your media server, the hostname is `emby` and the port is `8096`.</span> When it asks for services, add both of these:
 
@@ -546,7 +554,7 @@ Check first that the VPN is up:
 docker compose logs gluetun | tail -n 20
 ```
 
-Your torrent clients now download through the VPN, but other peers cannot connect to you until a port is forwarded. Downloads still work without one. Uploads are slow, and private trackers mark you as unconnectable.
+Other peers cannot connect to you until a port is forwarded. Without one, downloads still work, but uploads are slow and private trackers mark you as unconnectable.
 
 Port forwarding needs a provider that offers it. ProtonVPN, PIA, PrivateVPN and AirVPN do. Mullvad and NordVPN do not. If yours does not, remove the two `VPN_PORT_FORWARDING` lines from the file and skip this section.
 
@@ -588,7 +596,7 @@ Some providers change the port when the VPN reconnects. If uploads stop, read th
 
 <div markdown data-when="client:sabnzbd">
 
-SABnzbd stays outside the VPN. Usenet is an encrypted connection to your provider, with no peers.
+SABnzbd stays outside the VPN.
 
 </div>
 
@@ -692,4 +700,4 @@ To have Ryokan add shows when you mark them as watching on AniList or MAL, see *
 
 ---
 
-*Last updated: 2026-12-10.*
+*Page last edited: 2026-12-11.*
