@@ -36,7 +36,18 @@ There are three ways to authenticate:
 
 - **Your login session**, for the same endpoints the web UI uses.
 - **The Sonarr / Radarr API keys** from **Settings → Connections**, for the endpoints Seerr calls. Send the key in the `X-Api-Key` header or as `?apikey=`.
-- **Keys from Settings → API Keys**, for specific features. Currently that is the calendar feed at `/api/calendar.ics`. See [Calendar](calendar.md).
+- **Keys from Settings → API Keys**, for specific features. Send the key the same way. A **calendar** key reads the calendar feed at `/api/calendar.ics` (see [Calendar](calendar.md)). A **library:read** key and a **library:write** key are for the two library requests below. An **admin** key does everything the others do. Every other endpoint needs your login session.
+
+### Checking for a series and adding it with a key
+
+Both requests take the series' AniList id as `anilist_id`, its MyAnimeList id as `mal_id`, or both.
+
+- `GET /api/library/contains?anilist_id=154587` tells you whether the series is in the library. Read `in_library` in the answer. This needs a **library:read** key.
+- `POST /api/library/add` with the JSON body `{"anilist_id": 154587}` adds it. Ryokan looks up the title and everything else itself. This needs a **library:write** key. Add `"monitor_mode"` to choose what is monitored, with one of `all`, `future`, `missing`, `existing`, `future_seasons`, `sync` or `none`.
+
+Adding a series that is already in the library changes nothing and answers with `"created": false`, so a script can send its whole list every time.
+
+Some MyAnimeList entries are two or more entries on AniList. Ryokan does not guess between them. The add is refused, and the answer names the AniList entries so you can add the one you want by its `anilist_id`.
 
 ## Does Ryokan handle a file that holds two episodes?
 

@@ -10,7 +10,7 @@
 use askama::Template;
 use axum::{
     Form,
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Json, Response},
 };
@@ -65,9 +65,10 @@ struct NumberingHintPartial {
 use super::reconcile::reconcile_all_fallback_entries;
 use super::search::{AutoSearchQuery, auto_search_series};
 use super::{
-    AddSeriesForm, BulkManualOverrideForm, ReclassifyEpisodeForm, RefreshSeriesForm,
-    RemoveSeriesForm, SetAllowPtUpgradesForm, SetAllowUpgradesForm, SetEpisodeMonitoringForm,
-    SetFolderForm, SetManualOverrideForm, SetMonitoringForm, SetSearchOverridesForm,
+    AddBody, AddSeriesForm, BulkManualOverrideForm, LibraryContains, LibraryContainsQuery,
+    ReclassifyEpisodeForm, RefreshSeriesForm, RemoveSeriesForm, SetAllowPtUpgradesForm,
+    SetAllowUpgradesForm, SetEpisodeMonitoringForm, SetFolderForm, SetManualOverrideForm,
+    SetMonitoringForm, SetSearchOverridesForm,
 };
 
 #[utoipa::path(
@@ -75,11 +76,18 @@ use super::{
     path = "/api/library/add",
     tag = "Library",
     summary = "Add series to library",
-    description = "Add an anime series to the tracked library. If it already exists, updates the existing entry. `monitor_mode` takes what a monitor picker sends (`all`, `future`, `missing`, `existing`, `sync`, `future_seasons`, `none`) and applies it in the same request; left out, a new series gets the default for its airing status.",
+    description = "Add an anime series to the tracked library. The body is either an id alone (`anilist_id`, `mal_id`, or both), which Ryokan looks up itself, or the series\' details as the Add New page sends them: `anilist_id` with `title`, `title_romaji`, `title_english`, `title_native`, `cover_url`, `format` and `status`, all seven or none. By id: with `anilist_id` the entry comes from AniList (`mal_id` beside it is used only while AniList cannot be reached); with `mal_id` alone it is the AniList entry of that MyAnimeList id, or a MyAnimeList series when AniList has none or cannot be reached. A series already in the library is answered with `created: false` and nothing is fetched. With details, an existing entry is updated. `monitor_mode` takes what a monitor picker sends (`all`, `future`, `missing`, `existing`, `sync`, `future_seasons`, `none`) and applies it in the same request; left out, a new series gets the default for its airing status. Besides the login session, this endpoint takes a key from Settings → API Keys with the `library:write` or `admin` scope, in the `X-Api-Key` header or as `?apikey=`.",
     request_body = AddSeriesForm,
     responses(
         (status = 200, description = "Series added/updated", body = serde_json::Value),
+        (status = 400, description = "Unknown monitor mode, no id, or only some of the details"),
+        (status = 401, description = "The API key is unknown or disabled"),
+        (status = 403, description = "The API key lacks the `library:write` scope"),
+        (status = 404, description = "No anime has that id"),
+        (status = 409, description = "The MyAnimeList id is several AniList entries; the body names them"),
         (status = 500, description = "Database error"),
+        (status = 502, description = "The series could not be looked up"),
+        (status = 503, description = "AniList is rate-limiting Ryokan; try again shortly"),
     ),
 )]
 pub async fn add_series(
@@ -115,29 +123,38 @@ pub async fn add_series(
             ));
         }
     }
-    let added = library_add::upsert_row(
-        &state,
-        series::SeriesCore {
-            anilist_id: form.anilist_id,
-            mal_id: form.mal_id,
-            title: &form.title,
-            title_romaji: &form.title_romaji,
-            title_english: &form.title_english,
-            title_native: &form.title_native,
-            cover_url: &form.cover_url,
-            format: &form.format,
-            status: &form.status,
-            episodes: form.episodes,
-            season_year: form.season_year,
-            // AddSeriesForm comes from the search result card which doesn't
-            // carry an end date — leave null and let the metadata sync pass
-            // populate it via refresh_core_metadata when the full detail
-            // fetch lands.
-            end_year: None,
-        },
-    )
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let write_failed = |e: String| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e);
+    // An add that names only an id finds the series already there
+    // without asking a provider, and then nothing about it is new: no
+    // row to write and no metadata to fetch again.
+    let mut already_there = false;
+    let added = match form
+        .body()
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?
+    {
+        AddBody::Details(core) => library_add::upsert_row(&state, core)
+            .await
+            .map_err(write_failed)?,
+        AddBody::ById { anilist_id, mal_id } => {
+            match library_add::look_up(&state, anilist_id, mal_id)
+                .await
+                .map_err(lookup_refusal)?
+            {
+                library_add::LookedUp::Existing(row) => {
+                    already_there = true;
+                    library_add::Added {
+                        id: row.id,
+                        created: false,
+                    }
+                }
+                library_add::LookedUp::Entry(entry) => {
+                    library_add::upsert_row(&state, entry.core())
+                        .await
+                        .map_err(write_failed)?
+                }
+            }
+        }
+    };
     let id = added.id;
     // A series added back by hand is wanted again: drop any sync
     // exclusion recorded when it was removed.
@@ -171,8 +188,9 @@ pub async fn add_series(
         None => None,
     };
 
-    if let Ok(Some(tracked)) = series::get_by_id(&state.db, id).await {
-        let hydrated = library_add::start_hydration_tracked(&state, &tracked);
+    let tracked = series::get_by_id(&state.db, id).await.ok().flatten();
+    if let Some(tracked) = tracked.as_ref().filter(|_| !already_there) {
+        let hydrated = library_add::start_hydration_tracked(&state, tracked);
         // The add's search (and for the sync choice the list pass
         // before it) waits for the hydration: what is monitored is
         // only known once the episode count and the air dates are.
@@ -207,12 +225,80 @@ pub async fn add_series(
         "ok": true,
         "id": id,
         "created": added.created,
+        // What the row is, for a caller that named only an id. A series
+        // held under MyAnimeList alone has no AniList id to show.
+        "anilist_id": tracked.as_ref().map(|t| t.anilist_id).filter(|id| *id > 0),
+        "mal_id": tracked.as_ref().and_then(|t| t.mal_id).filter(|id| *id > 0),
+        "title": tracked.as_ref().map(|t| t.title.as_str()),
         "warning": warning,
         "monitor_mode": monitor.as_ref().map(|m| m.mode.as_str()).unwrap_or("future"),
         "monitored_count": monitor.as_ref().map(|m| m.monitored_count).unwrap_or(0),
         "total_count": monitor.as_ref().map(|m| m.total_count).unwrap_or(0),
-        "hydrating": true
+        // False only for an add by id that found the series there:
+        // nothing was fetched for it.
+        "hydrating": !already_there
     })))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/library/contains",
+    tag = "Library",
+    summary = "Check whether a series is in the library",
+    description = "Looks a series up by `anilist_id`, `mal_id`, or both, by the rule an add goes by: the AniList id decides, and a MyAnimeList id beside it also finds the series when the library holds it under MyAnimeList alone. A MyAnimeList id by itself finds any series of that MyAnimeList entry. Answers 200 whether or not it is there; read `in_library`. Besides the login session, this endpoint takes a key from Settings → API Keys with the `library:read` or `admin` scope, in the `X-Api-Key` header or as `?apikey=`.",
+    params(LibraryContainsQuery),
+    responses(
+        (status = 200, description = "Whether the series is in the library", body = LibraryContains),
+        (status = 400, description = "No id, or one that is not a number above 0"),
+        (status = 401, description = "The API key is unknown or disabled"),
+        (status = 403, description = "The API key lacks the `library:read` scope"),
+        (status = 500, description = "Database error"),
+    ),
+)]
+pub async fn library_contains(
+    State(state): State<AppState>,
+    Query(query): Query<LibraryContainsQuery>,
+) -> Result<Json<LibraryContains>, (StatusCode, String)> {
+    let bad_request = |message: &str| (StatusCode::BAD_REQUEST, message.to_string());
+    if query.anilist_id.is_none() && query.mal_id.is_none() {
+        return Err(bad_request("Send anilist_id or mal_id."));
+    }
+    // The stored AniList id of a series held under MyAnimeList alone is
+    // a negative number of Ryokan's own. A caller asks by `mal_id`.
+    if query.anilist_id.is_some_and(|id| id <= 0) || query.mal_id.is_some_and(|id| id <= 0) {
+        return Err(bad_request("An id is a number above 0."));
+    }
+    let found = library_add::find_by_ids(&state.db, query.anilist_id, query.mal_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(match found {
+        Some(row) => LibraryContains {
+            in_library: true,
+            id: Some(row.id),
+            anilist_id: Some(row.anilist_id).filter(|id| *id > 0),
+            mal_id: row.mal_id.filter(|id| *id > 0),
+            title: Some(row.title),
+        },
+        None => LibraryContains {
+            in_library: false,
+            id: None,
+            anilist_id: query.anilist_id,
+            mal_id: query.mal_id,
+            title: None,
+        },
+    }))
+}
+
+/// The status for an add by id that found nothing to add.
+fn lookup_refusal(e: library_add::LookupError) -> (StatusCode, String) {
+    use library_add::LookupError;
+    match e {
+        LookupError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
+        LookupError::NotFound(message) => (StatusCode::NOT_FOUND, message),
+        LookupError::Ambiguous(message) => (StatusCode::CONFLICT, message),
+        LookupError::RateLimited(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
+        LookupError::Unavailable(message) => (StatusCode::BAD_GATEWAY, message),
+    }
 }
 
 #[utoipa::path(

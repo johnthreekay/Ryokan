@@ -213,8 +213,12 @@ The table comes filled in. **Add Group** at the top of the page adds a row, and 
 Keys for other tools that connect to Ryokan. Each key has a name and one or more scopes, which decide what it may do. The key is shown when you create it. Each key's card also has **Show** and **Copy** buttons, so you can see or copy it again later.
 
 - **calendar**: read the calendar subscription feed. The [Calendar](calendar.md) page builds the subscription URL for you.
-- **admin**: everything.
-- **search**, **library:read**, **library:write**: not used yet.
+- **library:read**: check whether a series is in the library from another tool.
+- **library:write**: add a series from another tool.
+- **admin**: everything the other scopes allow.
+- **search**: not used yet.
+
+For the requests the two library scopes allow, see [Can I use the API directly?](faq.md#can-i-use-the-api-directly)
 
 ## Reset or wipe
 

@@ -20,7 +20,8 @@ use crate::models::log::LogCategory;
 use crate::models::monitoring::MonitorMode;
 use crate::models::series;
 use crate::services::{
-    airing_refresh, future_seasons, logger, metadata_sync, monitoring, post_processing,
+    airing_refresh, anilist, future_seasons, library_link, logger, metadata_sync, monitoring,
+    post_processing,
 };
 
 /// The row [`upsert_row`] wrote.
@@ -54,6 +55,288 @@ pub async fn upsert_row(state: &AppState, core: series::SeriesCore<'_>) -> Resul
     )
     .await;
     Ok(Added { id, created })
+}
+
+/// The library row an id pair names, by the rule [`series::upsert`]
+/// adds by: the AniList id decides, and beside it a MAL id finds only
+/// the same series held under MAL alone (the row an add would promote).
+/// A MAL id by itself is any row of that MAL entry, the oldest when
+/// AniList split it (#292). So "is it in the library" and "would an add
+/// make a new row" are one question.
+pub async fn find_by_ids(
+    db: &sqlx::SqlitePool,
+    anilist_id: Option<i64>,
+    mal_id: Option<i64>,
+) -> Result<Option<series::Series>, sqlx::Error> {
+    match (anilist_id, mal_id) {
+        (Some(al), mal) => {
+            if let Some(row) = series::get_by_anilist_id(db, al).await? {
+                return Ok(Some(row));
+            }
+            match mal {
+                Some(mal) => series::get_by_mal_id_for_entry(db, al, mal).await,
+                None => Ok(None),
+            }
+        }
+        (None, Some(mal)) => series::get_by_mal_id(db, mal).await,
+        (None, None) => Ok(None),
+    }
+}
+
+/// Why [`look_up`] has no entry to add. The handler turns each into a
+/// status; the text is for whoever sent the request.
+#[derive(Debug)]
+pub enum LookupError {
+    /// The request names no usable id.
+    Invalid(String),
+    /// The provider has no such entry.
+    NotFound(String),
+    /// A MAL id that is several AniList entries (#292). Never guessed.
+    Ambiguous(String),
+    /// AniList is throttling. Nothing stands in for it then, as in the
+    /// metadata refresh: MAL would only move the load.
+    RateLimited(String),
+    /// No provider gave an answer to add from.
+    Unavailable(String),
+}
+
+/// An entry [`look_up`] fetched, ready to be written.
+#[derive(Debug)]
+pub struct Entry {
+    /// The id the row is stored under: the AniList id, or `-mal_id` for
+    /// a series only MAL could be asked about.
+    pub anilist_id: i64,
+    pub mal_id: Option<i64>,
+    /// The title in the language Settings chooses.
+    pub title: String,
+    pub detail: anilist::AnimeDetail,
+}
+
+impl Entry {
+    pub fn core(&self) -> series::SeriesCore<'_> {
+        series::SeriesCore {
+            anilist_id: self.anilist_id,
+            mal_id: self.mal_id,
+            title: &self.title,
+            title_romaji: &self.detail.title_romaji,
+            title_english: &self.detail.title_english,
+            title_native: &self.detail.title_native,
+            cover_url: &self.detail.cover_url,
+            format: &self.detail.format,
+            status: &self.detail.status,
+            episodes: self.detail.episodes,
+            season_year: self.detail.season_year,
+            end_year: self.detail.end_year,
+        }
+    }
+}
+
+/// What an add that names only an id comes to.
+#[derive(Debug)]
+pub enum LookedUp {
+    /// Already in the library. Nothing was fetched: a script that adds
+    /// its whole list on every run costs AniList nothing for the series
+    /// it added before.
+    Existing(Box<series::Series>),
+    Entry(Box<Entry>),
+}
+
+/// Find the entry an add names by id alone (`POST /api/library/add`
+/// without the titles the Add New page sends).
+///
+/// With an AniList id, AniList answers. Only when it cannot be reached
+/// and the request also names the MAL id does MAL's data stand in,
+/// stored under the AniList id that was asked for.
+///
+/// With a MAL id alone, AniList is asked which entry that is: one is
+/// added as that AniList entry, several are refused by name, and none
+/// (or no answer from AniList) makes a MAL series, the row the Add New
+/// page makes from a MyAnimeList result, which the fallback reconcile
+/// promotes once AniList knows it.
+pub async fn look_up(
+    state: &AppState,
+    anilist_id: Option<i64>,
+    mal_id: Option<i64>,
+) -> Result<LookedUp, LookupError> {
+    let db = &state.db;
+    let db_error = |e: sqlx::Error| LookupError::Unavailable(e.to_string());
+    if anilist_id.is_some_and(|id| id <= 0) {
+        return Err(LookupError::Invalid(
+            "anilist_id has to be an AniList id, a number above 0. To add by a MyAnimeList id, send mal_id."
+                .to_string(),
+        ));
+    }
+    if mal_id.is_some_and(|id| id <= 0) {
+        return Err(LookupError::Invalid(
+            "mal_id has to be a MyAnimeList id, a number above 0.".to_string(),
+        ));
+    }
+    let force_mal = crate::models::config::get_config(db)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.force_mal_fallback);
+
+    let (stored_id, detail) = match (anilist_id, mal_id) {
+        (Some(al), mal) => {
+            if let Some(row) = series::get_by_anilist_id(db, al).await.map_err(db_error)? {
+                return Ok(LookedUp::Existing(Box::new(row)));
+            }
+            (al, detail_for_anilist_id(db, al, mal, force_mal).await?)
+        }
+        (None, Some(mal)) => {
+            if let Some(row) = series::get_by_mal_id(db, mal).await.map_err(db_error)? {
+                return Ok(LookedUp::Existing(Box::new(row)));
+            }
+            let detail = detail_for_mal_id(mal, force_mal).await?;
+            // A MAL or Kitsu detail carries its own sentinel id; the
+            // row's is always the MAL one.
+            (if detail.id > 0 { detail.id } else { -mal }, detail)
+        }
+        (None, None) => {
+            return Err(LookupError::Invalid(
+                "Send anilist_id or mal_id.".to_string(),
+            ));
+        }
+    };
+
+    let language = library_link::title_language(db).await;
+    let title = library_link::pick_title(
+        &language,
+        &detail.title_english,
+        &detail.title_romaji,
+        &detail.title_native,
+    )
+    .to_string();
+    if title.trim().is_empty() {
+        return Err(LookupError::Unavailable(
+            "The entry came back without a title, so it was not added.".to_string(),
+        ));
+    }
+    Ok(LookedUp::Entry(Box::new(Entry {
+        anilist_id: stored_id,
+        mal_id: detail.id_mal.filter(|id| *id > 0).or(mal_id),
+        title,
+        detail,
+    })))
+}
+
+/// AniList's own entry `al`, or, when AniList cannot be reached and the
+/// request named the MAL id too, MAL's data for it.
+async fn detail_for_anilist_id(
+    db: &sqlx::SqlitePool,
+    al: i64,
+    mal: Option<i64>,
+    force_mal: bool,
+) -> Result<anilist::AnimeDetail, LookupError> {
+    // The debug switch means "as if AniList were down", which needs a
+    // MAL id to go by. Without one AniList is the only source there is.
+    if !(force_mal && mal.is_some()) {
+        match anilist::get_anime_detail(al).await {
+            Ok(detail) => return Ok(detail),
+            Err(e) if anilist::is_rate_limit_error(&e) => {
+                return Err(LookupError::RateLimited(format!(
+                    "AniList is rate-limiting Ryokan right now. Try again in a minute. ({e})"
+                )));
+            }
+            Err(e) if e.starts_with("AniList not found") || e == "Anime not found" => {
+                return Err(LookupError::NotFound(format!(
+                    "AniList has no anime with the id {al}."
+                )));
+            }
+            Err(e) if mal.is_none() => {
+                return Err(LookupError::Unavailable(format!(
+                    "AniList could not be reached, so the series was not added. Try again later, or send its MyAnimeList id as mal_id. ({e})"
+                )));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    anilist_id = al,
+                    mal_id = ?mal,
+                    error = %e,
+                    "Add by id: AniList gave no answer; asking MAL"
+                );
+            }
+        }
+    }
+    let Some(mal) = mal else {
+        unreachable!("every arm without a MAL id returned above");
+    };
+    // MAL's data describes the MAL entry. When AniList split that entry
+    // and another part is in the library (#292), it cannot tell the
+    // part asked for from the one already there.
+    if let Some(sibling) = series::other_anilist_entry_on_mal_id(db, al, mal)
+        .await
+        .map_err(|e| LookupError::Unavailable(e.to_string()))?
+    {
+        return Err(LookupError::Unavailable(format!(
+            "AniList could not be reached, and MyAnimeList {mal} is also {} in the library, so MyAnimeList's data cannot tell the two apart. Add it again once AniList answers.",
+            sibling.title
+        )));
+    }
+    metadata_sync::fetch_detail_by_mal_id(mal)
+        .await
+        .map_err(|e| mal_lookup_error(mal, e))
+}
+
+/// The entry MAL id `mal` names: AniList's when it knows exactly one,
+/// MAL's own otherwise.
+async fn detail_for_mal_id(mal: i64, force_mal: bool) -> Result<anilist::AnimeDetail, LookupError> {
+    if !force_mal {
+        match anilist::find_anime_details_by_mal_id(mal).await {
+            Ok(found) => {
+                let mut entries: Vec<_> = found.into_iter().filter(|d| d.id > 0).collect();
+                match entries.len() {
+                    0 => {}
+                    1 => return Ok(entries.remove(0)),
+                    _ => {
+                        let names: Vec<String> = entries
+                            .iter()
+                            .map(|d| {
+                                let title = library_link::pick_title(
+                                    "romaji",
+                                    &d.title_english,
+                                    &d.title_romaji,
+                                    &d.title_native,
+                                );
+                                format!("{title} (anilist_id {})", d.id)
+                            })
+                            .collect();
+                        return Err(LookupError::Ambiguous(format!(
+                            "MyAnimeList {mal} is {} entries on AniList: {}. Add the one you want by its anilist_id.",
+                            entries.len(),
+                            names.join(", ")
+                        )));
+                    }
+                }
+            }
+            Err(e) if anilist::is_rate_limit_error(&e) => {
+                return Err(LookupError::RateLimited(format!(
+                    "AniList is rate-limiting Ryokan right now. Try again in a minute. ({e})"
+                )));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    mal_id = mal,
+                    error = %e,
+                    "Add by id: AniList gave no answer for the MAL id; asking MAL"
+                );
+            }
+        }
+    }
+    metadata_sync::fetch_detail_by_mal_id(mal)
+        .await
+        .map_err(|e| mal_lookup_error(mal, e))
+}
+
+fn mal_lookup_error(mal: i64, e: String) -> LookupError {
+    if e.contains("HTTP 404") {
+        LookupError::NotFound(format!("MyAnimeList has no anime with the id {mal}."))
+    } else {
+        LookupError::Unavailable(format!(
+            "MyAnimeList {mal} could not be looked up, so the series was not added. Try again later. ({e})"
+        ))
+    }
 }
 
 /// Start the background work a series needs after it is added. Returns

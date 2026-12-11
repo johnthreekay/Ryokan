@@ -434,18 +434,79 @@ pub(crate) async fn monitor_picker_choices(
     crate::models::monitoring::picker_choices(name)
 }
 
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct LibraryContainsQuery {
+    /// The AniList id to look for. At least one of the two ids.
+    #[serde(default)]
+    pub anilist_id: Option<i64>,
+    /// The MyAnimeList id to look for. Beside `anilist_id` it also
+    /// finds the series when the library holds it under MyAnimeList
+    /// alone.
+    #[serde(default)]
+    pub mal_id: Option<i64>,
+}
+
+/// Whether the library holds a series, as `GET /api/library/contains`
+/// answers. Both outcomes are a 200: a 404 would read the same as a
+/// Ryokan too old to have the route, and the caller would add again.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct LibraryContains {
+    pub in_library: bool,
+    /// The series' library id, the one `/series/{id}` and
+    /// `/api/series/{id}` take. Null when it isn't in the library.
+    pub id: Option<i64>,
+    /// The series' AniList id when it is in the library (null for one
+    /// held under MyAnimeList alone), else the id that was asked about.
+    pub anilist_id: Option<i64>,
+    /// The series' MyAnimeList id when it is in the library and has
+    /// one, else the id that was asked about.
+    pub mal_id: Option<i64>,
+    /// The title the library holds it under. Null when it isn't in
+    /// the library.
+    pub title: Option<String>,
+}
+
+/// The two bodies `POST /api/library/add` takes.
+pub(crate) enum AddBody<'a> {
+    /// The series' details came along, as the Add New page sends them.
+    Details(series::SeriesCore<'a>),
+    /// Only an id: Ryokan looks the entry up (`library_add::look_up`).
+    ById {
+        anilist_id: Option<i64>,
+        mal_id: Option<i64>,
+    },
+}
+
+/// Either the series' details (the Add New page: `anilist_id` and the
+/// seven text fields, all of them) or an id alone (`anilist_id`,
+/// `mal_id`, or both), which Ryokan looks up itself.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct AddSeriesForm {
-    anilist_id: i64,
+    /// The AniList id. With the details it may be the Add New page's
+    /// id for a MyAnimeList result (`-mal_id`); alone it is an AniList
+    /// id.
+    #[serde(default)]
+    anilist_id: Option<i64>,
+    /// The MyAnimeList id. Alone, the series is added by it.
+    #[serde(default)]
     mal_id: Option<i64>,
-    title: String,
-    title_romaji: String,
-    title_english: String,
-    title_native: String,
-    cover_url: String,
-    format: String,
-    status: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    title_romaji: Option<String>,
+    #[serde(default)]
+    title_english: Option<String>,
+    #[serde(default)]
+    title_native: Option<String>,
+    #[serde(default)]
+    cover_url: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
     episodes: Option<i32>,
+    #[serde(default)]
     season_year: Option<i32>,
     /// What the Add New dialog's monitor picker chose: a mode slug or
     /// `sync` (`models::monitoring::picker_choices`). Left out (the
@@ -453,6 +514,72 @@ pub struct AddSeriesForm {
     /// `series::default_monitor_mode`.
     #[serde(default)]
     monitor_mode: Option<String>,
+}
+
+impl AddSeriesForm {
+    /// Which of the two bodies this is. The details are all or none: a
+    /// body with some of them used to be refused for the missing field,
+    /// and stored as sent it would leave a series with a blank title
+    /// or format and a folder named from it.
+    pub(crate) fn body(&self) -> Result<AddBody<'_>, String> {
+        let details = [
+            &self.title,
+            &self.title_romaji,
+            &self.title_english,
+            &self.title_native,
+            &self.cover_url,
+            &self.format,
+            &self.status,
+        ];
+        if details.iter().all(|field| field.is_none()) {
+            return Ok(AddBody::ById {
+                anilist_id: self.anilist_id,
+                mal_id: self.mal_id,
+            });
+        }
+        let (
+            Some(anilist_id),
+            Some(title),
+            Some(title_romaji),
+            Some(title_english),
+            Some(title_native),
+            Some(cover_url),
+            Some(format),
+            Some(status),
+        ) = (
+            self.anilist_id,
+            &self.title,
+            &self.title_romaji,
+            &self.title_english,
+            &self.title_native,
+            &self.cover_url,
+            &self.format,
+            &self.status,
+        )
+        else {
+            return Err(
+                "Send anilist_id with title, title_romaji, title_english, title_native, cover_url, format and status, or leave all seven out and Ryokan looks the series up by anilist_id or mal_id."
+                    .to_string(),
+            );
+        };
+        Ok(AddBody::Details(series::SeriesCore {
+            anilist_id,
+            mal_id: self.mal_id,
+            title,
+            title_romaji,
+            title_english,
+            title_native,
+            cover_url,
+            format,
+            status,
+            episodes: self.episodes,
+            season_year: self.season_year,
+            // The search result card carries no end date. The metadata
+            // fetch that follows an add fills it in
+            // (`refresh_core_metadata`).
+            end_year: None,
+        }))
+    }
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

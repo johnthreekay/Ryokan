@@ -41,6 +41,7 @@ use services::{
         handlers::library::search::anilist_search,
         handlers::library::search::api_series_detail,
         handlers::library::crud::add_series,
+        handlers::library::crud::library_contains,
         handlers::library::crud::remove_series,
         handlers::library::crud::reconcile_fallbacks,
         handlers::library::crud::set_folder,
@@ -195,6 +196,7 @@ use services::{
         models::episode_tags::GrabHistoryEntry,
         handlers::system::ClientLogForm,
         handlers::library::AddSeriesForm,
+        handlers::library::LibraryContains,
         handlers::library::RemoveSeriesForm,
         handlers::library::SetFolderForm,
         handlers::library::RefreshSeriesForm,
@@ -842,9 +844,16 @@ async fn main() {
             "/api/anilist/search",
             get(handlers::library::search::anilist_search),
         )
+        // These two also answer a scoped API key
+        // (`scoped_auth::KEYED_ROUTES`), so a script can check for a
+        // series and add it without a login session.
         .route(
             "/api/library/add",
             post(handlers::library::crud::add_series),
+        )
+        .route(
+            "/api/library/contains",
+            get(handlers::library::crud::library_contains),
         )
         .route(
             "/api/library/remove",

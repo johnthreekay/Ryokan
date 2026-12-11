@@ -1,0 +1,569 @@
+//! An add that names only an id (`POST /api/library/add` with
+//! `anilist_id`, `mal_id` or both, and none of the details the Add New
+//! page sends), against mocked AniList and MAL.
+//!
+//! Most cases ask `services::library_add::look_up` directly, since it
+//! decides which provider answers and what is refused. The last few go
+//! through the handler for the status codes and the row that is
+//! written.
+//!
+//! The providers are reached through `RYOKAN_ANILIST_API_BASE`,
+//! `JIKAN_API_BASE` and `RYOKAN_KITSU_API_BASE`, which are process-wide:
+//! `ENV_LOCK` runs the tests of this binary one at a time, as in
+//! `tests/metadata_sync_e2e.rs`. The variables are left pointing at the
+//! test's mock when it ends, never removed: a handler test starts the
+//! series' background metadata fetch, and with the variables gone a
+//! fetch still running would go to the real providers. Every mock
+//! matches the ids of its own test, so a late fetch from an earlier one
+//! is an unmatched request and nothing more.
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use ryokan::AppState;
+use ryokan::handlers::library::AddSeriesForm;
+use ryokan::handlers::library::crud::add_series;
+use ryokan::models::series;
+use ryokan::services::library_add::{self, LookedUp, LookupError};
+use ryokan::services::{anilist, jikan};
+use ryokan::test_support::{build_test_app_state, count_series, in_memory_pool, seed_series};
+use serde_json::json;
+use sqlx::SqlitePool;
+use std::sync::LazyLock;
+use tokio::sync::{Mutex, MutexGuard};
+use wiremock::matchers::{any, body_string_contains, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// The mock every provider is pointed at, a fresh library, and the
+/// lock that keeps the next test from moving the providers.
+struct Fixture {
+    mock: MockServer,
+    db: SqlitePool,
+    state: AppState,
+    _gate: MutexGuard<'static, ()>,
+}
+
+async fn fixture() -> Fixture {
+    let gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    jikan::reset_state_for_tests().await;
+    let mock = MockServer::start().await;
+    // SAFETY: serialized by ENV_LOCK within this binary; other test
+    // binaries are other processes.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    Fixture {
+        mock,
+        db,
+        state,
+        _gate: gate,
+    }
+}
+
+/// One AniList `Media` node. A film with one episode, so the metadata
+/// fetch that follows a handler add asks MAL for no episode list.
+fn media(id: i64, id_mal: Option<i64>, romaji: &str) -> serde_json::Value {
+    json!({
+        "id": id,
+        "idMal": id_mal,
+        "title": {
+            "romaji": romaji,
+            "english": format!("{romaji} EN"),
+            "native": "テスト"
+        },
+        "synonyms": [],
+        "coverImage": {
+            "large": "https://example/cover.jpg",
+            "extraLarge": "https://example/cover-xl.jpg"
+        },
+        "bannerImage": null,
+        "format": "MOVIE",
+        "status": "FINISHED",
+        "episodes": 1,
+        "duration": 100,
+        "season": null,
+        "seasonYear": 2021,
+        "endDate": { "year": 2021 },
+        "description": "",
+        "genres": [],
+        "averageScore": 70,
+        "nextAiringEpisode": null,
+        "streamingEpisodes": [],
+        "relations": { "edges": [] }
+    })
+}
+
+/// AniList answers `Media(id: <id>)` with `node`.
+async fn anilist_has(mock: &MockServer, id: i64, node: serde_json::Value) {
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(id"))
+        .and(body_string_contains(format!("\"id\":{id}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "data": { "Media": node } })),
+        )
+        .mount(mock)
+        .await;
+}
+
+/// AniList answers "which entries are MAL id `mal`" with `nodes`.
+async fn anilist_lists_for_mal(mock: &MockServer, mal: i64, nodes: Vec<serde_json::Value>) {
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("media(idMal"))
+        .and(body_string_contains(format!("\"idMal\":{mal}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": { "Page": { "media": nodes } } })),
+        )
+        .mount(mock)
+        .await;
+}
+
+/// Every AniList request fails with `status`.
+async fn anilist_answers(mock: &MockServer, status: u16) {
+    let message = match status {
+        404 => "Not Found.",
+        429 => "Too Many Requests.",
+        _ => "Internal Server Error",
+    };
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+            "errors": [{ "message": message, "status": status }],
+            "data": null
+        })))
+        .mount(mock)
+        .await;
+}
+
+/// MAL answers the detail of `mal`. `calls` is how many requests the
+/// test allows it (`None`: any number).
+async fn mal_has(mock: &MockServer, mal: i64, title: &str, calls: Option<u64>) {
+    let answer = Mock::given(method("GET"))
+        .and(path(format!("/anime/{mal}/full")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "mal_id": mal,
+                "title": title,
+                "title_english": format!("{title} EN"),
+                "title_japanese": "テスト",
+                "type": "Movie",
+                "status": "Finished Airing",
+                "episodes": 1,
+                "year": 2021
+            }
+        })));
+    match calls {
+        Some(n) => answer.expect(n).mount(mock).await,
+        None => answer.mount(mock).await,
+    }
+}
+
+async fn entry(fx: &Fixture, anilist_id: Option<i64>, mal_id: Option<i64>) -> library_add::Entry {
+    match library_add::look_up(&fx.state, anilist_id, mal_id).await {
+        Ok(LookedUp::Entry(entry)) => *entry,
+        other => panic!("expected an entry to add, got {other:?}"),
+    }
+}
+
+async fn refusal(fx: &Fixture, anilist_id: Option<i64>, mal_id: Option<i64>) -> LookupError {
+    match library_add::look_up(&fx.state, anilist_id, mal_id).await {
+        Err(e) => e,
+        Ok(found) => panic!("expected a refusal, got {found:?}"),
+    }
+}
+
+fn form(body: serde_json::Value) -> Json<AddSeriesForm> {
+    Json(serde_json::from_value(body).expect("an add body"))
+}
+
+// ─── By AniList id ──────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_anilist_id_is_looked_up_on_anilist() {
+    let fx = fixture().await;
+    anilist_has(&fx.mock, 41001, media(41001, Some(51001), "Lookup One")).await;
+
+    let found = entry(&fx, Some(41001), None).await;
+    assert_eq!(found.anilist_id, 41001);
+    assert_eq!(found.mal_id, Some(51001), "AniList's own MAL id for it");
+    // The library's title language is English unless Settings says
+    // otherwise.
+    assert_eq!(found.title, "Lookup One EN");
+    let core = found.core();
+    assert_eq!(core.title_romaji, "Lookup One");
+    assert_eq!(core.format, "MOVIE");
+    assert_eq!(core.status, "FINISHED");
+    assert_eq!(core.episodes, Some(1));
+    assert_eq!(core.season_year, Some(2021));
+}
+
+#[tokio::test]
+async fn an_anilist_id_anilist_does_not_have_is_not_found() {
+    let fx = fixture().await;
+    anilist_answers(&fx.mock, 404).await;
+    // MAL is not asked what an AniList id means, even with a MAL id
+    // beside it: AniList answered, and the answer was no.
+    mal_has(&fx.mock, 51002, "Never Asked", Some(0)).await;
+
+    assert!(matches!(
+        refusal(&fx, Some(41002), Some(51002)).await,
+        LookupError::NotFound(_)
+    ));
+}
+
+/// The metadata refresh's rule: a throttled AniList is waited for, MAL
+/// does not stand in for it.
+#[tokio::test]
+async fn a_rate_limited_anilist_is_not_replaced_by_mal() {
+    let fx = fixture().await;
+    anilist_answers(&fx.mock, 429).await;
+    mal_has(&fx.mock, 51003, "Never Asked", Some(0)).await;
+
+    assert!(matches!(
+        refusal(&fx, Some(41003), Some(51003)).await,
+        LookupError::RateLimited(_)
+    ));
+    anilist::reset_state_for_tests();
+    assert!(matches!(
+        refusal(&fx, None, Some(51003)).await,
+        LookupError::RateLimited(_)
+    ));
+}
+
+#[tokio::test]
+async fn anilist_down_and_no_mal_id_leaves_nothing_to_ask() {
+    let fx = fixture().await;
+    anilist_answers(&fx.mock, 500).await;
+
+    let LookupError::Unavailable(message) = refusal(&fx, Some(41004), None).await else {
+        panic!("expected Unavailable");
+    };
+    assert!(
+        message.contains("mal_id"),
+        "says what would help: {message}"
+    );
+}
+
+#[tokio::test]
+async fn anilist_down_with_a_mal_id_adds_mals_data_under_the_anilist_id() {
+    let fx = fixture().await;
+    anilist_answers(&fx.mock, 500).await;
+    mal_has(&fx.mock, 51005, "From MAL", None).await;
+
+    let found = entry(&fx, Some(41005), Some(51005)).await;
+    assert_eq!(found.anilist_id, 41005, "the id that was asked for");
+    assert_eq!(found.mal_id, Some(51005));
+    assert!(found.detail.id <= 0, "the data is MAL's");
+    assert_eq!(found.title, "From MAL EN");
+}
+
+/// #292: AniList split MAL 51006 in two and one part is in the library.
+/// MAL's data describes both, so it cannot stand in for the other part.
+#[tokio::test]
+async fn anilist_down_and_the_other_part_of_the_mal_entry_in_the_library_is_refused() {
+    let fx = fixture().await;
+    let sibling = seed_series(&fx.db, 41996, "First Stage").await;
+    sqlx::query("UPDATE series SET mal_id = 51006 WHERE id = ?")
+        .bind(sibling)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    anilist_answers(&fx.mock, 500).await;
+    mal_has(&fx.mock, 51006, "Never Asked", Some(0)).await;
+
+    let LookupError::Unavailable(message) = refusal(&fx, Some(41006), Some(51006)).await else {
+        panic!("expected Unavailable");
+    };
+    assert!(message.contains("First Stage"), "{message}");
+}
+
+// ─── By MAL id ──────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_mal_id_that_is_one_anilist_entry_is_added_as_that_entry() {
+    let fx = fixture().await;
+    anilist_lists_for_mal(&fx.mock, 51007, vec![media(41007, Some(51007), "By MAL")]).await;
+    mal_has(&fx.mock, 51007, "Never Asked", Some(0)).await;
+
+    let found = entry(&fx, None, Some(51007)).await;
+    assert_eq!(found.anilist_id, 41007);
+    assert_eq!(found.mal_id, Some(51007));
+    assert_eq!(found.title, "By MAL EN");
+}
+
+/// #292: never a guessed part. The refusal names the entries, so the
+/// caller can add the one it means by AniList id.
+#[tokio::test]
+async fn a_mal_id_that_is_two_anilist_entries_is_refused_by_name() {
+    let fx = fixture().await;
+    anilist_lists_for_mal(
+        &fx.mock,
+        51008,
+        vec![
+            media(41008, Some(51008), "First Stage"),
+            media(41998, Some(51008), "Second Stage"),
+        ],
+    )
+    .await;
+    mal_has(&fx.mock, 51008, "Never Asked", Some(0)).await;
+
+    let LookupError::Ambiguous(message) = refusal(&fx, None, Some(51008)).await else {
+        panic!("expected Ambiguous");
+    };
+    for part in ["First Stage", "41008", "Second Stage", "41998"] {
+        assert!(message.contains(part), "{part} in {message}");
+    }
+}
+
+/// The row the Add New page makes from a MyAnimeList result: stored
+/// under `-mal_id` until the fallback reconcile finds it on AniList.
+#[tokio::test]
+async fn a_mal_id_anilist_does_not_know_is_a_mal_series() {
+    let fx = fixture().await;
+    anilist_lists_for_mal(&fx.mock, 51009, vec![]).await;
+    mal_has(&fx.mock, 51009, "MAL Only", None).await;
+
+    let found = entry(&fx, None, Some(51009)).await;
+    assert_eq!(found.anilist_id, -51009);
+    assert_eq!(found.mal_id, Some(51009));
+    assert_eq!(found.title, "MAL Only EN");
+}
+
+#[tokio::test]
+async fn a_mal_id_while_anilist_is_down_is_a_mal_series() {
+    let fx = fixture().await;
+    anilist_answers(&fx.mock, 500).await;
+    mal_has(&fx.mock, 51010, "Outage Add", None).await;
+
+    let found = entry(&fx, None, Some(51010)).await;
+    assert_eq!(found.anilist_id, -51010);
+    assert_eq!(found.mal_id, Some(51010));
+}
+
+#[tokio::test]
+async fn a_mal_id_neither_provider_has_is_not_found() {
+    let fx = fixture().await;
+    anilist_lists_for_mal(&fx.mock, 51011, vec![]).await;
+    Mock::given(method("GET"))
+        .and(path("/anime/51011/full"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "status": 404,
+            "type": "BadResponseException",
+            "message": "Resource does not exist"
+        })))
+        .mount(&fx.mock)
+        .await;
+
+    assert!(matches!(
+        refusal(&fx, None, Some(51011)).await,
+        LookupError::NotFound(_)
+    ));
+}
+
+/// System's "Force MAL fallback" switch means "as if AniList were
+/// down", here as on the Add New page.
+#[tokio::test]
+async fn the_force_mal_switch_skips_anilist_for_a_mal_id() {
+    let fx = fixture().await;
+    // A fresh database has no settings row until Settings is saved.
+    sqlx::query("INSERT INTO config (id, force_mal_fallback) VALUES (1, 1)")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&fx.mock)
+        .await;
+    mal_has(&fx.mock, 51012, "Forced", None).await;
+
+    let found = entry(&fx, None, Some(51012)).await;
+    assert_eq!(found.anilist_id, -51012);
+}
+
+// ─── Already in the library ─────────────────────────────────────────
+
+/// A script that adds its whole list on every run asks the providers
+/// about nothing it added before.
+#[tokio::test]
+async fn a_series_already_in_the_library_is_found_without_asking_anyone() {
+    let fx = fixture().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&fx.mock)
+        .await;
+    let by_anilist = seed_series(&fx.db, 41013, "Already Here").await;
+    let by_mal = seed_series(&fx.db, -51013, "MAL Already Here").await;
+    sqlx::query("UPDATE series SET mal_id = 51013 WHERE id = ?")
+        .bind(by_mal)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+
+    for (anilist_id, mal_id, expected) in [
+        (Some(41013), None, by_anilist),
+        (Some(41013), Some(59999), by_anilist),
+        (None, Some(51013), by_mal),
+    ] {
+        match library_add::look_up(&fx.state, anilist_id, mal_id).await {
+            Ok(LookedUp::Existing(row)) => assert_eq!(row.id, expected),
+            other => panic!("expected the library's row, got {other:?}"),
+        }
+    }
+
+    // Through the handler: answered as not created, and no row made.
+    let Json(answer) = add_series(State(fx.state.clone()), form(json!({ "mal_id": 51013 })))
+        .await
+        .expect("an add of a series that is there");
+    assert_eq!(answer["created"], false);
+    assert_eq!(answer["hydrating"], false);
+    assert_eq!(answer["id"], by_mal);
+    assert_eq!(answer["anilist_id"], serde_json::Value::Null);
+    assert_eq!(answer["mal_id"], 51013);
+    assert_eq!(count_series(&fx.db).await, 2);
+}
+
+// ─── Through the handler ────────────────────────────────────────────
+
+#[tokio::test]
+async fn adding_by_anilist_id_writes_the_series_from_anilists_data() {
+    let fx = fixture().await;
+    anilist_has(&fx.mock, 41014, media(41014, Some(51014), "Handler Add")).await;
+
+    let Json(answer) = add_series(
+        State(fx.state.clone()),
+        form(json!({ "anilist_id": 41014 })),
+    )
+    .await
+    .expect("the add");
+    assert_eq!(answer["ok"], true);
+    assert_eq!(answer["created"], true);
+    assert_eq!(answer["anilist_id"], 41014);
+    assert_eq!(answer["mal_id"], 51014);
+    assert_eq!(answer["title"], "Handler Add EN");
+
+    let row = series::get_by_anilist_id(&fx.db, 41014)
+        .await
+        .unwrap()
+        .expect("the series row");
+    assert_eq!(answer["id"], row.id);
+    assert_eq!(row.title, "Handler Add EN");
+    assert_eq!(row.title_romaji, "Handler Add");
+    assert_eq!(row.mal_id, Some(51014));
+    assert_eq!(row.format, "MOVIE");
+    assert_eq!(row.status, "FINISHED");
+    assert_eq!(row.episodes, Some(1));
+    assert!(
+        row.folder_name.contains("Handler Add"),
+        "the folder is named from AniList's title, not from anything the caller sent: {}",
+        row.folder_name
+    );
+}
+
+#[tokio::test]
+async fn adding_by_mal_id_writes_the_anilist_entry_and_a_second_add_finds_it() {
+    let fx = fixture().await;
+    anilist_lists_for_mal(
+        &fx.mock,
+        51015,
+        vec![media(41015, Some(51015), "MAL Handler Add")],
+    )
+    .await;
+    anilist_has(
+        &fx.mock,
+        41015,
+        media(41015, Some(51015), "MAL Handler Add"),
+    )
+    .await;
+
+    let Json(first) = add_series(State(fx.state.clone()), form(json!({ "mal_id": 51015 })))
+        .await
+        .expect("the add");
+    assert_eq!(first["created"], true);
+    assert_eq!(first["anilist_id"], 41015);
+    assert_eq!(first["mal_id"], 51015);
+
+    let Json(second) = add_series(State(fx.state.clone()), form(json!({ "mal_id": 51015 })))
+        .await
+        .expect("the same add again");
+    assert_eq!(second["created"], false);
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(count_series(&fx.db).await, 1);
+}
+
+#[tokio::test]
+async fn what_cannot_be_looked_up_is_refused_with_its_own_status_and_adds_nothing() {
+    let fx = fixture().await;
+    anilist_lists_for_mal(
+        &fx.mock,
+        51016,
+        vec![
+            media(41016, Some(51016), "Part One"),
+            media(41997, Some(51016), "Part Two"),
+        ],
+    )
+    .await;
+    let Err((status, message)) =
+        add_series(State(fx.state.clone()), form(json!({ "mal_id": 51016 }))).await
+    else {
+        panic!("a split MAL entry was added");
+    };
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(message.contains("41997"), "{message}");
+
+    // Everything else AniList is asked now fails.
+    anilist_answers(&fx.mock, 500).await;
+    let Err((status, _)) = add_series(
+        State(fx.state.clone()),
+        form(json!({ "anilist_id": 41017 })),
+    )
+    .await
+    else {
+        panic!("added with AniList down and no MAL id");
+    };
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+    assert_eq!(count_series(&fx.db).await, 0);
+}
+
+#[tokio::test]
+async fn a_missing_entry_is_a_404_and_a_throttled_anilist_a_503() {
+    let fx = fixture().await;
+    anilist_answers(&fx.mock, 404).await;
+    let Err((status, _)) = add_series(
+        State(fx.state.clone()),
+        form(json!({ "anilist_id": 41018 })),
+    )
+    .await
+    else {
+        panic!("added an entry AniList does not have");
+    };
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let fx = {
+        drop(fx);
+        fixture().await
+    };
+    anilist_answers(&fx.mock, 429).await;
+    let Err((status, _)) = add_series(
+        State(fx.state.clone()),
+        form(json!({ "anilist_id": 41019 })),
+    )
+    .await
+    else {
+        panic!("added while AniList was throttling");
+    };
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(count_series(&fx.db).await, 0);
+    anilist::reset_state_for_tests();
+}

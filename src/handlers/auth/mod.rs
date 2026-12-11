@@ -680,6 +680,20 @@ pub async fn require_auth(
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    // A request that shows a scoped API key on a route that takes one
+    // (`scoped_auth::KEYED_ROUTES`) is the key's to answer: its scope
+    // decides, and a wrong key is a 401 even with a valid session
+    // beside it. Without this branch every keyed request to these
+    // routes got the redirect to `/login`, whatever the key's scopes.
+    //
+    // No same-origin check on this path. That check is for the cookie,
+    // which a browser attaches unasked; a key is sent only by a caller
+    // that holds it, and a script (curl, another service) sends neither
+    // Origin nor Referer, so the check would refuse every one.
+    if let Some(scope) = crate::handlers::scoped_auth::keyed_request_scope(&req) {
+        return crate::handlers::scoped_auth::check_scope(state, req, next, scope).await;
+    }
+
     // If no users exist, redirect to setup. Once a user has been created
     // the atomic flag on `AppState` pins to `true` for the rest of the
     // process lifetime, so the common case is a lock-free load instead of

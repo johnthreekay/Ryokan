@@ -1,11 +1,19 @@
 //! Scoped API key middleware (issue #114).
 //!
-//! Default-deny by design: only routes that explicitly attach a
-//! per-scope middleware (e.g. [`require_calendar_scope`]) accept
-//! scoped-key auth. Untagged routes stay cookie-only — same auth
-//! shape as today, no behavior change. This deliberately ducks the
-//! cookie-OR-key composition problem until we have a dual-mode
-//! endpoint to design against.
+//! Default-deny by design. A scoped key is accepted in two places and
+//! nowhere else:
+//!
+//! - Routes that attach a per-scope middleware (e.g.
+//!   [`require_calendar_scope`]). Those take a key and nothing else.
+//! - Routes of the cookie group listed in [`KEYED_ROUTES`], which the
+//!   browser reaches with its session and a script with a key.
+//!   `require_auth` hands a request that shows a key there to
+//!   [`check_scope`], with no fallback to the cookie.
+//!
+//! Every other route stays cookie-only, for an `admin` key too. Before
+//! [`KEYED_ROUTES`] the create-key form offered `library:write` and
+//! `admin` while no route but the iCal feed read a key, so such a key
+//! on `POST /api/library/add` got the redirect to `/login`.
 //!
 //! ## Wire shape
 //!
@@ -32,6 +40,7 @@
 //! noisy.
 
 use axum::{
+    extract::MatchedPath,
     http::{Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -42,10 +51,58 @@ use crate::models::api_key;
 use crate::models::log::LogCategory;
 use crate::services::logger;
 
-/// Per-scope middleware factory shape. Each scope gets its own
-/// middleware function (e.g. [`require_calendar_scope`]) that
-/// delegates here with its scope string baked in.
-async fn check_scope(
+/// One route of the cookie group that a scoped key opens as well.
+pub struct KeyedRoute {
+    pub method: &'static str,
+    /// The route as `main.rs` registers it, placeholders and all: the
+    /// lookup goes by the matched route, not the request's path.
+    pub path: &'static str,
+    pub scope: &'static str,
+}
+
+/// The routes of the cookie group (`protected_routes` in `main.rs`)
+/// that answer a scoped key too, and the scope each one asks for.
+/// Every route not listed stays cookie-only, for an `admin` key as
+/// well: `admin` stands for every scope, and a scope reaches only the
+/// routes named for it here.
+pub const KEYED_ROUTES: &[KeyedRoute] = &[
+    KeyedRoute {
+        method: "POST",
+        path: "/api/library/add",
+        scope: "library:write",
+    },
+    KeyedRoute {
+        method: "GET",
+        path: "/api/library/contains",
+        scope: "library:read",
+    },
+];
+
+/// The scope `req` is answered by, when it shows a key on one of the
+/// [`KEYED_ROUTES`]. `None` is every other request, which the session
+/// cookie decides as before.
+///
+/// Showing a key is enough, right or wrong: `require_auth` hands such
+/// a request to [`check_scope`] and never falls back to the cookie.
+/// The host check stands aside for it on the strength of that
+/// (`host_check::apply`), so keep the two reading this one function.
+pub(crate) fn keyed_request_scope(req: &Request<axum::body::Body>) -> Option<&'static str> {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .unwrap_or_else(|| req.uri().path());
+    let keyed = KEYED_ROUTES
+        .iter()
+        .find(|k| k.path == route && k.method == req.method().as_str())?;
+    extract_api_key(req).is_some().then_some(keyed.scope)
+}
+
+/// Answer `req` by its API key: 401 without a known, enabled key, 403
+/// when the key lacks `required_scope`, the route otherwise. Behind
+/// each per-scope middleware (e.g. [`require_calendar_scope`]) and
+/// `require_auth`'s keyed branch.
+pub(crate) async fn check_scope(
     state: AppState,
     req: Request<axum::body::Body>,
     next: Next,
@@ -191,10 +248,9 @@ fn extract_api_key(req: &Request<axum::body::Body>) -> Option<String> {
 
 /// Middleware: require a `calendar`-scoped key. Wire onto a route via
 /// `.layer(middleware::from_fn_with_state(state.clone(), require_calendar_scope))`.
-/// Currently the only wired scope (gates `/api/calendar.ics` from
-/// issue #115); the other scopes (`search`, `library:read`,
-/// `library:write`) get their own per-scope middleware when their
-/// first consumer lands.
+/// Gates `/api/calendar.ics` (issue #115), a route no browser session
+/// reaches. A route the web UI calls too takes its key through
+/// [`KEYED_ROUTES`] instead.
 pub async fn require_calendar_scope(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: Request<axum::body::Body>,
@@ -208,7 +264,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Request as HttpRequest, StatusCode};
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use axum::{Router, middleware};
     use tower::ServiceExt;
 
@@ -385,6 +441,279 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    // ─── Keys on the cookie routes ──────────────────────────────────
+
+    /// The cookie group as `main.rs` builds it, in miniature: every
+    /// route of [`KEYED_ROUTES`] and a neighbor that takes no key, all
+    /// behind `require_auth`.
+    fn router_with_session_guard(state: AppState) -> Router {
+        let mut router = Router::new().route("/api/library/remove", post(ok_handler));
+        for keyed in KEYED_ROUTES {
+            router = router.route(
+                keyed.path,
+                match keyed.method {
+                    "GET" => get(ok_handler),
+                    "POST" => post(ok_handler),
+                    other => panic!("no test route for {other}"),
+                },
+            );
+        }
+        router.layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::handlers::auth::require_auth,
+        ))
+    }
+
+    /// A script's request: the given headers and nothing a browser
+    /// would add (no Origin, no Referer, no cookie unless listed).
+    async fn send(state: AppState, method: &str, uri: &str, headers: &[(&str, &str)]) -> Response {
+        let mut req = HttpRequest::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        router_with_session_guard(state)
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn post_to(state: AppState, uri: &str, headers: &[(&str, &str)]) -> Response {
+        send(state, "POST", uri, headers).await
+    }
+
+    async fn state_with_key(scopes: &[&str]) -> (AppState, String) {
+        let pool = crate::test_support::in_memory_pool().await;
+        let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+        let (_, plaintext) = api_key::create(&pool, "script", &scopes).await.unwrap();
+        (
+            crate::test_support::build_test_app_state(pool, None),
+            plaintext,
+        )
+    }
+
+    fn location(res: &Response) -> &str {
+        res.headers()
+            .get(axum::http::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    }
+
+    /// The report: an `admin` key, and a key holding `library:read` and
+    /// `library:write`, were both sent to the login page.
+    #[tokio::test]
+    async fn library_add_takes_an_admin_key_and_a_read_write_key() {
+        for scopes in [
+            &["admin"][..],
+            &["library:read", "library:write"],
+            &["library:write"],
+        ] {
+            let (state, key) = state_with_key(scopes).await;
+            let res = post_to(state, "/api/library/add", &[("X-Api-Key", &key)]).await;
+            assert_eq!(res.status(), StatusCode::OK, "{scopes:?}");
+        }
+    }
+
+    /// What a tool that fills the library does with one key: ask
+    /// whether the series is there, then add it.
+    #[tokio::test]
+    async fn a_read_write_key_checks_the_library_and_adds_to_it() {
+        let (state, key) = state_with_key(&["library:read", "library:write"]).await;
+        let key = [("X-Api-Key", key.as_str())];
+        let res = send(
+            state.clone(),
+            "GET",
+            "/api/library/contains?anilist_id=1",
+            &key,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = send(state, "POST", "/api/library/add", &key).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Each row of the table, by its own scope and by `admin`, and
+    /// refused for every other scope: `library:write` doesn't read,
+    /// `library:read` doesn't write.
+    #[tokio::test]
+    async fn every_keyed_route_takes_its_own_scope_and_admin_and_no_other() {
+        for keyed in KEYED_ROUTES {
+            for scope in api_key::ALL_SCOPES {
+                let (state, key) = state_with_key(&[*scope]).await;
+                let res = send(state, keyed.method, keyed.path, &[("X-Api-Key", &key)]).await;
+                let expected = if *scope == keyed.scope || *scope == "admin" {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                assert_eq!(
+                    res.status(),
+                    expected,
+                    "{} {} with a {scope} key",
+                    keyed.method,
+                    keyed.path
+                );
+            }
+        }
+    }
+
+    /// A row names a method, and the key goes no further than it.
+    #[tokio::test]
+    async fn a_keyed_route_takes_the_key_on_its_own_method_only() {
+        let pool = crate::test_support::in_memory_pool().await;
+        let (state, _cookie) = crate::test_support::logged_in_session(&pool).await;
+        let (_, key) = api_key::create(&pool, "root", &["admin".to_string()])
+            .await
+            .unwrap();
+        let app = Router::new()
+            .route("/api/library/add", get(ok_handler).post(ok_handler))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                crate::handlers::auth::require_auth,
+            ));
+        let res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/library/add")
+                    .header("X-Api-Key", &key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&res), "/login");
+    }
+
+    #[tokio::test]
+    async fn library_add_takes_the_key_in_the_query_too() {
+        let (state, key) = state_with_key(&["library:write"]).await;
+        let res = post_to(state, &format!("/api/library/add?apikey={key}"), &[]).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn library_add_refuses_a_key_without_library_write() {
+        for scopes in [&["library:read"][..], &["calendar", "search"]] {
+            let (state, key) = state_with_key(scopes).await;
+            let res = post_to(state, "/api/library/add", &[("X-Api-Key", &key)]).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{scopes:?}");
+        }
+    }
+
+    /// A wrong key is told so. Before, every keyed request got the
+    /// redirect to `/login`, which says nothing to a script.
+    #[tokio::test]
+    async fn library_add_answers_a_wrong_or_disabled_key_with_401() {
+        let (state, key) = state_with_key(&["admin"]).await;
+        let res = post_to(
+            state.clone(),
+            "/api/library/add",
+            &[("X-Api-Key", "not-a-real-key")],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let id = api_key::list(&state.db).await.unwrap()[0].id;
+        api_key::set_enabled(&state.db, id, false).await.unwrap();
+        let res = post_to(state, "/api/library/add", &[("X-Api-Key", &key)]).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A request that shows a key is the key's to answer: a valid
+    /// session beside a wrong key doesn't rescue it. The host check
+    /// stands aside for keyed requests on the strength of this.
+    #[tokio::test]
+    async fn a_wrong_key_is_not_rescued_by_a_session_cookie() {
+        let pool = crate::test_support::in_memory_pool().await;
+        let (state, cookie) = crate::test_support::logged_in_session(&pool).await;
+        let res = post_to(
+            state,
+            "/api/library/add",
+            &[
+                ("X-Api-Key", "not-a-real-key"),
+                ("Cookie", &cookie),
+                ("Host", "ryokan.local"),
+                ("Origin", "http://ryokan.local"),
+            ],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// The browser's own path is as it was: the cookie, and the
+    /// same-origin check on it.
+    #[tokio::test]
+    async fn library_add_without_a_key_is_still_the_session_cookies() {
+        let pool = crate::test_support::in_memory_pool().await;
+        let (state, cookie) = crate::test_support::logged_in_session(&pool).await;
+
+        let res = post_to(state.clone(), "/api/library/add", &[]).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&res), "/login");
+
+        let same_origin = [
+            ("Cookie", cookie.as_str()),
+            ("Host", "ryokan.local"),
+            ("Origin", "http://ryokan.local"),
+        ];
+        let res = post_to(state.clone(), "/api/library/add", &same_origin).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let cross_origin = [
+            ("Cookie", cookie.as_str()),
+            ("Host", "ryokan.local"),
+            ("Origin", "https://evil.example"),
+        ];
+        let res = post_to(state, "/api/library/add", &cross_origin).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Default-deny holds: a key, `admin` included, opens the listed
+    /// routes and no other.
+    #[tokio::test]
+    async fn a_key_opens_only_the_routes_listed_for_it() {
+        let pool = crate::test_support::in_memory_pool().await;
+        let (state, _cookie) = crate::test_support::logged_in_session(&pool).await;
+        let (_, key) = api_key::create(&pool, "root", &["admin".to_string()])
+            .await
+            .unwrap();
+        let res = post_to(state, "/api/library/remove", &[("X-Api-Key", &key)]).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&res), "/login");
+    }
+
+    /// `KEYED_ROUTES` names routes by the string `main.rs` registers,
+    /// and both `require_auth` and the host check act on it: a path
+    /// that isn't a route never takes a key (the bug this table fixed,
+    /// back again without a word), and one outside the cookie group
+    /// would skip the host check with nothing checking the key.
+    #[test]
+    fn keyed_routes_are_routes_of_the_cookie_group() {
+        let main_rs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"))
+            .expect("read src/main.rs");
+        let start = main_rs
+            .find("let protected_routes = Router::new()")
+            .expect("protected_routes in main.rs");
+        let group = &main_rs[start..];
+        let end = group
+            .find("handlers::auth::require_auth")
+            .expect("protected_routes ends in the require_auth layer");
+        let group = &group[..end];
+        for route in KEYED_ROUTES {
+            assert!(
+                group.contains(&format!("\"{}\"", route.path)),
+                "{} is not a route of protected_routes",
+                route.path
+            );
+            assert!(
+                api_key::ALL_SCOPES.contains(&route.scope),
+                "{} asks for an unknown scope {}",
+                route.path,
+                route.scope
+            );
+        }
     }
 
     #[tokio::test]

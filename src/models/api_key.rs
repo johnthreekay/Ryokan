@@ -18,25 +18,28 @@
 //! ## Scopes
 //!
 //! Five scope strings define the vocabulary up front so it's stable
-//! from day one. Only `calendar` is wired in 1.7 (gates the iCal feed
-//! at `/api/calendar.ics`); the others are reserved for future
-//! consumers (Recyclarr-equivalent, etc.). See [`ALL_SCOPES`].
+//! from day one. Three are wired: `calendar` (the iCal feed at
+//! `/api/calendar.ics`), `library:read` (`GET /api/library/contains`)
+//! and `library:write` (`POST /api/library/add`). `search` is reserved
+//! for a future consumer (Recyclarr-equivalent, etc.). See
+//! [`ALL_SCOPES`].
 //!
 //! Scope semantics:
 //! - `calendar` — read-only access to the iCal feed.
 //! - `search` — read-only access to manual search.
-//! - `library:read` — read-only access to library state.
-//! - `library:write` — full library mutation.
-//! - `admin` — all-access; equivalent to holding every other scope.
+//! - `library:read` — read-only access to library state; whether a
+//!   series is in the library so far.
+//! - `library:write` — library mutation; adding a series so far.
+//! - `admin` — equivalent to holding every other scope. Not a session:
+//!   it opens the routes some scope opens, and no others.
 //!
 //! ## Auth model
 //!
-//! Endpoint wiring is **opt-in default-deny**: only routes explicitly
-//! tagged with [`require_scope`](crate::handlers::scoped_auth::require_scope)
-//! accept scoped-key auth. Untagged routes stay cookie-only — same
-//! shape as today, no behavior change. This deliberately ducks the
-//! cookie-OR-key composition problem until we have a dual-mode
-//! endpoint to design against.
+//! Endpoint wiring is **opt-in default-deny**: a route takes a scoped
+//! key only with a per-scope middleware on it or a row in
+//! [`KEYED_ROUTES`](crate::handlers::scoped_auth::KEYED_ROUTES), the
+//! list of cookie routes that answer a key too. Every other route
+//! stays cookie-only.
 
 use sqlx::{Row, SqlitePool};
 

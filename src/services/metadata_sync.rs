@@ -126,6 +126,15 @@ async fn fetch_live_detail(
     .await
 }
 
+/// The MAL side of the provider chain for an entry known by its MAL id
+/// alone: the MAL provider, then Kitsu through its MAL mapping. Never
+/// AniList and never a title search, so the answer is the entry with
+/// that id or an error. For an add that names a MAL id
+/// (`library_add::look_up`).
+pub async fn fetch_detail_by_mal_id(mal_id: i64) -> Result<anilist::AnimeDetail, String> {
+    fetch_live_detail_for_ids(-mal_id, Some(mal_id), &[], None, true).await
+}
+
 async fn fetch_live_detail_for_ids(
     provider_id: i64,
     mal_id: Option<i64>,

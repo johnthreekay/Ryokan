@@ -1222,6 +1222,326 @@ mod crud_ci {
     }
 }
 
+// ─── library_contains ─────────────────────────────────────────
+mod library_contains_route {
+    use super::super::*;
+    use crate::models::api_key;
+    use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::get;
+    use axum::{Router, middleware};
+    use tower::ServiceExt;
+
+    /// A row with both ids, or (`anilist_id` at or below 0) the row the
+    /// Add New page makes from a MyAnimeList result.
+    async fn seed(db: &sqlx::SqlitePool, anilist_id: i64, mal_id: i64, title: &str) -> i64 {
+        let id = seed_series(db, anilist_id, title).await;
+        sqlx::query("UPDATE series SET mal_id = ? WHERE id = ?")
+            .bind(mal_id)
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn ask(
+        state: &AppState,
+        anilist_id: Option<i64>,
+        mal_id: Option<i64>,
+    ) -> Result<LibraryContains, StatusCode> {
+        library_contains(
+            State(state.clone()),
+            Query(LibraryContainsQuery { anilist_id, mal_id }),
+        )
+        .await
+        .map(|Json(answer)| answer)
+        .map_err(|(status, _)| status)
+    }
+
+    #[tokio::test]
+    async fn answers_by_anilist_id_for_a_series_that_is_there_and_one_that_is_not() {
+        let db = in_memory_pool().await;
+        let id = seed(&db, 154587, 52991, "Sousou no Frieren").await;
+        let state = build_test_app_state(db, None);
+
+        let hit = ask(&state, Some(154587), None).await.unwrap();
+        assert!(hit.in_library);
+        assert_eq!(hit.id, Some(id));
+        assert_eq!(hit.anilist_id, Some(154587));
+        assert_eq!(hit.mal_id, Some(52991));
+        assert_eq!(hit.title.as_deref(), Some("Sousou no Frieren"));
+
+        let miss = ask(&state, Some(21), None).await.unwrap();
+        assert!(!miss.in_library);
+        assert_eq!(miss.id, None);
+        assert_eq!(miss.anilist_id, Some(21), "the id that was asked about");
+        assert_eq!(miss.mal_id, None);
+        assert_eq!(miss.title, None);
+    }
+
+    #[tokio::test]
+    async fn answers_by_mal_id_for_an_anilist_series_and_for_a_mal_only_one() {
+        let db = in_memory_pool().await;
+        let frieren = seed(&db, 154587, 52991, "Sousou no Frieren").await;
+        let mal_only = seed(&db, -31886, 31886, "Dropout").await;
+        let state = build_test_app_state(db, None);
+
+        let hit = ask(&state, None, Some(52991)).await.unwrap();
+        assert_eq!(hit.id, Some(frieren));
+        assert_eq!(hit.anilist_id, Some(154587));
+
+        let hit = ask(&state, None, Some(31886)).await.unwrap();
+        assert!(hit.in_library);
+        assert_eq!(hit.id, Some(mal_only));
+        assert_eq!(
+            hit.anilist_id, None,
+            "the stored -mal_id is Ryokan's own, not an AniList id"
+        );
+        assert_eq!(hit.mal_id, Some(31886));
+
+        let miss = ask(&state, None, Some(1)).await.unwrap();
+        assert!(!miss.in_library);
+        assert_eq!(miss.mal_id, Some(1));
+        assert_eq!(miss.anilist_id, None);
+    }
+
+    /// With both ids the answer is the one an add would act on
+    /// (`series::upsert`): the AniList id decides, and the MAL id finds
+    /// only the same series held under MyAnimeList alone. Another
+    /// AniList entry of that MAL id is a different series (#292).
+    #[tokio::test]
+    async fn both_ids_answer_what_an_add_would_find() {
+        let db = in_memory_pool().await;
+        let mal_only = seed(&db, -31886, 31886, "Dropout").await;
+        seed(&db, 170101, 61469, "Steel Ball Run 1st STAGE").await;
+        let state = build_test_app_state(db, None);
+
+        let promoted = ask(&state, Some(21701), Some(31886)).await.unwrap();
+        assert!(promoted.in_library, "an add would promote this row");
+        assert_eq!(promoted.id, Some(mal_only));
+
+        let sibling = ask(&state, Some(170102), Some(61469)).await.unwrap();
+        assert!(
+            !sibling.in_library,
+            "the other part of a split MAL entry is not this series"
+        );
+        assert_eq!(sibling.anilist_id, Some(170102));
+        assert_eq!(sibling.mal_id, Some(61469));
+
+        let own = ask(&state, Some(170101), Some(61469)).await.unwrap();
+        assert!(own.in_library);
+    }
+
+    #[tokio::test]
+    async fn an_id_is_needed_and_has_to_be_above_zero() {
+        let db = in_memory_pool().await;
+        seed(&db, -31886, 31886, "Dropout").await;
+        let state = build_test_app_state(db, None);
+        assert_eq!(
+            ask(&state, None, None).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        for (anilist_id, mal_id) in [
+            (Some(0), None),
+            (None, Some(0)),
+            (Some(154587), Some(-1)),
+            // The stored sentinel is not an id anyone may ask by.
+            (Some(-31886), None),
+        ] {
+            assert_eq!(
+                ask(&state, anilist_id, mal_id).await.unwrap_err(),
+                StatusCode::BAD_REQUEST,
+                "{anilist_id:?} {mal_id:?}"
+            );
+        }
+    }
+
+    /// The request a script sends, through the auth layer the route
+    /// sits behind: no cookie, the key in the query beside the id.
+    /// Both outcomes are a 200 with the answer in the body.
+    #[tokio::test]
+    async fn a_script_asks_with_its_key_beside_the_id() {
+        let db = in_memory_pool().await;
+        seed(&db, 154587, 52991, "Sousou no Frieren").await;
+        let (_, key) = api_key::create(&db, "script", &["library:read".to_string()])
+            .await
+            .unwrap();
+        let state = build_test_app_state(db, None);
+        let app = Router::new()
+            .route("/api/library/contains", get(library_contains))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                crate::handlers::auth::require_auth,
+            ))
+            .with_state(state);
+        let ask = |query: String| {
+            let app = app.clone();
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/library/contains?{query}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+
+        let (status, body) = ask(format!("anilist_id=154587&apikey={key}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["in_library"], true);
+        assert_eq!(json["title"], "Sousou no Frieren");
+        assert_eq!(json["mal_id"], 52991);
+
+        let (status, body) = ask(format!("apikey={key}&mal_id=52991")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["in_library"], true);
+        assert_eq!(json["anilist_id"], 154587);
+
+        let (status, body) = ask(format!("apikey={key}&anilist_id=21")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["in_library"], false);
+        assert_eq!(json["id"], serde_json::Value::Null);
+
+        let (status, _) = ask(format!("apikey={key}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "no id to look for");
+        let (status, _) = ask(format!("anilist_id=frieren&apikey={key}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+// ─── The two bodies of POST /api/library/add ──────────────────
+mod add_body {
+    use super::super::*;
+    use crate::test_support::{build_test_app_state, count_series, in_memory_pool};
+
+    fn form(body: serde_json::Value) -> AddSeriesForm {
+        serde_json::from_value(body).expect("an add body")
+    }
+
+    fn details() -> serde_json::Value {
+        serde_json::json!({
+            "anilist_id": 154587,
+            "mal_id": 52991,
+            "title": "Sousou no Frieren",
+            "title_romaji": "Sousou no Frieren",
+            "title_english": "Frieren: Beyond Journey's End",
+            "title_native": "葬送のフリーレン",
+            "cover_url": "https://example/cover.jpg",
+            "format": "TV",
+            "status": "FINISHED",
+            "episodes": 28,
+            "season_year": 2023,
+        })
+    }
+
+    #[test]
+    fn an_id_alone_is_a_lookup() {
+        for (body, expected) in [
+            (
+                serde_json::json!({ "anilist_id": 154587 }),
+                (Some(154587), None),
+            ),
+            (serde_json::json!({ "mal_id": 52991 }), (None, Some(52991))),
+            (
+                serde_json::json!({ "anilist_id": 154587, "mal_id": 52991, "monitor_mode": "all" }),
+                (Some(154587), Some(52991)),
+            ),
+            // Nothing at all is still "by id"; the lookup refuses it.
+            (serde_json::json!({}), (None, None)),
+        ] {
+            let form = form(body);
+            match form.body() {
+                Ok(AddBody::ById { anilist_id, mal_id }) => {
+                    assert_eq!((anilist_id, mal_id), expected)
+                }
+                _ => panic!("expected a lookup for {expected:?}"),
+            }
+        }
+    }
+
+    /// What the Add New page sends is stored as sent, the id it uses
+    /// for a MyAnimeList result included.
+    #[test]
+    fn the_full_details_are_used_as_sent() {
+        let form = form(details());
+        let Ok(AddBody::Details(core)) = form.body() else {
+            panic!("expected the details");
+        };
+        assert_eq!(core.anilist_id, 154587);
+        assert_eq!(core.mal_id, Some(52991));
+        assert_eq!(core.title, "Sousou no Frieren");
+        assert_eq!(core.format, "TV");
+        assert_eq!(core.episodes, Some(28));
+
+        let mut mal_card = details();
+        mal_card["anilist_id"] = serde_json::json!(-52991);
+        let form = self::form(mal_card);
+        let Ok(AddBody::Details(core)) = form.body() else {
+            panic!("expected the details");
+        };
+        assert_eq!(core.anilist_id, -52991);
+    }
+
+    /// Some of the details is neither body. It used to fail on the
+    /// missing field; taken as sent it would store blanks.
+    #[test]
+    fn some_of_the_details_is_refused() {
+        for missing in [
+            "title",
+            "title_romaji",
+            "title_english",
+            "title_native",
+            "cover_url",
+            "format",
+            "status",
+            "anilist_id",
+        ] {
+            let mut body = details();
+            body.as_object_mut().unwrap().remove(missing);
+            assert!(form(body).body().is_err(), "without {missing}");
+        }
+        let only_a_title = serde_json::json!({ "anilist_id": 154587, "title": "Frieren" });
+        assert!(form(only_a_title).body().is_err());
+    }
+
+    /// The refusals that need no provider, through the handler: nothing
+    /// is written and nothing is fetched.
+    #[tokio::test]
+    async fn a_body_the_handler_cannot_use_is_a_400_and_adds_nothing() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({ "monitor_mode": "all" }),
+            serde_json::json!({ "anilist_id": 0 }),
+            serde_json::json!({ "anilist_id": -52991 }),
+            serde_json::json!({ "mal_id": -1 }),
+            serde_json::json!({ "anilist_id": 154587, "title": "Frieren" }),
+            serde_json::json!({ "anilist_id": 154587, "monitor_mode": "everything" }),
+        ] {
+            let shown = body.to_string();
+            let Err((status, _)) = add_series(State(state.clone()), Json(form(body))).await else {
+                panic!("{shown} was accepted");
+            };
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{shown}");
+        }
+        assert_eq!(count_series(&db).await, 0);
+    }
+}
+
 // ─── remove_series path-safety + cleanup integrity ────────────
 //
 // Mutation-testing audit (mutants.out.pre-pull) flagged the

@@ -25,7 +25,7 @@ OWASP "Verifying Origin With Standard Headers" — `verify_same_origin` (and `ve
 Acceptable-hosts set is built from the `Host` header plus, when `RYOKAN_TRUSTED_PROXY` is on, `X-Forwarded-Host` (covers reverse-proxy-terminates-the-public-host case where browser sends public host in Origin but backend sees proxy's internal host).
 
 Two layers run the check:
-- `require_auth` applies it to state-changing methods on authenticated routes.
+- `require_auth` applies it to state-changing methods on authenticated routes (not to a request it answers by scoped key, see "Scoped keys on cookie routes").
 - `csrf_public` wraps unauthenticated `/login` and `/setup` POSTs so those endpoints aren't cross-origin-forgeable either.
 
 **Missing both Origin and Referer → reject.**
@@ -61,6 +61,14 @@ Usernames are passed through `sanitize_for_log()` (strip control chars, cap at 6
 ## One admin, even under concurrent setup
 
 `setup_submit` refuses a username over `MAX_USERNAME_CHARS` (100) or holding control characters, and logs it through `sanitize_for_log` like `login_submit` does. `setup_submit` creates the account through `models::user::create_first_user`, an `INSERT ... SELECT ... WHERE NOT EXISTS (SELECT 1 FROM users)`, never `create_user`. Its `has_users` gate runs before the ~50ms bcrypt hash, so two submissions in flight at once both pass it; with a plain insert both landed and a second admin with a different username slipped in beside the first (`UNIQUE(username)` only catches a repeated name). The loser gets `Ok(None)`, an `Auth` warn line, and a redirect to `/login`. `create_user` stays for tests that seed users. `tests/setup.rs::concurrent_setup_posts_create_exactly_one_account` pins it.
+
+## Scoped keys on cookie routes
+
+Keys from Settings → API Keys (`models::api_key`, `handlers::scoped_auth`) are default-deny. A key opens a route only through a per-scope middleware (`require_calendar_scope` on `/api/calendar.ics`, a route no session reaches) or a row in `scoped_auth::KEYED_ROUTES`, the cookie routes a script may call too: `POST /api/library/add` with `library:write`, `GET /api/library/contains` with `library:read`. `admin` stands for every scope and for nothing more: it opens the routes some scope opens.
+
+`require_auth` starts with `scoped_auth::keyed_request_scope`. A request that shows a key (`X-Api-Key`, or `?apikey=`) on a keyed route and method goes to `check_scope` and is answered by the key alone: 401 for an unknown or disabled key, 403 without the scope, ahead of the setup redirect and with **no fallback to the cookie**. There is no same-origin check on that path: the check is for the cookie, which a browser attaches unasked, and a script sends neither Origin nor Referer. `host_check::apply` lets the same requests through by the same function, which is safe only because a made-up key ends in the 401, so keep both reading it. A request that shows no key is the session's, as before.
+
+Through 2.4.1 no cookie route read a key. The create form offered `library:write` and `admin` all the same, and a keyed `POST /api/library/add` got the redirect to `/login` whatever the scopes. A new row is a decision about what a key holder may do on that route, not a formality. `keyed_routes_are_routes_of_the_cookie_group` checks each row against `main.rs` (a path outside `protected_routes` would skip the host check with nothing checking the key), and `every_keyed_route_takes_its_own_scope_and_admin_and_no_other` runs each row against every scope.
 
 ## Sonarr/Radarr shim auth (out of scope)
 

@@ -70,9 +70,9 @@
                     <div class="api-keys-scope-tiles">
                         {# Each scope is a clickable tile wrapping a hidden
                            checkbox; the visual state follows :checked.
-                           "In use" tag flags the only currently-wired
-                           scope so users don't expect the others to do
-                           anything yet. #}
+                           A description says what the scope opens today
+                           (`scoped_auth::KEYED_ROUTES` and the calendar
+                           feed), not what it may open later. #}
                         <label class="api-keys-scope-tile">
                             <input type="checkbox" name="scope" value="calendar">
                             <span class="api-keys-scope-tile-body">
@@ -100,7 +100,7 @@
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 014 4v14a3 3 0 00-3-3H2z"/><path d="M22 3h-6a4 4 0 00-4 4v14a3 3 0 013-3h7z"/></svg>
                                     <code>library:read</code>
                                 </span>
-                                <span class="api-keys-scope-tile-desc">Read-only access to library state.</span>
+                                <span class="api-keys-scope-tile-desc">Check whether a series is in the library.</span>
                             </span>
                         </label>
                         <label class="api-keys-scope-tile">
@@ -110,7 +110,7 @@
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
                                     <code>library:write</code>
                                 </span>
-                                <span class="api-keys-scope-tile-desc">Full library mutation.</span>
+                                <span class="api-keys-scope-tile-desc">Add a series to the library.</span>
                             </span>
                         </label>
                         <label class="api-keys-scope-tile api-keys-scope-tile-admin">

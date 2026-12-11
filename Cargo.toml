@@ -103,6 +103,11 @@ path = "tests/manual_import_e2e.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "library_add_by_id_e2e"
+path = "tests/library_add_by_id_e2e.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "metadata_sync_e2e"
 path = "tests/metadata_sync_e2e.rs"
 required-features = ["test-support"]
