@@ -68,6 +68,11 @@ path = "tests/theme_tokens_audit.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "grab_paths_audit"
+path = "tests/grab_paths_audit.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "ui_macro_audit"
 path = "tests/ui_macro_audit.rs"
 required-features = ["test-support"]

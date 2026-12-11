@@ -560,15 +560,8 @@ pub async fn webhook_autobrr(
             crate::models::grabbed_torrents::set_source_url(&state.db, gid, &download_url).await;
     }
     if let Some(gid) = grab_id {
-        let respected = download_client::apply_indexer_seed_rules(
-            &state.db,
-            &*client,
-            &canonical_id,
-            indexer_id,
-        )
-        .await;
-        let _ =
-            grabbed_torrents::set_indexer_attribution(&state.db, gid, indexer_id, respected).await;
+        download_client::stamp_seed_rules(&state.db, &*client, gid, &canonical_id, indexer_id)
+            .await;
         // Stamp the client this grab landed on so post-processing
         // routes `list_scoped` / `get_files` to the same place. NULL
         // would force fall-through to the current default — wrong

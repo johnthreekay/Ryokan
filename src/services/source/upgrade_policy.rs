@@ -179,6 +179,9 @@ pub enum UpgradeRejection {
     FormatIncrementNotMet,
     /// The existing side has no release title to score.
     FormatScoreUnknown,
+    /// The release comes from an indexer marked as a private tracker
+    /// and the series does not allow upgrades from those.
+    PrivateTracker,
 }
 
 impl UpgradeRejection {
@@ -186,6 +189,10 @@ impl UpgradeRejection {
     pub fn message(self) -> String {
         match self {
             Self::SeriesUpgradesOff => "Upgrades are turned off for this series".to_string(),
+            Self::PrivateTracker => {
+                "The release is from a private tracker, which this series does not take upgrades from"
+                    .to_string()
+            }
             Self::ExistingUnclassified => "Existing file quality is unknown".to_string(),
             Self::Pinned => "Existing file is pinned".to_string(),
             Self::SpanNotCovered => {

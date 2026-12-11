@@ -206,6 +206,23 @@ pub async fn rss_categories_for_library(db: &sqlx::SqlitePool) -> Vec<i32> {
     rss_categories(series.iter().map(|s| (s.format.as_str(), s.is_adult)))
 }
 
+/// The ids of the indexers marked as private trackers, from the cache.
+/// An automatic upgrade does not come from one of these unless the
+/// series allows it (`series.allow_pt_upgrades`): replacing a file a
+/// tracker is still counting ratio on is how a hit-and-run happens.
+/// Asked by every automatic upgrade path, the daily upgrade search, the
+/// series and Wanted searches' upgrade targets, and RSS; a first grab
+/// of a missing episode and anything picked by hand are not upgrades
+/// and never ask.
+pub async fn private_tracker_ids(cache: &crate::IndexerCache) -> std::collections::HashSet<i64> {
+    let snapshot = cache.read().await.clone();
+    snapshot
+        .iter()
+        .filter(|indexer| indexer.is_private_tracker())
+        .map(|indexer| indexer.id())
+        .collect()
+}
+
 /// Default per-indexer search timeout when the row's
 /// `request_timeout_secs` is NULL. Decision #7 — tighter than
 /// Sonarr's 100s default because Ryokan's interactive search

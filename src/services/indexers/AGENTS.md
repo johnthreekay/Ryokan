@@ -40,6 +40,12 @@ The Nyaa-description-body signal is unavailable here; classification degrades to
 
 `Arc<RwLock<Arc<Vec<Arc<dyn Indexer>>>>>` — same swap-on-write shape as `CompiledCfCache`. Rebuilt by Settings → Indexers add/edit/delete handlers. The inner `Arc<Vec<_>>` is cheap-cloned out under read lock so the search hot path runs lock-free; this avoids rebuilding `reqwest::Client` instances per fan-out.
 
+## What only a torrent has
+
+`min_seeders`, `seed_ratio`, `seed_time_minutes` and `is_private_tracker` mean nothing for a newznab row, and the indexer dialog hides their rows while the type is newznab (`data-indexer-torrent-only`; the fields are still posted). `apply_min_seeders` therefore skips a newznab row: a usenet item has no seeders attribute and parses as 0, and a blank field saves as 1, so any floor dropped every result. `priority` is not a search order or a score: when two indexers list the same release (`dedup`), the lower number's copy is kept.
+
+**`is_private_tracker` is asked through `indexers::private_tracker_ids`, by every automatic upgrade path**: the daily upgrade search, the series and Wanted searches' upgrade targets (`UpgradeContext.allow_pt_upgrades` in the search handler) and RSS (`UpgradeGate.private_tracker_blocked`). Each skips a find from a private tracker unless the series has `allow_pt_upgrades` (`UpgradeRejection::PrivateTracker`); the chosen release is judged, with no fall-back to the next one. Only the daily search asked until 2026-12. A missing episode's first grab and anything picked by hand are not upgrades and are never asked about.
+
 ## Per-indexer download client pin
 
 Each indexer row carries an optional `download_client_id`. Resolution chain at grab time (`AppState::client_for_indexer_with_id`): pin → per-protocol default (torznab → torrent default; newznab → usenet default) → torrent fallback. Deep dive in root AGENTS.md under "Download-client routing."

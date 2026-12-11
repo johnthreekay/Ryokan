@@ -936,6 +936,10 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     // policy, and the Custom Format cutoff / increment, read once per
     // sync. `now_secs` anchors the RSS revision window.
     let policy = source::UpgradePolicy::from_config(&cfg);
+    // The private trackers' ids, for the upgrade gate: RSS replaced a
+    // file from one whatever the series' own box said, which only the
+    // daily upgrade search honored.
+    let private_trackers = crate::services::indexers::private_tracker_ids(&state.indexers).await;
     let now_secs = crate::services::datetime::now_unix();
 
     let mut items_seen = 0;
@@ -1238,6 +1242,8 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         );
         let gate = UpgradeGate {
             series_allows_upgrades: found.series.allow_upgrades,
+            private_tracker_blocked: !found.series.allow_pt_upgrades
+                && matches!(&item.source, RssSource::Indexer { id, .. } if private_trackers.contains(id)),
             policy: &policy,
             cfs: &cfs,
             now_secs,
@@ -1616,6 +1622,20 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                         &state.db,
                         gid,
                         Some(dispatch_client_id),
+                    )
+                    .await;
+                    // The source indexer's seed rules, as on every grab
+                    // path. Nyaa and a direct feed have no indexer row.
+                    let source_indexer = match &cand.item.source {
+                        RssSource::Indexer { id, .. } => Some(*id),
+                        RssSource::Nyaa | RssSource::UserFeed { .. } => None,
+                    };
+                    crate::services::download_client::stamp_seed_rules(
+                        &state.db,
+                        &*client,
+                        gid,
+                        &canonical_id,
+                        source_indexer,
                     )
                     .await;
                     // Issue #118 — fire `Grabbed`. RSS path doesn't
@@ -2167,6 +2187,11 @@ pub(crate) struct UpgradeGate<'a> {
     /// The series' Upgrades switch. Off, RSS takes only missing
     /// episodes, as the daily upgrade sweep and the series search do.
     pub series_allows_upgrades: bool,
+    /// The item is from an indexer marked as a private tracker and the
+    /// series does not take upgrades from those
+    /// (`series.allow_pt_upgrades`). A missing episode is still taken:
+    /// only replacing a file is an upgrade.
+    pub private_tracker_blocked: bool,
     pub policy: &'a source::UpgradePolicy,
     pub cfs: &'a [crate::services::custom_formats::CompiledCustomFormat],
     /// Unix seconds "now", for the file-age window.
@@ -2401,6 +2426,9 @@ fn episode_is_upgradeable(
     };
     if !gate.series_allows_upgrades {
         return Err(source::UpgradeRejection::SeriesUpgradesOff);
+    }
+    if gate.private_tracker_blocked {
+        return Err(source::UpgradeRejection::PrivateTracker);
     }
     // A multi-episode file (issue #246) is only replaced by a release
     // that covers every episode it holds; the import would otherwise

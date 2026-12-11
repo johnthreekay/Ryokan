@@ -776,6 +776,16 @@ pub async fn search_batch_releases(
                         Some(dispatch_client_id),
                     )
                     .await;
+                    // The source indexer's seed rules, as on every grab
+                    // path.
+                    crate::services::download_client::stamp_seed_rules(
+                        &state.db,
+                        &*qbit,
+                        gid,
+                        &result.info_hash,
+                        result.indexer_id,
+                    )
+                    .await;
                     // Issue #118 — fire `Grabbed` on the interactive
                     // batch auto-grab path. Same context shape as
                     // auto_search (indexer + score + client_kind).

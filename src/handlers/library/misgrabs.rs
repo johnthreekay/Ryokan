@@ -262,11 +262,16 @@ pub async fn restore_misgrab(
     }
     let _ = grabbed_torrents::unblock_by_hash(db, &row.hash, new_id, Some(row.series_id)).await;
     let _ = grabbed_torrents::set_download_client(db, new_id, row.download_client_id).await;
-    let _ = grabbed_torrents::set_indexer_attribution(
+    // The re-added torrent is a new one to the client: it gets the
+    // indexer's seed rules again. Carrying the old row's flag over said
+    // "the client stops this one itself" of a torrent nobody had given
+    // a limit to.
+    crate::services::download_client::stamp_seed_rules(
         db,
+        &*client,
         new_id,
+        &row.hash,
         row.indexer_id,
-        row.respect_seed_rules,
     )
     .await;
     let _ = grabbed_torrents::set_source_url(db, new_id, &url).await;

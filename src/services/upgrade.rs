@@ -144,21 +144,12 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     // pick replace an identical file for score. The seed and the
     // scoring of the search itself still consult SeaDex.
 
-    // Issue #28 — snapshot the set of PT indexer IDs once per
-    // sweep so the per-series PT-upgrade gate doesn't re-read the
-    // IndexerCache (or hit the DB) on every result. The set is used
-    // to skip an upgrade candidate when the source indexer is private
-    // and the series hasn't opted in via `allow_pt_upgrades`. Empty
-    // when the user has zero PT indexers configured — the gate then
-    // never fires.
-    let pt_indexer_ids: HashSet<i64> = {
-        let snapshot = state.indexers.read().await.clone();
-        snapshot
-            .iter()
-            .filter(|i| i.is_private_tracker())
-            .map(|i| i.id())
-            .collect()
-    };
+    // Issue #28 — the private trackers' ids, read once a sweep. An
+    // upgrade is not taken from one unless the series allows it
+    // (`allow_pt_upgrades`); empty when none is marked private, and
+    // the rule then never fires. The series and Wanted searches and RSS
+    // ask the same list (`indexers::private_tracker_ids`).
+    let pt_indexer_ids = crate::services::indexers::private_tracker_ids(&state.indexers).await;
 
     logger::info(
         &state.db,
@@ -540,6 +531,16 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             &state.db,
                             gid,
                             Some(dispatch_client_id),
+                        )
+                        .await;
+                        // The source indexer's seed rules, as on every
+                        // grab path.
+                        crate::services::download_client::stamp_seed_rules(
+                            &state.db,
+                            &*client,
+                            gid,
+                            &canonical_id,
+                            result.indexer_id,
                         )
                         .await;
                         // Issue #118 — fire `Grabbed` for upgrade-sweep

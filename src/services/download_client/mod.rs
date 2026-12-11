@@ -350,6 +350,12 @@ pub async fn apply_indexer_seed_rules(
         Ok(Some(r)) => r,
         _ => return false,
     };
+    // Usenet has nothing to seed. A newznab row can still hold values
+    // from before the indexer dialog hid these fields for its type, and
+    // the flag they would set keeps Ryokan from ever removing the job.
+    if row.kind == crate::models::indexers::KIND_NEWZNAB {
+        return false;
+    }
     let rules = SeedRules::from_indexer_row(&row);
     if rules.is_empty() {
         return false;
@@ -364,6 +370,34 @@ pub async fn apply_indexer_seed_rules(
         .await;
     }
     true
+}
+
+/// What every grab path does once the client has taken a release and
+/// its row is written: hand the client the source indexer's seed rules
+/// ([`apply_indexer_seed_rules`]) and stamp the indexer and the
+/// `respect_seed_rules` flag on the row
+/// (`grabbed_torrents::set_indexer_attribution`). Returns the flag.
+///
+/// One function, because the two steps were written out at only two of
+/// the grab paths (the automatic search and the autobrr webhook). RSS,
+/// the interactive grabs, the file picker, the upgrade search and
+/// misgrab Restore added the same indexer's release with no rules and
+/// no flag, so a ratio set on a private tracker's indexer held or did
+/// not depending on which path happened to grab. A new grab path calls
+/// this, never the two steps on its own.
+pub async fn stamp_seed_rules(
+    db: &sqlx::SqlitePool,
+    client: &dyn DownloadClient,
+    grab_id: i64,
+    info_hash: &str,
+    indexer_id: Option<i64>,
+) -> bool {
+    let respected = apply_indexer_seed_rules(db, client, info_hash, indexer_id).await;
+    let _ = crate::models::grabbed_torrents::set_indexer_attribution(
+        db, grab_id, indexer_id, respected,
+    )
+    .await;
+    respected
 }
 
 /// Outcome of an [`DownloadClient::add_torrent`] call.
@@ -823,6 +857,142 @@ pub fn compute_content_path(save_path: &str, files: &[DownloadFile]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One `set_seed_rules` call: the hash, the ratio, the minutes.
+    type SeedCall = (String, Option<f64>, Option<u64>);
+
+    /// A client that only remembers what it was told about seeding.
+    #[derive(Default)]
+    struct SeedRecorder {
+        rules: std::sync::Mutex<Vec<SeedCall>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DownloadClient for SeedRecorder {
+        async fn test(&self) -> Result<String, String> {
+            Ok("mock".into())
+        }
+        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
+            Ok(AddOutcome::Added)
+        }
+        async fn add_torrent_with_file_filter(
+            &self,
+            _url: &str,
+            _hash: &str,
+            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        ) -> Result<SelectiveOutcome, String> {
+            Ok(SelectiveOutcome::FullDownload)
+        }
+        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+            Ok(vec![])
+        }
+        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+            Ok(vec![])
+        }
+        async fn pause(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn resume(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+            Ok(())
+        }
+        async fn set_file_wanted(
+            &self,
+            _hash: &str,
+            _files: &[usize],
+            _wanted: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn sonarr_impl_name(&self) -> &'static str {
+            "QBittorrent"
+        }
+        fn protocol(&self) -> &'static str {
+            "torrent"
+        }
+        async fn set_seed_rules(&self, hash: &str, rules: SeedRules) -> Result<(), String> {
+            self.rules
+                .lock()
+                .unwrap()
+                .push((hash.to_string(), rules.ratio, rules.time_minutes));
+            Ok(())
+        }
+    }
+
+    /// The step every grab path ends on: the indexer's seed rules go to
+    /// the client, and the grab's row says where it came from and
+    /// whether the client was given a limit of its own (which keeps
+    /// Ryokan from removing the torrent itself).
+    #[tokio::test]
+    async fn a_grab_is_stamped_with_its_indexers_seed_rules() {
+        use crate::models::indexers::{IndexerForm, KIND_NEWZNAB, KIND_TORZNAB, insert};
+        let db = crate::test_support::in_memory_pool().await;
+        let series = crate::test_support::seed_series(&db, 1, "Show").await;
+        let indexer = |name: &'static str, kind: &'static str, ratio: Option<f64>| {
+            let db = db.clone();
+            async move {
+                insert(
+                    &db,
+                    IndexerForm {
+                        name,
+                        kind,
+                        url: "http://indexer.test/api",
+                        api_key: "key",
+                        priority: 25,
+                        enabled: true,
+                        is_private_tracker: false,
+                        seed_ratio: ratio,
+                        seed_time_minutes: ratio.map(|_| 90),
+                        min_seeders: 0,
+                        request_timeout_secs: None,
+                        download_client_id: None,
+                        rss_enabled: false,
+                        categories: "",
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let tracker = indexer("tracker", KIND_TORZNAB, Some(1.5)).await;
+        let plain = indexer("plain", KIND_TORZNAB, None).await;
+        // A usenet row can hold values from before the dialog hid the
+        // fields for its type. There is nothing to seed, and the flag
+        // would keep Ryokan from ever removing the job.
+        let usenet = indexer("usenet", KIND_NEWZNAB, Some(1.5)).await;
+
+        let client = SeedRecorder::default();
+        let cases = [
+            ("a", Some(tracker), true),
+            ("b", Some(plain), false),
+            ("c", Some(usenet), false),
+            // Nyaa, a direct feed, a release with no indexer.
+            ("d", None, false),
+        ];
+        for (hash, indexer_id, expected) in cases {
+            let hash = hash.repeat(40);
+            let grab =
+                crate::test_support::seed_grabbed_torrent(&db, series, &hash, "name", &[1]).await;
+            let respected = stamp_seed_rules(&db, &client, grab, &hash, indexer_id).await;
+            assert_eq!(respected, expected, "{indexer_id:?}");
+            let row: (Option<i64>, bool) = sqlx::query_as(
+                "SELECT indexer_id, respect_seed_rules FROM grabbed_torrents WHERE id = ?",
+            )
+            .bind(grab)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert_eq!(row, (indexer_id, expected), "the row for {indexer_id:?}");
+        }
+        // Only the tracker's torrent was given a limit, and it is the
+        // indexer's own.
+        assert_eq!(
+            *client.rules.lock().unwrap(),
+            vec![("a".repeat(40), Some(1.5), Some(90))]
+        );
+    }
 
     #[test]
     fn normalize_info_hash_accepts_only_v1_and_v2_hex() {

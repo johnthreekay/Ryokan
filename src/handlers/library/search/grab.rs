@@ -264,6 +264,17 @@ pub async fn grab_batch_result(
                 Some(dispatch_client_id),
             )
             .await;
+            // The source indexer's seed rules, as on every grab path:
+            // a release picked by hand is added to the same tracker's
+            // account as one grabbed automatically.
+            crate::services::download_client::stamp_seed_rules(
+                &state.db,
+                &*qbit,
+                gid,
+                &effective_hash,
+                indexer_id,
+            )
+            .await;
             // Issue #118 — fire `Grabbed` for the interactive batch
             // path. Episode number is the lowest in the parsed range
             // (matches the existing single-i32 contract on the event).
@@ -574,6 +585,17 @@ pub async fn grab_interactive_result(
                 &state.db,
                 gid,
                 Some(dispatch_client_id),
+            )
+            .await;
+            // The source indexer's seed rules, as on every grab path:
+            // a release picked by hand is added to the same tracker's
+            // account as one grabbed automatically.
+            crate::services::download_client::stamp_seed_rules(
+                &state.db,
+                &*qbit,
+                gid,
+                &effective_hash,
+                indexer_id,
             )
             .await;
             // Issue #118 — fire `Grabbed` for the interactive

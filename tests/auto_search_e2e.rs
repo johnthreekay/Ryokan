@@ -3006,3 +3006,141 @@ async fn the_episode_set_lists_refused_groups_last_within_each_episode() {
     assert!(hits[1].result.score > hits[0].result.score);
     unset_nyaa_base();
 }
+
+/// A torznab answer holding one release.
+fn torznab_feed(title: &str, info_hash: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<item>
+  <title>{title}</title>
+  <guid>guid-{info_hash}</guid>
+  <enclosure url="https://tracker.test/dl/{info_hash}.torrent" length="2000000000" type="application/x-bittorrent"/>
+  <torznab:attr name="seeders" value="20"/>
+  <torznab:attr name="leechers" value="2"/>
+  <torznab:attr name="infohash" value="{info_hash}"/>
+  <torznab:attr name="category" value="5070"/>
+</item>
+</channel>
+</rss>"#
+    )
+}
+
+#[tokio::test]
+async fn a_series_search_takes_no_upgrade_from_a_private_tracker_unless_the_series_allows_it() {
+    // The series' "Upgrades from private trackers" box was read by the
+    // daily upgrade search alone. The series page's search and the
+    // Wanted page's reach the same on-disk episodes through this
+    // handler, and replaced a file with a private tracker's release
+    // whatever the box said.
+    let _gate = ENV_LOCK.lock().await;
+    // Nyaa has nothing; the tracker has a BluRay of episode 1.
+    let nyaa = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&nyaa)
+        .await;
+    set_nyaa_base(&nyaa.uri());
+    let tracker = MockServer::start().await;
+    let hash = format!("{:040x}", 0x9400a);
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(torznab_feed(
+            "[Group] Tracker Show - 01 [BD 1080p].mkv",
+            &hash,
+        )))
+        .mount(&tracker)
+        .await;
+
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, 9400, "Tracker Show").await;
+    // Episode 1 is on disk below the cutoff: an upgrade target.
+    let media_root = tempfile::tempdir().unwrap();
+    let folder = media_root.path().join("Tracker Show");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Tracker Show - 01 (720p) [WEB].mkv"), b"x").unwrap();
+    let cfg = Config {
+        media_root: media_root.path().to_string_lossy().into_owned(),
+        cutoff_source: "bluray".into(),
+        cutoff_resolution: "1080".into(),
+        ..default_config()
+    };
+    ryokan::models::config::save_config(&state.db, &cfg)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, true)
+        .await
+        .unwrap();
+    // The tracker: private, with a ratio of its own.
+    let tracker_url = format!("{}/api", tracker.uri());
+    let indexer_id = ryokan::models::indexers::insert(
+        &state.db,
+        ryokan::models::indexers::IndexerForm {
+            name: "Tracker",
+            kind: ryokan::models::indexers::KIND_TORZNAB,
+            url: &tracker_url,
+            api_key: "key",
+            priority: 25,
+            enabled: true,
+            is_private_tracker: true,
+            seed_ratio: Some(2.0),
+            seed_time_minutes: None,
+            min_seeders: 0,
+            request_timeout_secs: Some(5),
+            download_client_id: None,
+            rss_enabled: false,
+            categories: "",
+        },
+    )
+    .await
+    .unwrap();
+    ryokan::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
+    let client = install_recording_default_torrent_client(&state).await;
+    let search = || async {
+        let axum::response::Json(report) = auto_search_series(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(series_id),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await
+        .expect("series search");
+        report
+    };
+
+    // The box is off, as it is for a new series: the file stays.
+    let report = search().await;
+    assert!(
+        report.grabbed.is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert!(
+        report.skipped.iter().any(|s| s.contains("private tracker")),
+        "the report says why: {report:?}"
+    );
+    assert!(client.add_calls().is_empty());
+
+    // Ticked: the same search takes it, and the grab carries the
+    // tracker's seed rules like any grab from that indexer.
+    ryokan::models::series::update_allow_pt_upgrades(&state.db, series_id, true)
+        .await
+        .unwrap();
+    let report = search().await;
+    assert_eq!(
+        report.grabbed.len(),
+        1,
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    let row: (Option<i64>, bool) =
+        sqlx::query_as("SELECT indexer_id, respect_seed_rules FROM grabbed_torrents")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(row, (Some(indexer_id), true));
+
+    unset_nyaa_base();
+}

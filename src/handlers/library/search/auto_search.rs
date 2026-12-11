@@ -173,6 +173,10 @@ pub(crate) struct UpgradeContext {
         std::collections::HashMap<i32, crate::services::source::ClassificationResult>,
     pub quality_tags: std::collections::HashMap<i32, episode_tags::EpisodeQualityTag>,
     pub disk_files: Vec<media::EpisodeFile>,
+    /// The series' "Upgrades from private trackers" box. Off, an
+    /// upgrade target's find from an indexer marked as a private
+    /// tracker is skipped, as the daily upgrade search skips it.
+    pub allow_pt_upgrades: bool,
 }
 
 /// Optional `?progress_id=<opaque>` query string the frontend appends to
@@ -342,6 +346,18 @@ async fn run_auto_search_targets_with_upgrades(
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .unwrap_or_default();
     let upgrade_policy = crate::services::source::UpgradePolicy::from_config(&cfg);
+    // The private trackers' ids, for the upgrade targets of a series
+    // that does not take upgrades from them. The daily upgrade search
+    // was the only path that asked: this one (the series page's search
+    // and the Wanted page's, which reach the same on-disk episodes)
+    // replaced a file from a private tracker whatever the series said.
+    // A missing episode's first grab is not an upgrade and is not
+    // asked about.
+    let private_trackers = if upgrades.classifications.is_empty() || upgrades.allow_pt_upgrades {
+        std::collections::HashSet::new()
+    } else {
+        crate::services::indexers::private_tracker_ids(&state.indexers).await
+    };
 
     let (_, _, detail) = resolve_series_context_by(&state.db, request_id, by_anilist)
         .await
@@ -544,6 +560,21 @@ async fn run_auto_search_targets_with_upgrades(
                 if let auto_search::SearchTarget::Episode(ep_num) = &target
                     && let Some(existing) = upgrades.classifications.get(ep_num)
                 {
+                    if result
+                        .indexer_id
+                        .is_some_and(|id| private_trackers.contains(&id))
+                    {
+                        let rejection = crate::services::source::UpgradeRejection::PrivateTracker;
+                        logger::debug(
+                            &state.db,
+                            LogCategory::AutoSearch,
+                            &format!("{}: skipped upgrade: {}", label, rejection),
+                            &result.title,
+                        )
+                        .await;
+                        skipped.push(format!("{}: {}", label, rejection));
+                        continue;
+                    }
                     match crate::services::upgrade::judge_release_for_episode(
                         &upgrade_policy,
                         &cfs,
@@ -808,19 +839,12 @@ async fn run_auto_search_targets_with_upgrades(
                             // existing path (no seed-rule call,
                             // respect_seed_rules stays 0).
                             if let Some(gid) = grab_id {
-                                let respected =
-                                    crate::services::download_client::apply_indexer_seed_rules(
-                                        &state.db,
-                                        &*qbit,
-                                        &effective_hash,
-                                        result.indexer_id,
-                                    )
-                                    .await;
-                                let _ = crate::models::grabbed_torrents::set_indexer_attribution(
+                                crate::services::download_client::stamp_seed_rules(
                                     &state.db,
+                                    &*qbit,
                                     gid,
+                                    &effective_hash,
                                     result.indexer_id,
-                                    respected,
                                 )
                                 .await;
                                 // Stamp the resolved download_client_id
@@ -1247,6 +1271,7 @@ pub async fn auto_search_series(
             .collect(),
         quality_tags,
         disk_files: existing_files,
+        allow_pt_upgrades: tracked.as_ref().is_some_and(|s| s.allow_pt_upgrades),
     };
     // Spawn as an independent task so the grab completes even if the client
     // disconnects. The spawned future is wrapped in `progress::scope` when a
