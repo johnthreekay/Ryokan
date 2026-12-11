@@ -666,6 +666,35 @@ pub async fn aired_episode_counts(db: &SqlitePool) -> Result<HashMap<i64, i64>, 
     Ok(rows.into_iter().collect())
 }
 
+/// How many of a series' episodes have aired, for the library card's
+/// "have / aired" and the Wanted page's missing list: the one rule both
+/// read. `counted` is `aired_episode_counts`' answer for the series,
+/// `total` its episode count (0 when unknown).
+///
+/// A series that has ended has aired every episode it has, whatever
+/// the cached episode list carries dates for, which is what the series
+/// page already says of an undated episode. The list can be shorter
+/// than the count: MAL files Suzumiya Haruhi no Yuuutsu (2009) as its
+/// 14 new episodes and AniList as all 28, so 14 rows were dated, the
+/// card read "28 / 14" beside a series page saying 28 / 28, and Wanted
+/// never listed episodes 15 to 28. The statuses are the three
+/// `AnimeDetail::is_finished` takes.
+///
+/// Otherwise the count, when there is one. With none, an unreleased
+/// series has aired nothing and anything else counts against its total
+/// (honest for a series whose provider gave no dates at all).
+pub fn aired_bound(status: &str, total: i64, counted: Option<i64>) -> i64 {
+    let ended = matches!(status, "FINISHED" | "FINISHED_AIRING" | "CANCELLED");
+    if ended && total > 0 {
+        return total;
+    }
+    match counted {
+        Some(n) if n > 0 => n,
+        _ if status == "NOT_YET_RELEASED" => 0,
+        _ => total,
+    }
+}
+
 /// The dated half of the aired count: see `aired_episode_counts`.
 const DATED_AIRED: &str = "episode_number >= 1
                AND length(aired) >= 10
@@ -1054,5 +1083,31 @@ mod tests {
         }
         assert_eq!(scheduled_aired_bound(&db, 3).await.expect("bound"), Some(0));
         assert_eq!(scheduled_aired_bound(&db, 4).await.expect("bound"), None);
+    }
+
+    /// The bound the library card and the Wanted page count against. An
+    /// ended series has aired every episode it has: MAL's list for
+    /// Suzumiya Haruhi no Yuuutsu (2009) dates 14 of AniList's 28, and
+    /// the card read "28 / 14".
+    #[test]
+    fn an_ended_series_has_aired_every_episode_it_has() {
+        for status in ["FINISHED", "FINISHED_AIRING", "CANCELLED"] {
+            assert_eq!(aired_bound(status, 28, Some(14)), 28, "{status}");
+            assert_eq!(aired_bound(status, 28, None), 28, "{status}");
+        }
+        // A list longer than the count adds no episode the series page
+        // has no row for.
+        assert_eq!(aired_bound("FINISHED", 12, Some(13)), 12);
+        // No count known: the dated rows are all there is to go by.
+        assert_eq!(aired_bound("FINISHED", 0, Some(14)), 14);
+        assert_eq!(aired_bound("FINISHED", 0, None), 0);
+        // Still airing: what has aired so far, never the whole run.
+        assert_eq!(aired_bound("RELEASING", 28, Some(14)), 14);
+        assert_eq!(aired_bound("HIATUS", 28, Some(14)), 14);
+        // Nothing dated and no schedule: the total, except before the
+        // first episode.
+        assert_eq!(aired_bound("RELEASING", 12, None), 12);
+        assert_eq!(aired_bound("NOT_YET_RELEASED", 12, None), 0);
+        assert_eq!(aired_bound("NOT_YET_RELEASED", 12, Some(2)), 2);
     }
 }

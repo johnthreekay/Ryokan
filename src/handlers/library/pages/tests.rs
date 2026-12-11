@@ -1004,6 +1004,65 @@ async fn missing_goes_by_monitored_episodes_whatever_the_bar_shows() {
     );
 }
 
+/// A card counts against every episode of an ended series, dated in the
+/// cached episode list or not. MAL lists Suzumiya Haruhi no Yuuutsu
+/// (2009) as 14 episodes and AniList as 28, so 14 rows had dates: with
+/// all 28 here the card read "28 of 14", and with none here only 14
+/// counted as missing. A series still airing keeps going by its dates.
+#[tokio::test]
+async fn an_ended_series_card_counts_every_episode_dated_or_not() {
+    let db = crate::test_support::in_memory_pool().await;
+    let everything: Vec<i32> = (1..=28).collect();
+    let complete = seed_counted(&db, 1, "All Here", Some(28), "FINISHED", &[]).await;
+    let absent = seed_counted(&db, 2, "None Here", Some(28), "FINISHED", &everything).await;
+    let airing = seed_counted(&db, 3, "Still Airing", Some(28), "RELEASING", &[]).await;
+    for id in [complete, absent, airing] {
+        for ep in 1..=28 {
+            sqlx::query(
+                "INSERT INTO series_episode_metadata (series_id, episode_number, aired, source)
+                 VALUES (?, ?, ?, 'jikan')",
+            )
+            .bind(id)
+            .bind(ep)
+            .bind(if ep <= 14 { "2009-05-22" } else { "" })
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    }
+    for (id, last) in [(complete, 28), (airing, 14)] {
+        for ep in 1..=last {
+            crate::models::episode_tags::record_grab(
+                &db,
+                id,
+                ep,
+                &crate::services::source::ClassificationResult::unknown(),
+                "[Group] Show",
+                "Group",
+                0,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let here: Vec<i32> = (1..=last).collect();
+        crate::models::episode_tags::mark_completed(&db, id, &here)
+            .await
+            .unwrap();
+    }
+    let state = crate::test_support::build_test_app_state(db, None);
+    let page = library_filtered(&state, "").await;
+    assert!(page.contains("Ended: all 28 episodes downloaded"), "{page}");
+    assert!(
+        page.contains("Missing episodes, monitored: 0 of 28 aired episodes downloaded"),
+        "{page}"
+    );
+    assert!(
+        page.contains("Continuing: all 14 aired episodes downloaded"),
+        "{page}"
+    );
+}
+
 /// A finished series no provider has given an episode count for has
 /// nothing to count against. The bar said "Ended: all 0 episodes
 /// downloaded", in green, with nothing on disk.

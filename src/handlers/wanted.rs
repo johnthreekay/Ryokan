@@ -116,11 +116,7 @@ pub fn build_missing_rows(
             continue;
         };
         let total = i64::from(s.episodes.unwrap_or(0));
-        let bound = match aired.get(&s.id) {
-            Some(&n) if n > 0 => n,
-            _ if s.status == "NOT_YET_RELEASED" => 0,
-            _ => total,
-        };
+        let bound = local_metadata::aired_bound(&s.status, total, aired.get(&s.id).copied());
         if bound <= 0 {
             continue;
         }
@@ -701,6 +697,33 @@ mod tests {
             modified_secs: None,
             is_special: false,
         }
+    }
+
+    /// An ended series has aired all of its episodes, whichever of
+    /// them the cached list has dates for (`local_metadata::aired_bound`).
+    /// With 14 of 28 dated, episodes 15 to 28 were never listed here
+    /// while the series page called them missing.
+    #[test]
+    fn an_ended_series_wants_its_undated_episodes_too() {
+        let library = vec![
+            show(1, "all", Some(28), "FINISHED"),
+            show(2, "all", Some(28), "RELEASING"),
+        ];
+        let first_half = || (1..=14).map(|ep| file(ep, ep, Some(1))).collect::<Vec<_>>();
+        let disk = HashMap::from([(1, first_half()), (2, first_half())]);
+        let aired = HashMap::from([(1, 14), (2, 14)]);
+        let all = || (1..=28).collect::<HashSet<i32>>();
+        let monitored = HashMap::from([(1, all()), (2, all())]);
+        let rows = build_missing_rows(&library, &disk, &[], &aired, &monitored, "romaji");
+        let by_id: HashMap<i64, Vec<i32>> = rows
+            .iter()
+            .map(|r| (r.series_id, r.slots.iter().map(|s| s.episode).collect()))
+            .collect();
+        assert_eq!(by_id.get(&1), Some(&(15..=28).collect::<Vec<i32>>()));
+        assert!(
+            !by_id.contains_key(&2),
+            "a series still airing goes by what has aired: {by_id:?}"
+        );
     }
 
     #[test]

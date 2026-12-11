@@ -309,15 +309,9 @@ pub async fn index(
                 have.extend(eps);
             }
             let downloaded = have.len() as i64;
-            let aired = match aired_map.get(&s.id) {
-                Some(&n) if n > 0 => n,
-                // No cached air dates. NOT_YET_RELEASED genuinely has
-                // nothing aired; everything else counts against the
-                // total (exact for FINISHED, honest degradation for
-                // releasing series with sparse Jikan-fallback data).
-                _ if s.status == "NOT_YET_RELEASED" => 0,
-                _ => total,
-            };
+            // The Wanted page's bound too: one rule, in the model.
+            let aired =
+                local_metadata::aired_bound(&s.status, total, aired_map.get(&s.id).copied());
             let downloading = downloading_series.contains(&s.id);
             let pct = if aired > 0 {
                 (downloaded * 100 / aired).clamp(0, 100)

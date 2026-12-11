@@ -37,9 +37,9 @@ pub struct CardProgress {
     pub state: String,
     /// Distinct episodes on disk or with a completed grab tag.
     pub downloaded: i64,
-    /// Episodes aired so far (cached air dates <= today), falling
-    /// back to the total episode count when no air dates are cached
-    /// (honest fallback for Jikan-added series with sparse data).
+    /// Episodes aired so far: `local_metadata::aired_bound` (every
+    /// episode of an ended series; otherwise the cached air dates and
+    /// the airing schedule, or the total when neither says anything).
     pub aired: i64,
     /// Fill percentage, `downloaded / aired` clamped to 0..=100.
     pub pct: i64,
