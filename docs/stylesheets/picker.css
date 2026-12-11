@@ -1,13 +1,15 @@
-/* Stack picker (the form in docs/quick-start.md). Every color comes from the theme's own
-   tokens, so the form follows the light and dark schemes. */
+/* Stack picker (the form in docs/quick-start.md), in the app's own
+   recipes: its option tiles, its fields, its labels and its buttons.
+   Every color is one of the theme names ryokan.css sets, so the form
+   follows the light and dark schemes. */
 
 .stack-form {
-    margin: 1.2em 0;
-    font-size: 0.8rem;
+    margin: 20px 0;
+    font-size: 14px;
 }
 
 .sf-group {
-    margin: 0 0 1.4em;
+    margin: 0 0 24px;
 }
 
 .sf-head {
@@ -19,19 +21,20 @@
 }
 
 .sf-title {
-    font-family: 'Murecho', system-ui, sans-serif;
-    font-weight: 700;
-    font-size: 0.85rem;
-    color: var(--md-default-fg-color);
+    font-family: var(--font-display);
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text-bright);
 }
 
 .sf-sub {
-    font-size: 0.72rem;
-    color: var(--md-default-fg-color--light);
+    font-size: 13px;
+    color: var(--text-dim);
 }
 
-/* Option cards: the whole card is the label, the input sits in its
-   top right corner. */
+/* Option tiles: the whole tile is the label, the input sits in its
+   top right corner. A chosen one takes the accent's edge on a faint
+   block of it, like the open entry in the sidebar. */
 .sf-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
@@ -44,15 +47,15 @@
     flex-direction: column;
     gap: 2px;
     padding: 10px 34px 10px 12px;
-    border: 1px solid var(--md-default-fg-color--lighter);
-    border-radius: 8px;
-    background: var(--md-default-bg-color);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-card);
     cursor: pointer;
-    transition: border-color 0.12s, background-color 0.12s;
+    transition: border-color 0.15s, background-color 0.15s;
 }
 
 .sf-opt:hover {
-    border-color: var(--md-accent-fg-color);
+    border-color: var(--accent);
 }
 
 .sf-opt input {
@@ -60,46 +63,47 @@
     top: 12px;
     right: 12px;
     margin: 0;
-    accent-color: var(--md-accent-fg-color);
+    accent-color: var(--accent);
     cursor: pointer;
 }
 
 .sf-opt:has(input:checked) {
-    border-color: var(--md-accent-fg-color);
-    background: var(--md-accent-fg-color--transparent);
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg-card));
 }
 
 .sf-opt:has(input:focus-visible) {
-    outline: 2px solid var(--md-accent-fg-color);
+    outline: 2px solid var(--accent);
     outline-offset: 2px;
 }
 
 .sf-name {
+    font-size: 14px;
     font-weight: 600;
-    color: var(--md-default-fg-color);
+    color: var(--text-bright);
 }
 
 .sf-desc {
-    font-size: 0.68rem;
-    line-height: 1.35;
-    color: var(--md-default-fg-color--light);
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-dim);
 }
 
 /* Text fields: label above, help below. */
 .sf-fields {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
-    gap: 10px 12px;
+    gap: 12px;
 }
 
 .sf-grid + .sf-fields {
-    margin-top: 10px;
+    margin-top: 12px;
 }
 
 .sf-field {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
 }
 
 .sf-wide {
@@ -113,65 +117,69 @@
 }
 
 .sf-label {
+    font-size: 13px;
     font-weight: 600;
-    font-size: 0.72rem;
-    color: var(--md-default-fg-color);
+    color: var(--text);
 }
 
 .sf-field input {
     width: 100%;
+    height: 41px;
     box-sizing: border-box;
-    padding: 7px 10px;
-    border: 1px solid var(--md-default-fg-color--lighter);
-    border-radius: 6px;
-    background: var(--md-default-bg-color);
-    color: var(--md-default-fg-color);
-    font-family: var(--md-code-font-family);
-    font-size: 0.72rem;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    transition: border-color 0.15s;
 }
 
 .sf-field input:focus {
     outline: none;
-    border-color: var(--md-accent-fg-color);
+    border-color: var(--accent);
 }
 
 .sf-help {
-    font-size: 0.66rem;
-    color: var(--md-default-fg-color--light);
+    font-size: 12px;
+    color: var(--text-dim);
 }
 
-.sf-more {
-    margin: 0 0 1.4em;
-    border: 1px solid var(--md-default-fg-color--lightest);
-    border-radius: 8px;
+/* More options: a plain bordered box, not a note's lighter one, so the
+   tiles inside it still read as tiles. */
+.md-typeset.md-typeset details.sf-more {
+    margin: 0 0 24px;
     padding: 0 14px;
+    background: none;
 }
 
-.sf-more > summary {
-    padding: 10px 0;
-    font-weight: 600;
-    cursor: pointer;
-    color: var(--md-default-fg-color);
+.md-typeset.md-typeset details.sf-more > summary {
+    margin: 0 -14px;
 }
 
-.sf-more[open] > summary {
-    margin-bottom: 8px;
+.md-typeset.md-typeset details.sf-more[open] > summary {
+    margin-bottom: 4px;
 }
 
+/* What was picked: a caps label, then one label a pick. */
 .sf-summary {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 8px 12px;
     padding: 10px 14px;
-    border-radius: 8px;
-    background: var(--md-code-bg-color);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
 }
 
 .sf-summary-label {
+    font-size: 11px;
     font-weight: 600;
-    font-size: 0.72rem;
-    color: var(--md-default-fg-color--light);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-dim);
 }
 
 .sf-chips {
@@ -181,19 +189,39 @@
 }
 
 .sf-chip {
-    padding: 2px 10px;
-    border: 1px solid var(--md-accent-fg-color);
-    border-radius: 999px;
-    font-size: 0.7rem;
-    color: var(--md-default-fg-color);
+    padding: 0 7px;
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
+    color: var(--accent);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 20px;
 }
 
+/* A pick that cannot work: the app's notice, with the error mark. */
 .sf-error {
-    margin: 10px 0 0;
-    padding: 10px 14px;
-    border: 1px solid var(--md-accent-fg-color);
-    border-radius: 8px;
-    font-weight: 600;
+    position: relative;
+    margin: 12px 0 0;
+    padding: 12px 16px 12px 44px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+.sf-error::before {
+    content: '';
+    position: absolute;
+    top: 13px;
+    left: 14px;
+    width: 18px;
+    height: 18px;
+    background: var(--red);
+    -webkit-mask: var(--icon-error) center / contain no-repeat;
+    mask: var(--icon-error) center / contain no-repeat;
 }
 
 /* Generated output. */
@@ -202,27 +230,27 @@
     overflow: auto;
 }
 
-/* Copy buttons, in the site's own accent in both schemes (the theme's
-   .md-button is a different purple). */
+/* Copy buttons: the app's small secondary button. */
 .md-typeset .stack-copy {
     display: inline-block;
+    height: 32px;
     margin: 0 0 8px;
-    padding: 6px 16px;
-    border: 1px solid var(--md-accent-fg-color);
-    border-radius: 999px;
-    background: transparent;
-    color: var(--md-accent-fg-color);
-    font: inherit;
-    font-size: 0.7rem;
+    padding: 0 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
+    color: var(--text);
+    font-family: var(--font-body);
+    font-size: 13px;
     font-weight: 600;
     cursor: pointer;
-    transition: background-color 0.12s, color 0.12s;
+    transition: border-color 0.15s, color 0.15s;
 }
 
 .md-typeset .stack-copy:hover,
 .md-typeset .stack-copy:focus-visible {
-    background: var(--md-accent-fg-color);
-    color: var(--md-default-bg-color);
+    border-color: var(--accent);
+    color: var(--accent);
     outline: none;
 }
 
