@@ -961,6 +961,182 @@ mod episodes_ci {
         assert_eq!(grab_state(&db, grab).await, "removed");
     }
 
+    /// A `ListingClient` that counts its `list_scoped` calls.
+    struct CountingClient {
+        items: Vec<crate::services::download_client::DownloadItem>,
+        lists: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::download_client::DownloadClient for CountingClient {
+        async fn test(&self) -> Result<String, String> {
+            Ok("stub".into())
+        }
+        async fn add_torrent(
+            &self,
+            _u: &str,
+            _h: &str,
+        ) -> Result<crate::services::download_client::AddOutcome, String> {
+            Ok(crate::services::download_client::AddOutcome::Added)
+        }
+        async fn add_torrent_with_file_filter(
+            &self,
+            _u: &str,
+            _h: &str,
+            _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
+            Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
+        }
+        async fn list_scoped(
+            &self,
+        ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.items.clone())
+        }
+        async fn get_files(
+            &self,
+            _h: &str,
+        ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
+            Ok(vec![])
+        }
+        async fn pause(&self, _h: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn resume(&self, _h: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
+            Ok(())
+        }
+        async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn sonarr_impl_name(&self) -> &'static str {
+            "QBittorrent"
+        }
+    }
+
+    /// Two counting clients, ids 1 and 2, in the state's pool.
+    async fn two_counting_clients(
+        state: &crate::AppState,
+        items_on_1: Vec<crate::services::download_client::DownloadItem>,
+    ) -> [std::sync::Arc<std::sync::atomic::AtomicUsize>; 2] {
+        let counts = [
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        ];
+        let mut clients: std::collections::HashMap<
+            i64,
+            std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
+        > = std::collections::HashMap::new();
+        clients.insert(
+            1,
+            std::sync::Arc::new(CountingClient {
+                items: items_on_1,
+                lists: counts[0].clone(),
+            }),
+        );
+        clients.insert(
+            2,
+            std::sync::Arc::new(CountingClient {
+                items: vec![],
+                lists: counts[1].clone(),
+            }),
+        );
+        *state.download_clients.write().await = std::sync::Arc::new(crate::DownloadClientPool {
+            clients,
+            default_torrent_id: Some(1),
+            default_usenet_id: None,
+        });
+        counts
+    }
+
+    #[tokio::test]
+    async fn progress_asks_no_client_when_only_other_series_have_grabs() {
+        // The series page polls this on every view. Grabs of other
+        // series (pending or still seeding, unstamped so they could be
+        // anywhere) used to have every client listed before the
+        // handler noticed none of them were this series'.
+        let db = in_memory_pool().await;
+        let anilist_id: i64 = 506;
+        let _ = seed_series(&db, anilist_id, "Nothing Downloading").await;
+        let other = seed_series(&db, 507, "Something Downloading").await;
+        let _ = crate::test_support::seed_grabbed_torrent(
+            &db,
+            other,
+            "7777777777777777777777777777777777777777",
+            "other",
+            &[1],
+        )
+        .await;
+        let seeding = crate::test_support::seed_grabbed_torrent(
+            &db,
+            other,
+            "8888888888888888888888888888888888888888",
+            "other seeding",
+            &[2],
+        )
+        .await;
+        crate::models::grabbed_torrents::mark_imported(&db, seeding)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db, None);
+        let counts = two_counting_clients(&state, vec![]).await;
+
+        let AxumJson(progress) = episode_download_progress(State(state), Path(anilist_id))
+            .await
+            .expect("progress must succeed");
+
+        assert!(progress.is_empty());
+        let lists: Vec<usize> = counts
+            .iter()
+            .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+            .collect();
+        assert_eq!(lists, vec![0, 0], "no client may be listed");
+    }
+
+    #[tokio::test]
+    async fn progress_lists_only_the_client_a_grab_was_sent_to() {
+        // A series with a grab in flight still gets its progress, from
+        // the one client the grab names; the other client is not asked.
+        use crate::services::download_client::DownloadItemState;
+        let db = in_memory_pool().await;
+        let anilist_id: i64 = 508;
+        let series_id = seed_series(&db, anilist_id, "Downloading Here").await;
+        let hash = "9999999999999999999999999999999999999999";
+        let grab =
+            crate::test_support::seed_grabbed_torrent(&db, series_id, hash, "pack", &[4]).await;
+        sqlx::query("UPDATE grabbed_torrents SET download_client_id = 1 WHERE id = ?")
+            .bind(grab)
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db, None);
+        let counts = two_counting_clients(
+            &state,
+            vec![client_item(
+                hash,
+                0.5,
+                DownloadItemState::Downloading,
+                false,
+            )],
+        )
+        .await;
+
+        let AxumJson(progress) = episode_download_progress(State(state), Path(anilist_id))
+            .await
+            .expect("progress must succeed");
+
+        let got: Vec<(i32, bool)> = progress.iter().map(|p| (p.episode, p.imported)).collect();
+        assert_eq!(got, vec![(4, false)]);
+        assert!((progress[0].progress - 0.5).abs() < f64::EPSILON);
+        let lists: Vec<usize> = counts
+            .iter()
+            .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+            .collect();
+        assert_eq!(lists, vec![1, 0], "only the grab's own client is listed");
+    }
+
     #[tokio::test]
     async fn episode_download_progress_reports_imported_grabs_still_in_the_client() {
         // The series page shows SEEDING / PAUSED after the quality tag

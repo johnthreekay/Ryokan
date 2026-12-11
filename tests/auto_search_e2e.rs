@@ -939,6 +939,177 @@ async fn find_all_for_target_dedups_same_info_hash_across_query_passes() {
     unset_nyaa_base();
 }
 
+/// Answers after `delay` and notes when each request arrived.
+struct Timed {
+    arrivals: std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    body: String,
+    delay: std::time::Duration,
+}
+
+impl wiremock::Respond for Timed {
+    fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+        self.arrivals
+            .lock()
+            .unwrap()
+            .push(std::time::Instant::now());
+        ResponseTemplate::new(200)
+            .set_body_string(self.body.clone())
+            .set_delay(self.delay)
+    }
+}
+
+#[tokio::test]
+async fn nyaa_and_the_indexers_are_searched_at_the_same_time() {
+    // Each half of a query phase used to wait for the other: the
+    // indexers were asked only once every Nyaa answer was in. Nyaa
+    // answers after `NYAA_DELAY` here, so an indexer request that
+    // arrives sooner than that after the first Nyaa request was sent
+    // while Nyaa was still answering. Both the interactive collector
+    // (`find_all_for_target`) and the automatic one
+    // (`find_best_for_target`) are checked, and both sources' releases
+    // still come back.
+    use ryokan::services::auto_search::find_best_for_target;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    const NYAA_DELAY: Duration = Duration::from_millis(500);
+
+    let _gate = ENV_LOCK.lock().await;
+    let nyaa = MockServer::start().await;
+    let nyaa_arrivals = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Timed {
+            arrivals: nyaa_arrivals.clone(),
+            body: nyaa_results_page(&nyaa_row(
+                "6666666666666666666666666666666666666666",
+                600,
+                "[Group] Overlap Show - 07 (1080p).mkv",
+                "1.0 GiB",
+                50,
+            )),
+            delay: NYAA_DELAY,
+        })
+        .mount(&nyaa)
+        .await;
+    set_nyaa_base(&nyaa.uri());
+
+    let torznab = MockServer::start().await;
+    let torznab_arrivals = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(Timed {
+            arrivals: torznab_arrivals.clone(),
+            body: r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<item>
+  <title>[Other] Overlap Show - 07 (1080p).mkv</title>
+  <guid>g-overlap</guid>
+  <enclosure url="http://server/dl/overlap" length="1000000000" type="application/x-bittorrent"/>
+  <torznab:attr name="seeders" value="40"/>
+  <torznab:attr name="leechers" value="0"/>
+  <torznab:attr name="infohash" value="7777777777777777777777777777777777777777"/>
+  <torznab:attr name="category" value="5070"/>
+</item>
+</channel>
+</rss>"#
+                .to_string(),
+            delay: Duration::from_millis(10),
+        })
+        .mount(&torznab)
+        .await;
+
+    let state = build_state().await;
+    let row = ryokan::models::indexers::Indexer {
+        id: 9101,
+        name: "overlap-indexer".to_string(),
+        kind: ryokan::models::indexers::KIND_TORZNAB.to_string(),
+        url: format!("{}/api", torznab.uri()),
+        api_key: "k".to_string(),
+        priority: 25,
+        enabled: true,
+        is_private_tracker: false,
+        seed_ratio: None,
+        seed_time_minutes: None,
+        min_seeders: 0,
+        request_timeout_secs: Some(5),
+        download_client_id: None,
+        rss_enabled: false,
+        rss_last_polled_at: None,
+        rss_last_poll_error: String::new(),
+        rss_last_item_count: 0,
+        categories: String::new(),
+        caps_json: String::new(),
+        caps_refreshed_at: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let indexer = ryokan::services::indexers::torznab::TorznabIndexer::from_row_arc(&row)
+        .expect("indexer must build");
+    *state.indexers.write().await = Arc::new(vec![indexer]);
+
+    let detail = detail_for(1106, "Overlap Show");
+    let cfg = default_config();
+    let target = SearchTarget::Episode(7);
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let first_gap = |nyaa: &Mutex<Vec<Instant>>, torznab: &Mutex<Vec<Instant>>| {
+        let nyaa_first = *nyaa.lock().unwrap().first().expect("Nyaa was asked");
+        let torznab_first = *torznab
+            .lock()
+            .unwrap()
+            .first()
+            .expect("the indexer was asked");
+        torznab_first.saturating_duration_since(nyaa_first)
+    };
+
+    let results = find_all_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &target,
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let gap = first_gap(&nyaa_arrivals, &torznab_arrivals);
+    assert!(
+        gap < NYAA_DELAY,
+        "interactive: the indexer was asked {gap:?} after Nyaa, so it waited for Nyaa's answers"
+    );
+    assert!(
+        results.iter().any(|r| r.info_hash.starts_with("6666")),
+        "{results:?}"
+    );
+    assert!(
+        results.iter().any(|r| r.info_hash.starts_with("7777")),
+        "{results:?}"
+    );
+
+    nyaa_arrivals.lock().unwrap().clear();
+    torznab_arrivals.lock().unwrap().clear();
+    let best = find_best_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &target,
+        true,
+        false,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let gap = first_gap(&nyaa_arrivals, &torznab_arrivals);
+    assert!(
+        gap < NYAA_DELAY,
+        "automatic: the indexer was asked {gap:?} after Nyaa, so it waited for Nyaa's answers"
+    );
+    assert!(best.is_some(), "a release still wins");
+
+    unset_nyaa_base();
+}
+
 // ─── Handler-level coverage ──────────────────────────────────────
 //
 // Everything above tests the `find_all_for_target` service entry

@@ -371,6 +371,26 @@ pub async fn search_ordered(
     outcome
 }
 
+/// The search a query amounts to at Nyaa: sanitized as [`search`] sends
+/// it, whitespace collapsed and lower-cased (Nyaa's search ignores case).
+/// Two queries with the same key ask Nyaa the same question, so the
+/// collectors send only one of them (`Show - 05` and `Show 05`).
+pub fn query_key(query: &str) -> String {
+    sanitize_query_for_nyaa(query)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Whether Nyaa is sent `query` exactly as written: no `-` to drop and
+/// no run of spaces. Of two queries with one [`query_key`], this is the
+/// one to send, so the address reads the way it was built.
+pub fn sent_as_written(query: &str) -> bool {
+    sanitize_query_for_nyaa(query) == query
+        && query.split_whitespace().collect::<Vec<_>>().join(" ") == query
+}
+
 /// The address of one results page. Nyaa's own order (newest first)
 /// is asked for by leaving `s` and `o` out, so every search that does
 /// not choose an order sends the address it always has.

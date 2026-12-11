@@ -161,10 +161,8 @@
             {% endif %}
         </div>
         <div class="series-info">
-            <p class="series-title title-switcher" title="{{ s.title }}">
-                <span class="title-option" data-title-lang="english">{% if !s.title_english.is_empty() %}{{ s.title_english }}{% else if !s.title_romaji.is_empty() %}{{ s.title_romaji }}{% else if !s.title_native.is_empty() %}{{ s.title_native }}{% else %}{{ s.title }}{% endif %}</span>
-                <span class="title-option" data-title-lang="romaji">{% if !s.title_romaji.is_empty() %}{{ s.title_romaji }}{% else if !s.title_english.is_empty() %}{{ s.title_english }}{% else if !s.title_native.is_empty() %}{{ s.title_native }}{% else %}{{ s.title }}{% endif %}</span>
-                <span class="title-option" data-title-lang="native">{% if !s.title_native.is_empty() %}{{ s.title_native }}{% else if !s.title_romaji.is_empty() %}{{ s.title_romaji }}{% else if !s.title_english.is_empty() %}{{ s.title_english }}{% else %}{{ s.title }}{% endif %}</span>
+            <p class="series-title" title="{{ s.title }}">
+                {% let picked = crate::services::library_link::pick_title(title_language.as_str(), s.title_english.as_str(), s.title_romaji.as_str(), s.title_native.as_str()) %}{% if !picked.is_empty() %}{{ picked }}{% else %}{{ s.title }}{% endif %}
             </p>
             {# #62: the user's own score from the linked account, shown
                only while the grid is sorted by it ("My score"), so the

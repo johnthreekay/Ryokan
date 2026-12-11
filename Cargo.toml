@@ -397,3 +397,9 @@ proptest = "1"
 # default test profile (opt-level = 0) so iteration cycles stay snappy.
 [profile.test.package."*"]
 opt-level = 1
+
+# The same for `cargo run` and `cargo build`. At opt-level 0 the brotli
+# encoder alone took half a second to send a 6 MB series page, so a debug
+# server felt slow for a reason no release build shares.
+[profile.dev.package."*"]
+opt-level = 1

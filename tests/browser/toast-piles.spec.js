@@ -433,9 +433,25 @@ const area = (page) =>
       stackScrolls: stack.scrollHeight > stack.clientHeight + 1,
       atNewest: Math.abs(stack.scrollTop + stack.clientHeight - stack.scrollHeight) < 2,
       drawn: [...stack.querySelectorAll('.ryokan-toast')].filter((t) => t.offsetHeight > 0).length,
-      reserved: getComputedStyle(document.documentElement).getPropertyValue('--toast-area').trim(),
+      reserved: nav.style.getPropertyValue('--toast-area'),
+      // Written on the sidebar, its one reader: on `<html>` it
+      // restyled the whole document.
+      onRoot: document.documentElement.style.getPropertyValue('--toast-area'),
     };
   });
+
+// With no toast up, nothing is written: not on a page load, and not
+// on the swaps of a boosted navigation, which run the toasts' sizing
+// once for each element htmx processes.
+test('no_toast_writes_no_toast_area', async ({ page }) => {
+  await open(page);
+  await clickSidebarLink(page, '/wanted', '/wanted');
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const now = await area(page);
+  expect(now.onRoot).toBe('');
+  expect(now.reserved).toBe('');
+  expect(now.sidebarBottom).toBe(now.windowHeight);
+});
 
 test('toasts_keep_to_their_area_at_the_sidebars_foot', async ({ page }) => {
   // A window where the sidebar's foot holds two or three cards.
@@ -450,6 +466,7 @@ test('toasts_keep_to_their_area_at_the_sidebars_foot', async ({ page }) => {
   expect(now.under, 'sidebar entries under the toasts').toBe(0);
   expect(now.sidebarBottom).toBe(now.stackTop);
   expect(now.reserved).toBe(`${now.stackHeight}px`);
+  expect(now.onRoot).toBe('');
   expect(now.sidebarScrolls, 'the sidebar scrolls, with room for its entries').toBe(false);
   expect(now.stackTop + now.stackHeight).toBe(now.windowHeight);
   // Eight cards do not fit there. None is hidden: the area scrolls,

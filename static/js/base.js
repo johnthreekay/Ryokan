@@ -433,6 +433,14 @@ function bindModalKeys(kind, handler) {
     function sizeStack() {
         const stack = getStack();
         if (!stack) return;
+        // No toast: nothing to measure. The sidebar gets its whole
+        // height back, and nothing is read off the layout, since this
+        // runs on every swap and a page can be 60,000 elements.
+        if (!stack.querySelector('.ryokan-toast')) {
+            setToastArea(0);
+            if (stack.classList.contains('is-cut')) stack.classList.remove('is-cut');
+            return;
+        }
         stackLimit(stack);
         // Room for its scrollbar is always kept, out of its own margin
         // (modals.css), so a bar coming or going leaves every card the
@@ -445,8 +453,7 @@ function bindModalKeys(kind, handler) {
             - (parseFloat(box.borderLeftWidth) || 0) - (parseFloat(box.borderRightWidth) || 0);
         stack.style.setProperty('--toast-bar', Math.max(0, kept) + 'px');
         const docked = isDocked();
-        const area = docked && stack.querySelector('.ryokan-toast') ? stack.offsetHeight : 0;
-        document.documentElement.style.setProperty('--toast-area', area + 'px');
+        setToastArea(docked ? stack.offsetHeight : 0);
         // A rule over the stack while something is cut off at its top:
         // its own toasts, or the sidebar's entries. Held at the height
         // it had (`togglePile`), it keeps the rule it had: a closing
@@ -456,6 +463,31 @@ function bindModalKeys(kind, handler) {
         stack.classList.toggle('is-cut', stack.scrollHeight > stack.clientHeight + 1
             || !!(nav && nav.scrollHeight > nav.clientHeight + 1));
     }
+    // Where the sidebar ends (`--toast-area`, topbar.css). Set on the
+    // sidebar, its one reader, and only when it changes: a custom
+    // property written on `<html>` restyled the whole document, every
+    // time, toast or not. The sidebar is swapped with the body, so the
+    // value is compared with the one this sidebar carries.
+    function setToastArea(px) {
+        const nav = document.getElementById('app-sidebar');
+        if (!nav) return;
+        const had = nav.style.getPropertyValue('--toast-area');
+        if (had === px + 'px' || (!px && !had)) return;
+        nav.style.setProperty('--toast-area', px + 'px');
+    }
+
+    // For the per-swap hooks, which htmx runs once for each element it
+    // processes (18 times for one navigation to a series page): one
+    // sizing a frame, before it is painted.
+    function sizeStackSoon() {
+        if (runtime.sizeQueued) return;
+        runtime.sizeQueued = true;
+        requestAnimationFrame(function () {
+            runtime.sizeQueued = false;
+            window.__ryokanSizeToasts();
+        });
+    }
+
     // The newest copy of this script's, for what outlives a copy: the
     // watchers below.
     window.__ryokanSizeToasts = sizeStack;
@@ -1140,7 +1172,7 @@ function bindModalKeys(kind, handler) {
             runtime.observer.observe(stack);
             runtime.observed = stack;
         }
-        sizeStack();
+        sizeStackSoon();
     }
     carryOver();
     if (!runtime.onLoadBound && window.htmx && typeof window.htmx.onLoad === 'function') {
@@ -1958,13 +1990,22 @@ window.ryokanCopy = function (text, btn) {
     if (!window.__ryokanTimestampRefreshBound) {
         window.__ryokanTimestampRefreshBound = true;
         const run = function () { window.ryokanRefreshTimestamps(); };
+        // htmx runs its load hook once for each element it processes,
+        // many times in one swap: one refresh a frame, before it is
+        // painted.
+        let queued = false;
+        const runSoon = function () {
+            if (queued) return;
+            queued = true;
+            requestAnimationFrame(function () { queued = false; run(); });
+        };
         window.addEventListener('DOMContentLoaded', run);
         // Phase B of the hx-boost rollout — also refresh on every
         // boosted swap. Without this, navigating to a page with new
         // [data-ts] nodes via boost would leave them showing the raw
         // timestamp until the 30s `setInterval` tick caught up.
         if (window.htmx && typeof window.htmx.onLoad === 'function') {
-            window.htmx.onLoad(run);
+            window.htmx.onLoad(runSoon);
         }
         setInterval(run, 30000);
     }

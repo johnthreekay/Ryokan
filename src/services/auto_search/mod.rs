@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use futures_util::stream::{self, StreamExt};
 
@@ -1800,6 +1800,31 @@ struct InteractiveQueryCtx<'a> {
     numbering: Numbering,
 }
 
+/// The queries sent to Nyaa: one of each set that asks Nyaa the same
+/// question (`nyaa::query_key`), at the place of the set's first, and
+/// the one Nyaa is sent as written when there is one (`Show 05` over
+/// `Show - 05`). Only the Nyaa half is narrowed; the indexers still get
+/// every query as built.
+fn unique_nyaa_queries(queries: &[String]) -> Vec<&String> {
+    let mut slot: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<&String> = Vec::new();
+    for query in queries {
+        let key = nyaa::query_key(query);
+        match slot.get(&key) {
+            Some(&i) => {
+                if !nyaa::sent_as_written(out[i]) && nyaa::sent_as_written(query) {
+                    out[i] = query;
+                }
+            }
+            None => {
+                slot.insert(key, out.len());
+                out.push(query);
+            }
+        }
+    }
+    out
+}
+
 /// Run a set of queries against Nyaa page 1, collecting valid candidates.
 ///
 /// Queries run concurrently under the process-wide `nyaa::NYAA_CONCURRENCY`
@@ -1823,12 +1848,13 @@ async fn run_queries(
     seen: &mut HashSet<String>,
     candidates: &mut Vec<SearchResult>,
 ) {
+    let nyaa_queries = unique_nyaa_queries(queries);
     let opts_list: Vec<SearchOptions> = ctx
         .categories
         .iter()
         .flat_map(|category| {
-            queries.iter().map(move |query| SearchOptions {
-                query: query.clone(),
+            nyaa_queries.iter().map(move |query| SearchOptions {
+                query: (*query).clone(),
                 category: category.clone(),
                 filter: "0".to_string(),
                 user: ctx.restrict_user.to_string(),
@@ -1840,11 +1866,10 @@ async fn run_queries(
         })
         .collect();
 
-    let responses: Vec<_> = stream::iter(opts_list)
+    let nyaa_half = stream::iter(opts_list)
         .map(|opts| async move { nyaa::search(&opts, 1).await })
         .buffer_unordered(nyaa::NYAA_BUFFER)
-        .collect()
-        .await;
+        .collect::<Vec<_>>();
 
     // Issue #28 — fan out to configured torznab/newznab
     // indexers concurrently with the Nyaa stream. The indexer
@@ -1860,9 +1885,13 @@ async fn run_queries(
     // across indexers reporting the same infohash. Per-query
     // fan-outs run concurrently via `buffer_unordered` so a slow
     // indexer holds up only its own slot, not subsequent queries.
-    let indexer_releases: Vec<crate::services::indexers::Release> = if ctx.indexers.is_empty() {
-        Vec::new()
-    } else {
+    // The indexers get the queries as built (`queries`, not
+    // `nyaa_queries`): `Show - 05` and `Show 05` are one search at Nyaa
+    // only because Ryokan's own Nyaa client drops the lone `-`.
+    let indexer_half = async {
+        if ctx.indexers.is_empty() {
+            return Vec::new();
+        }
         let outcome_streams: Vec<_> = stream::iter(queries.iter().cloned())
             .map(|query| async move {
                 let search_query = crate::services::indexers::SearchQuery {
@@ -1904,6 +1933,11 @@ async fn run_queries(
         // iteration order — nondeterministic.
         crate::services::indexers::dedup_for_auto_search(releases)
     };
+    // Both halves run at once; each keeps its own limits (the Nyaa
+    // semaphore, the fan-out's buffer). The merge below is unchanged:
+    // Nyaa's results first, then the indexers'.
+    let (responses, indexer_releases): (Vec<_>, Vec<crate::services::indexers::Release>) =
+        tokio::join!(nyaa_half, indexer_half);
     let indexer_responses: Vec<crate::services::nyaa::SearchResult> = indexer_releases
         .into_iter()
         .map(|r| r.into_search_result())
@@ -2014,12 +2048,13 @@ async fn run_queries_interactive(
     seen: &mut HashSet<String>,
     candidates: &mut Vec<SearchResult>,
 ) {
+    let nyaa_queries = unique_nyaa_queries(queries);
     let opts_list: Vec<SearchOptions> = ctx
         .categories
         .iter()
         .flat_map(|category| {
-            queries.iter().map(move |query| SearchOptions {
-                query: query.clone(),
+            nyaa_queries.iter().map(move |query| SearchOptions {
+                query: (*query).clone(),
                 category: category.clone(),
                 filter: "0".to_string(),
                 user: ctx.restrict_user.to_string(),
@@ -2031,19 +2066,21 @@ async fn run_queries_interactive(
         })
         .collect();
 
-    let responses: Vec<_> = stream::iter(opts_list)
+    let nyaa_half = stream::iter(opts_list)
         .map(|opts| async move { nyaa::search(&opts, 1).await })
         .buffer_unordered(nyaa::NYAA_BUFFER)
-        .collect()
-        .await;
+        .collect::<Vec<_>>();
 
     // Fan out to configured torznab/newznab indexers in parallel with
     // the Nyaa stream. Empty `ctx.indexers` skips the pass entirely;
     // users without indexer rows configured see Nyaa-only results,
     // identical to v1.4 behavior. Helper is named so it can be
-    // tested in isolation against a wiremock'd torznab/newznab.
-    let indexer_responses: Vec<SearchResult> =
-        fan_out_indexers_for_interactive(queries, ctx.indexers, ctx.indexer_categories).await;
+    // tested in isolation against a wiremock'd torznab/newznab. The
+    // indexers get the queries as built, not `nyaa_queries`.
+    let (responses, indexer_responses): (Vec<_>, Vec<SearchResult>) = tokio::join!(
+        nyaa_half,
+        fan_out_indexers_for_interactive(queries, ctx.indexers, ctx.indexer_categories)
+    );
 
     for resp in responses {
         let results = match resp {
@@ -2058,8 +2095,8 @@ async fn run_queries_interactive(
     // Run torznab/newznab indexer results through the same relaxed-
     // alias / season / episode gate as Nyaa results. Dedup-key collision
     // (same infohash returned by both Nyaa and a torznab Prowlarr
-    // mirror) takes the first-seen — Nyaa wins because it ran first
-    // above, which is fine: per-component scoring is identical.
+    // mirror) takes the first-seen — Nyaa wins because its results are
+    // merged first above, which is fine: per-component scoring is identical.
     for result in indexer_responses {
         apply_interactive_filter_and_push(result, &ctx, seen, candidates);
     }
@@ -3444,6 +3481,35 @@ mod tests {
         assert!(out.contains(&"Frieren - 09".to_string()));
         assert!(out.contains(&"Frieren 09".to_string()));
         assert!(out.contains(&"\"Frieren\" 09".to_string()));
+    }
+
+    /// `Show - 05` and `Show 05` reach Nyaa as one search once its
+    /// client drops the lone `-`, so the Nyaa half sends one of them.
+    /// The built list (what the indexers get) keeps both.
+    #[test]
+    fn nyaa_queries_hold_no_two_that_ask_the_same_search() {
+        let canonical = vec!["Frieren".to_string(), "Sousou no Frieren".to_string()];
+        let variants = vec!["Frieren 2nd Season".to_string()];
+        for ep in [5, 12] {
+            let target = SearchTarget::Episode(ep);
+            let built = build_queries_mixed(&canonical, &variants, &target, false);
+            assert!(built.contains(&format!("Frieren - {ep:02}")), "{built:?}");
+            assert!(built.contains(&format!("Frieren {ep:02}")), "{built:?}");
+
+            let sent = unique_nyaa_queries(&built);
+            let keys: Vec<String> = sent.iter().map(|q| nyaa::query_key(q)).collect();
+            let distinct: HashSet<&String> = keys.iter().collect();
+            assert_eq!(distinct.len(), keys.len(), "duplicate at Nyaa: {sent:?}");
+            // Nothing the built list asks is lost: every key is sent.
+            let all: HashSet<String> = built.iter().map(|q| nyaa::query_key(q)).collect();
+            assert_eq!(distinct.len(), all.len());
+            assert!(sent.len() < built.len(), "the `- NN` form was dropped");
+            // Of a pair, the one Nyaa is sent as written goes.
+            assert!(sent.contains(&&format!("Frieren {ep:02}")), "{sent:?}");
+            assert!(!sent.contains(&&format!("Frieren - {ep:02}")), "{sent:?}");
+            // A quoted phrase is a different search and stays.
+            assert!(sent.contains(&&format!("\"Frieren\" {ep:02}")), "{sent:?}");
+        }
     }
 
     #[test]

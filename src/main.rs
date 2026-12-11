@@ -16,8 +16,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
-use tower_http::compression::CompressionLayer;
-use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -1560,29 +1558,15 @@ async fn main() {
         ))
         .with_state(state.clone());
 
-    // Brotli/gzip compression. The series detail template is ~80KB of HTML
-    // and style.css is ~64KB — both highly compressible (lots of repeated
-    // tokens, whitespace), and they ship on every page navigation. Axum
-    // negotiates via the client's Accept-Encoding automatically; if the
-    // client doesn't advertise support, the body is passed through
-    // unchanged.
-    // Archives are already gzip: re-encoding them wastes CPU on the
-    // slowest responses the app serves and, until the download stream
-    // was fused, tripped the layer's end-of-body re-poll into a panic.
-    // The predicate keeps the defaults (size floor, images, SSE) and
-    // adds `application/gzip`.
-    let compression = CompressionLayer::new()
-        .br(true)
-        .gzip(true)
-        .compress_when(DefaultPredicate::new().and(NotForContentType::new("application/gzip")));
+    // Brotli/gzip compression; the level and what is skipped are in
+    // `handlers::response_layers::compression`.
+    let compression = handlers::response_layers::compression();
 
-    // Long-lived Cache-Control on /static/*. Without an explicit header the
-    // browser falls back to heuristic freshness and tends to fire a
-    // conditional GET on every navigation — a 304 still costs a full round
-    // trip, which shows up as a visible stall when tabbing between pages.
-    // One hour is conservative enough that a `cargo run` during development
-    // still picks up edited CSS after a hard reload, but long enough that
-    // the production case (topbar navigation) never re-validates.
+    // Cache-Control on /static/* (`response_layers::static_cache_control`):
+    // a year, immutable, for a URL carrying this process's `?v=` stamp,
+    // an hour for anything else. Without an explicit header the browser
+    // falls back to heuristic freshness and tends to fire a conditional
+    // GET on every navigation. The favicon keeps the hour.
     let static_cache_control = SetResponseHeaderLayer::if_not_present(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=3600"),
@@ -1600,13 +1584,15 @@ async fn main() {
         .route_service(
             "/favicon.ico",
             tower::ServiceBuilder::new()
-                .layer(static_cache_control.clone())
+                .layer(static_cache_control)
                 .service(favicon_service),
         )
         .nest_service(
             "/static",
             tower::ServiceBuilder::new()
-                .layer(static_cache_control)
+                .layer(axum::middleware::from_fn(
+                    handlers::response_layers::apply_static_cache_control,
+                ))
                 .service(static_service),
         );
     // Opt-in DNS-rebinding defense (`handlers::host_check`), off unless

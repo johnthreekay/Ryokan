@@ -355,7 +355,7 @@ body {
 }
 
 /* Docked, the sidebar ends where the toasts' area begins (modals.css;
-   base.js sets `--toast-area` to the stack's height, 0 with no toast
+   base.js sets `--toast-area` on it to the stack's height, 0 with no toast
    up). Its entries scroll over that area if they do not fit over it,
    and are never under a toast. */
 @media (min-width: 901px) {

@@ -40,7 +40,7 @@ cargo llvm-cov --workspace --features test-support                       # cover
 
 **Test profile / nextest config:**
 
-- `[profile.test.package."*"] opt-level = 1` in `Cargo.toml` — dependencies build optimized so wiremock/sqlx/regex hot paths run 2-3× faster; Ryokan's own code stays at `opt-level = 0` for fast incremental rebuilds.
+- `[profile.test.package."*"] opt-level = 1` in `Cargo.toml` — dependencies build optimized so wiremock/sqlx/regex hot paths run 2-3× faster; Ryokan's own code stays at `opt-level = 0` for fast incremental rebuilds. `[profile.dev.package."*"]` has the same setting, so a `cargo run` server compresses a page about as fast as a release build does.
 - `.config/nextest.toml`: default profile retries failures once (nextest's own retry, so a flaky wiremock port-bind shows as FLAKY instead of failing the run; `cargo test` never retries), slow-warn at 60s and terminate at 180s. The `ci` profile bumps retries to 2, `fail-fast = false`, and the slow window to 120s × 2.
 - **`cargo t` in a worktree nested under the repo** (`.claude/worktrees/...`): cargo reads both `.cargo/config.toml` files and joins array values, so the alias becomes `nextest run --features test-support nextest run --features test-support` and the second `nextest` / `run` act as test-name filters (about 100 of 3,200 tests run, every one with "run" in its name). Call `cargo nextest run --features test-support` there. Making the alias a string doesn't help: cargo refuses to merge a string with the parent checkout's array.
 

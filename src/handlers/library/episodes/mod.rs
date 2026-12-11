@@ -1095,7 +1095,7 @@ pub async fn episode_download_progress(
             "Series not in library".to_string(),
         ))?;
 
-    let pending = crate::models::grabbed_torrents::get_all_pending(&state.db)
+    let mut pending = crate::models::grabbed_torrents::get_all_pending(&state.db)
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // Imported grabs whose item Ryokan has not seen leave the client
@@ -1103,7 +1103,7 @@ pub async fn episode_download_progress(
     // the library, and the row describes what the client still holds,
     // so the series page can say "seeding" or "paused" next to the
     // quality tag. Filtered to this series below, like `pending`.
-    let seeding = crate::models::grabbed_torrents::list_imported_in_client(&state.db)
+    let mut seeding = crate::models::grabbed_torrents::list_imported_in_client(&state.db)
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -1116,45 +1116,6 @@ pub async fn episode_download_progress(
         crate::models::grabbed_torrents::get_series_routes_for_grabs(&state.db, &grab_ids)
             .await
             .unwrap_or_default();
-
-    // Fetch list_scoped from EVERY configured client and merge. The
-    // pre-fix code called `state.default_download_client()` which
-    // returns the torrent default specifically — fine for BT-only
-    // setups but wrong as soon as SAB enters the picture, since SAB
-    // grabs land on the usenet default and their `nzo_id` hashes
-    // never appear in qBit's `list_scoped`. Symptom: SAB grabs got
-    // marked "Torrent removed in download client" at the 30s stale
-    // mark even when the SAB job was happily completing.
-    //
-    // Fetching from all clients is cheap (one HTTP call per client
-    // per poll, typical homelab has 1-2 clients) and the merge
-    // doesn't collide because BT v1 infohashes (40-char hex) and
-    // SAB nzo_ids (SABnzbd_nzo_*) share no namespace.
-    let pool = state.download_clients.read().await.clone();
-    if pool.clients.is_empty() {
-        return Ok(Json(Vec::new()));
-    }
-    let mut all_torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
-    let mut failed_clients: HashSet<i64> = HashSet::new();
-    for (client_id, client) in pool.clients.iter() {
-        match client.list_scoped().await {
-            Ok(t) => all_torrents.extend(t),
-            Err(err) => {
-                // One client unreachable shouldn't blank the progress
-                // surface for grabs on other clients. Log + continue.
-                failed_clients.insert(*client_id);
-                tracing::debug!(
-                    "episode-progress poll: list_scoped failed for client #{}: {}",
-                    client_id,
-                    err
-                );
-            }
-        }
-    }
-    let by_hash: HashMap<String, &crate::services::download_client::DownloadItem> = all_torrents
-        .iter()
-        .map(|t| (t.hash.to_lowercase(), t))
-        .collect();
 
     // A grab's episodes on *this* series: its sibling routes when
     // auto-expand wrote any (a batch pack can span series), else its
@@ -1170,6 +1131,77 @@ pub async fn episode_download_progress(
             _ => Vec::new(),
         }
     };
+
+    // Only this series' grabs are reported or reconciled below, so the
+    // other series' grabs never cost a client listing: the page polls
+    // this on every view, and listing five clients for a series with
+    // nothing downloading took over 100 ms.
+    pending.retain(|g| !episodes_for(g).is_empty());
+    seeding.retain(|g| !episodes_for(g).is_empty());
+    if pending.is_empty() && seeding.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+
+    // List the clients these grabs were sent to, all at once, and merge.
+    // A grab with no stamped client, or one whose client row is gone,
+    // could be in any of them, so it still has every client listed (and
+    // waits for a fully clean poll before it is reconciled, below). The
+    // merge doesn't collide because BT v1 infohashes (40-char hex) and
+    // SAB nzo_ids (SABnzbd_nzo_*) share no namespace. Listing the
+    // torrent default alone used to mark SAB grabs "Torrent removed in
+    // download client" while the SAB job was completing.
+    let pool = state.download_clients.read().await.clone();
+    if pool.clients.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let any_unresolved = pending.iter().chain(seeding.iter()).any(|g| {
+        !g.download_client_id
+            .is_some_and(|id| pool.clients.contains_key(&id))
+    });
+    let to_list: Vec<(
+        i64,
+        &std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
+    )> = if any_unresolved {
+        pool.clients.iter().map(|(id, c)| (*id, c)).collect()
+    } else {
+        let ids: HashSet<i64> = pending
+            .iter()
+            .chain(seeding.iter())
+            .filter_map(|g| g.download_client_id)
+            .collect();
+        pool.clients
+            .iter()
+            .filter(|(id, _)| ids.contains(id))
+            .map(|(id, c)| (*id, c))
+            .collect()
+    };
+    let listings = futures_util::future::join_all(
+        to_list
+            .into_iter()
+            .map(|(id, client)| async move { (id, client.list_scoped().await) }),
+    )
+    .await;
+    let mut all_torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
+    let mut failed_clients: HashSet<i64> = HashSet::new();
+    for (client_id, listing) in listings {
+        match listing {
+            Ok(t) => all_torrents.extend(t),
+            Err(err) => {
+                // One client unreachable shouldn't blank the progress
+                // surface for grabs on other clients. Log + continue.
+                failed_clients.insert(client_id);
+                tracing::debug!(
+                    "episode-progress poll: list_scoped failed for client #{}: {}",
+                    client_id,
+                    err
+                );
+            }
+        }
+    }
+    let by_hash: HashMap<String, &crate::services::download_client::DownloadItem> = all_torrents
+        .iter()
+        .map(|t| (t.hash.to_lowercase(), t))
+        .collect();
 
     let mut results = Vec::new();
 

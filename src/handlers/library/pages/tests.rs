@@ -1076,3 +1076,98 @@ async fn a_finished_series_with_no_episode_count_is_not_called_complete() {
     assert!(!page.contains("all 0 episodes"), "{page}");
     assert!(!page.contains("card-progress-ended"), "{page}");
 }
+
+// ── One title, in the saved language ──
+
+/// The text of every element opened by `open`, up to the next `close`,
+/// whitespace trimmed.
+fn texts_after<'a>(page: &'a str, open: &str, close: &str) -> Vec<&'a str> {
+    page.match_indices(open)
+        .map(|(at, _)| {
+            let rest = &page[at + open.len()..];
+            rest[..rest.find(close).expect("closed")].trim()
+        })
+        .collect()
+}
+
+/// A title is drawn once, in the saved `title_language`, on an episode
+/// row and a library card. They used to carry all three languages, one
+/// span each, and CSS hid two: 1,180 triplets on One Piece's page.
+#[tokio::test]
+async fn episode_rows_and_cards_carry_one_title_in_the_saved_language() {
+    let db = crate::test_support::in_memory_pool().await;
+    let anilist_id: i64 = 4242;
+    let series_id = crate::test_support::seed_series(&db, anilist_id, "Stored Title").await;
+    sqlx::query(
+        "UPDATE series SET title_english = 'English Name', title_romaji = 'Romaji Name', \
+         title_native = 'Native Name' WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let detail = empty_anime_detail(anilist_id, "English Name", Some(2));
+    crate::models::metadata_cache::upsert(&db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    // Episode 1 has a title in each language; episode 2 has none but
+    // the stored one, which every language falls back to.
+    let episode = |n: i32, english: &str, romaji: &str, native: &str| {
+        crate::models::local_metadata::CachedEpisodeMetadata {
+            episode_number: n,
+            title: format!("Stored {n}"),
+            title_romaji: romaji.to_string(),
+            title_english: english.to_string(),
+            title_native: native.to_string(),
+            aired: String::new(),
+            source: "jikan".to_string(),
+        }
+    };
+    crate::models::local_metadata::replace_episode_metadata(
+        &db,
+        series_id,
+        &[
+            episode(1, "Ep English", "Ep Romaji", "Ep Native"),
+            episode(2, "", "", ""),
+        ],
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO config (id) VALUES (1)")
+        .execute(&db)
+        .await
+        .unwrap();
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+
+    for (lang, want_ep, want) in [
+        ("english", "Ep English", "English Name"),
+        ("romaji", "Ep Romaji", "Romaji Name"),
+        ("native", "Ep Native", "Native Name"),
+    ] {
+        sqlx::query("UPDATE config SET title_language = ?")
+            .bind(lang)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let page = series_detail(
+            State(state.clone()),
+            Path(series_id),
+            Query(super::super::SeriesIdKind::default()),
+        )
+        .await
+        .0;
+        let rows = texts_after(&page, "<span class=\"ep-title-name\">", "</span>");
+        // Newest episode first, as the table lists them.
+        assert_eq!(rows, vec!["Stored 2", want_ep], "{lang}: episode rows");
+
+        let library = library_page(&state, None).await;
+        let cards = texts_after(
+            &library,
+            "<p class=\"series-title\" title=\"Stored Title\">",
+            "</p>",
+        );
+        assert_eq!(cards, vec![want], "{lang}: library card");
+        assert!(!library.contains("title-option"), "{lang}: library page");
+    }
+}

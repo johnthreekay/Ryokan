@@ -226,10 +226,8 @@
             </div>
             <div class="relation-card-info">
                 <div class="relation-card-kind">{{ group.label }}</div>
-                <p class="relation-card-title title-switcher">
-                    <span class="title-option" data-title-lang="english">{% if !card.title_english.is_empty() %}{{ card.title_english }}{% else if !card.title_romaji.is_empty() %}{{ card.title_romaji }}{% else if !card.title_native.is_empty() %}{{ card.title_native }}{% else %}{{ card.title }}{% endif %}</span>
-                    <span class="title-option" data-title-lang="romaji">{% if !card.title_romaji.is_empty() %}{{ card.title_romaji }}{% else if !card.title_english.is_empty() %}{{ card.title_english }}{% else if !card.title_native.is_empty() %}{{ card.title_native }}{% else %}{{ card.title }}{% endif %}</span>
-                    <span class="title-option" data-title-lang="native">{% if !card.title_native.is_empty() %}{{ card.title_native }}{% else if !card.title_romaji.is_empty() %}{{ card.title_romaji }}{% else if !card.title_english.is_empty() %}{{ card.title_english }}{% else %}{{ card.title }}{% endif %}</span>
+                <p class="relation-card-title">
+                    {% let picked = crate::services::library_link::pick_title(title_language.as_str(), card.title_english.as_str(), card.title_romaji.as_str(), card.title_native.as_str()) %}{% if !picked.is_empty() %}{{ picked }}{% else %}{{ card.title }}{% endif %}
                 </p>
                 <div class="relation-card-meta">
                     <span class="tag tag-res">{% if !card.format.is_empty() %}{{ card.format.replace("_", " ") }}{% else %}TBA{% endif %}</span>
@@ -407,15 +405,13 @@
                     <td class="ep-col-num">{{ ep.number }}</td>
                     <td class="ep-col-title">
                         {% if !ep.title.is_empty() %}
-                        <button class="ep-title-btn title-switcher" type="button"
+                        <button class="ep-title-btn" type="button"
                             onclick="showEpisodeDetail({{ ep.number }}, this)"
                             data-filename="{{ ep.filename }}"
                             data-size="{{ ep.size_display }}"
                             data-on-disk="{{ ep.on_disk }}">
                             <span class="ep-title-name">
-                                <span class="title-option" data-title-lang="english">{% if !ep.title_english.is_empty() %}{{ ep.title_english }}{% else if !ep.title_romaji.is_empty() %}{{ ep.title_romaji }}{% else if !ep.title_native.is_empty() %}{{ ep.title_native }}{% else %}{{ ep.title }}{% endif %}</span>
-                                <span class="title-option" data-title-lang="romaji">{% if !ep.title_romaji.is_empty() %}{{ ep.title_romaji }}{% else if !ep.title_english.is_empty() %}{{ ep.title_english }}{% else if !ep.title_native.is_empty() %}{{ ep.title_native }}{% else %}{{ ep.title }}{% endif %}</span>
-                                <span class="title-option" data-title-lang="native">{% if !ep.title_native.is_empty() %}{{ ep.title_native }}{% else if !ep.title_romaji.is_empty() %}{{ ep.title_romaji }}{% else if !ep.title_english.is_empty() %}{{ ep.title_english }}{% else %}{{ ep.title }}{% endif %}</span>
+                                {% let picked = crate::services::library_link::pick_title(title_language.as_str(), ep.title_english.as_str(), ep.title_romaji.as_str(), ep.title_native.as_str()) %}{% if !picked.is_empty() %}{{ picked }}{% else %}{{ ep.title }}{% endif %}
                             </span>
                         </button>
                         {% else %}
