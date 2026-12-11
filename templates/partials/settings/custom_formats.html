@@ -154,42 +154,32 @@
        a hard refresh would land it on a URL where the IIFE could
        see `edit_id`. Letting the server own the open/closed initial
        state cuts JS out of the timing-sensitive path entirely. #}
-    {%- let cf_editor_title -%}{%- if custom_format_edit.is_some() -%}Edit Custom Format{%- else -%}Add Custom Format{%- endif -%}{%- endlet %}
+    {%- let cf_editor_title = crate::handlers::settings::cf_editor_title(custom_format_edit.as_ref()) %}
     {% call ui::modal("cf-editor-modal", cf_editor_title, box_class = "cf-editor-modal modal-lg", starts_open = custom_format_edit.is_some(), backdrop_attrs = "hx-ignore") %}
-            {# Upsert form wraps only the body. The Save button in the
-               footer uses the HTML5 `form="cf-upsert-form"` attribute to
-               submit from outside the form element, which lets the
-               Delete form sit in the same footer without being nested
-               (invalid HTML) or colliding on submit. #}
+            {# The form wraps only the body. The footer's Save submits
+               it from outside through `form="cf-upsert-form"`, so the
+               Delete form can sit in the same footer without being
+               nested in this one.
+
+               A score and the format's JSON, and nothing else. The
+               name and the TRaSH id are the JSON's own (`name`,
+               `trash_id`): the editor had a field for each as well,
+               and the two copies of a name could disagree. #}
             <form id="cf-upsert-form" method="post" action="/settings/custom-formats/upsert" class="settings-form cf-editor-form">
-                <div class="modal-body">
-                    <p class="cf-section-desc" style="margin-top:0">A full Sonarr v4 Custom Format object. Invalid JSON is rejected on save.</p>
+                <div class="modal-body dialog-rows">
                     {% if let Some(edit) = custom_format_edit %}
                     <input type="hidden" name="id" value="{{ edit.row.id }}">
                     {% if let Some(desc) = edit.trash_description.as_ref() %}
-                    <div class="cf-trash-description">
-                        <strong>Trash Guides description</strong>
-                        <div style="white-space: pre-wrap;">{{ desc }}</div>
-                    </div>
+                    <p class="cf-trash-description dialog-note">{{ desc }}</p>
                     {% endif %}
                     {% endif %}
-                    <div class="form-row">
-                        {% call ui::field("Name", for_id = "cf_name") %}
-                            <input type="text" name="name" id="cf_name" required
-                                value="{% if let Some(edit) = custom_format_edit %}{{ edit.row.name }}{% endif %}">
-                        {% endcall %}
-                        {% call ui::field("Score", for_id = "cf_score") %}
-                            <input type="number" name="score" id="cf_score" required
-                                value="{% if let Some(edit) = custom_format_edit %}{{ edit.row.score }}{% else %}0{% endif %}">
-                        {% endcall %}
-                    </div>
-                    {% call ui::field("Trash ID <span class=\"form-hint\">(optional)</span>", for_id = "cf_trash_id") %}
-                        <input type="text" name="trash_id" id="cf_trash_id" placeholder="e.g. ed38b0b3..."
-                            value="{% if let Some(edit) = custom_format_edit %}{% if let Some(tid) = edit.row.trash_id.as_ref() %}{{ tid }}{% endif %}{% endif %}">
+                    {% call ui::field("Score", for_id = "cf_score", field_hint = "Added to a release's score when it matches. Negative counts against it.") %}
+                        <input type="number" name="score" id="cf_score" required
+                            value="{% if let Some(edit) = custom_format_edit %}{{ edit.row.score }}{% else %}0{% endif %}">
                     {% endcall %}
-                    {% call ui::field("Sonarr v4 Custom Format JSON", for_id = "cf_json", field_hint = "A top-level <code>trash_description</code> field is preserved verbatim and shown above when editing.") %}
-                        <textarea name="json" id="cf_json" rows="14" required spellcheck="false"
-                            placeholder='{ "name": "My CF", "specifications": [ ... ] }'>{% if let Some(edit) = custom_format_edit %}{{ edit.row.json }}{% endif %}</textarea>
+                    {% call ui::field("Format", for_id = "cf_json", field_hint = "A Sonarr custom format as JSON, the form TRaSH Guides publishes them in.") %}
+                        <textarea name="json" id="cf_json" rows="16" required spellcheck="false"
+                            placeholder='{ "name": "My format", "specifications": [ ... ] }'>{% if let Some(edit) = custom_format_edit %}{{ edit.json_pretty }}{% endif %}</textarea>
                     {% endcall %}
                 </div>
             </form>
@@ -214,13 +204,13 @@
                       data-ryokan-confirm-danger="1"
                       style="margin:0">
                     <input type="hidden" name="id" value="{{ edit.row.id }}">
-                    <button type="submit" class="btn btn-danger">Delete</button>
+                    <button type="submit" class="btn btn-danger-quiet">Delete</button>
                 </form>
                 {% endif %}
                 <div style="display:flex;gap:8px;margin-left:auto">
                     <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
                     <button type="submit" form="cf-upsert-form" class="btn btn-primary" id="cf-upsert-submit">
-                        {% if custom_format_edit.is_some() %}Save Changes{% else %}Create Custom Format{% endif %}
+                        {% if custom_format_edit.is_some() %}Save{% else %}Add{% endif %}
                     </button>
                 </div>
             </div>

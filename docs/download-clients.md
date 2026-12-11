@@ -16,7 +16,7 @@ Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks
 
     Works with qBittorrent 4.x and 5.x.
 
-    - **Kind**: qBittorrent
+    - **Type**: qBittorrent
     - **URL**: `http://qbittorrent:8080`
     - **Username** / **Password**: your web UI login
     - **Category**: `ryokan-anime`
@@ -24,27 +24,27 @@ Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks
     !!! warning "If a grab never appears in qBittorrent"
         qBittorrent fetches the `.torrent` file itself and reports success to Ryokan before it has done so. If the fetch fails, the grab looks fine in Ryokan and is missing from qBittorrent. Check qBittorrent's log: `docker compose logs qbittorrent | tail -50`.
 
-    If Test connection says "Unauthorized" with the right password, look at **Tools → Options → Web UI → Server domains** in qBittorrent. It has to be `*` or include the name in Ryokan's URL.
+    If Test says "Unauthorized" with the right password, look at **Tools → Options → Web UI → Server domains** in qBittorrent. It has to be `*` or include the name in Ryokan's URL.
 
 === "Deluge"
 
     Set a web UI password first. The default is `deluge`.
 
-    - **Kind**: Deluge
+    - **Type**: Deluge
     - **URL**: `http://deluge:8112`
     - **Password**: the web UI password
     - **Label**: `ryokan-anime`
 
-    Ryokan turns on Deluge's Label plugin the first time it connects. If Test connection fails with "Unknown method", click it again.
+    Ryokan turns on Deluge's Label plugin the first time it connects. If Test fails with "Unknown method", click it again.
 
     !!! info "Two-step connect"
-        Logging in to Deluge's web UI does not connect it to the Deluge daemon. That is a second step, and until it happens every request fails with "Unknown method". Ryokan does both steps when you click Test connection. If the errors come back later, the daemon has probably restarted. Click Test connection again.
+        Logging in to Deluge's web UI does not connect it to the Deluge daemon. That is a second step, and until it happens every request fails with "Unknown method". Ryokan does both steps when you click Test. If the errors come back later, the daemon has probably restarted. Click Test again.
 
 === "Transmission"
 
     Set a username and password. The linuxserver image takes them from the `USER` and `PASS` environment variables. Without them, anyone who can reach Transmission can control it.
 
-    - **Kind**: Transmission
+    - **Type**: Transmission
     - **URL**: `http://transmission:9091`
     - **Username** / **Password**: your `USER` and `PASS`
     - **Label**: `ryokan-anime`
@@ -58,7 +58,7 @@ Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks
 
     Use the `crazymax/rtorrent-rutorrent` image. Set a password first: the [Quick start](quick-start.md) shows the command when you pick rTorrent.
 
-    - **Kind**: rTorrent
+    - **Type**: rTorrent
     - **URL**: `http://rutorrent:8000/RPC2`
     - **Username** / **Password**: the login from `rpc.htpasswd`. Leave both blank if you did not set one.
     - **Label**: `ryokan-anime`
@@ -71,18 +71,18 @@ Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks
 === "SABnzbd"
 
     1. Copy the API key from **Config → General → Security**. Use the full API key, not the NZB key.
-    2. Add `sabnzbd`, or whatever name is in Ryokan's URL, to **Config → Special → host_whitelist**. Save and restart SABnzbd. Without this, Test connection fails with a 403.
+    2. Add `sabnzbd`, or whatever name is in Ryokan's URL, to **Config → Special → host_whitelist**. Save and restart SABnzbd. Without this, Test fails with a 403.
 
-    - **Kind**: SABnzbd
+    - **Type**: SABnzbd
     - **URL**: `http://sabnzbd:8080`. This is SABnzbd's own port, not the host port you may have mapped it to.
     - **API Key**: the full API key
-    - **Category**: `ryokan-anime`. Ryokan creates it in SABnzbd when you click Test connection.
+    - **Category**: `ryokan-anime`. Ryokan creates it in SABnzbd when you click Test.
 
     SABnzbd always downloads a whole release. Ryokan then imports the files it wants and ignores the rest.
 
     If downloads disappear from Ryokan but are still running in SABnzbd, see [Troubleshooting](troubleshooting.md#sab-downloads-disappear-from-ryokan-but-still-download-in-sab).
 
-## If "Test connection" fails
+## If Test fails
 
 - **Cannot connect**: a URL with a service name only works inside the same compose file. Try the client's IP address and published port.
 - **Wrong port**: inside a compose file, use the client's own port (SABnzbd's 8080), not the host port you mapped it to (8081 in the quick start).
@@ -94,9 +94,9 @@ Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks
 
 ### Seeding rules
 
-An indexer can have a **Seed Ratio** and a **Seed Time** (minutes). Ryokan passes them to the download client with each grab from that indexer. What happens next depends on the client:
+An indexer can have a **Seed ratio** and a **Seed time** (minutes). Ryokan passes them to the download client with each grab from that indexer. What happens next depends on the client:
 
-| Client | Seed Ratio | Seed Time |
+| Client | Seed ratio | Seed time |
 |---|---|---|
 | qBittorrent | Per-torrent ratio limit | Per-torrent seeding time limit |
 | Transmission | Per-torrent ratio limit | Idle limit: the torrent stops after that many minutes without uploading |
@@ -143,4 +143,4 @@ The download keeps the client it was sent to, so changing a default later does n
 
 ---
 
-*Last updated: 2026-09-06.*
+*Last updated: 2026-12-10.*

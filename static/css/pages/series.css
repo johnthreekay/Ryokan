@@ -334,33 +334,6 @@
     }
 }
 
-/* ── Edit series dialog ───────────────────────────────────────── */
-.series-edit-body {
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-    max-height: min(70vh, 640px);
-    overflow-y: auto;
-}
-
-.series-edit-body .form-group,
-.series-edit-body .setting-rows {
-    margin: 0;
-}
-
-.series-edit-body .folder-path {
-    display: block;
-    flex: none;
-    white-space: normal;
-    overflow-wrap: anywhere;
-}
-
-.series-edit-form {
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-}
-
 .folder-path {
     color: var(--text);
     font-family: var(--font-mono);
@@ -1209,36 +1182,23 @@ html:not([data-ep-hide]) .ep-col-size {
     padding-right: 4px;
 }
 
+/* The episode dialog: what is known about the file as a list of name
+   and value (the series header's `.detail-facts`), then the history. */
 .ep-detail-info {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-}
-
-.ep-detail-row {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-
-.ep-detail-label {
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-    color: var(--text-dim);
-}
-
-.ep-detail-value {
-    font-size: 13px;
-    color: var(--text);
+    gap: 16px;
 }
 
 .ep-detail-path {
     font-family: var(--font-mono);
     font-size: 12px;
-    word-break: break-all;
     color: var(--text-bright);
+}
+
+.ep-detail-history {
+    font-size: 13px;
+    color: var(--text-dim);
 }
 
 .ep-col-monitor { width: 36px; text-align: center; }
@@ -1260,16 +1220,6 @@ html:not([data-ep-hide]) .ep-col-size {
 
 .tag-quality-failed {
     --tag-color: var(--accent);
-}
-
-.ep-detail-two-col {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 16px;
-}
-
-.ep-detail-full {
-    grid-column: 1 / -1;
 }
 
 .grab-history-scroll {
@@ -1313,33 +1263,52 @@ html:not([data-ep-hide]) .ep-col-size {
     border-bottom: none;
 }
 
-.grab-history-table .grab-history-ellipsis {
-    max-width: 240px;
+/* The release takes the room the other columns leave, on one line:
+   its whole name is the cell's tooltip. */
+.grab-history-table .grab-history-release {
+    width: 100%;
+    max-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    color: var(--text);
 }
 
-.grab-state-grabbed { color: var(--green); font-weight: 600; }
+.grab-history-table td {
+    white-space: nowrap;
+}
 
-.grab-state-completed { color: var(--accent); font-weight: 600; }
+.grab-history-table .grab-history-dim {
+    color: var(--text-dim);
+}
 
-.grab-state-failed { color: var(--red); font-weight: 600; }
+/* A dim aside in a row: how the release was matched, "pack" beside a
+   pack's size. */
+.grab-history-note {
+    color: var(--text-dim);
+    font-size: 11px;
+    white-space: normal;
+}
 
-.grab-state-removed { color: var(--text-dim); font-weight: 600; }
+/* A grab's state is a label in its state's color. `removed` is the
+   plain one. The last two are what the download client says while it
+   still has the torrent (`grabStateCell`, series_episode_modal.js). */
+.grab-state-grabbed { --tag-color: var(--green); }
 
-.grab-state-replaced { color: var(--orange); font-weight: 600; }
+.grab-state-completed { --tag-color: var(--accent); }
 
-/* Live client states in the same column (series_episode_modal.js
-   `grabStateCell`): the torrent is still in the client. */
-.grab-state-seeding { color: var(--green); font-weight: 600; }
+.grab-state-failed { --tag-color: var(--red); }
 
-.grab-state-paused { color: var(--orange); font-weight: 600; }
+.grab-state-replaced { --tag-color: var(--orange); }
+
+.grab-state-seeding { --tag-color: var(--green); }
+
+.grab-state-paused { --tag-color: var(--orange); }
 
 .grab-state-detail {
+    margin-top: 2px;
     color: var(--text-dim);
-    font-size: 10px;
-    font-weight: 400;
+    font-size: 11px;
     white-space: nowrap;
 }
 

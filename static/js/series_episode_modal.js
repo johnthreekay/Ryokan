@@ -39,37 +39,23 @@ function showEpisodeDetail(epNum, btn) {
     // Mark-Failed → re-grab cycle would leave Cancel Pending hidden
     // for the same reason.
 
-    // Two stable slots the grab-history loader patches in place once
-    // data arrives: the library-side file path (media_root-relative,
-    // rendered here when on_disk) and the download-client-side
-    // content_path (rendered by renderGrabHistory if the current grab
-    // has a client_content_path). Both can coexist when post-processing
-    // uses hardlinks — the user wants to see both; the Sonarr dual-path
-    // split (#14 follow-up) makes this possible.
-    const mediaRoot = document.getElementById('series-data').dataset.mediaRoot || '';
-    const folderName = document.getElementById('series-data').dataset.folderName || '';
-    const libraryPath = (onDisk && filename)
-        ? [mediaRoot, folderName, filename].filter(Boolean).join('/')
-        : '';
+    // What is known about the episode's file, as a list of name and
+    // value like the series header's, and under it what was grabbed
+    // for it. A line is there only when it has something to say: an
+    // episode with no file used to read "Library path: Not in library
+    // root" and "Size: —". The history fills in the rest when it
+    // arrives (`renderGrabHistory`): where the download client keeps
+    // the files, which with hardlinks is worth seeing beside the
+    // library's path, and a pack's whole size.
+    _currentFacts = {
+        library: (onDisk && filename) ? episodeLibraryPath(filename) : '',
+        client: '',
+        size: size ? escHtml(size) : '',
+    };
     body.innerHTML =
-        '<div class="ep-detail-two-col">' +
-        (libraryPath
-            ? '<div class="ep-detail-row ep-detail-full"><span class="ep-detail-label">Library path</span><span class="ep-detail-value ep-detail-path">' + escHtml(libraryPath) + '</span></div>'
-            : '<div class="ep-detail-row ep-detail-full" id="ep-detail-library-placeholder"><span class="ep-detail-label">Library path</span><span class="ep-detail-value" style="color:var(--text-dim)">Not in library root</span></div>') +
-        // Client path row is always rendered as a placeholder;
-        // renderGrabHistory fills it in when the current grab has a
-        // client_content_path. Hidden until then so empty state doesn't
-        // render for rows whose torrent hasn't finished downloading yet.
-        '<div class="ep-detail-row ep-detail-full" id="ep-detail-client-path" style="display:none"><span class="ep-detail-label">Output path</span><span class="ep-detail-value ep-detail-path" id="ep-detail-client-path-value"></span></div>' +
-        // The Size row starts with the on-disk file size and is
-        // patched in place by `renderGrabHistory` once the grab
-        // history loads: if the latest grab was a batch, the row is
-        // rewritten to show the whole-torrent total with a
-        // "(batch total)" hint. Always rendered (even when size is
-        // empty) so the batch-patch has a stable target to find.
-        '<div class="ep-detail-row"><span class="ep-detail-label">Size</span><span class="ep-detail-value ep-detail-size-value">' + escHtml(size || '—') + '</span></div>' +
-        '</div>' +
-        '<div class="ep-detail-row" id="grab-history-section" style="margin-top:16px"><span class="ep-detail-label">Grab History</span><div id="grab-history-body" style="margin-top:6px;color:var(--text-dim);font-size:12px">Loading…</div></div>';
+        '<dl class="detail-facts ep-detail-facts" id="ep-detail-facts"></dl>' +
+        '<div id="grab-history-body" class="ep-detail-history">Loading…</div>';
+    renderEpisodeFacts();
     window.ryokanModal.open(modal);
     // Now that the modal is open, sync the footer Delete File and
     // Cancel-Pending button visibilities. Both helpers gate on
@@ -92,7 +78,7 @@ function showEpisodeDetail(epNum, btn) {
             .then(entries => renderGrabHistory(entries, epNum))
             .catch(() => {
                 const el = document.getElementById('grab-history-body');
-                if (el) el.textContent = 'No history.';
+                if (el) el.textContent = 'The history could not be loaded.';
             });
     }
 }
@@ -101,6 +87,39 @@ function showEpisodeDetail(epNum, btn) {
 // re-render the State column with the client's live state without
 // refetching the history.
 var _currentEntries = null;
+
+// The open dialog's facts: the library file's path, where the download
+// client keeps it, and the size (already HTML, since a pack's carries
+// a note). Drawn by `renderEpisodeFacts`, which leaves out what is
+// empty.
+var _currentFacts = { library: '', client: '', size: '' };
+
+// A library file's whole path: the media root, the series' folder, and
+// the file's own path inside it.
+function episodeLibraryPath(filename) {
+    const data = document.getElementById('series-data').dataset;
+    return [data.mediaRoot || '', data.folderName || '', filename].filter(Boolean).join('/');
+}
+
+function renderEpisodeFacts() {
+    const list = document.getElementById('ep-detail-facts');
+    if (!list) return;
+    const facts = _currentFacts;
+    list.innerHTML =
+        (facts.library ? '<dt>Library path</dt><dd class="ep-detail-path">' + escHtml(facts.library) + '</dd>' : '') +
+        (facts.client ? '<dt>Output path</dt><dd class="ep-detail-path">' + escHtml(facts.client) + '</dd>' : '') +
+        (facts.size ? '<dt>Size</dt><dd>' + facts.size + '</dd>' : '');
+}
+
+// A state as a label, the way the rest of the app draws one, with what
+// the download client adds under it. The words are the Search page's:
+// a grab is GRABBED until it is IMPORTED.
+function grabStateHtml(st) {
+    const words = { completed: 'imported' };
+    const text = (words[st.text] || st.text).toUpperCase();
+    return '<span class="tag ' + st.cls + '">' + escHtml(text) + '</span>' +
+        (st.detail ? '<div class="grab-state-detail">' + escHtml(st.detail) + '</div>' : '');
+}
 
 // The live client item for each history row, keyed by row id. A row
 // matches by torrent hash when both sides carry one, else the pending
@@ -176,9 +195,8 @@ function syncGrabHistoryState(epNum) {
         const entry = _currentEntries.find(function(e) { return String(e.id) === cell.dataset.historyId; });
         if (!entry) continue;
         const st = grabStateCell(entry, live.get(entry.id) || null);
-        cell.className = st.cls;
         cell.title = st.title;
-        cell.innerHTML = escHtml(st.text) + (st.detail ? '<div class="grab-state-detail">' + escHtml(st.detail) + '</div>' : '');
+        cell.innerHTML = grabStateHtml(st);
     }
     return live.size > 0;
 }
@@ -188,103 +206,65 @@ function renderGrabHistory(entries, epNum) {
     if (!el) return;
     _currentEntries = entries || [];
     if (!entries || !entries.length) {
-        el.textContent = 'No grab history.';
+        el.textContent = _currentFacts.library ? 'Nothing was grabbed for this file.' : 'Nothing has been grabbed for this episode.';
         return;
     }
-    // Table lives inside a scroll container so history past 10 entries
-    // scrolls within the modal rather than blowing out modal height.
+    // One row a grab, newest first: the release, what it was read as,
+    // its size, when, and where it stands. The file's name and the
+    // group each had a column too; the group is in the release's name
+    // and the file's is the library path over the table. Blocks on a
+    // phone (`table-stacks`, base.css). The table scrolls inside the
+    // dialog past ten or so rows.
     const live = assignLiveItems(entries, epNum);
-    let html = '<div class="grab-history-scroll"><table class="grab-history-table"><thead><tr><th>Quality</th><th>Release</th><th>File Name</th><th>Group</th><th>Size</th><th>Date</th><th>State</th><th></th></tr></thead><tbody>';
+    let html = '<div class="grab-history-scroll"><table class="grab-history-table table-stacks"><thead><tr><th>Release</th><th>Quality</th><th>Size</th><th>Grabbed</th><th>State</th><th></th></tr></thead><tbody>';
     for (const e of entries) {
-        // The State cell says what the download client is doing with
-        // this torrent while it still has it (seeding, paused, the
-        // download's progress); the grab's own state otherwise.
+        // What the download client is doing with the torrent while it
+        // still has it (seeding, paused, how far along); the grab's own
+        // state otherwise.
         const st = grabStateCell(e, live.get(e.id) || null);
-        // Only active 'grabbed' rows expose the Mark Failed action.
-        // The per-row Cancel button used to live alongside it as a
-        // workaround for the modal-footer Cancel Pending button
-        // hiding when the row's `ep-row-queued` class lagged behind
-        // reality; that desync is now fixed at the source (template
-        // renders `ep-row-queued` for grabbed episodes and
-        // `syncCancelPendingButton` re-runs on every refresh patch),
-        // so the per-row Cancel was redundant — removed 2026-05-03.
-        // Mark Failed stays here because it has no equivalent in
-        // the modal footer: it flags the grab as failed in the DB
-        // without touching the download client, for the rare drift
-        // case where the torrent is fine but the grab is silently
-        // dead.
+        // Mark failed is for a grab still under way that has quietly
+        // died: it fails the grab in Ryokan and searches again, without
+        // touching the download client. Cancel, in the footer, is the
+        // one that removes the download.
         const canFail = e.state === 'grabbed';
-        // File name column: shows the post-processed on-disk basename
-        // once post-processing lands the file. Before that it's still
-        // seeded with the release title, so hide the duplicate — the
-        // Release column already carries that.
-        const fileName = e.file_name && e.file_name.length ? e.file_name : e.release_title;
-        const sameAsRelease = fileName === e.release_title;
-        const fileCell = sameAsRelease
-            ? '<span style="color:var(--text-dim)">—</span>'
-            : escHtml(fileName);
-        // Size column: for batch grabs it's the whole-torrent total
-        // (suffixed with a dim " (batch)" hint) so the user can tell
-        // it's a pack size rather than a per-episode size.
+        // A pack's size is the whole pack's, and says so.
         const sizeText = formatBytes(e.size_bytes);
         const sizeCell = sizeText
-            ? (e.is_batch
-                ? escHtml(sizeText) + ' <span style="color:var(--text-dim);font-size:10px">(batch)</span>'
-                : escHtml(sizeText))
+            ? escHtml(sizeText) + (e.is_batch ? ' <span class="grab-history-note">pack</span>' : '')
             : '';
         html += `<tr>
+            <td class="grab-history-release stack-first" title="${escHtml(e.release_title)}">${escHtml(e.release_title)}${e.grab_match_summary ? `<div class="grab-history-note">${escHtml(e.grab_match_summary)}</div>` : ''}</td>
             <td>${escHtml(e.quality_tag)}</td>
-            <td class="grab-history-ellipsis" title="${escHtml(e.release_title)}">${escHtml(e.release_title)}${e.grab_match_summary ? `<div style="color:var(--text-dim);font-size:10px;white-space:normal">${escHtml(e.grab_match_summary)}</div>` : ''}</td>
-            <td class="grab-history-ellipsis" title="${escHtml(fileName)}">${fileCell}</td>
-            <td>${escHtml(e.release_group)}</td>
-            <td style="white-space:nowrap;color:var(--text-dim)">${sizeCell}</td>
-            <td style="white-space:nowrap;color:var(--text-dim)">${escHtml(e.grabbed_at)}</td>
-            <td class="${st.cls}" data-history-id="${e.id}"${st.title ? ` title="${escHtml(st.title)}"` : ''}>${escHtml(st.text)}${st.detail ? `<div class="grab-state-detail">${escHtml(st.detail)}</div>` : ''}</td>
-            <td>${canFail ? `
-                <button class="btn btn-sm btn-flat btn-flat-danger" onclick="markEpisodeFailed(${e.id}, ${epNum}, this)">Mark Failed</button>
-            ` : ''}</td>
+            <td class="grab-history-dim">${sizeCell}</td>
+            <td class="grab-history-dim" data-label="Grabbed"><span data-ts="${escHtml(e.grabbed_at)}">${escHtml(e.grabbed_at)}</span></td>
+            <td data-history-id="${e.id}"${st.title ? ` title="${escHtml(st.title)}"` : ''}>${grabStateHtml(st)}</td>
+            <td class="stack-last">${canFail ? `<button class="btn btn-sm btn-flat btn-flat-danger" onclick="markEpisodeFailed(${e.id}, ${epNum}, this)">Mark failed</button>` : ''}</td>
         </tr>`;
     }
     html += '</tbody></table></div>';
     el.innerHTML = html;
+    if (window.ryokanRefreshTimestamps) window.ryokanRefreshTimestamps();
 
-    // Task 24: the episode detail "Size" row above the grab history
-    // should reflect the batch total when the latest grab for this
-    // episode was a batch, not the per-file on-disk size. We only
-    // know this once history loads, so patch the row in-place after
-    // the table renders. Find the newest non-failed entry as the
-    // current source of truth — a 'completed' row wins over an older
-    // 'grabbed' row sitting behind a failed upgrade attempt.
+    // The newest grab that still stands: a `completed` row before an
+    // older `grabbed` one behind a failed upgrade.
     const current = entries.find(function(e) { return e.state === 'completed' || e.state === 'grabbed'; });
+    // When that grab was a pack, the size is the pack's.
     if (current && current.is_batch && current.size_bytes > 0) {
-        const sizeValueEl = document.querySelector('#ep-detail-body .ep-detail-size-value');
-        if (sizeValueEl) {
-            sizeValueEl.innerHTML = escHtml(formatBytes(current.size_bytes))
-                + ' <span style="color:var(--text-dim);font-size:11px">(batch total)</span>';
-        }
+        _currentFacts.size = escHtml(formatBytes(current.size_bytes)) + ' <span class="grab-history-note">whole pack</span>';
     }
-
-    // Dual-path display: if the current grab has a client content path
-    // (populated by post-processing when the torrent reports complete),
-    // reveal the client path row in the detail header. Shown whenever
-    // present — with post-proc on + hardlink mode both paths point at
-    // the same bytes but are still worth surfacing so the operator can
-    // find the torrent in the download client without guessing.
+    // Where the download client keeps it, once post-processing has
+    // seen the download finished.
     if (current && current.client_content_path) {
-        const clientRow = document.getElementById('ep-detail-client-path');
-        const clientValue = document.getElementById('ep-detail-client-path-value');
-        if (clientRow && clientValue) {
-            clientValue.textContent = current.client_content_path;
-            clientRow.style.display = '';
-        }
+        _currentFacts.client = current.client_content_path;
     }
+    renderEpisodeFacts();
 }
 
 function markEpisodeFailed(historyId, epNum, btn) {
     window.ryokanConfirm({
-        title: `Mark Episode ${epNum} as Failed`,
-        body: 'Mark this grab as failed and re-search for the episode?',
-        yesLabel: 'Mark Failed',
+        title: `Mark episode ${epNum}'s grab as failed`,
+        body: 'Ryokan gives up on this grab and searches for another release. The download itself is left in the download client.',
+        yesLabel: 'Mark failed',
         noLabel: 'Cancel',
         extras: [{id: 'blocklist', label: 'Also add this release to the blocklist', default: false}],
     }).then(function(res) {
@@ -332,7 +312,7 @@ function markEpisodeFailed(historyId, epNum, btn) {
         })
         .catch(err => {
             btn.disabled = false;
-            btn.textContent = 'Mark Failed';
+            btn.textContent = 'Mark failed';
             window.ryokanToast({
                 kind: 'error',
                 category: 'auto_search',
@@ -434,9 +414,9 @@ async function cancelPendingEpisode() {
     const epNum = _currentEpNum;
     if (!epNum) return;
     const confirmed = await window.ryokanConfirm({
-        title: 'Cancel pending grab',
-        body: `Remove the in-flight torrent for Episode ${epNum} from the download client and mark it cancelled? This will delete any downloaded data and will not trigger a re-search.`,
-        yesLabel: 'Cancel grab',
+        title: 'Cancel download',
+        body: `Episode ${epNum}'s download is removed from the download client, with what it has downloaded so far. Ryokan does not search for another release.`,
+        yesLabel: 'Cancel download',
         noLabel: 'Keep',
     });
     if (!confirmed.ok) return;
@@ -458,7 +438,7 @@ async function cancelPendingEpisode() {
             });
         })
         .catch(err => {
-            if (btn) { btn.disabled = false; btn.textContent = 'Cancel Pending'; }
+            if (btn) resetFooterButton(btn);
             window.ryokanToast({
                 kind: 'error',
                 category: 'library',

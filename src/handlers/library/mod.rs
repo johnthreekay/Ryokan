@@ -538,6 +538,18 @@ pub struct SetSearchOverridesForm {
     /// stored choice as it is; an unknown value saves as automatic.
     #[serde(default)]
     episode_numbering: Option<String>,
+    /// The Edit dialog's two upgrade boxes, saved with the rest of the
+    /// form. An unticked box posts nothing, so `upgrades` (any value)
+    /// says the boxes were in the form: without it both flags are left
+    /// as they are, as for any caller that does not know them.
+    #[serde(default)]
+    upgrades: Option<String>,
+    /// Ticked: replace an episode when a better release appears.
+    #[serde(default)]
+    allow_upgrades: Option<String>,
+    /// Ticked: an upgrade may come from a private tracker.
+    #[serde(default)]
+    allow_pt_upgrades: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

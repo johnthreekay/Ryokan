@@ -488,7 +488,7 @@ In Ryokan, go to **Settings → Download Clients → Add download client**. Pick
 
 </div>
 
-Click **Test connection**. It should say Connected, with a version number. If it does not, see [Download clients](download-clients.md). Then click **Add**.
+Click **Test**. It should say Connected, with a version number. If it does not, see [Download clients](download-clients.md). Then click **Add**.
 
 The first torrent client you add becomes the default for torrents, and the first Usenet client the default for Usenet.
 
@@ -694,4 +694,4 @@ To have Ryokan add shows when you mark them as watching on AniList or MAL, see *
 
 ---
 
-*Last updated: 2026-11-18.*
+*Last updated: 2026-12-10.*

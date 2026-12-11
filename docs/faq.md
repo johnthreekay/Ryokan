@@ -58,7 +58,7 @@ Yes. A `.strm` file is a small text file containing a link to a stream, which Je
 
 Ryokan never opens the link. The series page shows **Stream link** where the file size would be.
 
-An upgrade replaces a `.strm` like any other file. To prevent that, open the series page, click **Edit** in the toolbar, and turn off **Allow automatic upgrades**. The switch is saved as soon as you flip it.
+An upgrade replaces a `.strm` like any other file. To prevent that, open the series page, click **Edit** in the toolbar, and untick **Automatic upgrades**, and click **Save**.
 
 ## How do I back up?
 
@@ -70,4 +70,4 @@ The data folder contains a hidden `.ryokan-key` file. Keep it with the database.
 
 ---
 
-*Last updated: 2026-08-29.*
+*Last updated: 2026-12-10.*

@@ -33,8 +33,17 @@ pub struct CustomFormatUpsertForm {
     /// `None` = create a new row; `Some(n)` = update existing row `n`.
     /// Hidden input on the edit form prefill.
     id: Option<i64>,
-    name: String,
+    /// The editor no longer asks for a name: a format's name is its
+    /// JSON's own `name`, which is the one scoring, export and import
+    /// already went by. A separate field could only disagree with it
+    /// (cards showed one name, score breakdowns the other). A caller
+    /// that still posts one is taken at its word.
+    #[serde(default)]
+    name: Option<String>,
     score: i32,
+    /// As for `name`: read from the JSON's `trash_id` when not posted,
+    /// and an update with neither keeps the stored one.
+    #[serde(default)]
     trash_id: Option<String>,
     json: String,
 }
@@ -186,18 +195,6 @@ pub async fn settings_custom_formats_upsert(
     HxRequest(is_htmx): HxRequest,
     Form(form): Form<CustomFormatUpsertForm>,
 ) -> Response {
-    let name = form.name.trim();
-    if name.is_empty() {
-        return crate::handlers::responses::htmx_aware_redirect(
-            is_htmx,
-            &cf_redirect(form.id, None, Some("Custom Format name cannot be blank.")),
-        );
-    }
-    let trash_id = form
-        .trash_id
-        .as_ref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
     let json_trimmed = form.json.trim();
 
     if let Err(e) = cf_service::compile_from_json(json_trimmed, form.score, form.id.unwrap_or(0)) {
@@ -206,6 +203,40 @@ pub async fn settings_custom_formats_upsert(
             &cf_redirect(form.id, None, Some(&format!("Parse error: {e}"))),
         );
     }
+
+    // The JSON compiled, so it parses and has a string `name`.
+    let parsed: serde_json::Value = serde_json::from_str(json_trimmed).unwrap_or_default();
+    let json_text = |key: &str| {
+        parsed
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let posted = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let Some(name) = posted(&form.name).or_else(|| json_text("name")) else {
+        return crate::handlers::responses::htmx_aware_redirect(
+            is_htmx,
+            &cf_redirect(form.id, None, Some("Custom Format name cannot be blank.")),
+        );
+    };
+    let name = name.as_str();
+    let mut trash_id = posted(&form.trash_id).or_else(|| json_text("trash_id"));
+    if let (None, Some(id)) = (&trash_id, form.id) {
+        trash_id = cf_model::get_by_id(&state.db, id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.trash_id);
+    }
+    let trash_id = trash_id.as_deref();
 
     let save_result = if let Some(id) = form.id {
         cf_model::update(&state.db, id, name, trash_id, json_trimmed, form.score)
@@ -1451,6 +1482,58 @@ pub async fn settings_custom_formats_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FORMAT: &str = r#"{"name":"Dual audio","trash_id":"abc123","specifications":[{"name":"dual","implementation":"ReleaseTitleSpecification","negate":false,"required":true,"fields":[{"name":"value","value":"dual"}]}]}"#;
+
+    async fn save(
+        db: &sqlx::SqlitePool,
+        id: Option<i64>,
+        name: Option<&str>,
+        json: &str,
+    ) -> Vec<cf_model::CustomFormatRow> {
+        let state = crate::test_support::build_test_app_state(db.clone(), None);
+        let form = CustomFormatUpsertForm {
+            id,
+            name: name.map(str::to_string),
+            score: 50,
+            trash_id: None,
+            json: json.to_string(),
+        };
+        settings_custom_formats_upsert(State(state), HxRequest(false), Form(form)).await;
+        cf_model::list_with_scores(db).await.unwrap()
+    }
+
+    /// The editor asks for a score and the format's JSON. Its name and
+    /// TRaSH id are the JSON's own; the fields it had for them could
+    /// only disagree with it.
+    #[tokio::test]
+    async fn a_format_is_named_by_its_json() {
+        let db = crate::test_support::in_memory_pool().await;
+
+        let rows = save(&db, None, None, FORMAT).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Dual audio");
+        assert_eq!(rows[0].trash_id.as_deref(), Some("abc123"));
+        let id = rows[0].id;
+
+        // Renamed in the JSON: the row follows. The JSON no longer
+        // carries the id, and an update keeps the one it has.
+        let renamed = FORMAT
+            .replace("Dual audio", "Dual audio only")
+            .replace(r#""trash_id":"abc123","#, "");
+        let rows = save(&db, Some(id), None, &renamed).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Dual audio only");
+        assert_eq!(rows[0].trash_id.as_deref(), Some("abc123"));
+
+        // A caller that still posts a name is taken at its word.
+        let rows = save(&db, Some(id), Some("Posted"), &renamed).await;
+        assert_eq!(rows[0].name, "Posted");
+
+        // JSON that does not compile saves nothing.
+        let rows = save(&db, None, None, r#"{"specifications":[]}"#).await;
+        assert_eq!(rows.len(), 1);
+    }
 
     #[test]
     fn cf_has_ryokan_spec_returns_false_for_pure_sonarr_cf() {

@@ -10,12 +10,12 @@
       hx-post="/settings/indexers/nyaa"
       hx-target="#indexer-section"
       hx-swap="outerHTML">
-    <div class="modal-body">
+    <div class="modal-body dialog-rows">
         <div class="setting-rows">
             {% call ui::setting_row("Enabled", "Off skips Nyaa in searches and stops its feed. The Search page still works.") %}
                 <input type="checkbox" name="enabled" {% if config.nyaa_enabled %}checked{% endif %}>
             {% endcall %}
-            {% call ui::setting_row("Enable RSS auto-sync") %}
+            {% call ui::setting_row("RSS sync") %}
                 <input type="checkbox" name="rss_enabled" {% if config.rss_enabled && !config.disable_nyaa_rss %}checked{% endif %}>
             {% endcall %}
         </div>
@@ -27,9 +27,9 @@
             </select>
         {% endcall %}
 
-        {% call ui::field("Download Client", for_id = "nyaa-dc") %}
+        {% call ui::field("Download client", for_id = "nyaa-dc") %}
             <select id="nyaa-dc" name="download_client_id">
-                <option value="">(use default)</option>
+                <option value="">Default</option>
                 {# Torrent clients only: Nyaa items are torrents, so a
                    usenet pin would fail at the client's add path. The
                    handler refuses one too. #}
@@ -44,13 +44,13 @@
             </select>
         {% endcall %}
 
-        {% call ui::field("Restrict to Uploader", for_id = "nyaa-uploader", field_hint = "Only take releases from this Nyaa account. A series can set its own.") %}
+        {% call ui::field("Restrict to uploader", for_id = "nyaa-uploader", field_hint = "Takes only this Nyaa account's releases. A series can set its own.") %}
             <input id="nyaa-uploader" type="text" name="default_restrict_to_uploader" value="{{ config.default_restrict_to_uploader }}" placeholder="SubsPlease" autocomplete="off">
         {% endcall %}
     </div>
     <div class="modal-footer">
-        <span style="margin-right:auto"></span>
+        <span class="modal-footer-spacer"></span>
         <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
-        <button type="submit" class="btn btn-primary">Save changes</button>
+        <button type="submit" class="btn btn-primary">Save</button>
     </div>
 </form>

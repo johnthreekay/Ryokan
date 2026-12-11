@@ -188,16 +188,24 @@ test('download_client_form_follows_its_kind', async ({ page }) => {
   await expect(secret).toHaveAttribute('type', 'password');
   await expect(username).toBeVisible();
   await expect(form.locator('[data-dc-label-label]')).toHaveText('Category');
+  // A field whose name says it all has no line under it: qBittorrent's
+  // URL and password have nothing to add, and an empty hint takes no
+  // room (it used to be a sentence under every field).
+  // (`display`, since an empty inline element counts as hidden to
+  // Playwright whatever the stylesheet says.)
+  await expect(form.locator('[data-dc-url-hint]')).toHaveCSS('display', 'none');
+  await expect(form.locator('[data-dc-password-hint]')).toHaveCSS('display', 'none');
+  await expect(form.locator('[data-dc-label-hint]')).toContainText('every torrent in qBittorrent');
 
   // SABnzbd: the secret is an API key, typed in the open, and there is
   // no username. The words come from the option, so "undefined" here
   // would mean an attribute the script reads is not being rendered.
   await kind.selectOption('sabnzbd');
-  await expect(secretLabel).toHaveText('API Key');
+  await expect(secretLabel).toHaveText('API key');
   await expect(secret).toHaveAttribute('type', 'text');
   await expect(username).toBeHidden();
   await expect(form.locator('[data-dc-url-hint]')).toContainText('SABnzbd');
-  await expect(form.locator('[data-dc-password-hint]')).toContainText('API key');
+  await expect(form.locator('[data-dc-password-hint]')).toContainText('Security');
   await expect(form).not.toContainText('undefined');
 
   // Deluge: a password again, still no username, and a Label.
@@ -215,11 +223,72 @@ test('download_client_form_follows_its_kind', async ({ page }) => {
   await kind.selectOption('qbittorrent');
   await expect(username).toBeVisible();
   await expect(form.locator('[data-dc-label-label]')).toHaveText('Category');
+  await expect(form.locator('[data-dc-password-hint]')).toHaveCSS('display', 'none');
   await expect(form).not.toContainText('undefined');
 });
 
-// The same for the indexer form's two kinds: the API key hint names
-// the protocol, and the URL placeholder follows it.
+// These dialogs are rows, as a Settings card is: the name with its
+// description under it at the left, the control at the right, one
+// shape for a field and a tick box alike. They were a caption over a
+// full-width field, two side by side where they were short, then tick
+// box rows. A phone's sheet has no room beside a field, so there the
+// name goes over it.
+test('provider_dialogs_are_rows', async ({ page }) => {
+  const rows = () =>
+    page.evaluate(() => {
+      const body = document.querySelector('#dc-modal-body .modal-body');
+      const box = (el) => el.getBoundingClientRect();
+      const fields = [...body.querySelectorAll('.form-group')].filter((g) => box(g).height > 0);
+      const ticks = [...body.querySelectorAll('.setting-row')];
+      return {
+        fields: fields.map((group) => {
+          const label = box(group.querySelector('label'));
+          const control = box(group.querySelector('input, select, .field-with-actions'));
+          return {
+            beside: label.right <= control.left && Math.abs(label.top - control.top) < 16,
+            over: label.bottom <= control.top && Math.abs(label.left - control.left) < 1,
+            controlRight: Math.round(control.right),
+          };
+        }),
+        // A tick box stands at the right edge on its name's line.
+        ticks: ticks.map((row) => {
+          const name = box(row.querySelector('.setting-row-title'));
+          const tick = box(row.querySelector('input'));
+          return { beside: name.right <= tick.left && tick.top < name.bottom, right: Math.round(tick.right) };
+        }),
+        edge: Math.round(box(body).right - parseFloat(getComputedStyle(body).paddingRight)),
+        capitals: getComputedStyle(body.querySelector('.form-group label')).textTransform,
+      };
+    });
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/settings?tab=downloads');
+  await assertHtmxLoaded(page);
+  await exec(page, 'openDcAddModal();');
+  await page.locator('#dc-modal-body select[name="kind"]').waitFor({ state: 'visible', timeout: 5000 });
+
+  const wide = await rows();
+  expect(wide.fields.length, 'every field of the form').toBeGreaterThanOrEqual(7);
+  expect(wide.ticks.length).toBe(4);
+  expect(wide.fields.every((f) => f.beside), 'each name stands beside its field').toBe(true);
+  expect(wide.ticks.every((t) => t.beside), 'each tick box is on its name\'s line').toBe(true);
+  // One right edge for every control, the dialog's.
+  expect(new Set([...wide.fields.map((f) => f.controlRight), ...wide.ticks.map((t) => t.right)])).toEqual(
+    new Set([wide.edge]),
+  );
+  // A name is written as it is, not as a caption in capitals.
+  expect(wide.capitals).toBe('none');
+
+  await page.setViewportSize({ width: 375, height: 800 });
+  const narrow = await rows();
+  expect(narrow.fields.every((f) => f.over), 'on a phone each name goes over its field').toBe(true);
+  expect(narrow.ticks.every((t) => t.beside), 'a tick box stays beside its name').toBe(true);
+});
+
+// The same for the indexer form's two types: the API key's hint says
+// where each keeps its key, the URL placeholder follows, and what only
+// means something for a torrent (seeders, how long to seed, a private
+// tracker) is shown for torznab alone.
 test('indexer_form_copy_follows_its_kind', async ({ page }) => {
   await page.goto('/settings?tab=indexers');
   await assertHtmxLoaded(page);
@@ -231,15 +300,29 @@ test('indexer_form_copy_follows_its_kind', async ({ page }) => {
   const hint = form.locator('[data-indexer-api-key-hint]');
   const url = form.locator('[data-indexer-url-input]');
 
+  const torrentOnly = form.locator('[data-indexer-torrent-only]');
+  const seeders = form.locator('input[name="min_seeders"]');
+
   await expect(kind).toHaveValue('torznab');
-  await expect(hint).toContainText('torznab spec');
+  await expect(kind.locator('option')).toHaveText(['Torznab', 'Newznab']);
+  await expect(hint).toContainText('Jackett');
   await expect(url).toHaveAttribute('placeholder', 'https://prowlarr.local/{N}/api');
+  await expect(torrentOnly).toHaveCount(4);
+  await expect(seeders).toBeVisible();
+  await expect(form.locator('input[name="is_private_tracker"]')).toBeVisible();
 
   await kind.selectOption('newznab');
-  await expect(hint).toContainText('newznab spec');
+  await expect(hint).toContainText('its address');
   await expect(url).toHaveAttribute('placeholder', 'https://nzb.indexer.example/api');
+  for (const name of ['min_seeders', 'seed_ratio', 'seed_time_minutes', 'is_private_tracker']) {
+    await expect(form.locator(`input[name="${name}"]`), `${name} is a torrent's`).toBeHidden();
+  }
+  // What stays is what a usenet indexer has too.
+  await expect(form.locator('input[name="priority"]')).toBeVisible();
+  await expect(form.locator('input[name="rss_enabled"]')).toBeVisible();
 
   await kind.selectOption('torznab');
-  await expect(hint).toContainText('torznab spec');
+  await expect(hint).toContainText('Jackett');
   await expect(url).toHaveAttribute('placeholder', 'https://prowlarr.local/{N}/api');
+  await expect(seeders).toBeVisible();
 });

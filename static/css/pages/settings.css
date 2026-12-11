@@ -537,24 +537,10 @@
 
 .cf-origin-dot-manual { background: var(--text-dim); }
 
+/* The TRaSH Guides text a format came with keeps its line breaks.
+   The box is the dialog note's (forms.css). */
 .cf-trash-description {
-    margin: 0 0 16px;
-    padding: 12px 14px;
-    border-left: 3px solid var(--accent);
-    background: var(--bg-elevated);
-    border-radius: var(--radius);
-    color: var(--text);
-    font-size: 13px;
-    line-height: 1.5;
-}
-
-.cf-trash-description strong {
-    display: block;
-    margin-bottom: 4px;
-    color: var(--accent);
-    font-size: 12px;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    white-space: pre-wrap;
 }
 
 .cf-import-review {
@@ -802,21 +788,6 @@
 .cat-chip-id {
     font-family: var(--font-mono);
     font-size: 11px;
-}
-
-/* Notes panel shown above the pre-filled form when a seed has
-   tracker-specific gotchas the user should read before saving
-   (passkey-vs-apikey differences, category numbers, ratio-target
-   suggestions). */
-.indexer-seed-notes {
-    margin: 12px 0 16px;
-    padding: 12px 14px;
-    background: color-mix(in srgb, var(--accent) 8%, transparent);
-    border-left: 3px solid var(--accent);
-    border-radius: var(--radius);
-    font-size: 13px;
-    color: var(--text);
-    line-height: 1.55;
 }
 
 /* ── Settings → Download Clients tab ─────────────────────────────
@@ -1074,9 +1045,11 @@
 
 .dc-modal-form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .dc-modal-form .modal-body { padding: 20px 24px; }
-.dc-modal-form .form-group { margin-bottom: 14px; }
-.dc-modal-form .form-row   { display: flex; gap: 16px; }
-.dc-modal-form .form-row .form-group { flex: 1; min-width: 0; }
+/* A small dialog's fields (Release Groups' Add group), a caption over
+   each. The provider dialogs are rows (`dialog-rows`, forms.css). */
+.dc-modal-form .modal-body:not(.dialog-rows) .form-group { margin-bottom: 14px; }
+.dc-modal-form .modal-body:not(.dialog-rows) .form-row   { display: flex; gap: 16px; }
+.dc-modal-form .modal-body:not(.dialog-rows) .form-row .form-group { flex: 1; min-width: 0; }
 
 /* ── Multi-RSS status pills ───────────────────────────────────────
    Surfaces per-indexer + per-direct-feed RSS poll state on the

@@ -1,81 +1,76 @@
 {% import "ui.html" as ui %}
-{# Modal body for the Add flow. Returned by `GET /api/download-
-   clients/add-form` and also rendered server-side on initial
-   section render so the modal opens fast on first click without
-   waiting for a fetch. The HTMX target on the click handlers is
-   `#dc-modal-body innerHTML`, so this is the entire content of
-   that div (no header, no backdrop).
+{# The dialog's body for adding a download client. Returned by `GET
+   /api/download-clients/add-form`, and rendered with the section so
+   the dialog opens without a request; it is the whole content of
+   `#dc-modal-body`.
 
-   Kind-aware copy is server-rendered with the qBittorrent default
-   (matches the dropdown's `selected` option). The JS relabel in
-   static/js/settings.js handles live kind-flip after the modal is
-   open. Mirror in edit_form_body.html. #}
+   A row a setting (`dialog-rows`, forms.css). What differs by the
+   client's type (the URL's example, whether there is a username, what
+   the secret and the category are called, the line under each) is
+   rendered for qBittorrent, the type the list opens on, and rewritten
+   from the picked `<option>` when the type changes (`applyDcKindCopy`,
+   settings.js). Its one copy is `copy_for_kind` in the handler. Keep
+   in step with edit_form_body.html. #}
 {% let copy = crate::handlers::settings::download_clients::copy_for_kind("qbittorrent") %}
 <form method="post" action="/settings/download-clients/upsert"
       class="dc-modal-form"
       hx-post="/settings/download-clients/upsert"
       hx-target="#dc-section"
       hx-swap="outerHTML">
-    <div class="modal-body">
-        <div class="form-row">
-            {% call ui::field("Name", for_id = "dc-add-name") %}
-                <input id="dc-add-name" type="text" name="name" required maxlength="100" placeholder="e.g. Local qBit">
-            {% endcall %}
-            {% call ui::field("Kind", for_id = "dc-add-kind") %}
-                {# `data-dc-kind-select` lets the credential-relabel helper
-                   in static/js/settings.js find every kind <select> in the
-                   form regardless of which form (add vs edit) it lives in,
-                   without depending on the per-row id suffix. #}
-                <select id="dc-add-kind" name="kind" data-dc-kind-select>
-                    {%- let dc_selected_kind = "qbittorrent" %}
-                    {% include "partials/settings/download_clients/kind_options.html" %}
-                </select>
-            {% endcall %}
+    <div class="modal-body dialog-rows">
+        <div class="form-group">
+            <label for="dc-add-name">Name</label>
+            <input id="dc-add-name" type="text" name="name" required maxlength="100" placeholder="qBittorrent">
         </div>
-        {% call ui::field("URL", for_id = "dc-add-url") %}
+        <div class="form-group">
+            <label for="dc-add-kind">Type</label>
+            {# `data-dc-kind-select` is how settings.js finds the list
+               in either form. #}
+            <select id="dc-add-kind" name="kind" data-dc-kind-select>
+                {%- let dc_selected_kind = "qbittorrent" %}
+                {% include "partials/settings/download_clients/kind_options.html" %}
+            </select>
+        </div>
+        <div class="form-group">
+            <label for="dc-add-url">URL</label>
             <input id="dc-add-url" type="url" name="url" required placeholder="{{ copy.url_placeholder }}" data-dc-url-input>
             <span class="form-hint" data-dc-url-hint>{{ copy.url_hint }}</span>
-        {% endcall %}
-        {# `data-dc-credentials` marks the credential row so the
-           relabel helper can hide the username field for SAB (SAB
-           has no per-user auth — the password column carries the
-           API key) and relabel the password field as "API Key". #}
-        <div class="form-row" data-dc-credentials>
-            <div class="form-group" data-dc-username-group{% if !copy.username_visible %} style="display:none"{% endif %}>
-                <label for="dc-add-username" data-dc-username-label>Username</label>
-                <input id="dc-add-username" type="text" name="username" autocomplete="off">
-                <span class="form-hint" data-dc-username-hint>{{ copy.username_hint }}</span>
-            </div>
-            <div class="form-group">
-                <label for="dc-add-password" data-dc-password-label>{{ copy.password_label }}</label>
-                <input id="dc-add-password" type="{{ copy.password_type }}" name="password" autocomplete="new-password" data-dc-password-input>
-                <span class="form-hint" data-dc-password-hint{% if copy.password_hint.is_empty() %} style="display:none"{% endif %}>{{ copy.password_hint }}</span>
-            </div>
         </div>
-        <div class="form-row">
-            <div class="form-group">
-                <label for="dc-add-label" data-dc-label-label>{{ copy.label_label }}</label>
-                <input id="dc-add-label" type="text" name="label" placeholder="anime">
-                <span class="form-hint" data-dc-label-hint>{{ copy.label_hint }}</span>
-            </div>
-            {% call ui::field("Download path (as Ryokan sees it)", for_id = "dc-add-download-path", field_hint = "Blank if Ryokan and the client see the same paths.") %}
-                <input id="dc-add-download-path" type="text" name="download_path" placeholder="/downloads">
-            {% endcall %}
+        {# Not every client has a username: Deluge signs in by password
+           alone and SABnzbd by its API key, which the password field
+           then holds. #}
+        <div class="form-group" data-dc-username-group{% if !copy.username_visible %} style="display:none"{% endif %}>
+            <label for="dc-add-username">Username</label>
+            <input id="dc-add-username" type="text" name="username" autocomplete="off">
+            <span class="form-hint" data-dc-username-hint>{{ copy.username_hint }}</span>
+        </div>
+        <div class="form-group">
+            <label for="dc-add-password" data-dc-password-label>{{ copy.password_label }}</label>
+            {# Write-only (`handlers::secret_field`): the saved value
+               never reaches the page. Blank keeps it while the URL
+               keeps its host; Clear posts the clear sentinel. #}
+            <input id="dc-add-password" type="{{ copy.password_type }}" name="password" autocomplete="new-password" data-dc-password-input>
+            <span class="form-hint" data-dc-password-hint>{{ copy.password_hint }}</span>
+        </div>
+        <div class="form-group">
+            <label for="dc-add-label" data-dc-label-label>{{ copy.label_label }}</label>
+            <input id="dc-add-label" type="text" name="label" placeholder="anime">
+            <span class="form-hint" data-dc-label-hint>{{ copy.label_hint }}</span>
+        </div>
+        <div class="form-group">
+            <label for="dc-add-download-path">Download path</label>
+            <input id="dc-add-download-path" type="text" name="download_path" placeholder="/downloads">
+            <span class="form-hint">This client's download folder as Ryokan sees it. Blank when both use the same path.</span>
         </div>
         <div class="setting-rows">
-            {% call ui::setting_row("Enabled") %}
+            {% call ui::setting_row("Enabled", "Off, nothing is sent to it and its downloads are not imported.") %}
                 <input type="checkbox" name="enabled" checked>
             {% endcall %}
-            {# Auto-checked when no row of this protocol is the
-               current default. Initial render targets the qBit
-               (default kind) torrent side; the kind-relabel JS
-               in static/js/settings.js re-evaluates on
-               dropdown change so SAB auto-checks Default when
-               no usenet default exists. Hint text + initial-
-               state semantics mirror the Edit form so users
-               see the same copy regardless of which path they
-               arrived through. #}
-            {% call ui::setting_row("Default client", "Takes grabs from indexers with no client of their own. Torrent and usenet each have a default.") %}
+            {# Ticked when no client of the protocol is the default
+               yet: the torrent side here, since the form opens on
+               qBittorrent, and again when the type changes
+               (settings.js). #}
+            {% call ui::setting_row("Default client", "Takes grabs from indexers with no client of their own. Torrent and usenet each have one.") %}
                 <input type="checkbox" name="is_default"
                        {% if first_torrent_client %}checked{% endif %}
                        data-dc-default-checkbox
@@ -91,16 +86,14 @@
         </div>
     </div>
     <div class="modal-footer">
-        {# Test button fires the probe; the response has no body —
-           it carries an HX-Trigger header that fires the toast.
-           No hx-target / hx-swap so the button row stays the same
-           height regardless of result length. #}
+        {# Test answers with no body: an `HX-Trigger` header raises
+           the toast. #}
         <button type="button" class="btn btn-secondary"
                 hx-post="/api/download-clients/test"
                 hx-include="closest form"
                 hx-swap="none"
-                hx-disable="this">Test connection</button>
-        <span style="margin-right:auto"></span>
+                hx-disable="this">Test</button>
+        <span class="modal-footer-spacer"></span>
         <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Add</button>
     </div>

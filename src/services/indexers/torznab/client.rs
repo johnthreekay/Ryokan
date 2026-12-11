@@ -180,8 +180,13 @@ impl TorznabIndexer {
     /// drop releases below the indexer's configured min_seeders.
     /// Other filters (size cap, date floor) live in the search
     /// pipeline since they're not per-indexer concerns.
+    ///
+    /// Not for a newznab row. Usenet has no seeders, so its items carry
+    /// no count and read as 0: any floor dropped every one of them, and
+    /// a blank field saves as 1. The indexer dialog no longer shows the
+    /// field for that type, so a row must not be judged by it either.
     fn apply_min_seeders(&self, releases: Vec<Release>) -> Vec<Release> {
-        if self.min_seeders <= 0 {
+        if self.min_seeders <= 0 || self.kind == crate::models::indexers::KIND_NEWZNAB {
             return releases;
         }
         releases
@@ -474,6 +479,25 @@ mod tests {
         let filtered = idx.apply_min_seeders(releases);
         assert_eq!(filtered.len(), 2);
         assert!(filtered.iter().all(|r| r.seeders >= 5));
+    }
+
+    #[test]
+    fn apply_min_seeders_leaves_usenet_alone() {
+        // A newznab item has no seeders to count (it parses as 0), and
+        // the floor a blank field saves is 1.
+        let mut row = sample_row();
+        row.kind = crate::models::indexers::KIND_NEWZNAB.to_string();
+        row.min_seeders = 1;
+        let idx = TorznabIndexer::from_row(&row).unwrap();
+        let kept = idx.apply_min_seeders(vec![sample_release(0), sample_release(0)]);
+        assert_eq!(kept.len(), 2, "usenet items are not judged by seeders");
+
+        // The same floor on a torrent row still drops them.
+        row.kind = crate::models::indexers::KIND_TORZNAB.to_string();
+        let idx = TorznabIndexer::from_row(&row).unwrap();
+        let kept = idx.apply_min_seeders(vec![sample_release(0), sample_release(3)]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].seeders, 3);
     }
 
     #[test]

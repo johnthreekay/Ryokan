@@ -122,6 +122,29 @@ fn extract_spec_labels(json: &str) -> Vec<SpecLabelView> {
 pub struct CustomFormatEditView {
     pub row: cf_model::CustomFormatRow,
     pub trash_description: Option<String>,
+    /// The row's JSON laid out over lines for the editor. An import and
+    /// the built-in formats store it on one line, which is what the
+    /// editor used to show.
+    pub json_pretty: String,
+}
+
+/// `json` indented, keys in the order they were written (`serde_json`
+/// is built with `preserve_order`). Text that does not parse is shown
+/// as it is.
+fn pretty_json(json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|value| serde_json::to_string_pretty(&value).ok())
+        .unwrap_or_else(|| json.to_string())
+}
+
+/// The custom format editor's title: the format's name while one is
+/// being edited, since the dialog has no name field to show it in.
+pub fn cf_editor_title(edit: Option<&CustomFormatEditView>) -> String {
+    match edit {
+        Some(edit) => format!("Edit {}", edit.row.name),
+        None => "Add custom format".to_string(),
+    }
 }
 
 /// Parse a stored CF's JSON body and return the `trash_description`
@@ -1078,9 +1101,11 @@ async fn build_settings_template(
             .flatten()
             .map(|row| {
                 let trash_description = extract_trash_description(&row.json);
+                let json_pretty = pretty_json(&row.json);
                 CustomFormatEditView {
                     row,
                     trash_description,
+                    json_pretty,
                 }
             }),
         None => None,

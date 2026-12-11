@@ -1200,7 +1200,7 @@ pub async fn set_allow_pt_upgrades(
     path = "/api/library/search-overrides",
     tag = "Library",
     summary = "Update series search overrides",
-    description = "Set or clear the per-series Nyaa uploader restriction, custom query tokens, alternate titles and release group filter. Empty strings clear the override.",
+    description = "Set or clear the per-series Nyaa uploader restriction, custom query tokens, alternate titles and release group filter. Empty strings clear the override. With `upgrades` present, also saves the two upgrade flags.",
     request_body = SetSearchOverridesForm,
     responses(
         (status = 200, description = "Search overrides updated", body = serde_json::Value),
@@ -1216,7 +1216,7 @@ pub async fn set_search_overrides(
         .episode_numbering
         .as_deref()
         .map(crate::services::numbering::NumberingSetting::from_str);
-    let result = series::update_search_overrides_and_numbering(
+    let mut result = series::update_search_overrides_and_numbering(
         &state.db,
         form.series_id,
         &form.custom_query_tokens,
@@ -1226,6 +1226,21 @@ pub async fn set_search_overrides(
         numbering,
     )
     .await;
+    // The Edit dialog's two upgrade boxes come with the same form. They
+    // were switches that saved as they were flipped, beside fields that
+    // waited for Save: one dialog, two ways of saving.
+    let upgrades = form.upgrades.as_ref().map(|_| {
+        (
+            form.allow_upgrades.is_some(),
+            form.allow_pt_upgrades.is_some(),
+        )
+    });
+    if let (true, Some((allow, allow_pt))) = (result.is_ok(), upgrades) {
+        result = series::update_allow_upgrades(&state.db, form.series_id, allow).await;
+        if result.is_ok() {
+            result = series::update_allow_pt_upgrades(&state.db, form.series_id, allow_pt).await;
+        }
+    }
     // The next interactive search reads the new aliases and numbering,
     // not five minutes of the old list.
     let saved_row = if result.is_ok() {
@@ -1278,11 +1293,12 @@ pub async fn set_search_overrides(
             LogCategory::Library,
             &format!("Search overrides updated for series {}", form.series_id),
             &format!(
-                "tokens={:?} restrict_to={:?} only_groups={:?} episode_numbering={:?}",
+                "tokens={:?} restrict_to={:?} only_groups={:?} episode_numbering={:?} upgrades={:?}",
                 form.custom_query_tokens.trim(),
                 form.restrict_to_uploader.trim(),
                 only_groups_saved,
                 numbering_log,
+                upgrades,
             ),
         )
         .await;
@@ -1320,11 +1336,12 @@ pub async fn set_search_overrides(
         LogCategory::Library,
         &format!("Search overrides updated for series {}", form.series_id),
         &format!(
-            "tokens={:?} restrict_to={:?} only_groups={:?} episode_numbering={:?}",
+            "tokens={:?} restrict_to={:?} only_groups={:?} episode_numbering={:?} upgrades={:?}",
             form.custom_query_tokens.trim(),
             form.restrict_to_uploader.trim(),
             only_groups_saved,
             numbering_log,
+            upgrades,
         ),
     )
     .await;

@@ -144,42 +144,33 @@ function manualOverrideReclassifyVals() {
     };
 }
 
-// Issue #166 — `setAllowUpgrades`, `setAllowPtUpgrades`, and
-// `saveSeriesSearchOverrides` moved to declarative HTMX attributes
-// on the inputs/form in `templates/series.html`. The checkbox toggles
-// post against `/api/library/allow-upgrades` and
-// `/api/library/allow-pt-upgrades` with `hx-swap="none"`; an
-// `hx-on::response:error` handler reverts the checkbox and fires a
-// toast on 4xx/5xx. The search-overrides form posts to
-// `/api/library/search-overrides` and swaps the rendered
-// `partials/series/save_status_pill.html` into
-// `#series-search-overrides-status`.
-
 // ── Edit series dialog (#series-edit-modal in templates/series.html):
-// the folder, the two upgrade switches and the search overrides. Opened
-// by the toolbar's Edit button. The switches and the form post on their
-// own (`hx-post` in the template), and closing is the dialog
-// controller's (base.js), so this only clears the status and opens it.
+// the two upgrade boxes and the search settings, one form that posts
+// to `/api/library/search-overrides` when Save is pressed (`hx-post`
+// in the template). The answer is `partials/series/save_status_pill.html`
+// in `#series-search-overrides-status`, beside Save. Opened by the
+// toolbar's Edit button; closing is the dialog controller's (base.js).
 function openSeriesEdit() {
-    // A "Saved" pill from the last visit says nothing about this one.
+    // A refusal from the last visit says nothing about this one.
     const status = document.getElementById('series-search-overrides-status');
     if (status) status.replaceChildren();
-    // Back to what is saved: text typed and then abandoned with Close
-    // must not sit in the fields looking like the stored values.
+    // Back to what is saved: what was typed or ticked and then
+    // abandoned with Cancel must not sit there looking like the
+    // stored values.
     const form = document.getElementById('series-edit-form');
     if (form) form.reset();
     window.ryokanModal.open('series-edit-modal');
 }
 
-// A save of the overrides form went through: what the fields hold now
-// is what `reset()` goes back to (it restores each control's default,
-// which is otherwise the value the page was rendered with).
-//
-// Called once the answer is in the status line. A refused save is also
-// a 200 (the error pill is swapped into the same place), so the pill
-// is what says which it was.
+// The Edit dialog's form came back from a save. One that went through
+// closes the dialog and says so in a toast, as every other save does;
+// what the controls hold now is what `reset()` goes back to (it
+// restores each control's default, which is otherwise the value the
+// page was rendered with). A refusal stays beside Save to be read,
+// and the dialog stays open with what was typed.
 function seriesOverridesSaved(form) {
-    if (!document.querySelector('#series-search-overrides-status .save-status-pill-ok')) return;
+    const status = document.getElementById('series-search-overrides-status');
+    if (!status || !status.querySelector('.save-status-pill-ok')) return;
     Array.prototype.forEach.call(form.elements, function (el) {
         if (el.type === 'checkbox' || el.type === 'radio') {
             el.defaultChecked = el.checked;
@@ -189,20 +180,9 @@ function seriesOverridesSaved(form) {
             el.defaultValue = el.value;
         }
     });
-}
-
-// The Edit dialog's two switches post as they are flipped. The state
-// the server last confirmed is kept as the box's `defaultChecked`, so a
-// failed post puts the box back to it: by returning to that state, not
-// by toggling, since an error answer and an unreachable server reach
-// here through different events and must not undo each other.
-function seriesSwitchSaved(box, event) {
-    const response = event && event.detail && event.detail.ctx && event.detail.ctx.response;
-    if (response && response.status < 400) box.defaultChecked = box.checked;
-}
-function seriesSwitchFailed(box, title) {
-    box.checked = box.defaultChecked;
-    window.ryokanToast({ kind: 'error', category: 'library', title: title, body: 'The setting could not be saved.', log: true });
+    status.replaceChildren();
+    window.ryokanModal.close('series-edit-modal');
+    window.ryokanToast({ kind: 'success', category: 'library', title: 'Series settings saved' });
 }
 
 // A monitoring mode chosen from the toolbar's menu could not be saved.

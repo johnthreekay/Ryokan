@@ -530,87 +530,63 @@
 </div>
 {% endif %}
 
-<!-- Edit series: what was the Monitoring card under the header (minus
-     the monitoring mode, which is the toolbar's Episode monitoring
-     menu). The two switches save as they are flipped, as they always
-     have; the search fields save with Save. -->
+<!-- Edit series: the series' own upgrade and search settings (the
+     monitoring mode is the toolbar's Episode monitoring menu, and the
+     folder is in the header's list). One form, saved by Save: the two
+     upgrade boxes were switches that saved as they were flipped,
+     beside fields that waited for Save, so one dialog had two ways of
+     saving and a Close that was not a Cancel. -->
 {% if is_tracked %}
-{% call ui::modal("series-edit-modal", "Edit series", box_class = "series-edit-modal") %}
-        <div class="modal-body series-edit-body">
-            <div class="form-group">
-                <span class="settings-label">Path</span>
-                {% if folder_name.is_empty() %}
-                <span class="folder-path folder-unmapped">Will be created on first import</span>
-                {% else %}
-                <span class="folder-path">{{ media_root }}/{{ folder_name }}</span>
-                {% endif %}
-            </div>
-            {# Issue #166: each switch posts on change and reverts itself
-               when the server refuses (`noSwap` keeps the error body
-               out of the page). #}
-            <div class="setting-rows">
-                {% call ui::setting_row("Allow automatic upgrades", "Replace an episode when a better release appears.") %}
-                    <input type="checkbox" id="allow-upgrades"
-                           {% if allow_upgrades %}checked{% endif %}
-                           hx-post="/api/library/allow-upgrades"
-                           hx-vals='js:{series_id: parseInt(SD.dbId), allow: this.checked}'
-                           hx-swap="none"
-                           hx-on::after:request="seriesSwitchSaved(this, event)"
-                           hx-on::response:error="seriesSwitchFailed(this, 'Upgrades not changed')"
-                           hx-on::error="seriesSwitchFailed(this, 'Upgrades not changed')">
-                {% endcall %}
-                {# Issue #28: a sub-decision of "upgrades at all". #}
-                {% call ui::setting_row("Include private trackers", "Let an upgrade come from a private tracker.") %}
-                    <input type="checkbox" id="allow-pt-upgrades"
-                           {% if allow_pt_upgrades %}checked{% endif %}
-                           hx-post="/api/library/allow-pt-upgrades"
-                           hx-vals='js:{series_id: parseInt(SD.dbId), allow: this.checked}'
-                           hx-swap="none"
-                           hx-on::after:request="seriesSwitchSaved(this, event)"
-                           hx-on::response:error="seriesSwitchFailed(this, 'Private tracker upgrades not changed')"
-                           hx-on::error="seriesSwitchFailed(this, 'Private tracker upgrades not changed')">
-                {% endcall %}
-            </div>
-            {# #23: per-series search overrides. Blank inherits the
-               global default from Settings, shown as the placeholder.
-               Issue #166: the form posts to
-               `/api/library/search-overrides` and the answer is the
-               status pill beside Save in the footer. #}
+{% call ui::modal("series-edit-modal", "Edit series", box_class = "series-edit-modal modal-lg") %}
+        <div class="modal-body dialog-rows">
+            {# Blank inherits the global setting, which the placeholder
+               shows where there is one. The answer is the status
+               beside Save: `seriesOverridesSaved` closes the dialog
+               on a save that went through, and a refusal stays there
+               to be read. `upgrades` tells the handler the two boxes
+               came with the form (an unticked box posts nothing). #}
             <form id="series-edit-form" class="series-edit-form"
                 hx-post="/api/library/search-overrides"
                 hx-target="#series-search-overrides-status"
                 hx-swap="innerHTML"
                 hx-on::after:swap="seriesOverridesSaved(this)">
                 <input type="hidden" name="series_id" value="{% if let Some(db_id_val) = db_id %}{{ db_id_val }}{% endif %}">
-                {% call ui::field("Custom query tokens", for_id = "series-custom-query-tokens", field_hint = "Keywords added to every search for this series. Blank uses the global default.") %}
+                <input type="hidden" name="upgrades" value="1">
+                {% call ui::setting_row("Automatic upgrades", "Replaces an episode when a better release appears.") %}
+                    <input type="checkbox" name="allow_upgrades" id="allow-upgrades" {% if allow_upgrades %}checked{% endif %}>
+                {% endcall %}
+                {% call ui::setting_row("Upgrades from private trackers", "Lets an automatic upgrade come from an indexer marked as a private tracker.") %}
+                    <input type="checkbox" name="allow_pt_upgrades" id="allow-pt-upgrades" {% if allow_pt_upgrades %}checked{% endif %}>
+                {% endcall %}
+                {% call ui::field("Custom query tokens", for_id = "series-custom-query-tokens", field_hint = "Added to every search for this series.") %}
                     <input type="text" name="custom_query_tokens" id="series-custom-query-tokens" value="{{ custom_query_tokens }}"
-                        placeholder="{% if !default_custom_query_tokens.is_empty() %}global: {{ default_custom_query_tokens }}{% else %}e.g. bd 1080p{% endif %}">
+                        placeholder="{% if !default_custom_query_tokens.is_empty() %}global: {{ default_custom_query_tokens }}{% else %}bd 1080p{% endif %}">
                 {% endcall %}
-                {% call ui::field("Restrict to Nyaa uploader <span class=\"form-hint\" style=\"font-weight:normal\">(Nyaa only)</span>", for_id = "series-restrict-to-group", field_hint = "Only show releases from this Nyaa account for this series. Blank uses the global default.") %}
+                {% call ui::field("Restrict to Nyaa uploader", for_id = "series-restrict-to-group", field_hint = "Nyaa is searched for this account's releases only.") %}
                     <input type="text" name="restrict_to_uploader" id="series-restrict-to-group" value="{{ restrict_to_uploader }}"
-                        placeholder="{% if !default_restrict_to_uploader.is_empty() %}global: {{ default_restrict_to_uploader }}{% else %}(none){% endif %}">
+                        placeholder="{% if !default_restrict_to_uploader.is_empty() %}global: {{ default_restrict_to_uploader }}{% else %}any{% endif %}">
                 {% endcall %}
-                {% call ui::field("Only grab from groups", for_id = "series-only-groups", field_hint = "Release groups, comma separated. RSS, automatic search, upgrades, batches and autobrr take this series only from these groups, even ones on the global Blocked list. Interactive search on this page still lists the others, last. Blank uses the global setting.") %}
+                {% call ui::field("Only grab from groups", for_id = "series-only-groups", field_hint = "Comma separated. Automatic grabs for this series come from these groups only, blocked ones included. Interactive search still lists the rest.") %}
                     <input type="text" name="only_groups" id="series-only-groups" value="{{ only_groups }}"
-                        placeholder="{% if !default_only_groups.is_empty() %}global: {{ default_only_groups }}{% else %}any group{% endif %}">
-                {% endcall %}
-                {% call ui::field("Alternate titles", for_id = "series-alternate-titles", field_hint = "Other names release groups use for this series, one per line. Automatic search and RSS only take a release that names the series exactly, so this is where a group's own name for it goes.") %}
-                    <textarea name="alternate_titles" id="series-alternate-titles" rows="2" placeholder="One per line">{{ alternate_titles }}</textarea>
+                        placeholder="{% if !default_only_groups.is_empty() %}global: {{ default_only_groups }}{% else %}any{% endif %}">
                 {% endcall %}
                 {% call ui::field("Episode numbering", for_id = "series-episode-numbering") %}
                     <select name="episode_numbering" id="series-episode-numbering">
                         <option value=""{% if episode_numbering.is_empty() %} selected{% endif %}>Automatic</option>
-                        <option value="anilist"{% if episode_numbering == "anilist" %} selected{% endif %}>AniList (each entry counts from 1)</option>
-                        <option value="absolute"{% if episode_numbering == "absolute" %} selected{% endif %}>Absolute (counts on from earlier entries)</option>
+                        <option value="anilist"{% if episode_numbering == "anilist" %} selected{% endif %}>AniList</option>
+                        <option value="absolute"{% if episode_numbering == "absolute" %} selected{% endif %}>Absolute</option>
                     </select>
                     {% include "partials/series/numbering_hint.html" %}
+                {% endcall %}
+                {% call ui::field("Alternate titles", for_id = "series-alternate-titles", field_hint = "Other names releases use for this series, one per line. An automatic grab needs a release to name the series exactly.") %}
+                    <textarea name="alternate_titles" id="series-alternate-titles" rows="3">{{ alternate_titles }}</textarea>
                 {% endcall %}
             </form>
         </div>
         <div class="modal-footer">
             <span class="form-hint" id="series-search-overrides-status"></span>
             <span class="modal-footer-spacer"></span>
-            <button class="btn btn-secondary" type="button" data-modal-close>Close</button>
+            <button class="btn btn-secondary" type="button" data-modal-close>Cancel</button>
             <button class="btn btn-primary" type="submit" form="series-edit-form">Save</button>
         </div>
 {% endcall %}
@@ -701,7 +677,7 @@
 {% endcall %}
 
 <!-- Episode detail popup -->
-{% call ui::modal("ep-detail-modal", "Episode", box_class = "modal-ep", heading_id = "ep-detail-title") %}
+{% call ui::modal("ep-detail-modal", "Episode", box_class = "modal-lg", heading_id = "ep-detail-title") %}
         <div class="modal-body">
             <div id="ep-detail-body" class="ep-detail-info"></div>
         </div>
@@ -722,11 +698,11 @@
                 data-ryokan-confirm-danger="1"
                 hx-on::after:request="if (event.detail.ctx.response.status < 400) ryokanModal.close('ep-detail-modal')">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:4px"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2"/></svg>
-                Delete File
+                Delete file
             </button>
             <button class="btn btn-sm btn-danger-quiet" id="btn-cancel-pending" style="display:none" onclick="cancelPendingEpisode()">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:4px"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
-                Cancel Pending
+                Cancel download
             </button>
         </div>
 {% endcall %}

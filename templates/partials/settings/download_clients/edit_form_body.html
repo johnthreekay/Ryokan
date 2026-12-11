@@ -1,15 +1,10 @@
 {% import "ui.html" as ui %}
-{# Modal body for the Edit flow. Returned by `GET /settings/
-   download-clients/{id}/edit-form` and swapped into
-   `#dc-modal-body` (innerHTML) when the user clicks a card.
-   Same shape as add_form_body.html but pre-filled and carries
-   a hidden `id` so the upsert path runs as UPDATE not INSERT.
-
-   Kind-aware copy (placeholders, hint text, label names,
-   visibility) is server-rendered for `row.kind` so the form
-   opens with the correct shape on first paint. The JS relabel
-   in static/js/settings.js handles live kind-flip after the
-   modal is open. Mirror in add_form_body.html. #}
+{# The dialog's body for editing a download client. Returned by `GET
+   /settings/download-clients/{id}/edit-form` into `#dc-modal-body`
+   when a card is pressed. add_form_body.html with the row's values,
+   and a hidden `id` so the save is an update. What differs by the
+   client's type is rendered for the row's (`copy_for_kind`), and
+   rewritten when the type changes (`applyDcKindCopy`, settings.js). #}
 {% let copy = crate::handlers::settings::download_clients::copy_for_kind(row.kind.as_str()) %}
 <form method="post" action="/settings/download-clients/upsert"
       class="dc-modal-form"
@@ -17,74 +12,64 @@
       hx-target="#dc-section"
       hx-swap="outerHTML">
     <input type="hidden" name="id" value="{{ row.id }}">
-    <div class="modal-body">
-        <div class="form-row">
-            <div class="form-group">
-                <label for="dc-edit-name-{{ row.id }}">Name</label>
-                <input id="dc-edit-name-{{ row.id }}" type="text" name="name" required maxlength="100" value="{{ row.name }}">
-            </div>
-            <div class="form-group">
-                <label for="dc-edit-kind-{{ row.id }}">Kind</label>
-                {# `data-dc-kind-select` — see add_form_body.html for the
-                   contract this attribute carries. The relabel helper
-                   in static/js/settings.js wires both forms via this. #}
-                <select id="dc-edit-kind-{{ row.id }}" name="kind" data-dc-kind-select>
-                    {%- let dc_selected_kind = row.kind.as_str() %}
-                    {% include "partials/settings/download_clients/kind_options.html" %}
-                </select>
-            </div>
+    <div class="modal-body dialog-rows">
+        <div class="form-group">
+            <label for="dc-edit-name-{{ row.id }}">Name</label>
+            <input id="dc-edit-name-{{ row.id }}" type="text" name="name" required maxlength="100" value="{{ row.name }}">
+        </div>
+        <div class="form-group">
+            <label for="dc-edit-kind-{{ row.id }}">Type</label>
+            {# `data-dc-kind-select` is how settings.js finds the list
+               in either form. #}
+            <select id="dc-edit-kind-{{ row.id }}" name="kind" data-dc-kind-select>
+                {%- let dc_selected_kind = row.kind.as_str() %}
+                {% include "partials/settings/download_clients/kind_options.html" %}
+            </select>
         </div>
         <div class="form-group">
             <label for="dc-edit-url-{{ row.id }}">URL</label>
             <input id="dc-edit-url-{{ row.id }}" type="url" name="url" required value="{{ row.url }}" placeholder="{{ copy.url_placeholder }}" data-dc-url-input>
             <span class="form-hint" data-dc-url-hint>{{ copy.url_hint }}</span>
         </div>
-        <div class="form-row" data-dc-credentials>
-            <div class="form-group" data-dc-username-group{% if !copy.username_visible %} style="display:none"{% endif %}>
-                <label for="dc-edit-username-{{ row.id }}" data-dc-username-label>Username</label>
-                <input id="dc-edit-username-{{ row.id }}" type="text" name="username" autocomplete="off" value="{{ row.username }}">
-                <span class="form-hint" data-dc-username-hint>{{ copy.username_hint }}</span>
-            </div>
-            <div class="form-group">
-                <label for="dc-edit-password-{{ row.id }}" data-dc-password-label>{{ copy.password_label }}</label>
-                {# Write-only (`handlers::secret_field`): the saved value
-                   never reaches the page. Blank keeps it while the URL
-                   keeps its host; Clear posts the clear sentinel. #}
-                <div style="display: flex; gap: 8px; align-items: center;">
-                    <input id="dc-edit-password-{{ row.id }}" type="{{ copy.password_type }}" name="password" autocomplete="new-password" placeholder="{% if !row.password.is_empty() %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% endif %}" data-dc-password-input style="flex:1">
-                    {% if !row.password.is_empty() %}
-                    <button type="button" class="btn btn-secondary" data-clear-secret="dc-edit-password-{{ row.id }}" style="white-space:nowrap">Clear</button>
-                    {% endif %}
-                </div>
-                <span class="form-hint" data-dc-password-hint{% if copy.password_hint.is_empty() %} style="display:none"{% endif %}>{{ copy.password_hint }}</span>
-            </div>
+        {# Not every client has a username: Deluge signs in by password
+           alone and SABnzbd by its API key, which the password field
+           then holds. #}
+        <div class="form-group" data-dc-username-group{% if !copy.username_visible %} style="display:none"{% endif %}>
+            <label for="dc-edit-username-{{ row.id }}">Username</label>
+            <input id="dc-edit-username-{{ row.id }}" type="text" name="username" autocomplete="off" value="{{ row.username }}">
+            <span class="form-hint" data-dc-username-hint>{{ copy.username_hint }}</span>
         </div>
-        <div class="form-row">
-            <div class="form-group">
-                <label for="dc-edit-label-{{ row.id }}" data-dc-label-label>{{ copy.label_label }}</label>
-                <input id="dc-edit-label-{{ row.id }}" type="text" name="label" value="{{ row.label }}" placeholder="anime">
-                <span class="form-hint" data-dc-label-hint>{{ copy.label_hint }}</span>
+        <div class="form-group">
+            <label for="dc-edit-password-{{ row.id }}" data-dc-password-label>{{ copy.password_label }}</label>
+            {# Write-only (`handlers::secret_field`): the saved value
+               never reaches the page. Blank keeps it while the URL
+               keeps its host; Clear posts the clear sentinel. #}
+            <div class="field-with-actions">
+                <input id="dc-edit-password-{{ row.id }}" type="{{ copy.password_type }}" name="password" autocomplete="new-password" placeholder="{% if !row.password.is_empty() %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% endif %}" data-dc-password-input>
+                {% if !row.password.is_empty() %}
+                <button type="button" class="btn btn-secondary" data-clear-secret="dc-edit-password-{{ row.id }}">Clear</button>
+                {% endif %}
             </div>
-            <div class="form-group">
-                <label for="dc-edit-download-path-{{ row.id }}">Download path (as Ryokan sees it)</label>
-                <input id="dc-edit-download-path-{{ row.id }}" type="text" name="download_path" value="{{ row.download_path }}" placeholder="/downloads">
-                <span class="form-hint">Blank if Ryokan and the client see the same paths.</span>
-            </div>
+            <span class="form-hint" data-dc-password-hint>{{ copy.password_hint }}</span>
+        </div>
+        <div class="form-group">
+            <label for="dc-edit-label-{{ row.id }}" data-dc-label-label>{{ copy.label_label }}</label>
+            <input id="dc-edit-label-{{ row.id }}" type="text" name="label" value="{{ row.label }}" placeholder="anime">
+            <span class="form-hint" data-dc-label-hint>{{ copy.label_hint }}</span>
+        </div>
+        <div class="form-group">
+            <label for="dc-edit-download-path-{{ row.id }}">Download path</label>
+            <input id="dc-edit-download-path-{{ row.id }}" type="text" name="download_path" value="{{ row.download_path }}" placeholder="/downloads">
+            <span class="form-hint">This client's download folder as Ryokan sees it. Blank when both use the same path.</span>
         </div>
         <div class="setting-rows">
-            {% call ui::setting_row("Enabled") %}
+            {% call ui::setting_row("Enabled", "Off, nothing is sent to it and its downloads are not imported.") %}
                 <input type="checkbox" name="enabled" {% if row.enabled %}checked{% endif %}>
             {% endcall %}
-            {# Auto-check when no row of this protocol is the
-               current default. `row.is_default` takes
-               precedence (the checkbox starts checked if
-               this row is already default); otherwise the
-               per-protocol "first" flag fills in so editing
-               the last torrent client when no torrent
-               default exists auto-promotes it. The kind-
-               relabel JS in static/js/settings.js re-evaluates
-               on dropdown change. #}
-            {% call ui::setting_row("Default client", "Takes grabs from indexers with no client of their own. Torrent and usenet each have a default.") %}
+            {# Ticked when this client is the default, or when its
+               protocol has none yet. A change of type looks again
+               (settings.js). #}
+            {% call ui::setting_row("Default client", "Takes grabs from indexers with no client of their own. Torrent and usenet each have one.") %}
                 <input type="checkbox" name="is_default"
                        {% if row.is_default || (row.kind == "sabnzbd" && first_usenet_client) || (row.kind != "sabnzbd" && first_torrent_client) %}checked{% endif %}
                        data-dc-default-checkbox
@@ -102,17 +87,15 @@
         </div>
     </div>
     <div class="modal-footer">
-        {# Test button fires the probe; the response has no body —
-           it carries an HX-Trigger header that fires the toast.
-           No hx-target / hx-swap so the button row stays the same
-           height regardless of result length. #}
+        {# Test answers with no body: an `HX-Trigger` header raises
+           the toast. #}
         <button type="button" class="btn btn-secondary"
                 hx-post="/api/download-clients/test"
                 hx-include="closest form"
                 hx-swap="none"
-                hx-disable="this">Test connection</button>
-        <span style="margin-right:auto"></span>
+                hx-disable="this">Test</button>
+        <span class="modal-footer-spacer"></span>
         <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
-        <button type="submit" class="btn btn-primary">Save changes</button>
+        <button type="submit" class="btn btn-primary">Save</button>
     </div>
 </form>

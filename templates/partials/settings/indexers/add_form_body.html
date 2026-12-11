@@ -1,154 +1,120 @@
 {% import "ui.html" as ui %}
-{# Modal body for the Add flow. Returned by `GET /settings/
-   indexers/add-form?template=<slug>` and swapped into
-   `#indexer-modal-body` (innerHTML) when the user clicks one of
-   the catalog seed cards. `seed = None` (no template / unknown
-   slug) renders a blank Add form. #}
+{# The dialog's body for adding an indexer. Returned by `GET
+   /settings/indexers/add-form?template=<slug>` into
+   `#indexer-modal-body` when a catalog tile is pressed; with no
+   template (or an unknown one) the form is blank.
+
+   A row a setting (`dialog-rows`, forms.css). The rows that only mean
+   something for torrents are hidden while the type is newznab
+   (`data-indexer-torrent-only`; `applyIndexerKindCopy`, settings.js).
+   Keep in step with edit_form_body.html. #}
+{%- let seed_kind -%}{% if let Some(seed) = seed %}{{ seed.default_kind }}{% else %}torznab{% endif %}{%- endlet %}
 <form method="post" action="/settings/indexers/upsert"
       class="dc-modal-form"
       hx-post="/settings/indexers/upsert"
       hx-target="#indexer-section"
       hx-swap="outerHTML">
-    {% if let Some(seed) = seed %}
-    {% if !seed.notes.is_empty() %}
-    <div class="indexer-seed-notes" style="margin: 0 24px 12px;">
-        <strong>{{ seed.display_name }}:</strong> {{ seed.notes }}
-    </div>
-    {% endif %}
-    {% endif %}
-    <div class="modal-body">
-        <div class="form-row">
-            {% call ui::field("Name", for_id = "indexer-add-name") %}
-                <input id="indexer-add-name" type="text" name="name" required maxlength="100"
-                       value="{% if let Some(seed) = seed %}{{ seed.display_name }}{% endif %}"
-                       placeholder="e.g. Prowlarr">
-            {% endcall %}
-            {% call ui::field("Kind", for_id = "indexer-add-kind") %}
-                {# `data-indexer-kind-select` — wire-up for the kind-aware
-                   hint helper in static/js/settings.js. Same pattern as
-                   the DC modal's `data-dc-kind-select`. Swaps the API
-                   Key hint copy and the URL placeholder when the user
-                   flips between torznab and newznab. #}
-                <select id="indexer-add-kind" name="kind" data-indexer-kind-select>
-                    {% if let Some(seed) = seed %}
-                    {%- let indexer_selected_kind = seed.default_kind.to_string() %}
-                    {% include "partials/settings/indexers/kind_options.html" %}
-                    {% else %}
-                    {%- let indexer_selected_kind = "torznab" %}
-                    {% include "partials/settings/indexers/kind_options.html" %}
-                    {% endif %}
-                </select>
-            {% endcall %}
+    <div class="modal-body dialog-rows">
+        {% if let Some(seed) = seed %}
+        {% if !seed.notes.is_empty() %}
+        <p class="indexer-seed-notes dialog-note">{{ seed.notes }}</p>
+        {% endif %}
+        {% endif %}
+        <div class="form-group">
+            <label for="indexer-add-name">Name</label>
+            <input id="indexer-add-name" type="text" name="name" required maxlength="100" value="{% if let Some(seed) = seed %}{{ seed.display_name }}{% endif %}" placeholder="Prowlarr">
         </div>
-
-        {% call ui::field("URL", for_id = "indexer-add-url") %}
-            <input id="indexer-add-url" type="url" name="url" required
-                   placeholder="{% if let Some(seed) = seed %}{{ seed.url_placeholder }}{% else %}https://prowlarr.local/{N}/api{% endif %}"
-                   data-indexer-url-input>
-        {% endcall %}
-
-        {% call ui::field("API Key", for_id = "indexer-add-key") %}
-            <input id="indexer-add-key" type="text" name="api_key" autocomplete="off"
-                   placeholder="from Prowlarr Settings &rarr; General">
-            {# Kind-aware hint text. When the catalog seed is
-               newznab-flavored (e.g. NZBGeek), render the newznab
-               copy directly so the user doesn't see the torznab
-               default flash before `applyIndexerKindCopy` runs. #}
-            {% if let Some(seed) = seed %}
-            <span class="form-hint" data-indexer-api-key-hint>{{ crate::handlers::settings::indexers::api_key_hint_for_kind(seed.default_kind) }}</span>
-            {% else %}
-            <span class="form-hint" data-indexer-api-key-hint>{{ crate::handlers::settings::indexers::api_key_hint_for_kind("torznab") }}</span>
-            {% endif %}
-        {% endcall %}
-
-        <div class="form-row">
-            {% call ui::field("Priority", for_id = "indexer-add-priority", field_hint = "Lower is preferred. 1 to 50.") %}
-                <input id="indexer-add-priority" type="number" name="priority"
-                       value="{% if let Some(seed) = seed %}{{ seed.default_priority }}{% else %}25{% endif %}"
-                       min="1" max="50">
-            {% endcall %}
-            {% call ui::field("Min Seeders", for_id = "indexer-add-min-seeders", field_hint = "Releases with fewer are dropped.") %}
-                <input id="indexer-add-min-seeders" type="number" name="min_seeders"
-                       value="{% if let Some(seed) = seed %}{{ seed.default_min_seeders }}{% else %}1{% endif %}"
-                       min="0">
-            {% endcall %}
+        <div class="form-group">
+            <label for="indexer-add-kind">Type</label>
+            {# `data-indexer-kind-select` is how settings.js finds the
+               list in either form. #}
+            <select id="indexer-add-kind" name="kind" data-indexer-kind-select>
+                {%- let indexer_selected_kind = seed_kind.as_str() %}
+                {% include "partials/settings/indexers/kind_options.html" %}
+            </select>
         </div>
-
-        {% call ui::field("Categories", for_id = "indexer-add-categories", field_hint = "Comma separated ids, such as 5070 for anime. Blank asks for what each series needs.") %}
+        <div class="form-group">
+            <label for="indexer-add-url">URL</label>
+            <input id="indexer-add-url" type="url" name="url" required placeholder="{% if let Some(seed) = seed %}{{ seed.url_placeholder }}{% else %}{{ crate::handlers::settings::indexers::url_placeholder_for_kind("torznab") }}{% endif %}" data-indexer-url-input>
+        </div>
+        <div class="form-group">
+            <label for="indexer-add-key">API key</label>
+            {# Write-only once saved (`handlers::secret_field`), like a
+               download client's password. #}
+            <input id="indexer-add-key" type="text" name="api_key" autocomplete="off">
+            <span class="form-hint" data-indexer-api-key-hint>{{ crate::handlers::settings::indexers::api_key_hint_for_kind(seed_kind.as_str()) }}</span>
+        </div>
+        {% call ui::setting_row("RSS sync") %}
+            <input type="checkbox" name="rss_enabled" {% if let Some(seed) = seed %}{% if seed.is_private_tracker %}checked{% endif %}{% endif %}>
+        {% endcall %}
+        <div class="form-group">
+            <label for="indexer-add-categories">Categories</label>
             <input id="indexer-add-categories" type="text" name="categories" value="" placeholder="automatic" data-indexer-categories-input>
-        {% endcall %}
-
-        {% call ui::field("Request Timeout (seconds)", for_id = "indexer-add-timeout", field_hint = "Blank uses the default of 30 seconds.") %}
-            <input id="indexer-add-timeout" type="number" name="request_timeout_secs" min="1" max="600" placeholder="30">
-        {% endcall %}
-
-        <div class="form-row">
-            {% call ui::field("Seed Ratio", for_id = "indexer-add-ratio", field_hint = "Blank uses the client's own.") %}
-                <input id="indexer-add-ratio" type="number" name="seed_ratio" step="0.1" min="0"
-                       value="{% if let Some(seed) = seed %}{% if let Some(r) = seed.default_seed_ratio %}{{ r }}{% endif %}{% endif %}"
-                       placeholder="(client default)">
-            {% endcall %}
-            {% call ui::field("Seed Time (minutes)", for_id = "indexer-add-seed-time", field_hint = "Blank uses the client's own.") %}
-                <input id="indexer-add-seed-time" type="number" name="seed_time_minutes" min="0"
-                       value="{% if let Some(seed) = seed %}{% if let Some(m) = seed.default_seed_time_minutes %}{{ m }}{% endif %}{% endif %}"
-                       placeholder="(client default)">
-            {% endcall %}
+            <span class="form-hint">Comma separated ids. Blank asks for what each series needs.</span>
         </div>
-
-        {# `enabled` checkbox dropped — UX decision: disabling an
-           indexer via a hidden flag is rarely the right action; users
-           who don't want results from an indexer just delete the row.
-           Hidden input pins `enabled=on` so the upsert handler's
-           `is_some()` check still resolves true and the resulting row
-           lands in `services::indexers::list_enabled`'s WHERE-filter.
-           Kept the column in the schema (services::indexers and the
-           cache builder still WHERE-filter on it) — only removing the
-           UI surface. #}
-        <input type="hidden" name="enabled" value="on">
-
-        <div class="setting-rows">
-            {% call ui::setting_row("Private tracker", "Each series opts in to upgrades from private trackers on its own page.") %}
-                <input type="checkbox" name="is_private_tracker"
-                       {% if let Some(seed) = seed %}{% if seed.is_private_tracker %}checked{% endif %}{% endif %}>
-            {% endcall %}
-            {# PT trackers default-on for RSS — they're the
-               primary use case for the auto-sync (new uploads,
-               freeleech windows, etc.). Public trackers default
-               off. #}
-            {% call ui::setting_row("Enable RSS auto-sync") %}
-                <input type="checkbox" name="rss_enabled"
-                       {% if let Some(seed) = seed %}{% if seed.is_private_tracker %}checked{% endif %}{% endif %}>
-            {% endcall %}
-        </div>
-
-        {% call ui::field("Download Client", for_id = "indexer-add-dc", field_hint = "Torznab indexers take torrent clients, newznab indexers usenet clients.") %}
+        <div class="form-group">
+            <label for="indexer-add-dc">Download client</label>
+            {# Only clients of the indexer's protocol can be picked
+               (`data-protocol`; `applyIndexerProtocolFilter`,
+               settings.js). The handler refuses any other. #}
             <select id="indexer-add-dc" name="download_client_id">
-                <option value="">(use default)</option>
+                <option value="">Default</option>
                 {% for dc in download_clients %}
                 <option value="{{ dc.id }}"
-                    data-protocol="{% if dc.kind == "sabnzbd" %}usenet{% else %}torrent{% endif %}">
+                    data-protocol="{% if dc.kind == "sabnzbd" %}usenet{% else %}torrent{% endif %}"
+                    >
                     {{ dc.name }}{% if dc.is_default %} (default){% endif %}
                 </option>
                 {% endfor %}
             </select>
-        {% endcall %}
+            <span class="form-hint"></span>
+        </div>
+        <div class="form-group">
+            <label for="indexer-add-priority">Priority</label>
+            <input id="indexer-add-priority" type="number" name="priority" value="{% if let Some(seed) = seed %}{{ seed.default_priority }}{% else %}25{% endif %}" min="1" max="50">
+            <span class="form-hint">1 to 50. When two indexers list the same release, the lower number's copy is taken.</span>
+        </div>
+        <div class="form-group" data-indexer-torrent-only{% if seed_kind == "newznab" %} hidden{% endif %}>
+            <label for="indexer-add-min-seeders">Minimum seeders</label>
+            <input id="indexer-add-min-seeders" type="number" name="min_seeders" value="{% if let Some(seed) = seed %}{{ seed.default_min_seeders }}{% else %}1{% endif %}" min="0">
+            <span class="form-hint">0 takes any.</span>
+        </div>
+        <div class="form-group" data-indexer-torrent-only{% if seed_kind == "newznab" %} hidden{% endif %}>
+            <label for="indexer-add-ratio">Seed ratio</label>
+            <input id="indexer-add-ratio" type="number" name="seed_ratio" step="0.1" min="0" value="{% if let Some(seed) = seed %}{% if let Some(r) = seed.default_seed_ratio %}{{ r }}{% endif %}{% endif %}" placeholder="client's own">
+            <span class="form-hint"></span>
+        </div>
+        <div class="form-group" data-indexer-torrent-only{% if seed_kind == "newznab" %} hidden{% endif %}>
+            <label for="indexer-add-seed-time">Seed time (minutes)</label>
+            <input id="indexer-add-seed-time" type="number" name="seed_time_minutes" min="0" value="{% if let Some(seed) = seed %}{% if let Some(m) = seed.default_seed_time_minutes %}{{ m }}{% endif %}{% endif %}" placeholder="client's own">
+            <span class="form-hint"></span>
+        </div>
+        <div data-indexer-torrent-only{% if seed_kind == "newznab" %} hidden{% endif %}>
+            {% call ui::setting_row("Private tracker", "An automatic upgrade comes from it only for a series that allows private trackers.") %}
+                <input type="checkbox" name="is_private_tracker" {% if let Some(seed) = seed %}{% if seed.is_private_tracker %}checked{% endif %}{% endif %}>
+            {% endcall %}
+        </div>
+        <div class="form-group">
+            <label for="indexer-add-timeout">Request timeout (seconds)</label>
+            <input id="indexer-add-timeout" type="number" name="request_timeout_secs"  min="1" max="600" placeholder="30">
+            <span class="form-hint"></span>
+        </div>
+        {# There is no Enabled box (an indexer is turned off by
+           deleting it); the field is still posted, so a save keeps
+           the row on. #}
+        <input type="hidden" name="enabled" value="on">
     </div>
     <div class="modal-footer">
-        {# Test button — works for unsaved configurations via the
-           stateless `/api/indexers/test` endpoint. `hx-include`
-           pulls every form field so kind / url / api_key flow
-           through; the JSON envelope is converted to a toast in
-           static/js/settings.js's `ryokan-indexer-test-result`
-           listener so the modal footer doesn't grow with the
-           result text. #}
+        {# Test sends the row's id with the fields, so a saved key
+           need not be typed again. #}
         <button type="button" class="btn btn-secondary"
                 hx-post="/api/indexers/test"
                 hx-include="closest form"
                 hx-swap="none"
                 hx-disable="this"
                 onclick="ryokanWaitForIndexerTest(this)">Test</button>
-        <span style="margin-right:auto"></span>
+        <span class="modal-footer-spacer"></span>
         <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
-        <button type="submit" class="btn btn-primary">Add Indexer</button>
+        <button type="submit" class="btn btn-primary">Add</button>
     </div>
 </form>

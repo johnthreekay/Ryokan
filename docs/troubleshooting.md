@@ -5,8 +5,8 @@
 Three places answer most questions:
 
 - **System → Logs.** Filter by the category for whatever went wrong: Grab, AutoSearch, Nyaa, DownloadClient, PostProcess, AniList, and so on. See [Logs](system.md#logs).
-- **Test connection** on each download client and indexer under Settings.
-- **Grab History.** Click an episode on its series page. The history lists every release grabbed for it, with its state and time.
+- **Test** on each download client and indexer under Settings.
+- **An episode's history.** Click an episode on its series page. It lists every release grabbed for it, with its state and time.
 
 ## Downloads
 
@@ -20,7 +20,7 @@ Three places answer most questions:
 
 SABnzbd does not have the category Ryokan is set to use, so it put the download in its default category, where Ryokan does not look.
 
-Click **Test connection** on the SABnzbd client under Settings → Download Clients. Ryokan creates the category and moves the download into it.
+Click **Test** on the SABnzbd client under Settings → Download Clients. Ryokan creates the category and moves the download into it.
 
 If the test reports `SAB rejected category creation: HTTP 403`, you gave Ryokan the NZB key. Use the full API key from SABnzbd's **Config → General → Security**.
 
@@ -125,7 +125,7 @@ Linking the account again does not help, because linking counts against the same
 
 ### Series page shows something out of date
 
-The page updates download progress every 5 seconds. If something looks wrong, reload the page. If it is still wrong after a reload, open the episode's Grab History, which shows what Ryokan has recorded for it.
+The page updates download progress every 5 seconds. If something looks wrong, reload the page. If it is still wrong after a reload, open the episode's history, which shows what Ryokan has recorded for it.
 
 ### I deleted an episode or series by accident
 
@@ -149,4 +149,4 @@ If it prints anything other than `ok`, the database is corrupt. Restore a backup
 
 ---
 
-*Last updated: 2026-08-29.*
+*Last updated: 2026-12-10.*

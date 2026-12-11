@@ -125,6 +125,13 @@ summary:not(.score-badge) {
     line-height: 1.45;
 }
 
+/* A hint with nothing to say takes no room: a form whose copy follows
+   a choice (a download client's type) keeps the element and empties
+   it. */
+.form-hint:empty {
+    display: none;
+}
+
 /* A hint under a field is one sentence and reads as a caption, not a
    paragraph: cap the measure so it never runs the card's full width. */
 .form-group > .form-hint {
@@ -1048,6 +1055,179 @@ a.btn-flat-danger:hover { color: var(--red); }
        10px down. */
     .setting-list .form-group:not(.modal *):has(> label + .btn) > .btn {
         margin-block: 10px -10px;
+    }
+}
+
+/* ─── A dialog's rows ─────────────────────────────────────────────
+ *
+ * A dialog that is a form with more than a field or two (a download
+ * client, an indexer, a custom format, a series' settings) is the same
+ * rows as a Settings card: `dialog-rows` on its `.modal-body`. The
+ * name with its description under it at the left, the control at the
+ * right, a hairline between rows; the rows are `ui::field` and
+ * `ui::setting_row`, as there.
+ *
+ * These dialogs were a caption in capitals over a full-width field,
+ * two of them side by side where they were short, each with a hint of
+ * its own length under it, then tick box rows: three shapes in one
+ * form, and the paired fields' hints ran to different depths. A small
+ * dialog (a question with a field, a name to type) stays a caption
+ * over its field: `dialog-rows` is asked for, never inherited.
+ *
+ * The control column is 340px, a little under a card's 380px: these
+ * dialogs are 672px to 912px inside. A dialog narrower than 560px
+ * inside (a phone's sheet) stacks. */
+.dialog-rows {
+    container: dialog-rows / inline-size;
+}
+
+.dialog-rows .form-row,
+.dialog-rows .setting-rows {
+    display: block;
+    margin: 0;
+}
+
+.dialog-rows .form-group,
+.dialog-rows .setting-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 340px);
+    column-gap: 32px;
+    row-gap: 2px;
+    align-items: start;
+    margin: 0;
+    padding: 14px 0;
+    border-top: 1px solid var(--border);
+}
+
+/* The first row has nothing over it to be parted from. It may be the
+   body's first child or the first in something that is (the form the
+   body holds, a wrapper that hides a row), two levels down at most.
+   "First" is with nothing drawn before it: a hidden input does not
+   count, nor a row that is hidden, nor the note a dialog opens on,
+   which is a box with its own room under it. */
+.dialog-rows > :is(.form-group, .setting-row):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *),
+.dialog-rows > :is(form, div):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *) > :is(.form-group, .setting-row):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *),
+.dialog-rows > :is(form, div):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *) > :is(form, div):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *) > :is(.form-group, .setting-row):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *) {
+    border-top: 0;
+    padding-top: 0;
+}
+
+/* The same for the last row and the room under it. */
+.dialog-rows > :is(.form-group, .setting-row):last-child,
+.dialog-rows > :is(form, div):last-child > :is(.form-group, .setting-row):last-child,
+.dialog-rows > :is(form, div):last-child > :is(form, div):last-child > :is(.form-group, .setting-row):last-child {
+    padding-bottom: 0;
+}
+
+.dialog-rows .form-group > label,
+.dialog-rows .setting-row .setting-row-title {
+    font-size: 14px;
+    font-weight: 500;
+    letter-spacing: 0;
+    line-height: 20px;
+    color: var(--text-bright);
+    text-transform: none;
+}
+
+.dialog-rows .form-group > label,
+.dialog-rows .setting-row > .setting-row-text {
+    grid-column: 1;
+    grid-row: 1;
+    padding-top: 10px;
+}
+
+.dialog-rows .form-group > .form-hint {
+    grid-column: 1;
+    grid-row: 2;
+}
+
+.dialog-rows .form-group > :not(label):not(.form-hint) {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    min-width: 0;
+}
+
+/* What follows the control (the folded list under an indexer's
+   categories) runs under the whole row. */
+.dialog-rows .form-group > :not(label):not(.form-hint) ~ :not(label):not(.form-hint) {
+    grid-column: 1 / -1;
+    grid-row: auto;
+}
+
+/* A tick box takes its own width at the right edge, on the name's
+   line, and its row never stacks. */
+.dialog-rows .setting-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.dialog-rows .setting-row > input[type="checkbox"] {
+    grid-column: 2;
+    justify-self: end;
+    margin-top: 10px;
+}
+
+/* Text to paste or to read is as wide as the dialog: the name, the
+   box, the description. */
+.dialog-rows .form-group:is(:has(> textarea), :has(> pre)) {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 6px;
+}
+
+/* Each part is named, the control as the rule above names it, so
+   these outrank it (its two `:not()`s count). */
+.dialog-rows .form-group:is(:has(> textarea), :has(> pre)) > label,
+.dialog-rows .form-group:is(:has(> textarea), :has(> pre)) > .form-hint,
+.dialog-rows .form-group:is(:has(> textarea), :has(> pre)) > :not(label):not(.form-hint) {
+    grid-column: 1;
+    grid-row: auto;
+}
+
+.dialog-rows .form-group:is(:has(> textarea), :has(> pre)) > label {
+    padding-top: 0;
+}
+
+/* What a dialog opens on, over its rows: what a catalog entry says
+   about itself, what a custom format's author wrote about it. A quiet
+   box in a notice's fill, with nothing else drawn on it: the two it
+   replaces each had an accent stripe down the left edge, and one a
+   caption in capitals. */
+.dialog-rows .dialog-note {
+    margin: 0 0 14px;
+    padding: 10px 12px;
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+@container dialog-rows (max-width: 559px) {
+    .dialog-rows .form-group {
+        grid-template-columns: minmax(0, 1fr);
+        row-gap: 6px;
+    }
+
+    .dialog-rows .form-group > label,
+    .dialog-rows .form-group > .form-hint,
+    .dialog-rows .form-group > :not(label):not(.form-hint) {
+        grid-column: 1;
+        grid-row: auto;
+    }
+
+    .dialog-rows .form-group > label {
+        padding-top: 0;
+    }
+
+    .dialog-rows .setting-row {
+        column-gap: 24px;
+    }
+
+    .dialog-rows .setting-row > .setting-row-text {
+        padding-top: 0;
+    }
+
+    .dialog-rows .setting-row > input[type="checkbox"] {
+        margin-top: 0;
     }
 }
 

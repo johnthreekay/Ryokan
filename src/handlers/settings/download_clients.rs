@@ -84,62 +84,70 @@ pub struct DcKindCopy {
 }
 
 pub fn copy_for_kind(kind: &str) -> DcKindCopy {
+    // A line under a field says what its name and the field itself do
+    // not: where to find a key, what a blank means. Most fields need
+    // none. What a client does with the label, from each client's
+    // module: qBittorrent and SABnzbd add under the category and list
+    // by it, and list everything when it is blank; Deluge, Transmission
+    // and rTorrent use "ryokan" for a blank one.
+    const LABEL_HINT: &str =
+        "Ryokan gives its downloads this label and ignores the rest. Blank uses ryokan.";
     match kind {
         KIND_DELUGE => DcKindCopy {
             url_placeholder: "http://localhost:8112",
-            url_hint: "Point at Deluge's Web UI base.",
+            url_hint: "",
             username_visible: false,
             username_hint: "",
             password_label: "Password",
             password_type: "password",
-            password_hint: "Deluge Web UI password. Deluge has no per-user auth at the API layer; the password is the only credential.",
+            password_hint: "",
             label_label: "Label",
-            label_hint: "Deluge's Label plugin tag. The plugin must be enabled; Ryokan auto-enables it on first connect when Label shows up in available_plugins but not enabled_plugins.",
+            label_hint: "Ryokan gives its downloads this label and ignores the rest. Blank uses ryokan. Needs Deluge's Label plugin, which Ryokan turns on.",
         },
         KIND_TRANSMISSION => DcKindCopy {
             url_placeholder: "http://localhost:9091",
-            url_hint: "Point at Transmission's RPC endpoint base.",
+            url_hint: "",
             username_visible: true,
-            username_hint: "Transmission HTTP Basic auth user (matches rpc-username in settings.json).",
+            username_hint: "",
             password_label: "Password",
             password_type: "password",
-            password_hint: "Transmission HTTP Basic auth password (matches rpc-password in settings.json).",
+            password_hint: "",
             label_label: "Label",
-            label_hint: "Transmission native label (4.x+). On 3.x and earlier Ryokan falls back to a save-path prefix for scoping.",
+            label_hint: LABEL_HINT,
         },
         KIND_RTORRENT => DcKindCopy {
             url_placeholder: "http://localhost/RPC2",
-            url_hint: "Point at rtorrent's XML-RPC endpoint (typically /RPC2 under the SCGI / nginx proxy).",
+            url_hint: "The XML-RPC address, usually ending in /RPC2.",
             username_visible: true,
-            username_hint: "HTTP Basic auth user if the RPC endpoint is fronted by nginx with auth_basic. Leave blank for unauthenticated RPC.",
+            username_hint: "Blank unless the address asks for a sign-in.",
             password_label: "Password",
             password_type: "password",
-            password_hint: "HTTP Basic auth password matching the username above.",
+            password_hint: "",
             label_label: "Label",
-            label_hint: "Sets the custom1 field on every added torrent (the ruTorrent label convention). Ryokan filters list_scoped by this tag.",
+            label_hint: LABEL_HINT,
         },
         KIND_SABNZBD => DcKindCopy {
             url_placeholder: "http://localhost:8080",
-            url_hint: "Point at SABnzbd's Web UI base. Ryokan appends /api. If your SAB has URL_BASE set (e.g. /sabnzbd), include it: http://host:8080/sabnzbd.",
+            url_hint: "With SABnzbd's URL base when it has one, as in http://host:8080/sabnzbd.",
             username_visible: false,
             username_hint: "",
-            password_label: "API Key",
+            password_label: "API key",
             password_type: "text",
-            password_hint: "SABnzbd's API key. Find it in SABnzbd \u{2192} Config \u{2192} General \u{2192} Security \u{2192} API Key.",
+            password_hint: "In SABnzbd under Config \u{2192} General \u{2192} Security.",
             label_label: "Category",
-            label_hint: "SAB category. Determines the post-processing target directory. Ryokan filters list_scoped by category so it only sees jobs it added.",
+            label_hint: "Ryokan adds its downloads to this category and ignores the rest. Blank looks at every download in SABnzbd.",
         },
         // qBit + unknown fall through to the qBit default.
         _ => DcKindCopy {
             url_placeholder: "http://localhost:8080",
-            url_hint: "Point at qBittorrent's Web UI base. Ryokan handles the API path internally.",
+            url_hint: "",
             username_visible: true,
-            username_hint: "qBit's Web UI username (default is admin).",
+            username_hint: "",
             password_label: "Password",
             password_type: "password",
-            password_hint: "qBit's Web UI password. qBittorrent 4.6.1+ generates a random temporary password on first start. Pre-4.6.1's default password is 'adminadmin'.",
+            password_hint: "",
             label_label: "Category",
-            label_hint: "qBit category Ryokan tags every torrent with. Determines scoping (Ryokan only sees torrents in this category) AND the post-processing target directory if qBit's category-rule has one set.",
+            label_hint: "Ryokan adds its downloads to this category and ignores the rest. Blank looks at every torrent in qBittorrent.",
         },
     }
 }
@@ -163,7 +171,7 @@ pub fn kind_options() -> Vec<DcKindOption> {
         (KIND_DELUGE, "Deluge"),
         (KIND_TRANSMISSION, "Transmission"),
         (KIND_RTORRENT, "rTorrent"),
-        (KIND_SABNZBD, "SABnzbd (Usenet)"),
+        (KIND_SABNZBD, "SABnzbd"),
     ]
     .into_iter()
     .map(|(value, label)| DcKindOption {
@@ -1641,7 +1649,7 @@ mod kind_copy_tests {
         let sab = option_tag(&html, "sabnzbd");
         let copy = copy_for_kind(KIND_SABNZBD);
         assert!(sab.contains("data-protocol=\"usenet\""), "{sab}");
-        assert!(sab.contains("data-password-label=\"API Key\""), "{sab}");
+        assert!(sab.contains("data-password-label=\"API key\""), "{sab}");
         assert!(sab.contains("data-password-type=\"text\""), "{sab}");
         assert!(sab.contains("data-username-visible=\"0\""), "{sab}");
         assert!(

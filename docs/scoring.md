@@ -79,7 +79,7 @@ The daily upgrade search only looks at files below the quality cutoff. Revision 
 
 **Propers and repacks** under Quality & Releases controls how revisions are treated: **Prefer and upgrade** (the default), **Prefer, do not upgrade**, or **Do not prefer**.
 
-To stop a series' files from being replaced, open its series page, click **Edit** in the toolbar, and turn off **Allow automatic upgrades**. The switch is saved as soon as you flip it. Ryokan then only grabs episodes you do not have. Searching a single episode yourself, or picking a release in interactive search, still replaces the file.
+To stop a series' files from being replaced, open its series page, click **Edit** in the toolbar, and untick **Automatic upgrades**, and click **Save**. Ryokan then only grabs episodes you do not have. Searching a single episode yourself, or picking a release in interactive search, still replaces the file.
 
 When a release is not taken, the reason is in the RSS log and the automatic search log.
 

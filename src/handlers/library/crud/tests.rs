@@ -755,6 +755,9 @@ mod crud_ci {
             alternate_titles: String::new(),
             only_groups: None,
             episode_numbering: None,
+            upgrades: None,
+            allow_upgrades: None,
+            allow_pt_upgrades: None,
         };
         let resp =
             set_search_overrides(State(state), axum_htmx::HxRequest(false), axum::Form(form))
@@ -776,6 +779,64 @@ mod crud_ci {
         assert_eq!(uploader, "TrustedUser");
     }
 
+    /// The Edit dialog's two upgrade boxes are saved with its form. An
+    /// unticked box posts nothing, so the `upgrades` marker is what says
+    /// they were there: with it a missing box is "off", and without it
+    /// (a caller that does not know the boxes) both flags are left alone.
+    #[tokio::test]
+    async fn set_search_overrides_saves_the_upgrade_boxes_with_the_form() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 54, "Show").await;
+        let flags = || async {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT allow_upgrades, allow_pt_upgrades FROM series WHERE id = ?",
+            )
+            .bind(series_id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        };
+        let save = |upgrades: bool, allow: bool, allow_pt: bool| {
+            let on = |ticked: bool| ticked.then(|| "on".to_string());
+            let form = super::super::SetSearchOverridesForm {
+                series_id,
+                custom_query_tokens: String::new(),
+                restrict_to_uploader: String::new(),
+                alternate_titles: String::new(),
+                only_groups: None,
+                episode_numbering: None,
+                upgrades: upgrades.then(|| "1".to_string()),
+                allow_upgrades: on(allow),
+                allow_pt_upgrades: on(allow_pt),
+            };
+            let state = build_test_app_state(db.clone(), None);
+            async move {
+                set_search_overrides(State(state), axum_htmx::HxRequest(true), axum::Form(form))
+                    .await
+                    .expect("the save answers")
+            }
+        };
+        let (before, before_pt) = flags().await;
+
+        // Both ticked.
+        save(true, true, true).await;
+        assert_eq!(flags().await, (1, 1));
+
+        // One unticked: its field is absent, and that is "off".
+        save(true, true, false).await;
+        assert_eq!(flags().await, (1, 0));
+        save(true, false, false).await;
+        assert_eq!(flags().await, (0, 0));
+
+        // No marker: the boxes were not in the form, whatever else was.
+        save(true, !(before == 1), !(before_pt == 1)).await;
+        let set = flags().await;
+        save(false, false, false).await;
+        assert_eq!(flags().await, set, "a post without the marker leaves both");
+        save(false, true, true).await;
+        assert_eq!(flags().await, set, "even one that names the boxes");
+    }
+
     /// #330: "Only grab from groups" saves trimmed with repeats dropped,
     /// reaches the row the search and RSS read, survives a post that
     /// leaves the field out, and clears on blank.
@@ -790,6 +851,9 @@ mod crud_ci {
             alternate_titles: String::new(),
             only_groups: only_groups.map(str::to_string),
             episode_numbering: None,
+            upgrades: None,
+            allow_upgrades: None,
+            allow_pt_upgrades: None,
         };
         let stored = || async {
             crate::models::series::get_by_id(&db, series_id)
@@ -851,6 +915,9 @@ mod crud_ci {
             alternate_titles: String::new(),
             only_groups: None,
             episode_numbering: numbering.map(str::to_string),
+            upgrades: None,
+            allow_upgrades: None,
+            allow_pt_upgrades: None,
         };
         let stored = || async {
             sqlx::query_scalar::<_, String>("SELECT episode_numbering FROM series WHERE id = ?")
@@ -941,6 +1008,9 @@ mod crud_ci {
                 alternate_titles: String::new(),
                 only_groups: None,
                 episode_numbering: None,
+                upgrades: None,
+                allow_upgrades: None,
+                allow_pt_upgrades: None,
             }),
         )
         .await
@@ -958,6 +1028,9 @@ mod crud_ci {
                 alternate_titles: String::new(),
                 only_groups: None,
                 episode_numbering: None,
+                upgrades: None,
+                allow_upgrades: None,
+                allow_pt_upgrades: None,
             }),
         )
         .await
@@ -989,6 +1062,9 @@ mod crud_ci {
                 alternate_titles: String::new(),
                 only_groups: None,
                 episode_numbering: None,
+                upgrades: None,
+                allow_upgrades: None,
+                allow_pt_upgrades: None,
             }),
         )
         .await

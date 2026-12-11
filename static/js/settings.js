@@ -68,19 +68,15 @@ function openCfEditorModal() {
         if (hiddenId) hiddenId.remove();
         const trashDesc = form.querySelector('.cf-trash-description');
         if (trashDesc) trashDesc.remove();
-        const name = form.querySelector('#cf_name');
-        if (name) name.value = '';
         const score = form.querySelector('#cf_score');
         if (score) score.value = '0';
-        const trashId = form.querySelector('#cf_trash_id');
-        if (trashId) trashId.value = '';
         const json = form.querySelector('#cf_json');
         if (json) json.value = '';
     }
     const title = document.getElementById('cf-editor-modal-title');
-    if (title) title.textContent = 'Add Custom Format';
+    if (title) title.textContent = 'Add custom format';
     const submit = document.getElementById('cf-upsert-submit');
-    if (submit) submit.textContent = 'Create Custom Format';
+    if (submit) submit.textContent = 'Add';
     // Hide the Delete form — nothing to delete when we haven't saved
     // yet. Leaving it visible in Add mode would let the user click
     // Delete with the previously-edited CF's hidden id still in the
@@ -90,8 +86,8 @@ function openCfEditorModal() {
     if (deleteForm) deleteForm.style.display = 'none';
 
     window.ryokanModal.open(modal);
-    const nameEl = document.getElementById('cf_name');
-    if (nameEl) nameEl.focus();
+    const jsonEl = document.getElementById('cf_json');
+    if (jsonEl) jsonEl.focus();
 }
 // Opening and closing are the dialog controller's (base.js). The
 // editor's first state is the server's: the partial renders it open
@@ -156,7 +152,7 @@ function openDcEditModal(id, name) {
     window.ryokanModal.load(
         'dc-modal',
         '/settings/download-clients/' + encodeURIComponent(id) + '/edit-form',
-        'Editing ' + (name || 'download client')
+        'Edit ' + (name || 'download client')
     );
 }
 function openDcAddModal() {
@@ -299,11 +295,10 @@ function applyDcKindCopy(form, option) {
     if (passwordLabel) passwordLabel.textContent = copy.passwordLabel;
     const passwordInput = form.querySelector('[data-dc-password-input]');
     if (passwordInput) passwordInput.type = copy.passwordType;
+    // A hint with nothing to say is left empty; the stylesheet gives
+    // an empty one no room.
     const passwordHint = form.querySelector('[data-dc-password-hint]');
-    if (passwordHint) {
-        passwordHint.textContent = copy.passwordHint;
-        passwordHint.style.display = copy.passwordHint ? '' : 'none';
-    }
+    if (passwordHint) passwordHint.textContent = copy.passwordHint;
 
     const labelLabel = form.querySelector('[data-dc-label-label]');
     if (labelLabel) labelLabel.textContent = copy.labelLabel;
@@ -383,7 +378,7 @@ function openIndexerEditModal(id, name) {
     window.ryokanModal.load(
         'indexer-modal',
         '/settings/indexers/' + encodeURIComponent(id) + '/edit-form',
-        'Editing ' + (name || 'indexer')
+        'Edit ' + (name || 'indexer')
     );
 }
 function openNyaaEditModal() {
@@ -409,6 +404,13 @@ function applyIndexerKindCopy(form, option) {
     if (urlInput) urlInput.placeholder = option.dataset.urlPlaceholder;
     const apiKeyHint = form.querySelector('[data-indexer-api-key-hint]');
     if (apiKeyHint) apiKeyHint.textContent = option.dataset.apiKeyHint;
+    // What only means something for a torrent (seeders, how long to
+    // seed) is not shown for a usenet indexer. The fields are still
+    // posted; nothing reads them for a newznab row.
+    const usenet = option.value === 'newznab';
+    form.querySelectorAll('[data-indexer-torrent-only]').forEach(function (row) {
+        row.hidden = usenet;
+    });
 }
 // The Download Client dropdown only offers clients of the indexer's
 // protocol: a torznab indexer cannot pin to SABnzbd, nor a newznab one

@@ -456,23 +456,20 @@ function syncEpisodeDataset(row, ep) {
     titleBtn.dataset.onDisk = ep.on_disk ? 'true' : 'false';
 }
 
-// If the episode-detail modal is currently open and showing this
-// episode, patch its size cell live so a long-open modal sees the
-// import landing without the user having to close-and-reopen.
-// Skips when `renderGrabHistory` has already patched the cell to
-// show a batch total — that view is more useful for batch grabs
-// than the per-file size and re-rendering on the next /episodes
-// patch would clobber it.
+// If the episode dialog is open on this episode, bring its facts up
+// to date, so one left open sees the import land (the file's path and
+// its size) without being closed and opened again. A pack's whole
+// size, once the history has put it there, stays: it says more about
+// a pack than one file's size does.
 function maybeUpdateOpenModalSize(epNum, ep) {
     const modal = document.getElementById('ep-detail-modal');
     if (!modal || modal.style.display !== 'flex') return;
     if (_currentEpNum !== epNum) return;
-    const sizeValueEl = document.querySelector('#ep-detail-body .ep-detail-size-value');
-    if (!sizeValueEl) return;
-    if (sizeValueEl.innerHTML.includes('(batch')) return;
-    sizeValueEl.textContent = ep.size_display && ep.size_display.length > 0
-        ? ep.size_display
-        : '—';
+    if (!_currentFacts.size.includes('whole pack')) {
+        _currentFacts.size = ep.size_display ? escHtml(ep.size_display) : '';
+    }
+    _currentFacts.library = (ep.on_disk && ep.filename) ? episodeLibraryPath(ep.filename) : '';
+    renderEpisodeFacts();
 }
 
 function patchEpisodeRows(episodes, force) {

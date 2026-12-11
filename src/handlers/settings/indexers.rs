@@ -38,8 +38,9 @@ use crate::services::logger;
 /// `applyIndexerKindCopy` in `static/js/settings.js` reads them from
 /// there when the user picks another kind. The script used to keep a
 /// second copy (`INDEXER_KIND_COPY`) in step with these by hand.
-pub const TORZNAB_API_KEY_HINT: &str = "Sent in the request URL per torznab spec; appears in Prowlarr / Jackett access logs and any reverse-proxy logs in front of them. Find this key in Prowlarr Settings \u{2192} General (or Jackett's UI).";
-pub const NEWZNAB_API_KEY_HINT: &str = "Sent in the request URL per newznab spec; the same key Sonarr/Radarr/Prowlarr use against this indexer. For Prowlarr-fronted indexers, find it in Prowlarr Settings \u{2192} General; for direct-to-indexer setups, find it on the indexer's site (e.g. NZBGeek \u{2192} Profile \u{2192} API Key).";
+pub const TORZNAB_API_KEY_HINT: &str =
+    "In Prowlarr under Settings \u{2192} General, or on Jackett's dashboard.";
+pub const NEWZNAB_API_KEY_HINT: &str = "In Prowlarr under Settings \u{2192} General, or from the indexer's own site when this is its address.";
 
 /// Map a kind string to the matching API-key hint text. Falls back
 /// to the torznab hint for unknown values.
@@ -63,6 +64,8 @@ pub fn url_placeholder_for_kind(kind: &str) -> &'static str {
 /// while it is picked.
 pub struct IndexerKindOption {
     pub value: &'static str,
+    /// The type's name in the list.
+    pub label: &'static str,
     pub api_key_hint: &'static str,
     pub url_placeholder: &'static str,
 }
@@ -70,8 +73,9 @@ pub struct IndexerKindOption {
 /// The Kind dropdown, in the order it is shown. Called from the
 /// template.
 pub fn kind_options() -> [IndexerKindOption; 2] {
-    [KIND_TORZNAB, KIND_NEWZNAB].map(|value| IndexerKindOption {
+    [(KIND_TORZNAB, "Torznab"), (KIND_NEWZNAB, "Newznab")].map(|(value, label)| IndexerKindOption {
         value,
+        label,
         api_key_hint: api_key_hint_for_kind(value),
         url_placeholder: url_placeholder_for_kind(value),
     })
@@ -2049,8 +2053,17 @@ mod kind_copy_tests {
                 "{tag}"
             );
         }
-        // The hint is on the option escaped, and is the handler's own.
-        assert!(html.contains("per newznab spec"));
-        assert!(html.contains("per torznab spec"));
+        // The hint is on the option escaped, and is the handler's own:
+        // a few words only each type's has.
+        assert!(NEWZNAB_API_KEY_HINT.contains("when this is its address"));
+        assert!(html.contains("when this is its address"));
+        assert!(TORZNAB_API_KEY_HINT.contains("on Jackett"));
+        assert!(html.contains("on Jackett"));
+
+        // A torrent's own settings are in the form for either type, and
+        // hidden only while the type is newznab; a blank form opens on
+        // torznab.
+        assert_eq!(html.matches("data-indexer-torrent-only").count(), 4);
+        assert_eq!(html.matches("data-indexer-torrent-only hidden").count(), 0);
     }
 }
