@@ -31,7 +31,7 @@ use serde_json::json;
 use sqlx::SqlitePool;
 use std::sync::LazyLock;
 use tokio::sync::{Mutex, MutexGuard};
-use wiremock::matchers::{any, body_string_contains, method, path};
+use wiremock::matchers::{any, body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -347,6 +347,50 @@ async fn a_mal_id_while_anilist_is_down_is_a_mal_series() {
     let found = entry(&fx, None, Some(51010)).await;
     assert_eq!(found.anilist_id, -51010);
     assert_eq!(found.mal_id, Some(51010));
+}
+
+/// MAL itself is down, and Kitsu answers for the MAL id through its
+/// mapping. A Kitsu detail carries Kitsu's own id (4243 here), which
+/// used to be stored as the series' AniList id.
+#[tokio::test]
+async fn a_mal_id_only_kitsu_answers_for_is_still_a_mal_series() {
+    let fx = fixture().await;
+    anilist_lists_for_mal(&fx.mock, 51013, vec![]).await;
+    Mock::given(method("GET"))
+        .and(path("/anime/51013/full"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&fx.mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .and(query_param("filter[externalId]", "51013"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": "1", "type": "mappings" }],
+            "included": [{
+                "id": "4243",
+                "type": "anime",
+                "attributes": {
+                    "canonicalTitle": "Kitsu Answer",
+                    "titles": { "en_jp": "Kitsu Answer" },
+                    "subtype": "movie",
+                    "status": "finished",
+                    "episodeCount": 1,
+                    "startDate": "2021-01-01"
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&fx.mock)
+        .await;
+
+    let found = entry(&fx, None, Some(51013)).await;
+    assert_eq!(
+        found.anilist_id, -51013,
+        "the row's id is MAL's, not Kitsu's"
+    );
+    assert_eq!(found.detail.id, -51013);
+    assert_eq!(found.mal_id, Some(51013));
+    assert_eq!(found.title, "Kitsu Answer");
 }
 
 #[tokio::test]

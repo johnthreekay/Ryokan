@@ -723,6 +723,15 @@ pub async fn update_folder(db: &SqlitePool, id: i64, folder_name: &str) -> Resul
     Ok(())
 }
 
+/// Write a metadata refresh's detail onto the row `id`.
+///
+/// `core.anilist_id` is not written: the id a row is held under changes
+/// only in [`upsert`], which promotes a MAL-sourced row under
+/// [`UPSERT_LOCK`]. The refresh used to write it back, and what it
+/// wrote was the fetched detail's id: Kitsu's own for a MAL-sourced
+/// row refreshed while MAL was down, read from then on as an AniList
+/// id; and the row's old sentinel when a promotion landed between the
+/// refresh's read and this write, which undid the promotion.
 pub async fn refresh_core_metadata(
     db: &SqlitePool,
     id: i64,
@@ -731,8 +740,7 @@ pub async fn refresh_core_metadata(
     sqlx::query(
         r#"
         UPDATE series
-        SET anilist_id = ?,
-            mal_id = COALESCE(?, mal_id),
+        SET mal_id = COALESCE(?, mal_id),
             title = ?,
             title_romaji = ?,
             title_english = ?,
@@ -746,7 +754,6 @@ pub async fn refresh_core_metadata(
         WHERE id = ?
         "#,
     )
-    .bind(core.anilist_id)
     .bind(core.mal_id)
     .bind(core.title)
     .bind(core.title_romaji)
@@ -1284,6 +1291,36 @@ mod tests {
         assert_eq!(fallback, first);
         let row = get_by_id(&db, first).await.unwrap().unwrap();
         assert_eq!((row.anilist_id, row.title.as_str()), (190327, "1st STAGE"));
+    }
+
+    /// The metadata refresh reads a row, asks a provider, and writes
+    /// the answer back. What it holds by then can be the row as it was
+    /// before a promotion, or a detail under another provider's id
+    /// (Kitsu's, for a MAL-sourced row while MAL is down). Neither is
+    /// written to the id column.
+    #[tokio::test]
+    async fn a_refresh_writes_the_detail_and_never_the_id() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::models::migrate(&db).await.unwrap();
+        let (id, _) = upsert(&db, core_ids(-61469, Some(61469), "STEEL BALL RUN"))
+            .await
+            .unwrap();
+
+        refresh_core_metadata(&db, id, core_ids(4242, Some(61469), "From Kitsu"))
+            .await
+            .unwrap();
+        let row = get_by_id(&db, id).await.unwrap().unwrap();
+        assert_eq!((row.anilist_id, row.title.as_str()), (-61469, "From Kitsu"));
+
+        // Promoted while a refresh that read the MAL row was in flight.
+        upsert(&db, core_ids(190327, Some(61469), "1st STAGE"))
+            .await
+            .unwrap();
+        refresh_core_metadata(&db, id, core_ids(-61469, Some(61469), "Stale Read"))
+            .await
+            .unwrap();
+        let row = get_by_id(&db, id).await.unwrap().unwrap();
+        assert_eq!((row.anilist_id, row.title.as_str()), (190327, "Stale Read"));
     }
 
     #[tokio::test]

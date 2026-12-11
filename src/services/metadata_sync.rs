@@ -18,16 +18,23 @@ const MAX_RELATION_TREE_NODES: usize = 64;
 pub static METADATA_SWEEP_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// `true` when `detail` is the canonical AL row for `tracked` — used to
-/// decide whether to replace the stored `anilist_id` column with
-/// `detail.id`. Strict: anything other than an exact AL-id match (or a
-/// MAL-only tracked series) keeps the existing `tracked.anilist_id`
-/// untouched so the next refresh tries AL again instead of locking the
-/// row into a fallback provider's id space. See `is_trustworthy_write`
-/// for the looser "write this data" gate.
+/// `true` when `detail` is `tracked`'s own entry from the provider the
+/// row is held under: AniList's detail with the row's AniList id, or,
+/// for a MAL-sourced row (`anilist_id = -mal_id`), a detail carrying
+/// the negative MAL sentinel (MAL's own, or Kitsu's found through the
+/// MAL id mapping, which `fetch_live_detail_for_ids` restamps). Only
+/// such a detail settles the series' numbering offset. See
+/// `is_trustworthy_write` for the looser "write this data" gate.
+///
+/// A MAL-sourced row used to accept any detail, on the grounds that it
+/// has no AniList id to compare. That let Kitsu's title search through
+/// (`kitsu::get_anime_detail_by_titles`, the last resort while MAL is
+/// down): a fuzzy match under Kitsu's own positive id, which rewrote
+/// the row's title, format and episode count and was then stored as
+/// the row's AniList id.
 fn is_authoritative_detail(tracked: &series::Series, detail: &anilist::AnimeDetail) -> bool {
     if tracked.anilist_id <= 0 {
-        return true;
+        return detail.id < 0;
     }
     detail.id > 0 && detail.id == tracked.anilist_id
 }
@@ -37,7 +44,10 @@ fn is_authoritative_detail(tracked: &series::Series, detail: &anilist::AnimeDeta
 /// under the correct System → Logs filter.
 ///
 ///   - `detail.id < 0`  → Jikan (the negative `-mal_id` sentinel that
-///     `services::jikan::*` stamps on every response).
+///     `services::jikan::*` stamps on every response). For a
+///     MAL-sourced series, Kitsu's detail found by MAL id carries the
+///     same sentinel (`fetch_live_detail_for_ids`) and is filed here
+///     too: nothing on the detail tells the two apart.
 ///   - `detail.id > 0 && detail.id == tracked.anilist_id` → AniList
 ///     (canonical AL response for an AL-tracked series).
 ///   - everything else (positive id that doesn't equal the tracked
@@ -129,7 +139,8 @@ async fn fetch_live_detail(
 /// The MAL side of the provider chain for an entry known by its MAL id
 /// alone: the MAL provider, then Kitsu through its MAL mapping. Never
 /// AniList and never a title search, so the answer is the entry with
-/// that id or an error. For an add that names a MAL id
+/// that id or an error, and its `id` is the MAL sentinel (`-mal_id`)
+/// whichever of the two gave it. For an add that names a MAL id
 /// (`library_add::look_up`).
 pub async fn fetch_detail_by_mal_id(mal_id: i64) -> Result<anilist::AnimeDetail, String> {
     fetch_live_detail_for_ids(-mal_id, Some(mal_id), &[], None, true).await
@@ -202,7 +213,22 @@ async fn fetch_live_detail_for_ids(
         // in one round-trip — try that before the multi-query title-fuzz
         // path, which costs 1–4 requests and risks a sequel false match.
         match kitsu::get_anime_detail_by_mal_id(mid).await {
-            Ok(Some(detail)) => return Ok(detail),
+            Ok(Some(mut detail)) => {
+                // A Kitsu detail carries Kitsu's own id, a positive
+                // number. For an entry known by its MAL id alone
+                // (`provider_id` is the `-mal_id` sentinel) the mapping
+                // names the entry MAL itself would have answered for,
+                // so the detail takes that entry's sentinel. Left as it
+                // came, the Kitsu id was stored as `series.anilist_id`
+                // by the refresh and by an add by MAL id, and read from
+                // then on as an AniList id. An AniList entry's fallback
+                // keeps the Kitsu id: it is not that entry's own data,
+                // and the trust checks tell it apart by the id.
+                if provider_id <= 0 {
+                    detail.id = -mid;
+                }
+                return Ok(detail);
+            }
             Ok(None) => {
                 tracing::debug!(
                     target: "ryokan::metadata_sync",
@@ -981,15 +1007,14 @@ async fn refresh_series_metadata_inner(
         .map(|cfg| cfg.force_kitsu_fallback)
         .unwrap_or(false);
 
-    // Strict: only replace the row's `anilist_id` column when we got
-    // the canonical AL detail back. MAL fallbacks (negative `detail.id`)
-    // and Kitsu title-fuzz mismatches both leave the existing
-    // `tracked.anilist_id` in place so the next refresh tries AL again.
-    let stored_anilist_id = if authoritative_detail {
-        detail.id
-    } else {
-        tracked.anilist_id
-    };
+    // The id the row is held under, which a refresh never changes
+    // (`series::refresh_core_metadata` does not write the column): an
+    // AniList row takes only its own entry's detail as authoritative,
+    // and a MAL-sourced row stays `-mal_id` until `series::upsert`
+    // promotes it. Everything below is cached under this id. It used
+    // to be `detail.id` for an authoritative detail, which for a
+    // MAL-sourced row was whatever answered, Kitsu's own id included.
+    let stored_anilist_id = tracked.anilist_id;
 
     if trustworthy_write || allow_degraded_cache_rebuild {
         let primary_title = if !detail.title_english.trim().is_empty() {
@@ -1812,19 +1837,24 @@ mod tests {
     // ── is_authoritative_detail ──────────────────────────────────────
 
     #[test]
-    fn jikan_fallback_negative_id_is_always_authoritative() {
-        // Negative-AL-id sentinel (`series.anilist_id = -mal_id` for
-        // MAL-fallback series): no AL-id round-trip is even possible
-        // for these, so we treat the response as authoritative
-        // unconditionally rather than rejecting it for an id-mismatch
-        // that isn't physically meaningful.
-        let mut tracked = series_fixture(-12345);
-        // Zero is also covered: any non-positive id means "no AL id."
-        let detail = detail_fixture(0);
-        assert!(is_authoritative_detail(&tracked, &detail));
+    fn a_mal_sourced_row_takes_only_a_mal_entry_detail_as_its_own() {
+        // `series.anilist_id = -mal_id`: MAL's detail carries the same
+        // sentinel, and so does Kitsu's when it was found through the
+        // MAL id mapping (`fetch_live_detail_for_ids` restamps it).
+        let tracked = series_fixture(-12345);
+        assert!(is_authoritative_detail(&tracked, &detail_fixture(-12345)));
 
-        tracked.anilist_id = 0;
-        assert!(is_authoritative_detail(&tracked, &detail));
+        // Kitsu's title search answers under Kitsu's own positive id.
+        // It is a fuzzy match, and it used to be written over the row
+        // with its id stored as the row's AniList id.
+        let fuzzy = detail_fixture(4242);
+        assert!(!is_authoritative_detail(&tracked, &fuzzy));
+        assert!(!is_trustworthy_write(&tracked, &fuzzy));
+
+        // An empty answer (id 0) is nobody's entry.
+        let empty = detail_fixture(0);
+        assert!(!is_authoritative_detail(&tracked, &empty));
+        assert!(!is_trustworthy_write(&tracked, &empty));
     }
 
     #[test]
