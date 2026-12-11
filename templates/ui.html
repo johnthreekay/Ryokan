@@ -137,6 +137,24 @@
 </div>
 {% endmacro %}
 
+{#- A key to what a page's colors mean, at the foot of the page: a
+    small "i" button that opens the key beside it, in place, and closes
+    it again (`[data-key-toggle]`, base.js). Hidden until asked for, so
+    it takes a line and not the key's room; Sonarr's calendar and
+    library have theirs at the foot too. The block's content is the
+    key, a `.key-list`. `foot_label` names it for the button's tooltip
+    and a screen reader. -#}
+{% macro key_footer(foot_id, foot_label) %}
+<div class="page-key">
+    <button type="button" class="icon-btn page-key-toggle" data-key-toggle aria-expanded="false" aria-controls="{{ foot_id }}" title="{{ foot_label }}" aria-label="{{ foot_label }}">
+        <span class="icon-btn-inner"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="11"/><line x1="12" y1="7.5" x2="12.01" y2="7.5"/></svg></span>
+    </button>
+    <div class="page-key-body" id="{{ foot_id }}" role="group" aria-label="{{ foot_label }}" hidden>
+        {{- caller() -}}
+    </div>
+</div>
+{% endmacro %}
+
 {#- A titled card: the box Settings and System content sits in, with
     its heading. The block's content is everything under the heading. -#}
 {% macro card(card_title) %}

@@ -169,7 +169,7 @@ fn build_interactive_search_partial(
     let (empty_message, empty_hint) = if grab_episode_number.is_some() {
         (
             "No results found.",
-            "Recent episodes can take a while to appear on indexers. A batch search may find a season pack that includes this episode; if the series uses unusual release naming, set a search override on this page.",
+            "Recent episodes can take a while to appear on indexers. A batch search may find a season pack that includes this episode. If the series' releases are named unusually, give it custom query tokens in its Edit dialog.",
         )
     } else {
         (

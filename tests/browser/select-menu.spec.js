@@ -61,16 +61,15 @@ test('a_select_opens_the_apps_list_and_a_pick_is_a_real_change', async ({ page, 
   expect(Math.abs(list.x - at.x)).toBeLessThanOrEqual(1);
   expect(list.width).toBeGreaterThanOrEqual(at.width - 1);
 
-  // A row is the pick: the select changes, its handler runs (this one
-  // remembers the language in the browser), and the list is gone.
+  // A row is the pick: the select changes, the page hears it (the
+  // toolbar's Save fills in for the unsaved change), and the list is
+  // gone.
   await rows(page).filter({ hasText: target }).click();
   await expect(menu(page)).toHaveCount(0);
   await expect(select).toHaveValue(target.toLowerCase());
   await expect(select).toBeFocused();
   expect(await page.evaluate(() => [window.__inputs, window.__changes])).toEqual([1, 1]);
-  expect(await page.evaluate(() => localStorage.getItem('titleLanguage'))).toBe(
-    target.toLowerCase(),
-  );
+  await expect(page.locator('#settings-save')).toHaveClass(/btn-flat-primary/);
 
   // The row already in force changes nothing.
   await select.click();

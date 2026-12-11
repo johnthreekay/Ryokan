@@ -152,8 +152,8 @@
            series is in (`CardProgress` lists the five). The fill is
            how much of what has aired is here; it carries a second copy
            of the count in dark text, which the fill clips (index.css
-           explains). No key is shown on the page; the tooltip spells
-           the state out. #}
+           explains). The tooltip spells the state out, and the key
+           at the foot of the page names each color. #}
         <div class="card-progress card-progress-{{ prog.state }}" title="{{ prog.label }}" style="--pct: {{ prog.pct }}">
             <span class="card-progress-count">{{ prog.downloaded }} / {{ prog.aired }}</span>
             {% if prog.pct > 0 %}
@@ -180,6 +180,20 @@
     </a>
     {% endfor %}
 </div>
+{# The key to the cards' bar colors at the foot of the page, as
+   Sonarr's library has its legend, behind a small "i" that opens it in
+   place. The bar's tooltip was the only place its state was in words,
+   and a touch screen never shows a tooltip. Its words follow the
+   tooltips (`CardProgress` in handlers::library). #}
+{% call ui::key_footer("library-key", "What the colors mean") %}
+    <ul class="key-list">
+        <li class="library-key-item is-continuing"><span class="tag">CONTINUING</span>All aired episodes downloaded</li>
+        <li class="library-key-item is-ended"><span class="tag">ENDED</span>All episodes downloaded</li>
+        <li class="library-key-item is-missing"><span class="tag">MISSING</span>Monitored episodes missing</li>
+        <li class="library-key-item is-missing-unmonitored"><span class="tag">MISSING</span>Unmonitored episodes missing</li>
+        <li class="library-key-item is-downloading"><span class="tag">DOWNLOADING</span>Episodes downloading</li>
+    </ul>
+{% endcall %}
 {% endif %}
 </div>{# /#library-page #}
 

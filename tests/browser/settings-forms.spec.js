@@ -118,6 +118,38 @@ test('unsaved_mark_follows_the_form_and_a_save_says_so_in_a_toast', async ({ app
   expect((await getConfig(app)).import_stall_hours).toBe(before + 7);
 });
 
+// An error toast stays until it is dismissed, but one made from a
+// refused save's banner goes once the next save's answer takes the
+// banner away. It stayed beside "Settings saved". Leaving the page
+// fixes nothing, so there it stays.
+test('a_refused_saves_error_goes_with_its_banner', async ({ app, page }) => {
+  await app.seed('config_distinct');
+  await page.goto('/settings?tab=general');
+  await assertHtmxLoaded(page);
+  const errors = page.locator('#ryokan-toast-stack .ryokan-toast-error');
+  const before = (await getConfig(app)).series_folder_format;
+
+  await setField(page, 'settings-general-form', 'series_folder_format', 'Show/Name');
+  await pressSave(page);
+  await expect(page.locator('#settings-general-region .alert-error')).toBeVisible();
+  await expect(errors).toHaveCount(1);
+
+  await setField(page, 'settings-general-form', 'series_folder_format', before);
+  await pressSave(page);
+  await waitUntilSubstring(page, '#ryokan-toast-stack', 'Settings saved', 5000);
+  await expect(errors).toHaveCount(0);
+
+  await setField(page, 'settings-general-form', 'series_folder_format', 'Show/Name');
+  await pressSave(page);
+  await expect(errors).toHaveCount(1);
+  await page.locator('#app-sidebar a[href="/settings?tab=quality"]').first().click();
+  await waitForConfirmModal(page);
+  await page.locator('#ryokan-confirm-yes').click();
+  await expect(page.locator('.settings-toolbar h2')).toHaveText('Quality & Releases');
+  await expect(errors).toHaveCount(1);
+  expect((await getConfig(app)).series_folder_format).toBe(before);
+});
+
 test('leaving_with_unsaved_changes_asks_first', async ({ app, page }) => {
   await app.seed('config_distinct');
   await page.goto('/settings?tab=general');
@@ -146,6 +178,70 @@ test('leaving_with_unsaved_changes_asks_first', async ({ app, page }) => {
   await expect(page.locator('.settings-toolbar h2')).toHaveText('Quality & Releases');
   expect(await page.evaluate(cleanShown), 'the next section starts clean').toBe(true);
   expect((await getConfig(app)).import_stall_hours).toBe(before);
+});
+
+// Back and Forward, and a search from the top bar, are ways out of the
+// page too. A boosted page unloads nothing, so the browser's own prompt
+// never came for them, and the changes were dropped without a word.
+test('back_and_a_top_bar_search_ask_first_too', async ({ app, page }) => {
+  await app.seed('config_distinct');
+  await page.goto('/settings?tab=quality');
+  await assertHtmxLoaded(page);
+  await page.locator('#app-sidebar a[href="/settings?tab=general"]').first().click();
+  await expect(page.locator('.settings-toolbar h2')).toHaveText('General');
+  const general = `${app.baseURL}/settings?tab=general`;
+
+  const before = (await getConfig(app)).import_stall_hours;
+  await setField(page, 'settings-general-form', 'import_stall_hours', String(before + 3));
+  await waitForJsTruthy(page, unsavedShown);
+
+  // Back, then Stay: the page, its address and what was typed.
+  await page.evaluate(() => history.back());
+  await waitForConfirmModal(page);
+  await assertModalText(page, 'title', 'Leave without saving?');
+  await page.locator('#ryokan-confirm-no').click();
+  await expect(page.locator('.settings-toolbar h2')).toHaveText('General');
+  expect(page.url()).toBe(general);
+  expect(await page.evaluate(unsavedShown), 'still unsaved after Stay').toBe(true);
+
+  // A search from the top bar, then Stay.
+  const search = page.locator('.topbar-search input[type="search"]');
+  await search.fill('anything');
+  await search.press('Enter');
+  await waitForConfirmModal(page);
+  await page.locator('#ryokan-confirm-no').click();
+  expect(page.url()).toBe(general);
+  expect(await page.evaluate(unsavedShown), 'still unsaved after Stay').toBe(true);
+
+  // Back, then Leave: the section before, and nothing saved.
+  await page.evaluate(() => history.back());
+  await waitForConfirmModal(page);
+  await page.locator('#ryokan-confirm-yes').click();
+  await expect(page.locator('.settings-toolbar h2')).toHaveText('Quality & Releases');
+  expect(page.url()).toBe(`${app.baseURL}/settings?tab=quality`);
+  expect((await getConfig(app)).import_stall_hours).toBe(before);
+});
+
+// System → Debug is a section that is one form as well: its toolbar
+// Save fills in for an unsaved change, and leaving asks first. It had
+// the Save and nothing else.
+test('system_debug_marks_unsaved_changes_and_asks_before_leaving', async ({ app, page }) => {
+  await app.seed('config_distinct');
+  await page.goto('/system?tab=debug');
+  await assertHtmxLoaded(page);
+  await waitForJsTruthy(page, cleanShown);
+  const before = (await getConfig(app)).force_kitsu_fallback;
+
+  await page.locator('#force_kitsu_fallback').click();
+  await waitForJsTruthy(page, unsavedShown);
+  await page.locator('#app-sidebar a[href="/system?tab=logs"]').first().click();
+  await waitForConfirmModal(page);
+  await page.locator('#ryokan-confirm-no').click();
+  expect(page.url()).toBe(`${app.baseURL}/system?tab=debug`);
+
+  await pressSave(page);
+  await waitForJsTruthy(page, cleanShown);
+  expect((await getConfig(app)).force_kitsu_fallback).toBe(before ? 0 : 1);
 });
 
 test('a_setting_another_switches_off_is_dimmed_not_disabled', async ({ app, page }) => {

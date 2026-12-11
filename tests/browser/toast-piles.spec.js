@@ -373,6 +373,24 @@ test('under_the_top_bar_a_pile_opens_downward', async ({ page }) => {
   expect(await topOf(older.first())).toBeGreaterThan(await topOf(older.last()));
 });
 
+// Without the docked sidebar the stack floats, under the page toolbar
+// and not over it: an error stays until it is dismissed, and over the
+// toolbar it covered Settings' Save or Wanted's Search all that long.
+test('a_floating_stack_leaves_the_page_toolbar_free', async ({ page }) => {
+  for (const width of [375, 800]) {
+    await page.setViewportSize({ width, height: 812 });
+    await page.goto('/');
+    await withMessage(assertHtmxLoaded(page), 'htmx loaded');
+    await fire(page, [{ kind: 'error', category: 'grab', title: 'Grab failed', body: 'The client did not answer.' }]);
+    await expect(stack(page).locator('.ryokan-toast')).toHaveCount(1);
+    const at = await page.evaluate(() => ({
+      toolbar: document.querySelector('.page-toolbar').getBoundingClientRect().bottom,
+      stack: document.getElementById('ryokan-toast-stack').getBoundingClientRect().top,
+    }));
+    expect(at.stack, `the stack's top at ${width}px`).toBeGreaterThanOrEqual(at.toolbar);
+  }
+});
+
 test('a_counted_toast_pulses_once', async ({ page }) => {
   await open(page);
   const failed = { kind: 'error', category: 'grab', title: 'Grab failed', body: 'The client did not answer.' };

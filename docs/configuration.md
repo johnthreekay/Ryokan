@@ -222,7 +222,7 @@ For the requests the two library scopes allow, see [Can I use the API directly?]
 
 ## Reset or wipe
 
-- **Remove one series**: open its series page, click **Delete** in the toolbar, and confirm with **Remove from library**. Its folder goes to the recycle bin if you have one, and is deleted otherwise. To work on several at once, click **Select** on the Library page and tick the series (**Select all** appears beside it). **Delete** then asks what you want: remove them from Ryokan, delete their files, or both. You can also add them to your sync exclusions so a linked account does not add them back. While series are ticked, **Refresh all** becomes **Refresh selected**.
+- **Remove one series**: open its series page and click **Delete** in the toolbar. Its files stay where they are unless you tick **Delete files**: then its folder goes to the recycle bin if you have one, and is deleted otherwise, and its downloads leave the download client. To work on several at once, click **Select** on the Library page and tick the series (**Select all** appears beside it). **Delete** then asks what you want: remove them from Ryokan, delete their files, or both. You can also add them to your sync exclusions so a linked account does not add them back. While series are ticked, **Refresh all** becomes **Refresh selected**.
 - **Wipe everything**: stop Ryokan, delete its data folder (`/srv/docker/ryokan` in the [quick start](quick-start.md)), and start it again. First-run setup runs again.
 - **Forgot your password**: see [Reset auth](docker.md#reset-auth), or [the steps without Docker](from-source.md#reset-auth). Your library and linked accounts are kept.
 

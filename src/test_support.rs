@@ -834,7 +834,13 @@ window.addEventListener('DOMContentLoaded', function () {
             // on the same clicks that `base.js` opens the picker's with.
             .route("/wanted", get(crate::handlers::wanted::page))
             .route("/calendar", get(crate::handlers::calendar::page))
-            .route("/system", get(crate::handlers::system::system_page))
+            // System → Debug's Save posts here
+            // (`system_debug_marks_unsaved_changes_and_asks_before_leaving`).
+            .route(
+                "/system",
+                get(crate::handlers::system::system_page)
+                    .post(crate::handlers::system::debug_settings_submit),
+            )
             // Phase D's logout-flow test follows the POST /logout
             // → 303 /login chain, so the logout handler needs to be
             // reachable. /logout must be inside the protected layer

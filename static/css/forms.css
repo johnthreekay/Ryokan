@@ -1735,6 +1735,115 @@ select[data-list-open] {
     right: 0;
 }
 
+/* ── Key ─────────────────────────────────────────────────────────
+   What a page's colors mean (`ui::key_footer`), at the foot of the
+   page: a small "i" button, and beside it the key, hidden until the
+   button is pressed. It opens out of the button, wiped in from its
+   side, and closes back into it. Each entry is a state as the app's
+   label (`.tag`, in the
+   state's color, which the page sets) and what it means, if the word
+   does not say it. */
+.page-key {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin-top: 16px;
+}
+
+/* The key's first line level with the button, however many lines it
+   wraps to on a narrow window. */
+.page-key-body {
+    flex: 1;
+    min-width: 0;
+    padding-top: calc((max(28px, var(--tap, 0px)) - 20px) / 2);
+}
+
+.page-key-toggle[aria-expanded="true"] {
+    color: var(--accent);
+}
+
+.page-key-body:not([hidden]) {
+    animation: page-key-open 240ms cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+@keyframes page-key-open {
+    from {
+        opacity: 0;
+        clip-path: inset(0 100% 0 0);
+        transform: translateX(-8px);
+    }
+    to {
+        opacity: 1;
+        clip-path: inset(0 0 0 0);
+        transform: none;
+    }
+}
+
+/* Closing plays it back: wiped into the button, then hidden
+   (`is-closing`, which base.js takes off at the animation's end). */
+.page-key-body.is-closing {
+    animation: page-key-close 200ms cubic-bezier(0.5, 0, 0.8, 0.3) forwards;
+}
+
+@keyframes page-key-close {
+    from {
+        opacity: 1;
+        clip-path: inset(0 0 0 0);
+        transform: none;
+    }
+    to {
+        opacity: 0;
+        clip-path: inset(0 100% 0 0);
+        transform: translateX(-8px);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .page-key-body:not([hidden]),
+    .page-key-body.is-closing {
+        animation: none;
+    }
+}
+
+/* One line when every entry fits on it, and one entry a line when
+   they do not (`is-stacked`, which base.js measures when the key opens
+   and as the window changes): wrapped, they ran into each other with
+   nothing to say where one ended. */
+.key-list {
+    display: flex;
+    align-items: center;
+    gap: 6px 20px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--text);
+}
+
+/* Stacked, the labels are a column and what they mean another, so
+   the words line up whatever a label's width. */
+.key-list.is-stacked {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    column-gap: 10px;
+}
+
+.key-list.is-stacked > li {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+    justify-items: start;
+}
+
+.key-list > li {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+}
+
 /* Menu rows that are links (the library's Sort and Filter). */
 a.dropdown-item {
     text-decoration: none;

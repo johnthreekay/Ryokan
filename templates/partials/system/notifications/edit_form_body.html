@@ -18,7 +18,7 @@
       hx-target="#notif-section"
       hx-swap="outerHTML">
     <input type="hidden" name="id" value="{{ row.id }}">
-    <div class="modal-body">
+    <div class="modal-body dialog-rows">
         <div class="form-row">
             <div class="form-group">
                 <label for="notif-edit-name-{{ row.id }}">Name</label>
@@ -100,7 +100,7 @@
             </div>
         </div>
 
-        <fieldset class="settings-subform" style="margin-top: 12px">
+        <fieldset class="settings-subform">
             <legend>Events</legend>
             {# The rows are siblings in one list, so the list's rule
                parts them. Each used to sit in a list of its own, where

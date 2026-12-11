@@ -29,8 +29,9 @@ pub mod shell;
 ///   them is monitored (orange).
 /// - `downloading`: at least one episode is in flight (purple).
 ///
-/// The page shows no key for the colors; the bar's tooltip (`label`)
-/// spells the state out.
+/// The bar's tooltip (`label`) spells the state out, and the key at
+/// the foot of the page (`#library-key` in `index.html`) names each
+/// color in the same words.
 #[derive(Debug, Clone, Default)]
 pub struct CardProgress {
     /// One of the five states above; the bar's CSS class suffix.
@@ -404,11 +405,12 @@ pub struct AnilistSearchQuery {
     /// AL-first with MAL only on AL failure.
     #[serde(default)]
     pub source: Option<String>,
-    /// Title-language hint for the HTMX partial response. The browser
-    /// reads `localStorage.titleLanguage` (set by the title-switcher) and
-    /// forwards it via `hx-vals` so the server-rendered card picks the
-    /// same title the rest of the page is using; `None` falls back to
-    /// the config-level `title_language`. Ignored on the JSON path.
+    /// The title language the HTMX partial's cards are written in:
+    /// `english`, `romaji` or `native`. Absent, or anything else, is the
+    /// saved `title_language`, which Add New always relies on (it sent
+    /// the browser's own copy, empty unless Settings had been touched
+    /// in that browser, and an empty one gave English cards under a
+    /// Romaji dialog). Ignored on the JSON path.
     #[serde(default)]
     pub lang: Option<String>,
 }

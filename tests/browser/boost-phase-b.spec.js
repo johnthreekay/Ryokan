@@ -20,6 +20,7 @@ import {
   clickSidebarLink,
   exec,
   waitForJsTruthy,
+  waitForPath,
   withMessage,
 } from './harness.js';
 
@@ -287,4 +288,36 @@ test('data_ts_rebinds_after_boosted_nav', async ({ app, page }) => {
         "base.js turns it into \"3d ago\". Anything else means the `htmx.onLoad` hook didn't run it",
     })
     .toBe('3d ago');
+});
+
+// htmx loads once a page load: from the `<head>`, which a boosted
+// navigation never swaps. In the body, it ran again with every boosted
+// page (htmx runs the scripts a swap brings, its own too), and each run
+// left another instance listening: after four pages one Back fired the
+// history restore five times and fetched the page twice.
+test('htmx_loads_once_however_many_pages_are_boosted', async ({ page }) => {
+  await page.goto('/');
+  await assertHtmxLoaded(page);
+  await page.evaluate(() => {
+    window.__firstHtmx = window.htmx;
+    window.__restores = 0;
+    document.addEventListener('htmx:before:history:restore', () => {
+      window.__restores += 1;
+    });
+  });
+
+  await clickSidebarLink(page, '/calendar', '/calendar');
+  await clickSidebarLink(page, '/wanted', '/wanted');
+  await clickSidebarLink(page, '/search', '/search');
+  expect(
+    await page.evaluate(() => window.htmx === window.__firstHtmx),
+    'the htmx the first page loaded is the one in use',
+  ).toBe(true);
+
+  await page.evaluate(() => history.back());
+  await waitForPath(page, '/wanted');
+  await expect(page.locator('.page-toolbar h2')).toHaveText('Missing');
+  // Long enough for a second instance's restore to have fired too.
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => window.__restores), 'restores for one Back').toBe(1);
 });

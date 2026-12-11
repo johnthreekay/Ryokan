@@ -584,39 +584,30 @@
 }
 
 .notif-modal-form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.notif-modal-form .modal-body { padding: 20px 24px; }
-.notif-modal-form .form-group { margin-bottom: 14px; }
-.notif-modal-form .form-row   { display: flex; gap: 16px; }
-.notif-modal-form .form-row .form-group { flex: 1; min-width: 0; }
-
-/* Per-event matrix fieldset inside the notif modal. The
-   `.settings-subform` class has no rules of its own (it's also
-   slapped on the indexers tab's Nyaa-pin + direct-RSS forms but
-   relies on the parent layout there). Inside the modal we need
-   a deliberate frame around the 8 checkbox rows + a vertical
-   layout — `.checkbox-row` is `inline-flex` per forms.css, so
-   without a column-flex parent every event tries to render on
-   one line. */
+/* The dialog is rows (`dialog-rows`, forms.css), as the download
+   client and indexer dialogs are. The events are a group of their
+   own: its name over its rows, which the rows' hairlines part. It was
+   a bordered box with a caption in capitals on its border, under
+   fields that were captions over boxes, two side by side, and on a
+   phone the pair was cut off at the screen's edge. */
 .notif-modal-form fieldset.settings-subform {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    margin: 12px 0 0;
-    padding: 12px 16px 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: transparent;
+    margin: 0;
+    padding: 14px 0 0;
+    border: 0;
+    min-width: 0;
 }
 .notif-modal-form fieldset.settings-subform legend {
-    padding: 0 6px;
-    font-size: 12px;
+    float: left;
+    width: 100%;
+    margin: 0 0 4px;
+    padding: 0;
+    font-size: 14px;
     font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-    color: var(--text-dim);
+    line-height: 20px;
+    color: var(--text-bright);
 }
-.notif-modal-form fieldset.settings-subform > .form-hint {
-    margin: -2px 0 6px;
+.notif-modal-form fieldset.settings-subform legend + * {
+    clear: both;
 }
 
 /* ── Backup tab (issue #126) ─────────────────────────────────────── */

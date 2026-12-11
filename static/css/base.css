@@ -672,6 +672,7 @@ pre {
 
 /* A target scrolled to its start stops under the pinned bars. */
 :target,
+.alert,
 .cf-section,
 .form-group,
 .setting-row {

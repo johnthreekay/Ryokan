@@ -123,11 +123,20 @@
     color: var(--signal-ink);
 }
 
-.card-progress-continuing { --bar-color: var(--signal-continuing); }
-.card-progress-ended { --bar-color: var(--signal-ended); }
-.card-progress-missing { --bar-color: var(--signal-missing); }
-.card-progress-missing-unmonitored { --bar-color: var(--signal-unmonitored); }
-.card-progress-downloading { --bar-color: var(--signal-downloading); }
+/* The key at the foot of the page (`.library-key-item`) takes the same
+   colors under its own names: a card's class marks that card's state,
+   and the page's tests read it so. */
+.card-progress-continuing, .library-key-item.is-continuing { --bar-color: var(--signal-continuing); }
+.card-progress-ended, .library-key-item.is-ended { --bar-color: var(--signal-ended); }
+.card-progress-missing, .library-key-item.is-missing { --bar-color: var(--signal-missing); }
+.card-progress-missing-unmonitored, .library-key-item.is-missing-unmonitored { --bar-color: var(--signal-unmonitored); }
+.card-progress-downloading, .library-key-item.is-downloading { --bar-color: var(--signal-downloading); }
+
+/* The key at the foot of the page (`#library-key`): each state is a
+   label in its bar's color. */
+.library-key-item .tag {
+    --tag-color: var(--bar-color);
+}
 
 /* Something is in flight: the fill breathes. */
 .card-progress-downloading .card-progress-fill {

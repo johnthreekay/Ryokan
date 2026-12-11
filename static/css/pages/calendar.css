@@ -227,16 +227,19 @@
    made every week that tall. This way only that day's week grows.
    `--calendar-room` is what the rows have between them: the window,
    less the bars, the two 24px margins, the weekday row, the grid's own
-   border and the lines between its rows. */
+   border, the lines between its rows and the key's line under it. */
 .calendar-page {
     --calendar-dow-h: 28px;
+    /* The key's line under the grid (`.page-key`): its margin and its
+       button, which a touch screen makes taller. */
+    --calendar-key-h: calc(16px + max(28px, var(--tap, 0px)));
 }
 
 .calendar-days {
     --weeks: 5;
     --calendar-room: calc(
         100dvh - var(--topbar-h) - var(--page-toolbar-h) - 48px - var(--calendar-dow-h) - 2px
-            - (var(--weeks) - 1) * 1px
+            - (var(--weeks) - 1) * 1px - var(--calendar-key-h)
     );
     display: grid;
     grid-template-columns: repeat(7, minmax(0, 1fr));
@@ -333,29 +336,42 @@
    The bar is the entry's `::before`, so it is its first flex item: at
    the left edge of a row, and turned into a strip under the poster in
    a week's grid, where the library card has its own bar. The state is
-   in the entry's tooltip in words; there is no key on the page. */
-.calendar-entry {
+   in the entry's tooltip in words, and the key at the foot of the
+   page names each color (`.calendar-key-item`, the same classes). */
+.calendar-entry,
+.calendar-key-item {
     --state-color: var(--text-dim);
 }
 
-.calendar-entry.is-downloaded {
+.calendar-entry.is-downloaded,
+.calendar-key-item.is-downloaded {
     --state-color: var(--signal-ended);
 }
 
-.calendar-entry.is-downloading {
+.calendar-entry.is-downloading,
+.calendar-key-item.is-downloading {
     --state-color: var(--signal-downloading);
 }
 
-.calendar-entry.is-on-air {
+.calendar-entry.is-on-air,
+.calendar-key-item.is-on-air {
     --state-color: var(--signal-unmonitored);
 }
 
-.calendar-entry.is-missing {
+.calendar-entry.is-missing,
+.calendar-key-item.is-missing {
     --state-color: var(--signal-missing);
 }
 
-.calendar-entry.is-unaired {
+.calendar-entry.is-unaired,
+.calendar-key-item.is-unaired {
     --state-color: var(--signal-continuing);
+}
+
+/* The key at the foot of the page (`#calendar-key`): each state is a
+   label in its bar's color. */
+.calendar-key-item .tag {
+    --tag-color: var(--state-color);
 }
 
 .calendar-entry::before {

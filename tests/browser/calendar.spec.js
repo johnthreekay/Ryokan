@@ -427,10 +427,11 @@ test('on_a_phone_the_days_are_a_list', async ({ page, app }) => {
   await expect(page.locator('.calendar-cell:visible')).toHaveCount(35);
 });
 
-// Where the grid ends and how tall its rows are, one number per week.
+// Where the page ends (the key's line under the grid) and how tall
+// the grid's rows are, one number per week.
 async function rows(page) {
   return page.evaluate(() => {
-    const days = document.querySelector('.calendar-days').getBoundingClientRect();
+    const days = document.querySelector('.page-key').getBoundingClientRect();
     const cells = [...document.querySelectorAll('.calendar-cell')];
     const heights = [];
     for (let i = 0; i < cells.length; i += 7) {
@@ -451,8 +452,9 @@ test('a_month_fills_the_window_under_the_bars', async ({ page, app }) => {
   await page.goto('/calendar?view=month&date=2027-04-15');
   await assertHtmxLoaded(page);
   const april = await rows(page);
-  // The grid ends at the page's bottom margin, the page does not
-  // scroll, and the five rows share the height out evenly.
+  // The grid, and the key's line under it, end at the page's bottom
+  // margin, the page does not scroll, and the five rows share the
+  // height out evenly.
   expect(april.heights).toHaveLength(5);
   expect(Math.abs(april.bottomGap - 24)).toBeLessThanOrEqual(1);
   expect(april.scrolls).toBeLessThanOrEqual(1);

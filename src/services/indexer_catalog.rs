@@ -186,7 +186,10 @@ pub const SEEDED: &[SeededIndexer] = &[
         default_seed_ratio: None,
         default_seed_time_minutes: None,
         default_kind: "newznab",
-        url_placeholder: "https://prowlarr.local/{N}/api",
+        // NZBGeek's own newznab endpoint (Sonarr's preset: base
+        // `https://api.nzbgeek.info`, path `/api`), not a Prowlarr
+        // address: this entry is for adding it without Prowlarr.
+        url_placeholder: "https://api.nzbgeek.info/api",
         is_generic: false,
     },
     SeededIndexer {

@@ -55,7 +55,10 @@
     </div>
     {% else if tab == "debug" %}
     <div class="page-toolbar-end">
-        <button type="submit" form="debug-settings-form" class="btn btn-flat btn-sm settings-save">
+        {# Filled in while the form holds an unsaved change, as on
+           Settings (static/js/settings_form.js). #}
+        <span class="visually-hidden" id="settings-unsaved" role="status"></span>
+        <button type="submit" form="settings-debug-form" class="btn btn-flat btn-sm settings-save" id="settings-save">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
             <span>Save</span>
         </button>
@@ -429,12 +432,12 @@
 {% else if tab == "debug" %}
 <div class="debug-panel">
     {# The form is the provider-fallback card, saved by the Save in the
-       page toolbar (`form="debug-settings-form"`), as a Settings section
-       is. The maintenance actions are outside it: each button posts to
+       page toolbar (`form="settings-debug-form"`), as a Settings section
+       is, and follows the same script (`settings_form.js`). The maintenance actions are outside it: each button posts to
        its own endpoint and runs at once. #}
     {# The action names the tab: a boosted post puts its address in the
        bar, and at plain `/system` a refresh after a save opened Logs. #}
-    <form id="debug-settings-form" method="post" action="/system?tab=debug" class="settings-form">
+    <form id="settings-debug-form" method="post" action="/system?tab=debug" class="settings-form">
         {% call ui::card("Provider fallback") %}
             <p class="cf-section-desc">Skip AniList and use a fallback provider. For testing only.</p>
             <div class="setting-rows">
@@ -481,5 +484,6 @@
 {% block page_js %}
 {% if tab == "review" %}<script src="/static/js/needs_review.js?v={{ crate::asset_version() }}" defer></script>{% endif %}
 {% if tab == "misgrabs" %}<script src="/static/js/misgrabs.js?v={{ crate::asset_version() }}" defer></script>{% endif %}
+{% if tab == "debug" %}<script src="/static/js/settings_form.js?v={{ crate::asset_version() }}" defer></script>{% endif %}
 <script src="/static/js/system.js?v={{ crate::asset_version() }}" defer></script>
 {% endblock %}

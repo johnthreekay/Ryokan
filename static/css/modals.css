@@ -157,13 +157,17 @@
    awkward").
 
    Without a docked sidebar there is no such spot, so the stack floats
-   under the top bar: at the right on a tablet, across the screen on a
-   phone. Not at the bottom there: that is a dialog's Save and Cancel
-   and the library's selection bar. */
+   under the page toolbar: at the right on a tablet, across the screen
+   on a phone. Not at the bottom there: that is a dialog's Save and
+   Cancel and the library's selection bar. It hung from the top bar,
+   over the page toolbar, so a toast covered Settings' Save, Wanted's
+   Search all and the Calendar's arrows for as long as it was up, and
+   an error is up until it is dismissed. */
 .ryokan-toast-stack {
     --toast-shift: -10px;
     position: fixed;
-    top: calc(var(--topbar-h) + 8px);
+    /* The toolbar's drawn height when base.js has measured it. */
+    top: calc(var(--topbar-h) + var(--toolbar-now, var(--page-toolbar-h)) + 8px);
     right: 12px;
     display: flex;
     flex-direction: column;

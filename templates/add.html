@@ -47,7 +47,7 @@
                 hx-trigger="keyup changed delay:400ms, ryokan:search"
                 hx-target="#anilist-results"
                 hx-swap="innerHTML"
-                hx-vals='js:{source: window.currentSearchSource || "al", lang: localStorage.getItem("titleLanguage") || ""}'
+                hx-vals='js:{source: window.currentSearchSource || "al"}'
                 hx-sync="this:replace"
                 hx-on::config:request="syncAddSearchUrl()"
                 hx-indicator="#anilist-search-indicator">

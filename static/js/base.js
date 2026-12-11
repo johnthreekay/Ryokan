@@ -395,7 +395,9 @@ function bindModalKeys(kind, handler) {
     // for. Where the entries leave less than `TOAST_FLOOR` (two cards),
     // the stack takes that much all the same and the entries scroll
     // over it.
-    // Floating under the top bar its room is the stylesheet's.
+    // Floating, its room is the stylesheet's, and it hangs under the
+    // page toolbar as the toolbar is drawn (`--toolbar-now`, read by
+    // modals.css): on a phone the library's takes two lines.
     //
     // More toasts than its room holds, and the stack scrolls, the
     // newest in view. (For a day it tucked the oldest away behind a
@@ -411,6 +413,9 @@ function bindModalKeys(kind, handler) {
         const nav = isDocked() ? document.getElementById('app-sidebar') : null;
         if (!nav) {
             stack.style.maxHeight = '';
+            const bar = document.querySelector('.page-toolbar');
+            if (bar && bar.offsetHeight) stack.style.setProperty('--toolbar-now', bar.offsetHeight + 'px');
+            else stack.style.removeProperty('--toolbar-now');
             return;
         }
         // Where the entries end, measured from the sidebar's top
@@ -1551,14 +1556,31 @@ if (typeof window.__ryokanRestoreToasts === 'function') {
 // else, out of sight for anyone who saved from further down. Each
 // element is promoted once.
 //
+// An error stays until it is dismissed (`ryokanToast`), but one made
+// from a banner says what that banner says, and goes when an answer
+// swapped into the page takes the banner away: the next save went
+// through, or was refused for something else, which has its own toast.
+// It stayed beside the "Settings saved" of the save that fixed it, and
+// a reload brought it back. A boosted navigation takes the banner away
+// too, and leaves the toast: nothing was fixed by leaving.
+//
 // This file runs again with every boosted page (it sits in the swapped
-// body), so the set of promoted elements and the two listeners live on
-// `window` and are made once; the listeners call whichever copy of the
-// function is newest.
+// body), so the set of promoted elements, the banners' toasts and the
+// two listeners live on `window` and are made once; the listeners call
+// whichever copy of the function is newest.
 (function () {
     const promoted = window.__ryokanPromotedFlash
         || (window.__ryokanPromotedFlash = new WeakSet());
-    window.__ryokanPromoteFlashToasts = function () {
+    const fromBanners = window.__ryokanBannerToasts
+        || (window.__ryokanBannerToasts = []);
+    window.__ryokanPromoteFlashToasts = function (ev) {
+        const ctx = ev && ev.detail && ev.detail.ctx;
+        const inPlace = !!(ctx && ctx.target && ctx.target !== document.body);
+        for (let i = fromBanners.length - 1; i >= 0; i--) {
+            if (fromBanners[i].banner.isConnected) continue;
+            if (inPlace) fromBanners[i].toast.dismiss();
+            fromBanners.splice(i, 1);
+        }
         let shown = false;
         document.querySelectorAll('[data-ryokan-toast]').forEach(function (el) {
             if (promoted.has(el)) return;
@@ -1572,7 +1594,8 @@ if (typeof window.__ryokanRestoreToasts === 'function') {
             const duration = kind === 'error'
                 ? undefined
                 : Math.min(12000, Math.max(4000, body.length * 60));
-            window.ryokanToast({kind: kind, title: title, body: body, log: false, duration: duration});
+            const toast = window.ryokanToast({kind: kind, title: title, body: body, log: false, duration: duration});
+            if (kind === 'error' && toast) fromBanners.push({banner: el, toast: toast});
             shown = true;
         });
         // A message that came with the address (`?msg=` after a
@@ -1592,7 +1615,7 @@ if (typeof window.__ryokanRestoreToasts === 'function') {
     };
     if (window.__ryokanFlashToastsBound) return;
     window.__ryokanFlashToastsBound = true;
-    const run = function () { window.__ryokanPromoteFlashToasts(); };
+    const run = function (ev) { window.__ryokanPromoteFlashToasts(ev); };
     window.addEventListener('DOMContentLoaded', run);
     document.addEventListener('htmx:after:swap', run);
 })();
@@ -2393,6 +2416,102 @@ window.ryokanCopy = function (text, btn) {
         closeMenus(null);
         if (trigger) trigger.focus();
         evt.preventDefault();
+    });
+    // A page's key (`ui::key_footer`): its "i" button opens and closes
+    // the key beside it. An open key is one line when its entries fit
+    // on one, and one entry a line when they do not (`is-stacked`):
+    // measured in a line, before the frame is drawn, as it opens and
+    // as the window changes.
+    function fitKey(body) {
+        const list = body.querySelector('.key-list');
+        if (!list) return;
+        list.classList.remove('is-stacked');
+        const items = Array.from(list.children);
+        const gap = parseFloat(getComputedStyle(list).columnGap) || 0;
+        const need = items.reduce(function (w, li) { return w + li.getBoundingClientRect().width; }, 0)
+            + gap * Math.max(items.length - 1, 0);
+        list.classList.toggle('is-stacked', need > list.clientWidth + 0.5);
+    }
+    // Closing plays the opening back (`is-closing`), and the key is
+    // hidden at its end; pressed again meanwhile, it opens from there.
+    function closeKey(body) {
+        body.classList.add('is-closing');
+        const done = function (ev) {
+            if (ev && ev.target !== body) return;
+            body.removeEventListener('animationend', done);
+            if (!body.classList.contains('is-closing')) return;
+            body.classList.remove('is-closing');
+            body.hidden = true;
+        };
+        if (getComputedStyle(body).animationName === 'none') {
+            done();
+            return;
+        }
+        body.addEventListener('animationend', done);
+    }
+    document.addEventListener('click', function (evt) {
+        const button = evt.target instanceof Element ? evt.target.closest('[data-key-toggle]') : null;
+        const body = button ? document.getElementById(button.getAttribute('aria-controls')) : null;
+        if (!body) return;
+        const opening = body.hidden || body.classList.contains('is-closing');
+        button.setAttribute('aria-expanded', opening ? 'true' : 'false');
+        if (!opening) {
+            closeKey(body);
+            return;
+        }
+        body.classList.remove('is-closing');
+        body.hidden = false;
+        fitKey(body);
+    });
+    window.addEventListener('resize', function () {
+        document.querySelectorAll('.page-key-body:not([hidden])').forEach(fitKey);
+    });
+    // The keys a menu answers to, as the app's select lists do: Down and
+    // Up walk its rows (on the closed button they open it, at the first
+    // row or the last), Home and End go to either end, and focus that
+    // leaves an open menu (Tab) closes it. They had the mouse and Escape
+    // only, and a menu Tabbed out of stayed open over the page.
+    function menuRows(panel) {
+        return Array.from(panel.querySelectorAll('a[href], button:not([disabled])'))
+            .filter(function (el) { return el.getClientRects().length > 0; });
+    }
+    document.addEventListener('keydown', function (evt) {
+        if (evt.defaultPrevented || evt.altKey || evt.ctrlKey || evt.metaKey) return;
+        if (['ArrowDown', 'ArrowUp', 'Home', 'End'].indexOf(evt.key) < 0) return;
+        const target = evt.target instanceof Element ? evt.target : null;
+        const menu = target ? target.closest('[data-menu]') : null;
+        const panel = menu ? menu.querySelector('.dropdown-menu') : null;
+        const trigger = menu ? menu.querySelector('[data-menu-trigger]') : null;
+        if (!panel || !trigger) return;
+        if (panel.hidden) {
+            if (target.closest('[data-menu-trigger]') !== trigger) return;
+            if (evt.key !== 'ArrowDown' && evt.key !== 'ArrowUp') return;
+            closeMenus(menu);
+            panel.hidden = false;
+            trigger.setAttribute('aria-expanded', 'true');
+        }
+        const rows = menuRows(panel);
+        if (!rows.length) return;
+        const at = rows.indexOf(document.activeElement);
+        let next;
+        if (evt.key === 'Home') next = 0;
+        else if (evt.key === 'End') next = rows.length - 1;
+        else if (evt.key === 'ArrowDown') next = at < 0 ? 0 : Math.min(at + 1, rows.length - 1);
+        else next = at < 0 ? rows.length - 1 : Math.max(at - 1, 0);
+        rows[next].focus();
+        evt.preventDefault();
+    });
+    document.addEventListener('focusout', function (evt) {
+        const menu = evt.target instanceof Element ? evt.target.closest('[data-menu]') : null;
+        const to = evt.relatedTarget;
+        // No element taking the focus is a click on the page (the
+        // click handler's) or the window losing it: left alone.
+        if (!menu || !(to instanceof Node) || menu.contains(to)) return;
+        const panel = menu.querySelector('.dropdown-menu');
+        if (!panel || panel.hidden) return;
+        panel.hidden = true;
+        const trigger = menu.querySelector('[data-menu-trigger]');
+        if (trigger) trigger.setAttribute('aria-expanded', 'false');
     });
 
     // The top bar search box's dropdown. htmx fills

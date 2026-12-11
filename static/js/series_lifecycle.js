@@ -68,10 +68,17 @@ function removeSeries(dbId) {
     // can't represent. See the #remove-series-modal block above.
     const cancelBtn = document.getElementById('remove-series-cancel');
     const confirmBtn = document.getElementById('remove-series-confirm');
-    // A fresh open starts with the sync-exclusion box unticked; a tick
-    // from a dialog that was cancelled must not carry over.
+    // A fresh open starts with both boxes unticked; a tick from a
+    // dialog that was cancelled must not carry over. Unticked, the
+    // files stay, as in Sonarr and the library's bulk delete.
     const excludeBox = document.getElementById('remove-series-exclude');
     if (excludeBox) excludeBox.checked = false;
+    const filesBox = document.getElementById('remove-series-files');
+    if (filesBox) {
+        filesBox.checked = false;
+        filesBox.onchange = syncRemoveSeriesChoice;
+    }
+    syncRemoveSeriesChoice();
 
     // Cancel, the X, Escape and a click outside are the dialog
     // controller's (base.js). Assigned, not added, so opening it twice
@@ -88,16 +95,27 @@ function removeSeries(dbId) {
     setTimeout(function() { if (cancelBtn) cancelBtn.focus(); }, 10);
 }
 
+// What deleting the files means is shown while the box is ticked, and
+// the button says which of the two it will do.
+function syncRemoveSeriesChoice() {
+    const files = !!(document.getElementById('remove-series-files') || {}).checked;
+    const detail = document.getElementById('remove-series-files-detail');
+    if (detail) detail.hidden = !files;
+    const confirmBtn = document.getElementById('remove-series-confirm');
+    if (confirmBtn) confirmBtn.textContent = files ? 'Remove and delete files' : 'Remove from library';
+}
+
 function performRemoveSeries(dbId) {
     const btn = document.getElementById('btn-track');
-    setBusyButton(btn, true, 'Deleting…');
+    const deleteFiles = !!(document.getElementById('remove-series-files') || {}).checked;
+    setBusyButton(btn, true, deleteFiles ? 'Deleting…' : 'Removing…');
 
     fetch('/api/library/remove', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
             id: dbId,
-            delete_files: true,
+            delete_files: deleteFiles,
             add_exclusion: !!(document.getElementById('remove-series-exclude') || {}).checked,
         })
     })

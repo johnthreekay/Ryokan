@@ -302,7 +302,7 @@ struct AnilistSearchResultsPartial {
 }
 
 /// Pick the user-facing title for a result given a language hint. Mirrors
-/// `getTitleByLang` in `static/js/index.js`: native and romaji fall back
+/// `getTitleByLang` in `static/js/add_series.js`: native and romaji fall back
 /// through the same chain JS used; anything unknown coerces to english.
 fn pick_title<'a>(entry: &'a anilist::AnimeEntry, lang: &str) -> &'a str {
     let pick_first_non_empty = |a: &'a str, b: &'a str, c: &'a str| -> &'a str {
@@ -499,9 +499,12 @@ pub async fn anilist_search(
     .await;
 
     if is_htmx {
-        let lang = params.lang.as_deref().unwrap_or("english");
+        let lang = match params.lang.as_deref() {
+            Some(lang @ ("english" | "romaji" | "native")) => lang.to_string(),
+            _ => crate::models::config::get_title_language(&state.db).await,
+        };
         let library = LibraryIds::load(&state.db).await;
-        let partial = build_search_results_partial(results, lang, &library);
+        let partial = build_search_results_partial(results, &lang, &library);
         let html = partial
             .render()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

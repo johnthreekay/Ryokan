@@ -16,7 +16,7 @@
       hx-post="/system/notifications/upsert"
       hx-target="#notif-section"
       hx-swap="outerHTML">
-    <div class="modal-body">
+    <div class="modal-body dialog-rows">
         <div class="form-row">
             {% call ui::field("Name", for_id = "notif-add-name") %}
                 <input id="notif-add-name" type="text" name="name" required maxlength="100" placeholder="e.g. Discord (anime)">
@@ -71,7 +71,7 @@
             {% endcall %}
         </div>
 
-        <fieldset class="settings-subform" style="margin-top: 12px">
+        <fieldset class="settings-subform">
             <legend>Events</legend>
             {# The rows are siblings in one list, so the list's rule
                parts them. Each used to sit in a list of its own, where

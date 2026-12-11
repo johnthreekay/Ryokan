@@ -36,6 +36,17 @@
     <div class="calendar-grid" id="calendar-grid">
     {%~ include "partials/calendar/grid.html" ~%}
     </div>
+    {# The key to the state bars under the grid, where Sonarr's
+       calendar has its legend, behind a small "i" that opens it in
+       place. An entry's tooltip was the only place its state was in
+       words, and a touch screen never shows a tooltip. #}
+    {% call ui::key_footer("calendar-key", "What the colors mean") %}
+        <ul class="key-list">
+            {% for state in crate::services::calendar::EpisodeState::ALL %}
+            <li class="calendar-key-item is-{{ state.slug() }}"><span class="tag">{{ state.label()|upper }}</span></li>
+            {% endfor %}
+        </ul>
+    {% endcall %}
 </div>
 
 {# The iCal dialog, opened by the toolbar's iCal Link. Sonarr's, in

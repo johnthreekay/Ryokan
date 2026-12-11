@@ -26,6 +26,7 @@ import {
   exec,
   assertHtmxHandledInPlace,
   assertHtmxLoaded,
+  clickSidebarLink,
   waitUntilSubstring,
 } from './harness.js';
 
@@ -130,6 +131,37 @@ test('general_save_persists_swaps_in_place_and_isolates_other_tabs', async ({ ap
   expect(cfg.rss_enabled).toBe(0);
   expect(cfg.rss_interval_minutes).toBe(33);
   expect(cfg.disable_nyaa_rss).toBe(1);
+});
+
+// The title language is the saved setting and nothing else: not a copy
+// the browser kept (Ryokan once wrote one whenever the select changed,
+// saved or not, and preferred it), and a save shows on the next page
+// without a reload, though a boosted navigation leaves <html> as it was.
+test('title_language_is_the_saved_setting_on_every_page', async ({ app, page }) => {
+  await app.seed('config_distinct'); // title_language = native
+  const id = await app.seed('series', { anilist_id: 4242, title: 'Romaji Name' });
+  await app.sql(
+    "UPDATE series SET title_english = 'English Name', title_native = 'Native Name' WHERE id = ?",
+    id,
+  );
+  const shown = page.locator('#library-grid .series-title').first();
+
+  await page.goto('/');
+  await page.evaluate(() => localStorage.setItem('titleLanguage', 'english'));
+  await page.reload();
+  await assertHtmxLoaded(page);
+  await expect(page.locator('html')).toHaveAttribute('data-title-language', 'native');
+  await expect(shown).toHaveText('Native Name', { useInnerText: true });
+
+  await openTab(page, 'general');
+  await assertHtmxLoaded(page);
+  await page.locator('#title_language').selectOption('romaji');
+  await submitAndWaitForSave(page, '#settings-general-region');
+  expect((await getConfig(app)).title_language).toBe('romaji');
+
+  await clickSidebarLink(page, '/', '/');
+  await expect(page.locator('html')).toHaveAttribute('data-title-language', 'romaji');
+  await expect(shown).toHaveText('Romaji Name', { useInnerText: true });
 });
 
 // ─── Quality tab ────────────────────────────────────────────────────

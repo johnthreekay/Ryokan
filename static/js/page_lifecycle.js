@@ -134,10 +134,12 @@
         }
     }
 
-    // Every run of this file hooks the htmx it loaded beside, since
-    // each boosted navigation brings a new one; the hooks of earlier
-    // runs keep firing too. They all call the one current function, and
-    // a burst of them in one tick is one pass.
+    // htmx loads once a page load (base.html's `<head>`), while this
+    // file runs again with every boosted page, so htmx is hooked once
+    // and the hook calls the newest run's function. Every run used to
+    // hook the htmx that came with it, back when each boosted page
+    // brought a new one, and a burst of hooks in one tick is still one
+    // pass.
     window.__ryokanApplyLifecycle = applyLifecycle;
     function schedule() {
         if (window.__ryokanLifecyclePending) return;
@@ -152,6 +154,8 @@
     // DOMContentLoaded firing for the rare case htmx never loads
     // (vendored asset 404, etc.) so the initial page still gets
     // its mount() call.
+    if (window.__ryokanLifecycleHooked) return;
+    window.__ryokanLifecycleHooked = true;
     if (window.htmx && typeof window.htmx.onLoad === 'function') {
         window.htmx.onLoad(schedule);
     } else {

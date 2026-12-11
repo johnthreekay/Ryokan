@@ -69,6 +69,16 @@ pub enum EpisodeState {
 }
 
 impl EpisodeState {
+    /// Every state, in the order the calendar's key lists them.
+    pub const ALL: [EpisodeState; 6] = [
+        Self::Downloaded,
+        Self::Downloading,
+        Self::OnAir,
+        Self::Missing,
+        Self::Unaired,
+        Self::Unmonitored,
+    ];
+
     /// Sonarr's `getStatusStyle`, argument for argument.
     pub fn decide(
         has_file: bool,

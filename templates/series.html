@@ -822,30 +822,45 @@
                 <span>{{ media_root }}/{{ folder_name }}</span>
             </div>
             {% endif %}
-            <ul class="remove-series-consequences">
-                {% if on_disk_count > 0 %}
-                <li>The series folder and its <strong>{{ on_disk_count }} episode file{% if on_disk_count != 1 %}s{% endif %}</strong>{% if !size_display.is_empty() %} (<strong>{{ size_display }}</strong>){% endif %} {% if recycle_enabled %}will move to the recycle bin{% else %}will be deleted from disk{% endif %}.</li>
-                {% else %}
-                <li>The series folder {% if recycle_enabled %}will move to the recycle bin{% else %}will be deleted from disk{% endif %}.</li>
+            {# Two choices, as on the library's bulk delete and in Sonarr:
+               delete the files (off at first, as Sonarr's Delete Series
+               Folder is), and keep the series off what would add it back.
+               What deleting the files means is shown only while it is
+               ticked (series_lifecycle.js). The dialog used to delete
+               the folder every time, while the bulk delete kept the
+               files unless asked. #}
+            <div class="setting-rows">
+                {% call ui::setting_row("Delete files") %}
+                    <input type="checkbox" id="remove-series-files">
+                {% endcall %}
+                {# Offered when something could add the series back: the
+                   watch-list sync for a series it holds, or a Future
+                   Seasons series that adds its sequels
+                   (`services::future_seasons` skips an excluded entry
+                   too). #}
+                {% if can_sync_from_external_account || future_seasons_in_use %}
+                {%- let remove_exclude_desc -%}{% if can_sync_from_external_account %}The next {{ sync_provider_label }} sync will not add it back.{% else %}Future Seasons will not add it back.{% endif %} Undo under <a href="/settings?tab=integrations#sync-exclusions">Sync exclusions</a>.{%- endlet %}
+                {% call ui::setting_row("Add list exclusion", remove_exclude_desc) %}
+                    <input type="checkbox" id="remove-series-exclude">
+                {% endcall %}
                 {% endif %}
-                <li>Every torrent for this series will be removed from <strong>the download client</strong>.</li>
-                <li>Imported episodes will be gone from your <strong>media server</strong>.</li>
-            </ul>
-            {% if recycle_enabled %}
-            <p class="remove-series-final-warning">Files can be restored from the <a href="/library/recycle">Recycle Bin</a> page until they are purged. The library entry itself is removed.</p>
-            {% else %}
-            <p class="remove-series-final-warning">This cannot be undone.</p>
-            {% endif %}
-            {# Offered when something could add the series back: the
-               watch-list sync for a series it holds, or a Future Seasons
-               series that adds its sequels (`services::future_seasons`
-               skips an excluded entry too). #}
-            {% if can_sync_from_external_account || future_seasons_in_use %}
-            <label class="checkbox-row remove-series-exclude">
-                <input type="checkbox" id="remove-series-exclude">
-                <span>{% if can_sync_from_external_account %}Keep it off my {{ sync_provider_label }} sync. The next sync will not add it back.{% else %}Keep it out of the library. Future Seasons will not add it back.{% endif %} Undo under <a href="/settings?tab=integrations#sync-exclusions">Sync exclusions</a>.</span>
-            </label>
-            {% endif %}
+            </div>
+            <div class="remove-series-files-detail" id="remove-series-files-detail" hidden>
+                <ul class="remove-series-consequences">
+                    {% if on_disk_count > 0 %}
+                    <li>The series folder and its <strong>{{ on_disk_count }} episode file{% if on_disk_count != 1 %}s{% endif %}</strong>{% if !size_display.is_empty() %} (<strong>{{ size_display }}</strong>){% endif %} {% if recycle_enabled %}will move to the recycle bin{% else %}will be deleted from disk{% endif %}.</li>
+                    {% else %}
+                    <li>The series folder {% if recycle_enabled %}will move to the recycle bin{% else %}will be deleted from disk{% endif %}.</li>
+                    {% endif %}
+                    <li>Every torrent for this series will be removed from <strong>the download client</strong>.</li>
+                    <li>Imported episodes will be gone from your <strong>media server</strong>.</li>
+                </ul>
+                {% if recycle_enabled %}
+                <p class="remove-series-final-warning">Files can be restored from the <a href="/library/recycle">Recycle Bin</a> page until they are purged.</p>
+                {% else %}
+                <p class="remove-series-final-warning">This cannot be undone.</p>
+                {% endif %}
+            </div>
         </div>
         <div class="modal-footer remove-series-footer">
             <button class="btn btn-secondary" type="button" id="remove-series-cancel" data-modal-close>Cancel</button>

@@ -3,14 +3,10 @@
 <!DOCTYPE html>
 {# `data-title-language` rendered server-side onto <html> so the
    matching `.title-option[data-title-lang="X"]` CSS rule applies
-   from the very first paint. The inline body-script below still
-   runs to honor a localStorage override (per-browser preference set
-   from Settings), but the synchronous server-render means the
-   English-only fallback only shows in the rare case where (a)
-   server preference is unset AND (b) JS hasn't run yet — instead
-   of always flashing English-then-real-language as it did before.
-   Pattern borrowed from simple-login/app's `data-theme` cookie
-   handoff: server is the authoritative source on cold load. #}
+   from the very first paint. The saved setting is the only source:
+   the inline body-script below writes it again after a boosted
+   navigation, which leaves <html> as it was. With no value (no config
+   row yet) the CSS shows English. #}
 <html lang="en" data-theme="{{ theme.id }}"{% if !title_language.is_empty() %} data-title-language="{{ title_language }}"{% endif %}>
 <head>
     <meta charset="UTF-8">
@@ -27,6 +23,15 @@
        forward (no localStorage snapshot), which is what the htmx 2
        history-cache-off flag used to ask for. #}
     <meta name="htmx-config" content='{"noSwap":[204,304,"4xx","5xx"],"defaultTimeout":0}'>
+    {# htmx itself loads here, in the `<head>`, which a boosted
+       navigation never swaps, so it runs once a page load. In the body
+       it ran again with every boosted page (htmx runs the scripts a
+       swap brings, its own too), and each run left one more instance
+       listening: after four pages one Back fired the history restore
+       five times. `defer` keeps it in order ahead of the body's
+       scripts below (`page_lifecycle.js`, `base.js`, a page's own),
+       which run after it as they did. #}
+    <script src="/static/vendor/htmx-4.0.2.min.js?v={{ crate::asset_version() }}" defer></script>
     <title>Ryokan{% block title %}{% endblock %}</title>
     {% include "partials/shell/favicon.html" %}
     {# The theme's color scheme, fill and text color, for the first
@@ -136,26 +141,19 @@
            to fetch the same URL in some htmx versions; cheaper to
            opt-out than version-chase. #}
     <script>
-    // Pre-render FOUC guard: sets the title-language data attribute on
-    // <html> before any content paints. Must stay inline (non-deferred)
-    // so the attribute is set before the first reflow.
-    //
-    // Fallback chain: localStorage (the per-browser override the user
-    // sets via Settings → save) → server-rendered preference baked into
-    // the template by the handler → "english" hard default. Without the
-    // server-side step, opening Ryokan from a fresh browser / device
-    // would silently snap titles back to English even though the user
-    // had `config.title_language` set otherwise — localStorage isn't
-    // shared across devices and starts empty.
+    // The title language, the saved setting and nothing else. A full
+    // load has it on <html> already; a boosted navigation swaps only
+    // the body, so this script (which comes with it) writes the new
+    // page's value onto <html>, and a save in Settings shows on the
+    // next page without a reload. It used to prefer a copy in
+    // localStorage, written whenever the Settings select changed, saved
+    // or not: a browser kept the language it last picked there whatever
+    // was saved since, on this device or another, and the pages whose
+    // titles the server picks (Wanted, Calendar, Activity, Add New's
+    // results) showed the saved one beside it.
     (function() {
-        const serverLang = "{{ title_language }}";
-        const applyTitleLanguage = () => {
-            const lang = localStorage.getItem('titleLanguage') || serverLang || 'english';
-            document.documentElement.setAttribute('data-title-language', lang);
-        };
-        try { applyTitleLanguage(); } catch (_) {}
-        window.addEventListener('storage', applyTitleLanguage);
-        window.addEventListener('DOMContentLoaded', applyTitleLanguage);
+        const lang = "{{ title_language }}";
+        if (lang) document.documentElement.setAttribute('data-title-language', lang);
     })();
 
     // The series page's episodes table: which columns it shows and in
@@ -434,20 +432,20 @@
        the stack (`carryOver`), for a page that has no such attribute. #}
     <div class="ryokan-toast-stack" id="ryokan-toast-stack" hx-preserve="true" aria-live="polite" aria-atomic="false"></div>
 
-    {# Vendored htmx 4.0.2 core (no extensions: the progress toast
-       streams over native EventSource, and the head needs no merge)
-       plus the page_lifecycle helper (mount/unmount per-page polling
-       on every boosted swap). All `defer`'d so they evaluate after
-       the body parses but in source order — load chain: htmx core →
-       page_lifecycle → base.js. base.js references `window.htmx` from
-       its `[data-ts]` refresh hook and from the `htmx:confirm` bridge
-       for form-confirm interception, so it must load last.
+    {# The page_lifecycle helper (mount/unmount per-page polling on
+       every boosted swap) and base.js. Both `defer`'d, so they evaluate
+       after the body parses and in source order, after the htmx core
+       in the `<head>` (no extensions: the progress toast streams over
+       native EventSource, and the head needs no merge). base.js
+       references `window.htmx` from its `[data-ts]` refresh hook and
+       from the `htmx:confirm` bridge for form-confirm interception, so
+       it must load last. Unlike htmx, these two run again with every
+       boosted page, and guard what they register (templates/AGENTS.md).
 
        Body-wide `hx-boost:inherited="true"` (see `<body>` above)
        means every plain `<a>` and `<form>` runs through htmx by
        default. Per-page `hx-boost="false"` opt-outs are documented at
        each opt-out site. #}
-    <script src="/static/vendor/htmx-4.0.2.min.js?v={{ crate::asset_version() }}" defer></script>
     <script src="/static/js/page_lifecycle.js?v={{ crate::asset_version() }}" defer></script>
     <script src="/static/js/base.js?v={{ crate::asset_version() }}" defer></script>
     {# Per-page scripts must load AFTER `page_lifecycle.js` + `base.js`

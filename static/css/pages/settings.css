@@ -1726,8 +1726,8 @@
 }
 
 /* First-run library step (/setup/library): one column of settings
-   cards, read top to bottom. */
-.setup-library { max-width: 760px; }
+   cards, read top to bottom, in the setting list's rows as Settings
+   is (`setting-list`, forms.css), at the reading width. */
 .setup-library > .cf-section-desc { margin-bottom: 20px; }
 
 /* Settings → General → About: each kind of bundled thing (fonts, data,

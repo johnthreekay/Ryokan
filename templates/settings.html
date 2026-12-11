@@ -167,4 +167,7 @@
 <a href="/settings?tab=api_keys" class="side-link side-sub{% if tab == "api_keys" %} active{% endif %}"{% if tab == "api_keys" %} aria-current="page"{% endif %}>API Keys</a>
 {% endblock %}
 
-{% block page_js %}<script src="/static/js/settings.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}
+{% block page_js %}
+<script src="/static/js/settings_form.js?v={{ crate::asset_version() }}" defer></script>
+<script src="/static/js/settings.js?v={{ crate::asset_version() }}" defer></script>
+{% endblock %}

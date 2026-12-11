@@ -81,6 +81,13 @@
     flex: 1;
 }
 
+/* What deleting the files means, shown while Delete files is ticked. */
+.remove-series-files-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
 .remove-series-consequences {
     margin: 0;
     padding-left: 20px;

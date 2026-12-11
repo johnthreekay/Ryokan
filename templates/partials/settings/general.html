@@ -117,7 +117,7 @@
                 </select>
             {% endcall %}
             {% call ui::field("Preferred title language", for_id = "title_language") %}
-                <select name="title_language" id="title_language" onchange="syncTitleLanguagePreview(this.value)">
+                <select name="title_language" id="title_language">
                     <option value="english" {% if config.title_language == "english" %}selected{% endif %}>English</option>
                     <option value="romaji" {% if config.title_language == "romaji" %}selected{% endif %}>Romaji</option>
                     <option value="native" {% if config.title_language == "native" %}selected{% endif %}>Native</option>

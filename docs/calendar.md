@@ -36,7 +36,7 @@ Click an episode to open its series page.
 
 ## The colors
 
-Each episode has a bar in one of six colors. They follow Sonarr's calendar. Hover over an episode to read its state in words.
+Each episode has a bar in one of six colors. They follow Sonarr's calendar. The **i** button under the calendar shows a key to the colors, and hovering over an episode shows its state in words.
 
 | Color | State | What it means |
 |---|---|---|
