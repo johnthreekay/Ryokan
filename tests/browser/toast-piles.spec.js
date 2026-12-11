@@ -10,6 +10,8 @@
 //   own, and a job that ends goes on its pile as the newest;
 // - the same toast again makes no second card: the one on screen
 //   counts it;
+// - an error stays until it is dismissed, and `duration: 0` keeps any
+//   toast;
 // - a press on the card or on its count opens the pile into its cards
 //   and another closes it; the X on a closed pile dismisses all of it
 //   and nothing else;
@@ -147,6 +149,33 @@ test('the_same_toast_again_counts_and_makes_no_card', async ({ page }) => {
   // A different text is a different toast.
   await fire(page, [{ ...failed, body: 'The client refused the torrent.' }]);
   await expect(stack(page).locator(':scope > .ryokan-toast')).toHaveCount(2);
+});
+
+// An error with no time of its own stays until it is dismissed; a
+// success, an info and a warning go after the usual 4 s. `duration: 0`
+// keeps a toast of any kind (its comment said so and the code
+// dismissed it at once).
+test('an_error_stays_until_it_is_dismissed', async ({ page }) => {
+  await page.clock.install();
+  await open(page);
+  await page.evaluate(() => {
+    window.ryokanToast({ log: false, kind: 'error', title: 'Grab failed', body: 'The client refused the torrent.' });
+    window.ryokanToast({ log: false, kind: 'success', category: 'grab', title: 'Grabbed', body: 'A release' });
+    window.ryokanToast({ log: false, kind: 'warn', title: 'Indexer slow', body: 'It took 9 s.' });
+    window.ryokanToast({ log: false, kind: 'info', title: 'Kept', body: 'No time of its own.', duration: 0 });
+  });
+  const cards = stack(page).locator('.ryokan-toast');
+  await expect(cards).toHaveCount(4);
+
+  await page.clock.runFor(10000);
+  await expect(stack(page).locator('.ryokan-toast:not(.ryokan-toast-leaving)')).toHaveText([
+    /Grab failed/,
+    /Kept/,
+  ]);
+
+  await stack(page).locator('.ryokan-toast-error .ryokan-toast-close').click();
+  await page.clock.runFor(1000);
+  await expect(stack(page).locator('.ryokan-toast-error')).toHaveCount(0);
 });
 
 test('a_press_opens_the_pile_and_the_x_takes_all_of_a_closed_one', async ({ page }) => {

@@ -280,8 +280,9 @@ function bindModalKeys(kind, handler) {
     // Transient toast notifications. window.ryokanToast({kind, title,
     // body, category, duration, sticky, busy, log, actions}) pushes a
     // new toast into the top-right stack. kind ∈ {info, success, warn,
-    // error}. Auto-dismiss after duration ms (default 4000, 0 disables
-    // auto-dismiss). Pause on hover. `busy: true` shows a spinner next
+    // error}. Auto-dismiss after duration ms (default 4000; an error
+    // has none and stays until dismissed; 0 disables auto-dismiss for
+    // any kind, as `sticky: true` does). Pause on hover. `busy: true` shows a spinner next
     // to the title until `update({busy: false})` or `finalize()`. Every
     // toast is also mirrored to POST /api/logs/client so it persists in
     // the System → Logs tab after the transient UI disappears. Pass
@@ -896,7 +897,11 @@ function bindModalKeys(kind, handler) {
         // jobs where the toast represents live state and should only
         // close on explicit user action (or when `handle.finalize()`
         // upgrades it to a normal auto-dismissing toast).
-        const sticky = !!opts.sticky;
+        // An error stays until it is dismissed, as one a job ends on
+        // does (`finalize`): gone after 4 s, a "Grab failed" was easy
+        // to miss. `duration: 0` (or less) means the same for any kind.
+        const sticky = !!opts.sticky
+            || (opts.duration != null ? !(Number(opts.duration) > 0) : kind === 'error');
         const duration = sticky ? 0 : (opts.duration != null ? Number(opts.duration) : 4000);
 
         if (opts.log !== false) {
@@ -1563,7 +1568,10 @@ if (typeof window.__ryokanRestoreToasts === 'function') {
             const body = (el.textContent || '').trim();
             if (!body) return;
             // About 60 ms a character, between the usual 4 s and 12 s.
-            const duration = Math.min(12000, Math.max(4000, body.length * 60));
+            // An error is left without one, so it stays like any other.
+            const duration = kind === 'error'
+                ? undefined
+                : Math.min(12000, Math.max(4000, body.length * 60));
             window.ryokanToast({kind: kind, title: title, body: body, log: false, duration: duration});
             shown = true;
         });
