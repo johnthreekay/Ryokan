@@ -2289,4 +2289,415 @@ mod handler_endpoints {
         assert!(results.iter().any(|r| r.title.contains("01-12")));
         assert!(results.iter().any(|r| r.title.contains("01-24")));
     }
+
+    // ─── a search source that fails while an interactive search runs ─
+    //
+    // The built-in Nyaa search is off in these, so nothing leaves the
+    // machine: the only sources are wiremock'd torznab indexers. The
+    // Nyaa half is in `tests/auto_search_e2e.rs`, which owns the
+    // `RYOKAN_NYAA_API_BASE` seam.
+
+    use super::super::interactive::{EpisodeSetQuery, interactive_search_episodes};
+    use crate::services::indexers::Indexer;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const EMPTY_FEED: &str = r#"<?xml version="1.0"?><rss><channel/></rss>"#;
+
+    /// A torznab indexer pointed at `server`. Every test picks its own
+    /// ids: the failure record in `services::indexers` is keyed by the
+    /// id, and under plain `cargo test` all tests share one process.
+    fn torznab_indexer(id: i64, name: &str, server: &MockServer) -> Arc<dyn Indexer> {
+        let row = crate::models::indexers::Indexer {
+            id,
+            name: name.to_string(),
+            kind: crate::models::indexers::KIND_TORZNAB.to_string(),
+            url: format!("{}/api", server.uri()),
+            api_key: "k".to_string(),
+            priority: 25,
+            enabled: true,
+            is_private_tracker: false,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            min_seeders: 0,
+            request_timeout_secs: Some(5),
+            download_client_id: None,
+            rss_enabled: false,
+            rss_last_polled_at: None,
+            rss_last_poll_error: String::new(),
+            rss_last_item_count: 0,
+            categories: String::new(),
+            caps_json: String::new(),
+            caps_refreshed_at: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        crate::services::indexers::torznab::TorznabIndexer::from_row_arc(&row)
+            .expect("indexer builds")
+    }
+
+    async fn answer(server: &MockServer, response: ResponseTemplate) {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    /// A library series with cached metadata (so no AniList traffic),
+    /// the built-in Nyaa search switched off, and `indexers` as the
+    /// only search sources. Returns the state and the series' id.
+    async fn state_with_indexers_only(
+        anilist_id: i64,
+        title: &str,
+        indexers: Vec<Arc<dyn Indexer>>,
+    ) -> (crate::AppState, i64) {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, anilist_id, title).await;
+        crate::models::metadata_cache::upsert(
+            &db,
+            series_id,
+            anilist_id,
+            None,
+            &empty_anime_detail(anilist_id, title),
+        )
+        .await
+        .unwrap();
+        crate::models::config::save_config(
+            &db,
+            &crate::models::config::Config {
+                nyaa_enabled: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let state = build_test_app_state(db, None);
+        *state.indexers.write().await = Arc::new(indexers);
+        (state, series_id)
+    }
+
+    async fn body_text(response: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    /// The per-episode search as the modal sends it.
+    async fn episode_search_html(state: &crate::AppState, series_id: i64, episode: i32) -> String {
+        let response = interactive_search_episode(
+            State(state.clone()),
+            axum_htmx::HxRequest(true),
+            Query(InteractiveOrigin::default()),
+            Path((series_id, episode)),
+        )
+        .await
+        .expect("the modal gets a page fragment");
+        assert_eq!(response.status(), StatusCode::OK);
+        body_text(response).await
+    }
+
+    fn cached(state: &crate::AppState, key: interactive_search_cache::Key) -> bool {
+        interactive_search_cache::get(&state.interactive_search_cache, key).is_some()
+    }
+
+    #[tokio::test]
+    async fn an_indexer_outage_with_nyaa_off_is_reported_and_not_cached() {
+        // 2026-12-11, a scratch instance with Nyaa off and one torznab
+        // indexer whose server was down: every interactive search said
+        // "No results found.", and the empty list sat in the 5-minute
+        // cache, so the same search still found nothing once the
+        // indexer was back.
+        let server = MockServer::start().await;
+        answer(&server, ResponseTemplate::new(503)).await;
+        let (state, series_id) = state_with_indexers_only(
+            91_101,
+            "Outage Show",
+            vec![torznab_indexer(91_001, "Tosho", &server)],
+        )
+        .await;
+
+        // One episode.
+        let html = episode_search_html(&state, series_id, 1).await;
+        assert!(html.contains("Tosho could not be searched."), "{html}");
+        assert!(html.contains("Indexer returned HTTP 503"), "{html}");
+        assert!(html.contains("This is not an empty result"), "{html}");
+        assert!(!html.contains("No results found"), "{html}");
+        assert!(!cached(
+            &state,
+            interactive_search_cache::Key::Episode(series_id, 1)
+        ));
+
+        // An API caller gets the upstream error, led by the indexer.
+        let (status, body) = interactive_search_episode(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Query(InteractiveOrigin::default()),
+            Path((series_id, 1)),
+        )
+        .await
+        .expect_err("an API caller gets an error status");
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            body.starts_with("Tosho: Indexer returned HTTP 503"),
+            "{body}"
+        );
+
+        // The batch list.
+        let response = interactive_search_batches(
+            State(state.clone()),
+            axum_htmx::HxRequest(true),
+            Query(InteractiveOrigin::default()),
+            Path(series_id),
+        )
+        .await
+        .expect("the modal gets a page fragment");
+        let html = body_text(response).await;
+        assert!(html.contains("Tosho could not be searched."), "{html}");
+        assert!(!html.contains("No batch releases found"), "{html}");
+        assert!(!cached(
+            &state,
+            interactive_search_cache::Key::Batch(series_id)
+        ));
+
+        // The Wanted page's episode set.
+        let response = interactive_search_episodes(
+            State(state.clone()),
+            axum_htmx::HxRequest(true),
+            Query(EpisodeSetQuery {
+                episodes: "1,2".to_string(),
+                from: Some("wanted".to_string()),
+            }),
+            Path(series_id),
+        )
+        .await
+        .expect("the modal gets a page fragment");
+        let html = body_text(response).await;
+        assert!(html.contains("Tosho could not be searched."), "{html}");
+        assert!(!html.contains("No single-episode releases found"), "{html}");
+        assert!(!cached(
+            &state,
+            interactive_search_cache::Key::EpisodeSet(series_id, vec![1, 2])
+        ));
+
+        // The indexer is back. The same search asks it again and lists
+        // its release, and that list is cached.
+        answer(
+            &server,
+            ResponseTemplate::new(200).set_body_string(
+                r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<item>
+  <title>[Group] Outage Show - 01 (1080p) [WEB]</title>
+  <guid>g-outage-01</guid>
+  <enclosure url="http://server/dl/outage-01" length="1000000000" type="application/x-bittorrent"/>
+  <torznab:attr name="seeders" value="12"/>
+  <torznab:attr name="leechers" value="0"/>
+  <torznab:attr name="infohash" value="0123456789ABCDEF0123456789ABCDEF01234567"/>
+</item>
+</channel>
+</rss>"#,
+            ),
+        )
+        .await;
+        let html = episode_search_html(&state, series_id, 1).await;
+        assert!(
+            html.contains("[Group] Outage Show - 01 (1080p) [WEB]"),
+            "{html}"
+        );
+        assert!(!html.contains("could not be searched"), "{html}");
+        assert!(cached(
+            &state,
+            interactive_search_cache::Key::Episode(series_id, 1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_indexer_down_beside_one_that_found_nothing_is_reported_and_not_cached() {
+        // The empty list is the healthy indexer's answer only. The
+        // modal names the one that failed and says the rest found
+        // nothing; caching it would hide the failed indexer's releases
+        // for five minutes after it recovers.
+        let down = MockServer::start().await;
+        answer(&down, ResponseTemplate::new(503)).await;
+        let quiet = MockServer::start().await;
+        answer(
+            &quiet,
+            ResponseTemplate::new(200).set_body_string(EMPTY_FEED),
+        )
+        .await;
+        let (state, series_id) = state_with_indexers_only(
+            91_102,
+            "Half Outage Show",
+            vec![
+                torznab_indexer(91_002, "Down Tracker", &down),
+                torznab_indexer(91_003, "Quiet Tracker", &quiet),
+            ],
+        )
+        .await;
+
+        let html = episode_search_html(&state, series_id, 1).await;
+        assert!(
+            html.contains("Down Tracker could not be searched."),
+            "{html}"
+        );
+        assert!(html.contains("Indexer returned HTTP 503"), "{html}");
+        assert!(html.contains("Nothing was found elsewhere."), "{html}");
+        assert!(!html.contains("Quiet Tracker"), "{html}");
+        assert!(!html.contains("This is not an empty result"), "{html}");
+        assert!(!html.contains("No results found"), "{html}");
+        assert!(!cached(
+            &state,
+            interactive_search_cache::Key::Episode(series_id, 1)
+        ));
+
+        let (status, body) = interactive_search_episode(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Query(InteractiveOrigin::default()),
+            Path((series_id, 1)),
+        )
+        .await
+        .expect_err("an API caller gets an error status");
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            body.starts_with("Down Tracker: Indexer returned HTTP 503"),
+            "{body}"
+        );
+        assert!(!body.contains("Quiet Tracker"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_from_every_indexer_is_still_no_results_and_is_cached() {
+        // The other side of the two tests above: every source answered
+        // and none had a release, which is the plain empty state.
+        let quiet = MockServer::start().await;
+        answer(
+            &quiet,
+            ResponseTemplate::new(200).set_body_string(EMPTY_FEED),
+        )
+        .await;
+        let (state, series_id) = state_with_indexers_only(
+            91_103,
+            "Unreleased Show",
+            vec![torznab_indexer(91_004, "Quiet Tracker", &quiet)],
+        )
+        .await;
+
+        let html = episode_search_html(&state, series_id, 1).await;
+        assert!(html.contains("No results found."), "{html}");
+        assert!(!html.contains("could not be searched"), "{html}");
+        assert!(cached(
+            &state,
+            interactive_search_cache::Key::Episode(series_id, 1)
+        ));
+
+        let response = interactive_search_batches(
+            State(state.clone()),
+            axum_htmx::HxRequest(true),
+            Query(InteractiveOrigin::default()),
+            Path(series_id),
+        )
+        .await
+        .expect("the modal gets a page fragment");
+        let html = body_text(response).await;
+        assert!(html.contains("No batch releases found."), "{html}");
+        assert!(cached(
+            &state,
+            interactive_search_cache::Key::Batch(series_id)
+        ));
+    }
+
+    #[tokio::test]
+    async fn several_failed_sources_are_each_named() {
+        let failed = super::super::interactive::test_helpers::sources_failed_response;
+
+        // Different errors: each is led by its source.
+        let both = [
+            ("Nyaa", "Nyaa request failed: HTTP 503 Service Unavailable"),
+            ("Tosho", "indexer request failed: error sending request"),
+        ];
+        let html = body_text(failed(&both, false, true).expect("a page fragment")).await;
+        assert!(
+            html.contains("Nyaa and Tosho could not be searched."),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "Nyaa request failed: HTTP 503 Service Unavailable. \
+                 Tosho: indexer request failed: error sending request. \
+                 This is not an empty result"
+            ),
+            "{html}"
+        );
+        // Nyaa's error names Nyaa itself, so it is not led by the name
+        // a second time.
+        assert!(!html.contains("Nyaa: Nyaa"), "{html}");
+
+        // An indexer's error carries a body excerpt and, for a 429, a
+        // debug-formatted wait. Neither is shown.
+        let noisy = [
+            (
+                "Tosho",
+                "Indexer rate-limited (429); retry_after=Some(30)s; body: <html>slow down</html>",
+            ),
+            (
+                "AniDex",
+                "Indexer returned HTTP 503 Service Unavailable: <html><body>nginx</body></html>",
+            ),
+        ];
+        let html = body_text(failed(&noisy, false, true).expect("a page fragment")).await;
+        assert!(
+            html.contains(
+                "Tosho: Indexer rate-limited (429). \
+                 AniDex: Indexer returned HTTP 503 Service Unavailable. \
+                 This is not an empty result"
+            ),
+            "{html}"
+        );
+        for leaked in ["retry_after", "slow down", "nginx", "body:"] {
+            assert!(!html.contains(leaked), "{leaked} in {html}");
+        }
+        let (status, body) = failed(&both, false, false).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            body,
+            "Nyaa request failed: HTTP 503 Service Unavailable; \
+             Tosho: indexer request failed: error sending request"
+        );
+
+        // One error shared by every source (the indexers behind one
+        // Prowlarr that is down) is given once. Past three names the
+        // heading counts the rest, and an error's trailing colon (an
+        // empty error body) is not shown.
+        let alike = [
+            ("A", "Indexer returned HTTP 502 Bad Gateway: "),
+            ("B", "Indexer returned HTTP 502 Bad Gateway: "),
+            ("C", "Indexer returned HTTP 502 Bad Gateway: "),
+            ("D", "Indexer returned HTTP 502 Bad Gateway: "),
+        ];
+        let html = body_text(failed(&alike, true, true).expect("a page fragment")).await;
+        assert!(
+            html.contains("A, B, and 2 other sources could not be searched."),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "Indexer returned HTTP 502 Bad Gateway. Nothing was found elsewhere. \
+                 Close this and search again in a moment."
+            ),
+            "{html}"
+        );
+        assert_eq!(html.matches("502 Bad Gateway").count(), 1, "{html}");
+
+        let three = [("A", "x"), ("B", "x"), ("C", "x")];
+        let html = body_text(failed(&three, false, true).expect("a page fragment")).await;
+        assert!(
+            html.contains("A, B, and C could not be searched."),
+            "{html}"
+        );
+    }
 }

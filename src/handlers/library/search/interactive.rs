@@ -105,8 +105,9 @@ pub(super) struct InteractiveSearchTablePartial {
     rows: Vec<InteractiveSearchRow>,
     /// Rendered when `rows.is_empty()`. Per-episode shows "No results
     /// found."; batch shows "No batch releases found." — matches the
-    /// pre-migration JS copy verbatim.
-    empty_message: &'static str,
+    /// pre-migration JS copy verbatim. When a source failed the search,
+    /// the message names that source instead (`search_failed_response`).
+    empty_message: std::borrow::Cow<'static, str>,
     /// Direction line under the lead — what to try next, in the same
     /// voice as the calendar's empty state. An empty result with no
     /// next step is a dead end.
@@ -179,20 +180,78 @@ fn build_interactive_search_partial(
     };
     InteractiveSearchTablePartial {
         rows,
-        empty_message,
+        empty_message: empty_message.into(),
         empty_hint: empty_hint.into(),
         wanted,
         show_episode: false,
     }
 }
 
-/// What an interactive search answers when it found nothing *and* a
-/// Nyaa query failed while it ran (`nyaa::search_failure_since`): the
-/// list is empty because Nyaa did not answer, which is not "no
-/// releases". The modal gets the table partial saying so (a 200, since
-/// error statuses are not swapped), an API caller a 502. `None` when
-/// the search found something or Nyaa answered every query.
-fn nyaa_failure_response(
+/// A search source, Nyaa or a configured indexer, that failed a query
+/// while an interactive search ran.
+struct FailedSource {
+    /// `Nyaa` or the indexer's name.
+    name: String,
+    error: String,
+}
+
+/// The sources that failed while a search ran.
+struct SearchFailures {
+    failed: Vec<FailedSource>,
+    /// Another source answered every query, so the empty list is that
+    /// source's answer and only the failed ones are unknown.
+    others_answered: bool,
+}
+
+/// The sources this search asked that failed at or after `started`:
+/// Nyaa (`nyaa::search_failure_since`, when the built-in search is on)
+/// and every configured indexer (`indexers::search_failures_since`).
+/// The collectors keep only the hits, so this is where a failed query
+/// shows.
+async fn search_failures(
+    state: &AppState,
+    cfg: &config::Config,
+    started: std::time::Instant,
+) -> SearchFailures {
+    let indexers = state.indexers.read().await.clone();
+    let mut failed = Vec::new();
+    // With the Nyaa card off no collector asks Nyaa, and a failure on
+    // record is the Search page's.
+    if cfg.nyaa_enabled
+        && let Some(error) = crate::services::nyaa::search_failure_since(started)
+    {
+        failed.push(FailedSource {
+            name: "Nyaa".to_string(),
+            error,
+        });
+    }
+    failed.extend(
+        crate::services::indexers::search_failures_since(started, &indexers)
+            .into_iter()
+            .map(|f| FailedSource {
+                name: f.indexer_name,
+                error: f.error,
+            }),
+    );
+    let asked = usize::from(cfg.nyaa_enabled) + indexers.len();
+    SearchFailures {
+        others_answered: failed.len() < asked,
+        failed,
+    }
+}
+
+/// What an interactive search answers when its list is empty *and* a
+/// source failed while it ran: the list is empty because Nyaa or an
+/// indexer did not answer, which is not "no releases". The modal gets
+/// the table partial naming what failed (a 200, since error statuses
+/// are not swapped), an API caller a 502. The caller returns this
+/// before it caches: an outage's empty list would otherwise be served
+/// for the next five minutes. `None` when the search found something
+/// or every source answered every query. A list that has rows is shown
+/// and cached as it is, whatever failed beside it.
+async fn search_failure_response(
+    state: &AppState,
+    cfg: &config::Config,
     found_nothing: bool,
     started: std::time::Instant,
     is_htmx: bool,
@@ -201,25 +260,103 @@ fn nyaa_failure_response(
     if !found_nothing {
         return None;
     }
-    let error = crate::services::nyaa::search_failure_since(started)?;
-    Some(search_failed_response(error, is_htmx, wanted))
+    let failures = search_failures(state, cfg, started).await;
+    if failures.failed.is_empty() {
+        return None;
+    }
+    Some(search_failed_response(&failures, is_htmx, wanted))
+}
+
+/// `A`, `A and B`, `A, B, and C`; past three names, the first two and
+/// a count.
+fn source_list(names: &[&str]) -> String {
+    let mut names: Vec<&str> = names.to_vec();
+    names.dedup();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, c] => format!("{a}, {b}, and {c}"),
+        [a, b, rest @ ..] => format!("{a}, {b}, and {} other sources", rest.len()),
+    }
+}
+
+/// An error as a clause of a sentence: no trailing colon or period
+/// (`Indexer returned HTTP 502 Bad Gateway: ` with an empty body), and
+/// without what an indexer's error carries for the log: an excerpt of
+/// the response body, which is often an HTML page, and a 429's wait as
+/// `retry_after=Some(30)s`.
+fn error_clause(error: &str) -> &str {
+    const RATE_LIMITED: &str = "Indexer rate-limited (429)";
+    let error = error.trim();
+    let error = if error.starts_with(RATE_LIMITED) {
+        RATE_LIMITED
+    } else if error.starts_with("Indexer returned HTTP ") {
+        error.find(": ").map_or(error, |at| &error[..at])
+    } else {
+        error
+    };
+    error.trim_end_matches([':', '.']).trim_end()
+}
+
+/// The failed sources' errors for the modal. One error is given once,
+/// whoever shares it (every indexer behind one Prowlarr that is down
+/// fails alike); different errors are each led by their sources, except
+/// one that names its source itself, as Nyaa's do.
+fn failure_detail(failed: &[FailedSource]) -> String {
+    let mut by_error: Vec<(&str, Vec<&str>)> = Vec::new();
+    for source in failed {
+        let error = error_clause(&source.error);
+        match by_error.iter_mut().find(|(e, _)| *e == error) {
+            Some((_, names)) => names.push(&source.name),
+            None => by_error.push((error, vec![&source.name])),
+        }
+    }
+    match by_error.as_slice() {
+        [(error, _)] => (*error).to_string(),
+        many => many
+            .iter()
+            .map(|(error, names)| match names.as_slice() {
+                [name] if error.starts_with(*name) => (*error).to_string(),
+                _ => format!("{}: {error}", source_list(names)),
+            })
+            .collect::<Vec<_>>()
+            .join(". "),
+    }
 }
 
 fn search_failed_response(
-    error: String,
+    failures: &SearchFailures,
     is_htmx: bool,
     wanted: bool,
 ) -> Result<Response, (StatusCode, String)> {
+    let failed = &failures.failed;
     if !is_htmx {
-        return Err((StatusCode::BAD_GATEWAY, error));
+        // Nyaa's errors name Nyaa themselves; an indexer's say only
+        // what went wrong.
+        let body = failed
+            .iter()
+            .map(|f| {
+                if f.error.starts_with(&f.name) {
+                    f.error.clone()
+                } else {
+                    format!("{}: {}", f.name, f.error)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err((StatusCode::BAD_GATEWAY, body));
     }
+    let names: Vec<&str> = failed.iter().map(|f| f.name.as_str()).collect();
+    let next_step = if failures.others_answered {
+        "Nothing was found elsewhere. Close this and search again in a moment."
+    } else {
+        "This is not an empty result: close this and search again in a moment."
+    };
     let partial = InteractiveSearchTablePartial {
         rows: Vec::new(),
-        empty_message: "Nyaa could not be searched.",
-        empty_hint: format!(
-            "{error}. This is not an empty result: close this and search again in a moment."
-        )
-        .into(),
+        empty_message: format!("{} could not be searched.", source_list(&names)).into(),
+        empty_hint: format!("{}. {next_step}", failure_detail(failed)).into(),
         wanted,
         show_episode: false,
     };
@@ -252,7 +389,7 @@ fn build_episode_set_partial(
         .collect();
     InteractiveSearchTablePartial {
         rows,
-        empty_message: "No single-episode releases found.",
+        empty_message: "No single-episode releases found.".into(),
         empty_hint: "Batch releases are left out of this list on purpose. Pick Batch releases at the top to look for a season pack, or search one episode at a time.".into(),
         wanted,
         show_episode: true,
@@ -361,11 +498,32 @@ pub(super) mod test_helpers {
         super::episode_range_label(episodes)
     }
 
+    /// The answer for a search that Nyaa alone was asked and failed.
     pub fn search_failed_response(
         error: &str,
         is_htmx: bool,
     ) -> Result<axum::response::Response, (axum::http::StatusCode, String)> {
-        super::search_failed_response(error.to_string(), is_htmx, false)
+        sources_failed_response(&[("Nyaa", error)], false, is_htmx)
+    }
+
+    /// The answer for a search these `(source, error)` pairs failed;
+    /// `others_answered` when another source answered with nothing.
+    pub fn sources_failed_response(
+        failed: &[(&str, &str)],
+        others_answered: bool,
+        is_htmx: bool,
+    ) -> Result<axum::response::Response, (axum::http::StatusCode, String)> {
+        let failures = super::SearchFailures {
+            failed: failed
+                .iter()
+                .map(|(name, error)| super::FailedSource {
+                    name: (*name).to_string(),
+                    error: (*error).to_string(),
+                })
+                .collect(),
+            others_answered,
+        };
+        super::search_failed_response(&failures, is_htmx, false)
     }
 }
 
@@ -412,7 +570,7 @@ impl EpisodeSetQuery {
     responses(
         (status = 200, description = "Search results", body = Vec<auto_search::EpisodeSetHit>),
         (status = 400, description = "No usable episode numbers"),
-        (status = 502, description = "Metadata fetch failed"),
+        (status = 502, description = "Metadata fetch failed, or nothing was found and Nyaa or an indexer did not answer the search"),
     ),
 )]
 pub async fn interactive_search_episodes(
@@ -450,11 +608,14 @@ pub async fn interactive_search_episodes(
     key_episodes.dedup();
     let cache_key =
         crate::services::interactive_search_cache::Key::EpisodeSet(request_id, key_episodes);
-    let results = match crate::services::interactive_search_cache::get(
+    let hits = match crate::services::interactive_search_cache::get(
         &state.interactive_search_cache,
         cache_key.clone(),
     ) {
-        Some(cached) => (*cached).clone(),
+        Some(cached) => {
+            auto_search::select_episode_set(&state.db, &detail, &cfg, (*cached).clone(), &episodes)
+                .await
+        }
         None => {
             let started = std::time::Instant::now();
             let results = auto_search::search_episode_set(
@@ -466,22 +627,32 @@ pub async fn interactive_search_episodes(
                 &state.indexers,
             )
             .await;
+            let hits = auto_search::select_episode_set(
+                &state.db,
+                &detail,
+                &cfg,
+                results.clone(),
+                &episodes,
+            )
+            .await;
             // Before the cache: an outage's empty list would otherwise
-            // be served for the next five minutes.
+            // be served for the next five minutes. Judged on the hits,
+            // the list the user sees: the sources that did answer may
+            // have returned only packs.
             if let Some(response) =
-                nyaa_failure_response(results.is_empty(), started, is_htmx, wanted)
+                search_failure_response(&state, &cfg, hits.is_empty(), started, is_htmx, wanted)
+                    .await
             {
                 return response;
             }
             crate::services::interactive_search_cache::insert(
                 &state.interactive_search_cache,
                 cache_key,
-                results.clone(),
+                results,
             );
-            results
+            hits
         }
     };
-    let hits = auto_search::select_episode_set(&state.db, &detail, &cfg, results, &episodes).await;
 
     if is_htmx {
         let html = build_episode_set_partial(hits, wanted, &filter)
@@ -862,7 +1033,7 @@ pub async fn search_batch_releases(
     ),
     responses(
         (status = 200, description = "Search results", body = Vec<crate::services::nyaa::SearchResult>),
-        (status = 502, description = "Metadata fetch failed"),
+        (status = 502, description = "Metadata fetch failed, or nothing was found and Nyaa or an indexer did not answer the search"),
     ),
 )]
 pub async fn interactive_search_episode(
@@ -918,8 +1089,15 @@ pub async fn interactive_search_episode(
     .await;
     // Before the cache: an outage's empty list would otherwise be
     // served for the next five minutes.
-    if let Some(response) =
-        nyaa_failure_response(results.is_empty(), started, is_htmx, origin.wanted())
+    if let Some(response) = search_failure_response(
+        &state,
+        &cfg,
+        results.is_empty(),
+        started,
+        is_htmx,
+        origin.wanted(),
+    )
+    .await
     {
         return response;
     }
@@ -964,7 +1142,7 @@ pub async fn interactive_search_episode(
     ),
     responses(
         (status = 200, description = "Batch search results", body = Vec<crate::services::nyaa::SearchResult>),
-        (status = 502, description = "Metadata fetch failed, or nothing was found and Nyaa did not answer the search"),
+        (status = 502, description = "Metadata fetch failed, or nothing was found and Nyaa or an indexer did not answer the search"),
     ),
 )]
 pub async fn interactive_search_batches(
@@ -1006,8 +1184,15 @@ pub async fn interactive_search_batches(
         auto_search::BatchList::Interactive,
     )
     .await;
-    if let Some(response) =
-        nyaa_failure_response(results.is_empty(), started, is_htmx, origin.wanted())
+    if let Some(response) = search_failure_response(
+        &state,
+        &cfg,
+        results.is_empty(),
+        started,
+        is_htmx,
+        origin.wanted(),
+    )
+    .await
     {
         return response;
     }

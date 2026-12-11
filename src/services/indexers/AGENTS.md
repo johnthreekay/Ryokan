@@ -18,6 +18,10 @@ When adding new release sources: add an `Indexer` impl. Don't refactor Nyaa.
 - **`tvsearch` with `cat=5070&q=<title>` is the right anime path.** `season`/`ep` params don't translate cleanly because anime trackers key on absolute episode numbers in titles, so `SearchQuery` deliberately omits them.
 - **The RSS poll asks for the library's categories** (`rss_categories`: the union of `search_categories` over every tracked series, so `2000` once a film is tracked and `6000` once an adult title is), passed to `fetch_indexer_rss` and resolved by the client like a search's (row override wins, else narrowed to the caps). It used to send an empty list, which the client reads as `5070` alone, so a Movies- or XXX-filed release never reached RSS on an indexer that carries all three. The Settings test buttons fetch the same set (`rss_categories_for_library`).
 
+## Failed searches
+
+`fan_out_search` is the one place a search reaches the indexers, and the collectors that call it keep only the hits. Each indexer whose search failed is therefore stamped in `LAST_SEARCH_FAILURES` (by id, with the time and the error), and `search_failures_since(started, indexers)` lists those of the given indexers that failed since. The interactive searches read it to tell an outage from an empty result and to keep the outage's empty list out of their cache (root `AGENTS.md`, "Process-wide global state"). A test that makes an indexer fail gives it an id of its own, as the cooldown tests do.
+
 ## Constants
 
 - `TORZNAB_CAT_ANIME = 5070`

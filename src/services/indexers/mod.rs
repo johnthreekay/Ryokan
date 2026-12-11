@@ -59,7 +59,8 @@ pub mod torznab;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 /// Standard torznab category id for anime. See doc-comment above for
 /// why title-parse fallback is needed when this is absent from a
@@ -595,13 +596,51 @@ pub async fn refresh_cache_in_place(cache: &crate::IndexerCache, db: &sqlx::Sqli
     *guard = new_inner;
 }
 
+/// Each indexer's most recent failed search and when it failed, by
+/// indexer id. The indexers' counterpart of
+/// `nyaa::LAST_SEARCH_FAILURE`: the search collectors run dozens of
+/// queries through [`fan_out_search`] and keep only the hits, so a
+/// caller left with nothing asks [`search_failures_since`] whether that
+/// was "no release" or "an indexer did not answer". Never cleared: a
+/// reader compares the time.
+static LAST_SEARCH_FAILURES: LazyLock<Mutex<HashMap<i64, (Instant, String)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// An indexer whose search failed, for [`search_failures_since`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedSearch {
+    pub indexer_name: String,
+    pub error: String,
+}
+
+/// Those of `indexers` whose search failed at or after `since`, in the
+/// list's order, each with its latest error. Process-wide, like the
+/// Nyaa record: a search another request ran in the same moments
+/// counts too. A caller reads it only to explain an empty result, and
+/// with the indexer failing next door "could not be searched" is the
+/// truer account of an empty list.
+pub fn search_failures_since(since: Instant, indexers: &[Arc<dyn Indexer>]) -> Vec<FailedSearch> {
+    let failures = LAST_SEARCH_FAILURES.lock().unwrap();
+    indexers
+        .iter()
+        .filter_map(|idx| {
+            let (at, error) = failures.get(&idx.id())?;
+            (*at >= since).then(|| FailedSearch {
+                indexer_name: idx.name().to_string(),
+                error: error.clone(),
+            })
+        })
+        .collect()
+}
+
 /// Concurrent fan-out across configured indexers. Each indexer
 /// runs in its own future with the indexer's own request timeout;
 /// a slow indexer holds up only its own slot, not the whole
 /// search. Failures are captured as [`IndexerSearchOutcome`]
 /// items rather than propagated — the auto-search inspector
 /// shows per-indexer success/failure instead of failing the
-/// whole search when one indexer dies.
+/// whole search when one indexer dies. Each failure is also put on
+/// record for [`search_failures_since`].
 pub async fn fan_out_search(
     indexers: &[Arc<dyn Indexer>],
     query: &SearchQuery,
@@ -614,7 +653,19 @@ pub async fn fan_out_search(
             result: idx.search(query).await,
         }
     });
-    join_all(futures).await
+    let outcomes = join_all(futures).await;
+    let failed: Vec<(i64, &String)> = outcomes
+        .iter()
+        .filter_map(|o| o.result.as_ref().err().map(|e| (o.indexer_id, e)))
+        .collect();
+    if !failed.is_empty() {
+        let now = Instant::now();
+        let mut failures = LAST_SEARCH_FAILURES.lock().unwrap();
+        for (id, error) in failed {
+            failures.insert(id, (now, error.clone()));
+        }
+    }
+    outcomes
 }
 
 impl Release {
@@ -846,6 +897,78 @@ mod tests {
             upload_volume_factor: None,
             extra: HashMap::new(),
         }
+    }
+
+    // ── search_failures_since ────────────────────────────────────────
+
+    /// An indexer that answers every search with `result`.
+    struct StubIndexer {
+        id: i64,
+        name: &'static str,
+        result: Result<Vec<Release>, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl Indexer for StubIndexer {
+        fn id(&self) -> i64 {
+            self.id
+        }
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn priority(&self) -> i32 {
+            25
+        }
+        fn is_private_tracker(&self) -> bool {
+            false
+        }
+        async fn caps(&self) -> Result<IndexerCaps, String> {
+            Ok(IndexerCaps::default())
+        }
+        async fn search(&self, _query: &SearchQuery) -> Result<Vec<Release>, String> {
+            self.result.clone()
+        }
+    }
+
+    /// The collectors drop a failed outcome and keep the hits, so the
+    /// fan-out itself is what puts the failure on record: for the
+    /// indexer that failed, from the moment it failed. The ids are
+    /// this test's own because the record is process-wide.
+    #[tokio::test]
+    async fn a_failed_fan_out_is_on_record_for_the_indexer_that_failed() {
+        let down: Arc<dyn Indexer> = Arc::new(StubIndexer {
+            id: 88_001,
+            name: "Down",
+            result: Err("indexer request failed: error sending request".to_string()),
+        });
+        let up: Arc<dyn Indexer> = Arc::new(StubIndexer {
+            id: 88_002,
+            name: "Up",
+            result: Ok(vec![release(88_002, 25, "abc", "g1", "[Up] Show - 01", 3)]),
+        });
+        let indexers = vec![down, up.clone()];
+
+        let before = Instant::now();
+        assert!(
+            search_failures_since(before, &indexers).is_empty(),
+            "nothing has been searched yet"
+        );
+
+        let outcomes = fan_out_search(&indexers, &SearchQuery::default()).await;
+        assert_eq!(outcomes.len(), 2, "a failure is still an outcome");
+        assert_eq!(
+            search_failures_since(before, &indexers),
+            vec![FailedSearch {
+                indexer_name: "Down".to_string(),
+                error: "indexer request failed: error sending request".to_string(),
+            }]
+        );
+        // Only the indexers the caller asked about.
+        assert!(search_failures_since(before, &[up]).is_empty());
+        // Only failures at or after `since`: a search that starts later
+        // and gets an answer is not failed by this one.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(search_failures_since(Instant::now(), &indexers).is_empty());
     }
 
     // ── into_search_result ───────────────────────────────────────────

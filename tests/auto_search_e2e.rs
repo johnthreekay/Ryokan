@@ -223,6 +223,108 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
 }
 
 #[tokio::test]
+async fn an_interactive_search_during_a_nyaa_outage_is_reported_and_not_cached() {
+    // The same outage at the handler, with Nyaa as the only source:
+    // the modal is told Nyaa could not be searched, an API caller gets
+    // the upstream error, and the empty list stays out of the 5-minute
+    // cache. The indexer half of this (and a source that fails beside
+    // one that answers) is in the handler tests, where no Nyaa seam is
+    // needed.
+    use axum::extract::{Path, Query, State};
+    use ryokan::handlers::library::search::interactive_search_episode;
+    use ryokan::services::interactive_search_cache::{self, Key};
+
+    async fn body_text(response: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let state = build_state().await;
+    let series_id = ryokan::test_support::seed_series(&state.db, 1098, "Nyaa Outage Show").await;
+    ryokan::models::metadata_cache::upsert(
+        &state.db,
+        series_id,
+        1098,
+        None,
+        &detail_for(1098, "Nyaa Outage Show"),
+    )
+    .await
+    .unwrap();
+
+    let response = interactive_search_episode(
+        State(state.clone()),
+        axum_htmx::HxRequest(true),
+        Query(Default::default()),
+        Path((series_id, 1)),
+    )
+    .await
+    .expect("the modal gets a page fragment");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let html = body_text(response).await;
+    assert!(html.contains("Nyaa could not be searched."), "{html}");
+    assert!(
+        html.contains(
+            "Nyaa request failed: HTTP 503 Service Unavailable. \
+             This is not an empty result: close this and search again in a moment."
+        ),
+        "{html}"
+    );
+    assert!(!html.contains("No results found"), "{html}");
+    assert!(
+        interactive_search_cache::get(&state.interactive_search_cache, Key::Episode(series_id, 1))
+            .is_none(),
+        "an outage's empty list is not cached"
+    );
+
+    let (status, body) = interactive_search_episode(
+        State(state.clone()),
+        axum_htmx::HxRequest(false),
+        Query(Default::default()),
+        Path((series_id, 1)),
+    )
+    .await
+    .expect_err("an API caller gets an error status");
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(body, "Nyaa request failed: HTTP 503 Service Unavailable");
+
+    // Nyaa answers again, with nothing: the plain empty state, cached.
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&server)
+        .await;
+    let response = interactive_search_episode(
+        State(state.clone()),
+        axum_htmx::HxRequest(true),
+        Query(Default::default()),
+        Path((series_id, 1)),
+    )
+    .await
+    .expect("the modal gets a page fragment");
+    let html = body_text(response).await;
+    assert!(html.contains("No results found."), "{html}");
+    assert!(!html.contains("could not be searched"), "{html}");
+    assert!(
+        interactive_search_cache::get(&state.interactive_search_cache, Key::Episode(series_id, 1))
+            .is_some()
+    );
+
+    unset_nyaa_base();
+}
+
+#[tokio::test]
 async fn find_all_for_target_returns_matching_release_from_nyaa() {
     // Smallest happy-path case: one Nyaa row with a title that shares
     // a token with the AL detail's title, episode number matches the
