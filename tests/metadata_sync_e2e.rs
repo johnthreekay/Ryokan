@@ -1130,6 +1130,205 @@ async fn refresh_with_a_jikan_sentinel_takes_kitsu_titles_by_mal_id_not_by_title
     anilist::reset_state_for_tests();
 }
 
+/// A series held under MyAnimeList alone: `anilist_id = -mal_id`. A
+/// one-episode film, so the episode cache asks no provider.
+async fn seed_mal_sourced_movie(db: &SqlitePool, mal_id: i64, title: &str) -> i64 {
+    sqlx::query(
+        "INSERT INTO series \
+         (anilist_id, mal_id, title, title_romaji, folder_name, status, format, episodes) \
+         VALUES (?, ?, ?, ?, '', 'FINISHED', 'MOVIE', 1)",
+    )
+    .bind(-mal_id)
+    .bind(mal_id)
+    .bind(title)
+    .bind(title)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query_scalar::<_, i64>("SELECT id FROM series WHERE mal_id = ?")
+        .bind(mal_id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// What a refresh of a MAL-sourced series may ask while MAL is down:
+/// AniList nothing at all, MAL's detail (which fails), then Kitsu.
+async fn mal_is_down_for(mock: &MockServer, mal_id: i64) {
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/anime/{mal_id}/full")))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1..)
+        .mount(mock)
+        .await;
+}
+
+#[tokio::test]
+async fn a_mal_sourced_series_refreshed_from_kitsu_keeps_its_mal_id() {
+    // MAL is down and Kitsu knows the MAL id through its mapping. The
+    // Kitsu detail carries Kitsu's own id (4244), which the refresh
+    // used to store as the series' AniList id: the row left the MAL
+    // sentinel for a number every AniList reader took for an entry.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+
+    let mock = MockServer::start().await;
+    mal_is_down_for(&mock, 66101).await;
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .and(wiremock::matchers::query_param(
+            "filter[externalId]",
+            "66101",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": "1", "type": "mappings" }],
+            "included": [{
+                "id": "4244",
+                "type": "anime",
+                "attributes": {
+                    "canonicalTitle": "Kitsu Title",
+                    "titles": { "en_jp": "Kitsu Title" },
+                    "subtype": "movie",
+                    "status": "finished",
+                    "episodeCount": 1,
+                    "startDate": "2021-01-01"
+                }
+            }]
+        })))
+        .expect(1..)
+        .mount(&mock)
+        .await;
+    // The mapping answered, so the title search is never reached.
+    Mock::given(method("GET"))
+        .and(path("/anime"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_mal_sourced_movie(&db, 66101, "Seeded Title").await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+
+    let detail = metadata_sync::refresh_series_metadata(&db, &tracked, false)
+        .await
+        .expect("Kitsu's answer is a refresh");
+    assert_eq!(detail.id, -66101, "the detail takes the MAL entry's id");
+    assert_eq!(detail.id_mal, Some(66101));
+
+    let row = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    assert_eq!(row.anilist_id, -66101);
+    assert_eq!(row.mal_id, Some(66101));
+    // It is the series' own entry, so its data is written.
+    assert_eq!(row.title_romaji, "Kitsu Title");
+
+    let cached = metadata_cache::get_by_series_id(&db, series_id)
+        .await
+        .unwrap()
+        .expect("the refresh caches the detail");
+    assert_eq!(cached.provider_id, -66101);
+    assert_eq!(cached.detail.id, -66101);
+    assert_eq!(cached.detail.id_mal, Some(66101));
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_kitsu_title_match_is_not_written_over_a_mal_sourced_series() {
+    // MAL is down and Kitsu has no mapping for the MAL id, which leaves
+    // Kitsu's title search: a fuzzy match (here the show's specials)
+    // under Kitsu's own id. A MAL-sourced series took any detail as its
+    // own, so the match replaced its title, format and episode count,
+    // and its id became the series' AniList id.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+
+    let mock = MockServer::start().await;
+    mal_is_down_for(&mock, 66102).await;
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [], "included": []})))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/anime"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{
+                "id": "999",
+                "type": "anime",
+                "attributes": {
+                    "canonicalTitle": "Fuzzy Target Specials",
+                    "titles": { "en_jp": "Fuzzy Target Specials" },
+                    "subtype": "special",
+                    "status": "finished",
+                    "episodeCount": 3,
+                    "startDate": "2019-01-01"
+                }
+            }]
+        })))
+        .expect(1..)
+        .mount(&mock)
+        .await;
+
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_mal_sourced_movie(&db, 66102, "Fuzzy Target").await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+
+    let detail = metadata_sync::refresh_series_metadata(&db, &tracked, false)
+        .await
+        .expect("a fallback answer that is not written is still an answer");
+    assert_eq!(detail.id, 999, "the title search's answer keeps Kitsu's id");
+
+    let row = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    assert_eq!(row.anilist_id, -66102);
+    assert_eq!(
+        (row.title.as_str(), row.format.as_str(), row.episodes),
+        ("Fuzzy Target", "MOVIE", Some(1)),
+        "a fuzzy match is never the series' own data"
+    );
+    assert!(
+        metadata_cache::get_by_series_id(&db, series_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing is cached from it either"
+    );
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
+
 /// One `Page.media` node for the by-MAL-id detail query.
 fn split_node(id: i64, mal_id: i64, english: &str) -> serde_json::Value {
     json!({

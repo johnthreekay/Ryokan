@@ -189,8 +189,12 @@ pub async fn look_up(
                 return Ok(LookedUp::Existing(Box::new(row)));
             }
             let detail = detail_for_mal_id(mal, force_mal).await?;
-            // A MAL or Kitsu detail carries its own sentinel id; the
-            // row's is always the MAL one.
+            // AniList's one entry keeps its id. Anything else is the
+            // MAL entry itself, from MAL or from Kitsu by its MAL id,
+            // and both come back under the MAL sentinel
+            // (`metadata_sync::fetch_detail_by_mal_id`); a Kitsu detail
+            // used to arrive under Kitsu's own positive id and was
+            // stored as an AniList one.
             (if detail.id > 0 { detail.id } else { -mal }, detail)
         }
         (None, None) => {
