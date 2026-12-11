@@ -6,7 +6,7 @@ The **System** page shows what Ryokan has been doing: logs, RSS activity, backgr
 
 Everything Ryokan does is logged here. When something did not work, this is the first place to look.
 
-- **Category**: one per part of Ryokan (Search, Grab, AniList, DownloadClient, PostProcess, and so on).
+- **Category**: one per part of Ryokan (Search, Grab, AniList, Download Client, Post-Process, and so on).
 - **Level**: trace, debug, info, warn or error. This is the lowest level shown, so Warn shows warnings and errors. Ryokan only stores `info` and above unless you lower `RYOKAN_DB_LOG_LEVEL`. See [Environment variables](docker.md#environment-variables).
 - **Search**: matches text in the message and detail columns, so you can look for a release title or file name. The list filters as you type.
 - **Live**: shows new entries as they arrive.
@@ -87,7 +87,7 @@ To keep misgrabs in the download client until you decide, turn off **Remove and 
 Where Ryokan sends notifications.
 
 - **Discord**: posts to a Discord webhook URL.
-- **Webhook**: posts JSON to any URL, for ntfy, Apprise, n8n or your own receiver.
+- **Generic webhook**: posts JSON to any URL, for ntfy, Apprise, n8n or your own receiver.
 - **Custom script**: runs a program on the machine Ryokan runs on, for jobs like re-encoding a file once it is imported. See [Custom scripts](#custom-scripts).
 
 For each one, choose which events it receives: Grabbed, Imported, Import failed, Misgrab detected, Needs review, Indexer down, Download client unreachable, Account re-link required, and Test. A new one starts with Grabbed, Imported, Import failed, Misgrab detected and Account re-link required ticked. **Send test** sends a test event.

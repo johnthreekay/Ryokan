@@ -83,7 +83,9 @@ Other containers that follow the [linuxserver.io convention](https://docs.linuxs
 
 ## First-run setup
 
-The first time you open Ryokan it asks you to create an account. After that the setup page is closed.
+The first time you open Ryokan it asks you to create an account. After that the account page is closed.
+
+A second page then asks where your library is, how finished downloads are placed in it, and for an optional media server. Click **Save and continue**, or **Skip for now** to do it later. If you skip it, Ryokan does not import finished downloads until you fill in the **Media root path** under **Settings → General** and turn on **Enable post-processing** there.
 
 If you forget the password, see [Reset auth](docker.md#reset-auth).
 

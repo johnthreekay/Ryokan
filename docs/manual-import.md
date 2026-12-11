@@ -12,7 +12,7 @@ If you already have anime on disk, Ryokan can take it over without downloading a
 
 The start form asks for:
 
-- **Folder to scan**: a full path. Subfolders are included, up to eight levels deep. **Browse** lists the folders Ryokan can see, so you can pick one instead of typing it. You can also type or paste a path at the top of that window, and the list follows what you type. In Docker these are the folders inside the container, which is why a path from the host may not be there.
+- **Folder to scan**, or **Another folder** once a folder is listed under **Scanned before**: a full path. Subfolders are included, up to eight levels deep. **Browse** lists the folders Ryokan can see, so you can pick one instead of typing it. You can also type or paste a path at the top of that window, and the list follows what you type. In Docker these are the folders inside the container, which is why a path from the host may not be there.
 - **Follow symlinks**: off by default.
 - **Include hidden files and folders**: off by default.
 

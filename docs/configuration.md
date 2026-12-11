@@ -123,10 +123,10 @@ Shows the Ryokan version, with links to the licenses of the fonts, data and libr
 
 Other services Ryokan talks to.
 
-- **AniList / MyAnimeList**: link an account and shows on your watch list are added to the library. See [External accounts](external-accounts.md).
+- **External Accounts**: link an AniList or MyAnimeList account and shows on your watch list are added to the library. See [External accounts](external-accounts.md).
 - **Sync interval (minutes)**: how often the watch list is checked. Default 30, minimum 15, maximum 10080 (7 days).
 - **Media Server**: your Jellyfin, Emby or Plex server. Pick the **Type**, then enter its URL and API key. Ryokan asks the server to refresh its library after each import. For Jellyfin the URL is `http://jellyfin:8096` when both run in the same compose file. Otherwise use the address you open the server with in a browser. Emby keys are under **API Keys** in its server settings. For Plex, paste your X-Plex-Token in the API key field. Ryokan connects to one media server at a time.
-- **Sonarr / Radarr API**: lets Seerr and similar tools request anime from Ryokan as if it were Sonarr or Radarr. The Sonarr API is at `/api/v3/`, the Radarr API at `/radarr/api/v3/`, and each has its own key. With **Enable Scan** on for the server in Seerr, a requested title shows its download progress there.
+- **Seerr (Sonarr API Compatibility)** and **Seerr (Radarr API Compatibility)**: let Seerr and similar tools request anime from Ryokan as if it were Sonarr or Radarr. The Sonarr API is at `/api/v3/`, the Radarr API at `/radarr/api/v3/`, and each has its own key. With **Enable Scan** on for the server in Seerr, a requested title shows its download progress there.
 
 ### Saved passwords and keys
 
@@ -179,7 +179,7 @@ These settings decide which release wins when several match an episode. [How rel
 
 - **Preferred / blocked groups**: releases from preferred groups score higher, the first group on the list the most. Releases from blocked groups are never grabbed automatically. They still show in manual search, and interactive search on a series page lists them last.
 - **Only grab from preferred groups**: RSS, automatic search, upgrades, batches and autobrr take a release only when it comes from a preferred group. Interactive search on a series page still lists the others, last. A series can have its own list instead, under **Only grab from groups** in its **Edit** dialog. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
-- **Preferred resolution / source**: releases below the resolution, or from the wrong source, are filtered out before scoring.
+- **Preferred resolution / source**: releases at the preferred resolution and source score highest. Others still match, with a lower score, and resolution outweighs source.
 - **Cutoff source / resolution**: once an episode has a file at or above the cutoff, Ryokan stops looking for a better one.
 - **Finished series**: a second cutoff that applies once AniList marks the series as finished. A common setup is WEB while a show airs and BluRay afterwards.
 - **Propers and repacks**: what to do with a v2, PROPER or REPACK of a release you already have. See [Replacing a file you already have](scoring.md#replacing-a-file-you-already-have).

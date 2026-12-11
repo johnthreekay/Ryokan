@@ -415,11 +415,11 @@ The media server fields on the same page are optional, but filling them in means
 
 Click **Save and continue**.
 
-You can change any of this later under **Settings → General** and **Settings → Connections**. If you click **Skip for now** instead, Ryokan does not import finished downloads until you fill it in there.
+You can change any of this later under **Settings → General** and **Settings → Connections**. If you click **Skip for now** instead, Ryokan does not import finished downloads. To start importing later, fill in the **Media root path** under **Settings → General** and turn on **Enable post-processing** there.
 
 ## 7. Add your download client to Ryokan
 
-In Ryokan, go to **Settings → Download Clients → Add download client**. Pick the client's kind, give it any name, and fill in the rest:
+In Ryokan, go to **Settings → Download Clients → Add download client**. Pick the client's **Type**, give it any name, and fill in the rest:
 
 <div markdown data-when="client:qbittorrent">
 
@@ -620,7 +620,7 @@ The host check is on, so your domain has to be in the list of names in step 2. W
 
 Nyaa is built in, so Ryokan can search for anime without a separate indexer.
 
-If you already run Prowlarr or Jackett, go to **Settings → Indexers → Add indexer** in Ryokan. Paste the indexer's URL, which ends in `/api`, and its API key, give it a name, and click **Test**. To run one as part of this stack, pick it under **More options** in step 2.
+If you already run Prowlarr or Jackett, go to **Settings → Indexers** in Ryokan. Under **Add Indexer**, click **Generic Torznab** for a torrent indexer or **Generic Newznab** for a Usenet one. Paste the indexer's URL, which ends in `/api`, and its API key, give it a name, and click **Test**, then **Add**. To run one as part of this stack, pick it under **More options** in step 2.
 
 </div>
 
@@ -635,18 +635,17 @@ Nyaa is built in, so Ryokan already searches it. Prowlarr adds other trackers an
 1. Go to **Indexers → Add Indexer** and add the ones you use.
 2. Go to **Settings → General** and copy the **API Key**.
 
-**In Ryokan**, go to **Settings → Indexers → Add indexer**, once for each indexer in Prowlarr:
+**In Ryokan**, go to **Settings → Indexers**. Under **Add Indexer**, click **Generic Torznab** for a torrent indexer or **Generic Newznab** for a Usenet one. Do this once for each indexer in Prowlarr:
 
 | Field | Value |
 |---|---|
 | Name | Anything, such as the indexer's name |
-| Kind | `torznab` for a torrent indexer, `newznab` for a Usenet one |
 | URL | `http://prowlarr:9696/1/api` |
-| API Key | The key from Prowlarr |
+| API key | The key from Prowlarr |
 
 The `1` in the URL is the indexer's number in Prowlarr. To find it, click the indexer in Prowlarr's list. Its Torznab Url ends in a number and `/api`.
 
-Click **Test**, then **Add Indexer**.
+Click **Test**, then **Add**.
 
 </div>
 
@@ -661,18 +660,17 @@ Nyaa is built in, so Ryokan already searches it. Jackett adds other trackers.
 1. Click **Add indexer** and add the ones you use.
 2. Copy the **API Key** from the top right of the page.
 
-**In Ryokan**, go to **Settings → Indexers → Add indexer**, once for each indexer in Jackett:
+**In Ryokan**, go to **Settings → Indexers** and click **Generic Torznab** under **Add Indexer**. Do this once for each indexer in Jackett:
 
 | Field | Value |
 |---|---|
 | Name | Anything, such as the indexer's name |
-| Kind | `torznab` |
 | URL | `http://jackett:9117/api/v2.0/indexers/NAME/results/torznab/api` |
-| API Key | The key from Jackett |
+| API key | The key from Jackett |
 
 Put the indexer's own name in place of `NAME`. To find it, click **Copy Torznab Feed** beside the indexer in Jackett and look at the address it copies.
 
-Click **Test**, then **Add Indexer**.
+Click **Test**, then **Add**.
 
 </div>
 

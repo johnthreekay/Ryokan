@@ -4,8 +4,8 @@
 
 Three places answer most questions:
 
-- **System → Logs.** Filter by the category for whatever went wrong: Grab, AutoSearch, Nyaa, DownloadClient, PostProcess, AniList, and so on. See [Logs](system.md#logs).
-- **Test** on each download client and indexer under Settings.
+- **System → Logs.** Filter by the category for whatever went wrong: Grab, Auto Search, Nyaa, Download Client, Post-Process, AniList, and so on. See [Logs](system.md#logs).
+- **Test** in each download client and indexer under Settings. Click one to open it.
 - **An episode's history.** Click an episode on its series page. It lists every release grabbed for it, with its state and time.
 
 ## Downloads
@@ -20,7 +20,7 @@ Three places answer most questions:
 
 SABnzbd does not have the category Ryokan is set to use, so it put the download in its default category, where Ryokan does not look.
 
-Click **Test** on the SABnzbd client under Settings → Download Clients. Ryokan creates the category and moves the download into it.
+Open the SABnzbd client under Settings → Download Clients and click **Test**. Ryokan creates the category and moves the download into it.
 
 If the test reports `SAB rejected category creation: HTTP 403`, you gave Ryokan the NZB key. Use the full API key from SABnzbd's **Config → General → Security**.
 
@@ -29,12 +29,12 @@ If the test reports `SAB rejected category creation: HTTP 403`, you gave Ryokan 
 The download finished but the file has not been placed in your library.
 
 - **Post-processing is off.** Turn it on under Settings → General. If it is off on purpose and the row still says "Importing…", reload the page.
-- **The import is failing.** Check System → Logs, category `PostProcess`. The usual causes:
+- **The import is failing.** Check System → Logs, category `Post-Process`. The usual causes:
     - Ryokan cannot write to the media root
     - the disk is full
     - Ryokan cannot see the download folder at the path the client reports. See [Per-client download paths](download-clients.md#per-client-download-paths).
 
-After 24 hours with nothing to import, Ryokan marks the download failed and puts the release on the blocklist. The limit is **Give up on stuck imports** under Settings → General. To try again, fix the cause, remove the release from **Activity → Blocklist**, and search again. The download itself stays in the client, so delete it there if you no longer want it.
+After 24 hours with nothing to import, Ryokan marks the download failed and puts the release on the blocklist. The limit is **Give up on stuck imports after (hours)** under Settings → General. To try again, fix the cause, remove the release from **Activity → Blocklist**, and search again. The download itself stays in the client, so delete it there if you no longer want it.
 
 ### Finished downloads stay in the client
 
@@ -66,11 +66,11 @@ A `.ryokan-new` file is a complete episode that was about to replace an older on
 
 ### Search returns no results
 
-Check System → Logs, categories `Search` and `AutoSearch`. Common causes:
+Check System → Logs, categories `Search` and `Auto Search`. Common causes:
 
 - **Your quality settings exclude everything on offer.** Loosen them under Settings → Quality & Releases, or use **Interactive search** on the episode to see everything.
 - **Minimum Custom Format score** under Settings → Quality & Releases is filtering releases out of automatic searches. Interactive search still shows them.
-- **An indexer is down.** It simply adds nothing to the results. Run **Test** on each indexer.
+- **An indexer is down.** It simply adds nothing to the results. Open each indexer under Settings → Indexers and click **Test**.
 
 ### Auto search saw releases but grabbed none
 

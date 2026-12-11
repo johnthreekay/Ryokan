@@ -75,7 +75,7 @@ Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks
 
     - **Type**: SABnzbd
     - **URL**: `http://sabnzbd:8080`. This is SABnzbd's own port, not the host port you may have mapped it to.
-    - **API Key**: the full API key
+    - **API key**: the full API key
     - **Category**: `ryokan-anime`. Ryokan creates it in SABnzbd when you click Test.
 
     SABnzbd always downloads a whole release. Ryokan then imports the files it wants and ignores the rest.

@@ -59,7 +59,7 @@ Only one account can be linked at a time. While it is linked, your score for eac
 
 ## Common issues
 
-- **Re-link required**: the link has expired or been revoked. Click **Link** again.
+- **Re-link required**: the link has expired or been revoked. Click **Unlink**, then link the account again.
 - **Syncs seem stalled**: AniList limits how many requests Ryokan may make each minute. See [Troubleshooting](troubleshooting.md#anilist-keeps-returning-429-too-many-requests).
 - **Linking fails right after you paste the token**: linking counts against the same AniList limit. Wait a minute and try again. See [Troubleshooting](troubleshooting.md#anilist-per-account-cooldown-stuck-past-60s).
 - **One MyAnimeList entry covers several series**: AniList sometimes splits one MyAnimeList entry into parts, such as the stages of Steel Ball Run. A status change on MyAnimeList applies to every part in your library. The sync does not add parts you do not have.
