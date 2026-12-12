@@ -4,7 +4,9 @@ use std::sync::LazyLock;
 use sqlx::SqlitePool;
 
 use crate::models::log::LogCategory;
-use crate::models::{config, local_metadata, mal_entry_titles, metadata_cache, series};
+use crate::models::{
+    artwork_cache, config, local_metadata, mal_entry_titles, metadata_cache, series,
+};
 use crate::services::{anilist, anime_relations, artwork, jikan, kitsu, logger, numbering};
 
 const MAX_RELATION_TREE_NODES: usize = 64;
@@ -601,16 +603,6 @@ async fn cache_provider_detail(
         .map_err(|e| e.to_string())?;
 
     artwork::cache_provider_detail_artwork(db, cache_provider_id, detail.id_mal, detail).await;
-    for related in &detail.relations {
-        artwork::cache_provider_relation_artwork(
-            db,
-            cache_provider_id,
-            related.id,
-            related.id_mal,
-            &related.cover_url,
-        )
-        .await;
-    }
     Ok(())
 }
 
@@ -855,36 +847,52 @@ async fn hydrate_relation_tree(
     let mut total_cooldown_wait = std::time::Duration::ZERO;
 
     loop {
-        // Pre-batch this round's pending AL ids into a single
-        // `Page(media(id_in:[]))` call so the per-id fetch loop below
-        // becomes a sequence of DETAIL_CACHE hits instead of N
-        // sequential GraphQL round-trips. Skipped in MAL mode (Jikan
-        // has no batch endpoint) and when AL is in cooldown (the
-        // batch helper would short-circuit anyway, so don't even ask).
-        if !mal_mode && !anilist::anilist_cooldown_active() {
-            let pending_ids: Vec<i64> = queue
-                .iter()
-                .filter(|(id, _)| *id > 0 && *id != root_provider_id)
-                .map(|(id, _)| *id)
-                .collect();
-            if !pending_ids.is_empty()
-                && let Err(e) = anilist::get_anime_details_batch(&pending_ids).await
-            {
-                // Best-effort prefetch: a failure here just means
-                // the per-id loop below pays the historical cost.
-                // Cooldown / 429 has been recorded by the batch
-                // helper already; the per-id loop will defer too.
-                tracing::debug!(
-                    target: "ryokan::metadata_sync",
-                    error = %e,
-                    "AniList batch prefetch failed; falling back to per-id"
-                );
-            }
-        }
+        // Ids already sent in a batch this round. The batch runs when the
+        // walk reaches an id not yet in it, so each BFS level's ids go in
+        // `Page(media(id_in:[]))` requests and the per-id fetch below is
+        // a DETAIL_CACHE hit. (It used to run once before the round, when
+        // the queue held only the root, so every relation cost a request.)
+        let mut prefetched: HashSet<i64> = HashSet::new();
 
         while let Some((provider_id, mal_id)) = queue.pop_front() {
             if processed >= MAX_RELATION_TREE_NODES {
                 break;
+            }
+
+            // Skipped in MAL mode (Jikan has no batch endpoint) and when
+            // AL is in cooldown (the batch helper would short-circuit).
+            if !mal_mode
+                && provider_id > 0
+                && provider_id != root_provider_id
+                && !prefetched.contains(&provider_id)
+                && !anilist::anilist_cooldown_active()
+            {
+                let budget = MAX_RELATION_TREE_NODES - processed;
+                let level: Vec<i64> = std::iter::once(provider_id)
+                    .chain(
+                        queue
+                            .iter()
+                            .map(|(id, _)| *id)
+                            .filter(|id| *id > 0 && *id != root_provider_id),
+                    )
+                    .filter(|id| !prefetched.contains(id))
+                    .take(budget)
+                    .collect();
+                prefetched.extend(level.iter().copied());
+                let pending_ids = anilist::ids_without_fresh_detail(&level).await;
+                if !pending_ids.is_empty()
+                    && let Err(e) = anilist::get_anime_details_batch(&pending_ids).await
+                {
+                    // Best-effort prefetch: a failure here just means
+                    // the per-id loop below pays the historical cost.
+                    // Cooldown / 429 has been recorded by the batch
+                    // helper already; the per-id loop will defer too.
+                    tracing::debug!(
+                        target: "ryokan::metadata_sync",
+                        error = %e,
+                        "AniList batch prefetch failed; falling back to per-id"
+                    );
+                }
             }
 
             let detail = if provider_id == root_provider_id {
@@ -987,16 +995,31 @@ async fn refresh_series_metadata_inner(
     // survived every rebuild for its 7-day TTL and kept the Kitsu
     // fallback in charge of the titles (#235). Relations hydrated below
     // stay cache-driven: one Tenrai episodes request per tracked series
-    // per rebuild, paced by the sweep's inter-series delay.
+    // per rebuild, paced by the sweep's inter-series delay. Kitsu's
+    // remembered mapping answer for the MAL id goes too, so a mapping
+    // Kitsu added since its "no mapping" is found.
+    if allow_degraded_cache_rebuild && let Some(mid) = detail.id_mal.filter(|m| *m > 0) {
+        kitsu::forget_mal_mapping(mid);
+        if let Err(err) = jikan::invalidate_episode_cache(db, mid).await {
+            tracing::warn!(
+                target: "ryokan::metadata_sync",
+                series_id = tracked.id,
+                mal_id = mid,
+                "failed to drop the Jikan episode cache before rebuild: {err}"
+            );
+        }
+    }
+
+    // The fresh fetch covers the series' images too: their hosts are
+    // asked again below, whatever time they gave for which an image
+    // stays fresh. An unchanged image is still not downloaded.
     if allow_degraded_cache_rebuild
-        && let Some(mid) = detail.id_mal.filter(|m| *m > 0)
-        && let Err(err) = jikan::invalidate_episode_cache(db, mid).await
+        && let Err(err) = artwork_cache::ask_again_for_series(db, tracked.id).await
     {
         tracing::warn!(
             target: "ryokan::metadata_sync",
             series_id = tracked.id,
-            mal_id = mid,
-            "failed to drop the Jikan episode cache before rebuild: {err}"
+            "failed to clear the artwork freshness times before rebuild: {err}"
         );
     }
 

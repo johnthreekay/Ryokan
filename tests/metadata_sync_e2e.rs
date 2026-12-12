@@ -999,6 +999,186 @@ async fn manual_rebuild_drops_the_jikan_negative_cache_and_refetches_titles() {
 }
 
 #[tokio::test]
+async fn manual_rebuild_forgets_kitsu_s_answer_for_the_series_mal_id() {
+    // The episode-title fallback remembers Kitsu's "no mapping" for
+    // three days in memory. "Rebuild metadata cache" promises to ask
+    // the providers again, so it forgets that answer for each series'
+    // MAL id, as it drops the Jikan episode cache: the next fallback
+    // asks Kitsu's `/mappings` again. `.expect(2)` is the assertion.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(id"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(tv_media_detail_response(5558, 66660)),
+        )
+        .mount(&mock)
+        .await;
+    // Tenrai has the titles, so the rebuild itself never reaches Kitsu.
+    Mock::given(method("GET"))
+        .and(path("/anime/66660/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(jikan_three_episodes()))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .and(wiremock::matchers::query_param(
+            "filter[externalId]",
+            "66660",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [], "included": []})))
+        .expect(2)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/anime"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    seed_minimal_series_tv(&db, 5558).await;
+
+    // Kitsu says it has no mapping, and that is remembered: a second
+    // lookup sends nothing.
+    for _ in 0..2 {
+        assert!(
+            ryokan::services::kitsu::fetch_episode_titles_fallback(&db, Some(66660))
+                .await
+                .is_empty()
+        );
+    }
+
+    let (rebuilt, skipped, failed) = metadata_sync::rebuild_cached_metadata_for_all(&db)
+        .await
+        .expect("no other sweep holds the lock");
+    assert_eq!((rebuilt, skipped, failed), (1, 0, 0));
+
+    // Asked again after the rebuild.
+    assert!(
+        ryokan::services::kitsu::fetch_episode_titles_fallback(&db, Some(66660))
+            .await
+            .is_empty()
+    );
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+}
+
+#[tokio::test]
+async fn manual_rebuild_asks_the_image_hosts_again_and_a_refresh_does_not() {
+    // An image host's own word on freshness (a month on AniList's)
+    // keeps a refresh from asking about a cover for up to a week.
+    // "Rebuild metadata cache" promises a fresh fetch, so it asks about
+    // the series' own images again. The question is a conditional one,
+    // so the unchanged cover is still not downloaded.
+    use sha2::{Digest, Sha256};
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+
+    let mock = MockServer::start().await;
+    let mut cover = b"\xFF\xD8\xFF\xE0".to_vec();
+    cover.extend_from_slice(format!("rebuild-asks-{}", std::process::id()).as_bytes());
+    let cover_url = format!("{}/img/cover.jpg", mock.uri());
+    let mut detail = media_detail_response(5561);
+    detail["data"]["Media"]["coverImage"] = json!({ "large": cover_url, "extraLarge": cover_url });
+    detail["data"]["Media"]["bannerImage"] = json!(null);
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+        .mount(&mock)
+        .await;
+    let fresh_for_a_month = "public, max-age=2678400";
+    Mock::given(method("GET"))
+        .and(path("/img/cover.jpg"))
+        .and(wiremock::matchers::header_exists("if-modified-since"))
+        .respond_with(ResponseTemplate::new(304).insert_header("cache-control", fresh_for_a_month))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/img/cover.jpg"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(cover.clone())
+                .insert_header("last-modified", "Wed, 25 Nov 2026 07:35:48 GMT")
+                .insert_header("cache-control", fresh_for_a_month),
+        )
+        .mount(&mock)
+        .await;
+
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series(&db, 5561).await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+
+    // (downloads, conditional requests) of the cover so far.
+    let cover_requests = || async {
+        let requests = mock.received_requests().await.unwrap();
+        let of_cover = requests.iter().filter(|r| r.url.path() == "/img/cover.jpg");
+        let conditional = of_cover
+            .clone()
+            .filter(|r| r.headers.contains_key("if-modified-since"))
+            .count();
+        (of_cover.count() - conditional, conditional)
+    };
+
+    metadata_sync::refresh_series_metadata(&db, &tracked, false)
+        .await
+        .expect("first refresh");
+    let (downloads, conditional) = cover_requests().await;
+    assert!(downloads >= 1, "the cover was never downloaded");
+    assert_eq!(conditional, 0);
+
+    // A second refresh a day later, past the six hours every image
+    // gets: the host called the image fresh, so nothing is asked.
+    sqlx::query("UPDATE image_refs SET ask_after = ask_after - 86400")
+        .execute(&db)
+        .await
+        .unwrap();
+    metadata_sync::refresh_series_metadata(&db, &tracked, false)
+        .await
+        .expect("second refresh");
+    assert_eq!(cover_requests().await, (downloads, 0));
+
+    // The rebuild asks about the series' own cover, once, and the 304
+    // means no download.
+    let (rebuilt, skipped, failed) = metadata_sync::rebuild_cached_metadata_for_all(&db)
+        .await
+        .expect("no other sweep holds the lock");
+    assert_eq!((rebuilt, skipped, failed), (1, 0, 0));
+    assert_eq!(cover_requests().await, (downloads, 1));
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    let _ = std::fs::remove_file(
+        ryokan::services::artwork::media_cache_dir()
+            .join("blobs")
+            .join(format!("{}.jpg", hex::encode(Sha256::digest(&cover)))),
+    );
+}
+
+#[tokio::test]
 async fn refresh_with_a_jikan_sentinel_takes_kitsu_titles_by_mal_id_not_by_title() {
     // The periodic refresh still honors the sentinel (no Tenrai call),
     // so the Kitsu fallback runs. It must resolve the entry through
@@ -1428,4 +1608,139 @@ async fn reconcile_leaves_a_split_mal_entry_as_a_mal_series() {
     .await
     .unwrap();
     assert_eq!(warned, 1);
+}
+
+/// A `Media` node for the relation-tree fixture: a one-episode movie
+/// with no MAL id and no covers, so caching it fetches nothing else,
+/// whose relations name `related` as anime.
+fn tree_node(id: i64, related: &[i64]) -> serde_json::Value {
+    let edges: Vec<serde_json::Value> = related
+        .iter()
+        .map(|rid| {
+            json!({
+                "relationType": "SIDE_STORY",
+                "node": {
+                    "id": rid,
+                    "idMal": null,
+                    "title": { "romaji": format!("Entry {rid}"), "english": null, "native": null },
+                    "format": "MOVIE",
+                    "status": "FINISHED",
+                    "episodes": 1,
+                    "coverImage": { "large": null },
+                    "type": "ANIME",
+                    "seasonYear": 2020
+                }
+            })
+        })
+        .collect();
+    json!({
+        "id": id,
+        "idMal": null,
+        "title": { "romaji": format!("Entry {id}"), "english": null, "native": null },
+        "synonyms": [],
+        "coverImage": { "large": null, "extraLarge": null },
+        "bannerImage": null,
+        "format": "MOVIE",
+        "status": "FINISHED",
+        "episodes": 1,
+        "seasonYear": 2020,
+        "endDate": { "year": 2020 },
+        "genres": [],
+        "streamingEpisodes": [],
+        "relations": { "edges": edges }
+    })
+}
+
+/// Answers the by-id detail query and the `id_in` batch query for a
+/// fixed relation tree, counting each kind.
+struct TreeResponder {
+    tree: std::collections::HashMap<i64, Vec<i64>>,
+    single: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    batch: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl wiremock::Respond for TreeResponder {
+    fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+        use std::sync::atomic::Ordering;
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        let node = |id: i64| tree_node(id, self.tree.get(&id).map_or(&[][..], |v| v));
+        if let Some(ids) = body["variables"]["ids"].as_array() {
+            self.batch.fetch_add(1, Ordering::SeqCst);
+            let media: Vec<_> = ids.iter().filter_map(|v| v.as_i64()).map(node).collect();
+            return ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": { "Page": { "media": media } } }));
+        }
+        let id = body["variables"]["id"]
+            .as_i64()
+            .expect("a by-id detail query");
+        self.single.fetch_add(1, Ordering::SeqCst);
+        ResponseTemplate::new(200).set_body_json(json!({ "data": { "Media": node(id) } }))
+    }
+}
+
+#[tokio::test]
+async fn relation_tree_is_fetched_in_batches_not_one_request_per_entry() {
+    // The root names 25 entries; the first of them names 5 more. Each
+    // level of the walk goes in `id_in` batches of 25, so the 30
+    // uncached relations cost 2 requests (25, then 5) beside the
+    // root's own. Before the fix the prefetch ran only while the queue
+    // held the root, and each relation was its own request: 31 in all.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+
+    const ROOT: i64 = 7_700_000;
+    let level_one: Vec<i64> = (1..=25).map(|n| ROOT + n).collect();
+    let level_two: Vec<i64> = (26..=30).map(|n| ROOT + n).collect();
+    let mut tree = std::collections::HashMap::new();
+    tree.insert(ROOT, level_one.clone());
+    // A link back to the root, as AniList's relations have, is not refetched.
+    let mut first = level_two.clone();
+    first.push(ROOT);
+    tree.insert(level_one[0], first);
+
+    let single = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let batch = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(TreeResponder {
+            tree,
+            single: single.clone(),
+            batch: batch.clone(),
+        })
+        .mount(&mock)
+        .await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series(&db, ROOT).await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let result = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    result.expect("refresh succeeds");
+
+    use std::sync::atomic::Ordering;
+    let (single, batch) = (single.load(Ordering::SeqCst), batch.load(Ordering::SeqCst));
+    assert_eq!(
+        (single, batch),
+        (1, 2),
+        "root by id, then one batch per level"
+    );
+
+    // Every entry of the tree is cached, as the per-id walk cached it.
+    for id in level_one.iter().chain(&level_two) {
+        assert!(
+            metadata_cache::get_by_provider_id(&db, *id)
+                .await
+                .unwrap()
+                .is_some(),
+            "entry {id} cached"
+        );
+    }
 }

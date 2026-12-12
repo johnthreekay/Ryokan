@@ -1087,6 +1087,19 @@ pub async fn episode_download_progress(
     State(state): State<AppState>,
     Path(request_id): Path<i64>,
 ) -> Result<Json<Vec<EpisodeProgress>>, (axum::http::StatusCode, String)> {
+    download_progress_within(
+        state,
+        request_id,
+        crate::handlers::downloads::QUEUE_LIST_TIMEOUT,
+    )
+    .await
+}
+
+async fn download_progress_within(
+    state: AppState,
+    request_id: i64,
+    client_limit: std::time::Duration,
+) -> Result<Json<Vec<EpisodeProgress>>, (axum::http::StatusCode, String)> {
     let tracked = resolve_tracked_series(&state.db, request_id)
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1175,12 +1188,16 @@ pub async fn episode_download_progress(
             .map(|(id, c)| (*id, c))
             .collect()
     };
-    let listings = futures_util::future::join_all(
-        to_list
-            .into_iter()
-            .map(|(id, client)| async move { (id, client.list_scoped().await) }),
-    )
-    .await;
+    // Each client within `client_limit`: one that does not answer in
+    // time is a failed listing, so its grabs are not reconciled below.
+    let listings =
+        futures_util::future::join_all(to_list.into_iter().map(|(id, client)| async move {
+            let listing = tokio::time::timeout(client_limit, client.list_scoped())
+                .await
+                .unwrap_or_else(|_| Err("no answer in time".to_string()));
+            (id, listing)
+        }))
+        .await;
     let mut all_torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
     let mut failed_clients: HashSet<i64> = HashSet::new();
     for (client_id, listing) in listings {

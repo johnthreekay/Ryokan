@@ -14,8 +14,9 @@ function setMonitoredCount(text) {
     if (count) count.textContent = text;
 }
 
-// The bookmark path every monitor control on the page draws: filled
-// while monitored, an outline while not.
+// The bookmark the Monitor all button draws: filled while every
+// episode is monitored, an outline while not. An episode row's bookmark
+// is a mask that pages/series.css picks by its class, so it has no SVG.
 var MONITOR_BOOKMARK_PATH = 'M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z';
 
 function monitorBookmarkSvg(filled) {
@@ -30,7 +31,6 @@ function monitorBookmarkSvg(filled) {
 // click a no-op). Same markup as
 // templates/partials/series/episode_monitor_button.html.
 function setEpisodePill(btn, monitored) {
-    btn.innerHTML = monitorBookmarkSvg(monitored);
     btn.className = 'ep-mon-btn ' + (monitored ? 'ep-mon-yes' : 'ep-mon-no');
     btn.setAttribute('aria-pressed', monitored ? 'true' : 'false');
     btn.title = monitored ? 'Monitored. Click to stop monitoring.' : 'Not monitored. Click to monitor.';
@@ -227,10 +227,6 @@ function setBusyButton(btn, busy, busyLabel) {
     }
 }
 
-var SEARCH_ICON_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>';
-var SUCCESS_ICON_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>';
-var ERROR_ICON_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>';
-
 // How long to leave the success/error icon up before reverting to
 // the default search icon. Picked to roughly match the toast
 // auto-dismiss feel — long enough for the user to register the
@@ -254,14 +250,16 @@ function setEpisodeButtonState(btn, state, title) {
     }
     btn.disabled = state === 'loading';
     btn.classList.remove('is-loading', 'is-success', 'is-error');
-    const inner = btn.querySelector('.icon-btn-inner');
+    // The search, tick and cross icons are masks pages/series.css picks
+    // by these classes, on a button as empty as series.html renders it.
+    // Only the spinner is an element.
+    btn.textContent = '';
     if (state === 'loading') {
         btn.classList.add('is-loading');
-        if (inner) inner.innerHTML = '<span class="ep-search-spinner"></span>';
+        btn.innerHTML = '<span class="ep-search-spinner"></span>';
         btn.title = title || 'Searching...';
     } else if (state === 'success') {
         btn.classList.add('is-success');
-        if (inner) inner.innerHTML = SUCCESS_ICON_SVG;
         btn.title = title || 'Queued';
         // Auto-revert: without this, the success checkmark sat on
         // the button forever (until F5). The persistence looked
@@ -276,7 +274,6 @@ function setEpisodeButtonState(btn, state, title) {
         }, EPISODE_BTN_REVERT_SUCCESS_MS);
     } else if (state === 'error') {
         btn.classList.add('is-error');
-        if (inner) inner.innerHTML = ERROR_ICON_SVG;
         btn.title = title || 'Search failed';
         setBusyButton(btn, false);
         // Same auto-revert as success but with a longer window so
@@ -287,7 +284,6 @@ function setEpisodeButtonState(btn, state, title) {
             setEpisodeButtonState(btn, 'default');
         }, EPISODE_BTN_REVERT_ERROR_MS);
     } else {
-        if (inner) inner.innerHTML = SEARCH_ICON_SVG;
         btn.title = title || btn.title;
         setBusyButton(btn, false);
     }

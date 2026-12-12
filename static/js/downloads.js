@@ -142,24 +142,56 @@ if (!window.__ryokanDownloadsQueueActions) {
 // the registered pages, calls `mount` when entering and `unmount`
 // when leaving. No immediate loadQueue(): the page arrives with the
 // queue already in it, and the interval takes it from there.
+//
+// A hidden tab does not poll: each tick asks every download client, so
+// a forgotten tab cost hundreds of client calls an hour. The poll
+// stops while `document.hidden` and comes back with one refresh at
+// once when the tab is shown. The listener is kept on `window` so a
+// later copy of this script can remove the one an earlier copy added.
+function startQueuePoll() {
+    stopQueuePoll();
+    if (!document.hidden) window.__downloadsQueuePoller = setInterval(loadQueue, 5000);
+}
+
+function stopQueuePoll() {
+    if (window.__downloadsQueuePoller) {
+        clearInterval(window.__downloadsQueuePoller);
+        window.__downloadsQueuePoller = null;
+    }
+}
+
+function onQueueVisibility() {
+    if (document.hidden) {
+        stopQueuePoll();
+    } else {
+        loadQueue();
+        startQueuePoll();
+    }
+}
+
+function unbindQueueVisibility() {
+    if (window.__downloadsQueueVisibility) {
+        document.removeEventListener('visibilitychange', window.__downloadsQueueVisibility);
+        window.__downloadsQueueVisibility = null;
+    }
+}
+
 window.ryokanRegisterPageInit('downloads-queue', {
     check: function () {
         return !!document.getElementById('queue-container');
     },
     mount: function () {
-        if (window.__downloadsQueuePoller) {
-            // Defensive — if some unexpected path left a handle
-            // dangling (e.g., a browser back-forward cache restore
-            // skipped the unmount), clear it before starting fresh.
-            clearInterval(window.__downloadsQueuePoller);
-        }
-        window.__downloadsQueuePoller = setInterval(loadQueue, 5000);
+        // Defensive: if some unexpected path left a handle or a
+        // listener behind (e.g., a back-forward cache restore skipped
+        // the unmount), drop it before starting fresh.
+        unbindQueueVisibility();
+        startQueuePoll();
+        window.__downloadsQueueVisibility = onQueueVisibility;
+        document.addEventListener('visibilitychange', onQueueVisibility);
     },
     unmount: function () {
-        if (window.__downloadsQueuePoller) {
-            clearInterval(window.__downloadsQueuePoller);
-            window.__downloadsQueuePoller = null;
-        }
+        unbindQueueVisibility();
+        stopQueuePoll();
     },
 });
 

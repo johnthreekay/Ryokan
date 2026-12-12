@@ -37,11 +37,14 @@ test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
 
   await expect(async () => {
     const swapped = page.locator('button.ep-mon-btn');
-    // `aria-pressed="false"` and the bookmark's `<svg>` come only from
-    // the handler's partial: the fixture's own button has no icon.
+    // `aria-pressed="false"` and the tooltip come only from the
+    // handler's partial: the fixture's own button has no title and
+    // reads "bookmark", where the partial's is empty (its icon is a
+    // CSS mask).
     expect(await swapped.getAttribute('aria-pressed')).toBe('false');
     expect(await swapped.getAttribute('class')).toContain('ep-mon-no');
-    expect(await swapped.locator('svg').count()).toBe(1);
+    expect(await swapped.getAttribute('title')).toBe('Not monitored. Click to monitor.');
+    expect((await swapped.textContent()).trim()).toBe('');
   }, 'button did not swap to monitored=false within 3s').toPass({ timeout: 3000 });
 
   // The handler renders the partial from the request's `monitored`

@@ -641,6 +641,103 @@ html:not([data-ep-hide]) .ep-col-size {
 
 .ep-status-icon { display: flex; align-items: center; justify-content: center; }
 
+/* The episode row's icons are masks from the `--icon-*` tokens in
+   base.css, drawn in the element's own color: a row holds no SVG, which
+   on a 1,000-episode series was half the page's elements. Each is the
+   size its inline SVG was. series.js and series_episode_actions.js
+   write the same empty elements. */
+.ep-status-icon::before,
+.ep-mon-btn::before,
+.btn-episode-search::before,
+.btn-episode-isearch::before,
+.btn-episode-override::before {
+    content: '';
+    flex: none;
+    width: 14px;
+    height: 14px;
+    background-color: currentColor;
+    -webkit-mask: var(--icon-check) center / contain no-repeat;
+    mask: var(--icon-check) center / contain no-repeat;
+}
+
+.ep-status-icon.ep-missing::before {
+    -webkit-mask-image: var(--icon-x-circle);
+    mask-image: var(--icon-x-circle);
+}
+
+.ep-status-icon.ep-unaired::before {
+    -webkit-mask-image: var(--icon-clock);
+    mask-image: var(--icon-clock);
+}
+
+.ep-mon-btn::before {
+    -webkit-mask-image: var(--icon-bookmark);
+    mask-image: var(--icon-bookmark);
+}
+
+.ep-mon-btn.ep-mon-yes::before {
+    -webkit-mask-image: var(--icon-bookmark-filled);
+    mask-image: var(--icon-bookmark-filled);
+}
+
+/* Auto search, and the tick or the cross it shows for a moment after
+   a search (`setEpisodeButtonState`); the spinner is an element. */
+.btn-episode-search::before {
+    width: 12px;
+    height: 12px;
+    -webkit-mask-image: var(--icon-search);
+    mask-image: var(--icon-search);
+}
+
+.btn-episode-search.is-success::before {
+    -webkit-mask-image: var(--icon-check);
+    mask-image: var(--icon-check);
+}
+
+.btn-episode-search.is-error::before {
+    -webkit-mask-image: var(--icon-x-circle);
+    mask-image: var(--icon-x-circle);
+}
+
+.btn-episode-search.is-loading::before { display: none; }
+
+.btn-episode-isearch::before,
+.btn-episode-override::before {
+    width: 16px;
+    height: 16px;
+}
+
+.btn-episode-isearch::before {
+    -webkit-mask-image: var(--icon-search-list);
+    mask-image: var(--icon-search-list);
+}
+
+.btn-episode-override::before {
+    -webkit-mask-image: var(--icon-sliders);
+    mask-image: var(--icon-sliders);
+}
+
+/* Forced colors (Windows High Contrast) paint every background in the
+   page's own color, so a mask filled with its background vanished.
+   Unforced, `currentColor` is the theme's color (a pale green or gray
+   on the forced page), so the fill is the palette's own text color:
+   system colors, the one place outside a theme that names a color.
+   A state still reads, from the icon's shape. */
+@media (forced-colors: active) {
+    .ep-status-icon::before,
+    .ep-mon-btn::before,
+    .btn-episode-search::before,
+    .btn-episode-isearch::before,
+    .btn-episode-override::before {
+        forced-color-adjust: none;
+        background-color: ButtonText;
+    }
+
+    .ep-status-icon::before {
+        background-color: CanvasText;
+    }
+}
+
 .ep-have { color: var(--green); }
 
 .ep-missing { color: var(--red); opacity: 0.5; }
@@ -1130,8 +1227,6 @@ html:not([data-ep-hide]) .ep-col-size {
     transition: color 0.15s, background 0.15s;
 }
 
-.ep-mon-btn svg { display: block; }
-
 .ep-mon-btn.ep-mon-yes {
     color: var(--text-bright);
 }
@@ -1223,6 +1318,13 @@ html:not([data-ep-hide]) .ep-col-size {
     width: 84px;
     text-align: right;
     white-space: nowrap;
+}
+
+/* The gap after the two search buttons, at every width (it was an
+   inline style, which the phone rule's `margin: 0` did not reach). */
+.episode-table .ep-col-actions .btn-episode-search,
+.episode-table .ep-col-actions .btn-episode-isearch {
+    margin-right: 4px;
 }
 
 .tag-quality-failed {

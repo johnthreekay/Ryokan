@@ -155,7 +155,7 @@ pub(super) fn parse_listing(html: &str, opts: &SearchOptions) -> Listing {
         // grab-side pipeline's Layer 1 produces, so the label the user
         // sees in interactive search equals the value persisted on grab.
         let classified = classify_search_result(&title);
-        let is_batch = release_title::parse(&title).is_batch();
+        let is_batch = classified.is_batch;
         let info_hash = extract_hash(&magnet);
 
         let mut result = SearchResult {
@@ -219,6 +219,7 @@ struct ClassifiedFields {
     web_kind: String,
     is_remux: bool,
     is_bdmv: bool,
+    is_batch: bool,
 }
 
 /// Run the filename classifier over a release title and reshape the
@@ -231,9 +232,16 @@ struct ClassifiedFields {
 /// [`enrich_results_with_group_map`] after parsing.
 fn classify_search_result(title: &str) -> ClassifiedFields {
     use crate::services::source::{ClassificationResult, DecisionRule, Source};
-    use crate::services::source_filename::classify_filename;
+    use crate::services::source_filename::{classify_filename, classify_filename_parsed};
 
-    let fc = classify_filename(title);
+    // One reading of the title serves the classifier, the group and
+    // resolution, and the batch flag.
+    let parsed = release_title::parse(title);
+    let fc = if title.contains('\0') {
+        classify_filename(title)
+    } else {
+        classify_filename_parsed(title, &parsed)
+    };
 
     // Reduce the filename-layer evidence down to a winning source the
     // same way the multi-layer aggregator would if this were the only
@@ -268,7 +276,7 @@ fn classify_search_result(title: &str) -> ClassifiedFields {
 
     // Group and bare-digit resolution ("1080", which existing templates
     // render as `{{ r.resolution }}p`) as every source reads them.
-    let fields = release_title::release_fields(title);
+    let fields = release_title::release_fields_of(parsed);
 
     ClassifiedFields {
         group: fields.group,
@@ -281,6 +289,7 @@ fn classify_search_result(title: &str) -> ClassifiedFields {
         web_kind: fc.web_kind.as_str().to_string(),
         is_remux: fc.is_remux,
         is_bdmv: fc.is_bdmv,
+        is_batch: fields.is_batch,
     }
 }
 
@@ -419,7 +428,7 @@ pub(super) fn parse_view_page(
         .unwrap_or_default();
 
     let classified = classify_search_result(&title);
-    let is_batch = release_title::parse(&title).is_batch();
+    let is_batch = classified.is_batch;
 
     let mut result = SearchResult {
         match_provenance: None,

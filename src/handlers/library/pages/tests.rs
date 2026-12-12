@@ -1171,3 +1171,338 @@ async fn episode_rows_and_cards_carry_one_title_in_the_saved_language() {
         assert!(!library.contains("title-option"), "{lang}: library page");
     }
 }
+
+/// An episode row draws its icons (bookmark, status, the three actions)
+/// as CSS masks, so it holds no `<svg>`: five inline icons a row were
+/// half the elements of One Piece's 1,180-row page.
+#[tokio::test]
+async fn episode_rows_hold_no_svg() {
+    let db = crate::test_support::in_memory_pool().await;
+    let anilist_id: i64 = 4343;
+    let series_id = crate::test_support::seed_series(&db, anilist_id, "Icon Title").await;
+    let detail = empty_anime_detail(anilist_id, "Icon Title", Some(3));
+    crate::models::metadata_cache::upsert(&db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO config (id) VALUES (1)")
+        .execute(&db)
+        .await
+        .unwrap();
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+
+    let page = series_detail(
+        State(state),
+        Path(series_id),
+        Query(super::super::SeriesIdKind::default()),
+    )
+    .await
+    .0;
+    let start = page.find("<tbody").expect("the episode table");
+    let rows = &page[start..start + page[start..].find("</tbody>").expect("closed")];
+    assert_eq!(rows.matches("<tr ").count(), 3, "one row an episode");
+    for hook in [
+        "class=\"ep-mon-btn",
+        "class=\"ep-status-icon",
+        "btn-episode-search",
+        "btn-episode-isearch",
+        "btn-episode-override",
+    ] {
+        assert_eq!(rows.matches(hook).count(), 3, "{hook} on every row");
+    }
+    assert!(!rows.contains("<svg"), "an episode row holds no inline SVG");
+    assert!(
+        !rows.contains("style=\"margin-right") && !rows.contains("style=\"text-align"),
+        "the row's spacing is in pages/series.css"
+    );
+}
+
+fn disk_file(name: &str, first: i32, last: i32, season: Option<i32>) -> media::EpisodeFile {
+    media::EpisodeFile {
+        filename: name.to_string(),
+        episode_number: first,
+        episode_last: last,
+        season_number: season,
+        quality: String::new(),
+        size_bytes: 1,
+        size_display: String::new(),
+        modified_secs: None,
+        is_special: false,
+    }
+}
+
+/// The episode table's disk lookup is built once, and answers exactly
+/// what the per-episode scan did: the first own-season file in scan
+/// order that holds the episode.
+#[test]
+fn disk_lookup_keeps_the_first_holder_in_scan_order() {
+    let files = vec![
+        // Another season's episode 1 is never the series' episode 1.
+        disk_file("S02E01.mkv", 1, 1, Some(2)),
+        disk_file("E01 first.mkv", 1, 1, None),
+        disk_file("S01E01 second.mkv", 1, 1, Some(1)),
+        // One file holding two episodes fills both rows.
+        disk_file("S01E03-E04.mkv", 3, 4, Some(1)),
+        // A later single file for an episode the multi already holds
+        // loses to it; one placed before a multi wins.
+        disk_file("E04 single.mkv", 4, 4, None),
+        disk_file("E06 single.mkv", 6, 6, None),
+        disk_file("E05-E06.mkv", 5, 6, None),
+        // Past the episode count: not a row of this loop.
+        disk_file("E13.mkv", 13, 13, None),
+    ];
+    let ep_count = 12;
+    let lookup = disk_files_by_episode(&files, ep_count);
+    let name = |ep: i32| lookup.get(&ep).map(|f| f.filename.as_str());
+    assert_eq!(name(1), Some("E01 first.mkv"));
+    assert_eq!(name(2), None);
+    assert_eq!(name(3), Some("S01E03-E04.mkv"));
+    assert_eq!(name(4), Some("S01E03-E04.mkv"));
+    assert_eq!(name(5), Some("E05-E06.mkv"));
+    assert_eq!(name(6), Some("E06 single.mkv"));
+    assert_eq!(name(13), None);
+
+    // The per-episode scan it replaces, for every episode.
+    for ep in 1..=ep_count {
+        let scanned = files.iter().find(|f| {
+            if let Some(s) = f.season_number {
+                s == 1 && f.holds(ep)
+            } else {
+                f.holds(ep)
+            }
+        });
+        assert_eq!(
+            lookup.get(&ep).map(|f| f.filename.as_str()),
+            scanned.map(|f| f.filename.as_str()),
+            "episode {ep}"
+        );
+    }
+}
+
+/// The card's link id and cover as the page resolved them one card at
+/// a time before the batched reads, kept here as the reference.
+async fn relation_card_one_by_one(
+    db: &SqlitePool,
+    db_id: Option<i64>,
+    rel: &anilist::RelatedEntry,
+) -> (i64, bool, String) {
+    let (rel_id, rel_mal) = (rel.id, rel.id_mal);
+    let mut card = None;
+    if rel_id > 0
+        && let Ok(Some(row)) = series::get_by_anilist_id(db, rel_id).await
+    {
+        card = Some(row.id);
+    }
+    if card.is_none()
+        && let Some(mid) = rel_mal
+        && let Ok(Some(row)) = series::get_by_mal_id_for_entry(db, rel_id, mid).await
+    {
+        card = Some(row.id);
+    }
+    if card.is_none()
+        && rel_id < 0
+        && let Ok(Some(row)) = series::get_by_anilist_id(db, rel_id).await
+    {
+        card = Some(row.id);
+    }
+    let cover = if let Some(series_id) = db_id {
+        artwork::first_cached_url(
+            db,
+            &[
+                artwork::series_relation_cover_key(series_id, rel_id, rel_mal),
+                format!("series-{}-relation-{}-cover", series_id, rel_id),
+                artwork::provider_cover_key(rel_id, rel_mal),
+                format!("provider-{}-cover", rel_id),
+            ],
+            &rel.cover_url,
+        )
+        .await
+    } else if rel_id != 0 || rel_mal.is_some() {
+        artwork::first_cached_url(
+            db,
+            &[
+                artwork::provider_cover_key(rel_id, rel_mal),
+                format!("provider-{}-cover", rel_id),
+            ],
+            &rel.cover_url,
+        )
+        .await
+    } else {
+        rel.cover_url.clone()
+    };
+    match card {
+        Some(id) => (id, true, cover),
+        None => (rel_id, false, cover),
+    }
+}
+
+/// Relation cards come out of two batched reads the same as they did
+/// from a lookup per card: link ids (by AniList id, by a MAL-fallback
+/// row's MAL id, never by a split sibling's), covers in key order, and
+/// the order of the cards.
+#[tokio::test]
+async fn relation_cards_from_batched_reads_match_the_per_card_lookups() {
+    use crate::models::artwork_cache;
+
+    let db = sqlx::SqlitePool::connect("sqlite::memory:")
+        .await
+        .expect("in-memory sqlite");
+    crate::models::migrate(&db).await.expect("migrate");
+
+    let add = |anilist_id: i64, mal_id: Option<i64>, title: &'static str| {
+        let db = db.clone();
+        async move {
+            series::upsert(
+                &db,
+                series::SeriesCore {
+                    anilist_id,
+                    mal_id,
+                    title,
+                    title_romaji: title,
+                    title_english: title,
+                    title_native: "",
+                    cover_url: "",
+                    format: "TV",
+                    status: "FINISHED",
+                    episodes: Some(12),
+                    season_year: Some(2015),
+                    end_year: Some(2015),
+                },
+            )
+            .await
+            .expect("series upsert")
+            .0
+        }
+    };
+    let page_id = add(100, Some(1000), "Page").await;
+    let tracked_al = add(101, None, "Tracked by AniList").await;
+    let mal_fallback = add(-2002, Some(2002), "MAL fallback row").await;
+    let split_sibling = add(104, Some(3003), "Split sibling").await;
+    let mal_target = add(105, Some(4004), "AniList row of a MAL entry").await;
+
+    artwork_cache::upsert_blob(&db, "h", "/data/x.jpg", "image/jpeg", 1)
+        .await
+        .unwrap();
+    let cache = |key: String, last_write: i64| {
+        let db = db.clone();
+        async move {
+            artwork_cache::upsert_ref(
+                &db,
+                artwork_cache::RefUpsert {
+                    cache_key: &key,
+                    parent_kind: "series",
+                    parent_id: None,
+                    image_kind: "cover",
+                    source_url: "https://example/cover.jpg",
+                    blob_hash: "h",
+                    last_write,
+                    etag: "",
+                    last_modified: "",
+                    unasked_secs: 0,
+                },
+            )
+            .await
+            .unwrap();
+        }
+    };
+    cache(artwork::series_relation_cover_key(page_id, 101, None), 1).await;
+    // Two keys for one card: the earlier key in the list wins.
+    cache(format!("series-{page_id}-relation-106-cover"), 2).await;
+    cache(artwork::provider_cover_key(106, None), 3).await;
+    cache("provider-102-cover".to_string(), 4).await;
+
+    let rel =
+        |id: i64, mal: Option<i64>, kind: &str, title: &str, media: &str| anilist::RelatedEntry {
+            id,
+            id_mal: mal,
+            title_english: title.to_string(),
+            cover_url: format!("https://source/{title}.jpg"),
+            relation_type: kind.to_string(),
+            media_type: media.to_string(),
+            ..default_relation()
+        };
+    let mut detail = empty_anime_detail(100, "Page", Some(12));
+    detail.id_mal = Some(1000);
+    detail.relations = vec![
+        rel(106, None, "SEQUEL", "Not in library", "ANIME"),
+        rel(101, None, "PREQUEL", "Tracked", "ANIME"),
+        rel(102, Some(2002), "SIDE_STORY", "Via MAL row", "ANIME"),
+        rel(103, Some(3003), "SEQUEL", "Split part", "ANIME"),
+        rel(-4004, Some(4004), "SPIN_OFF", "MAL sourced", "MUSIC"),
+        rel(107, None, "ADAPTATION", "Manga", "MANGA"),
+        rel(108, None, "SEQUEL", "Another sequel", "ANIME"),
+    ];
+
+    for db_id in [Some(page_id), None] {
+        let groups = build_relation_groups(&db, db_id, &detail).await;
+        let shown: Vec<(String, Vec<String>)> = groups
+            .iter()
+            .map(|g| {
+                (
+                    g.relation_type.clone(),
+                    g.entries.iter().map(|c| c.title.clone()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("PREQUEL".to_string(), vec!["Tracked".to_string()]),
+                (
+                    "SEQUEL".to_string(),
+                    vec![
+                        "Another sequel".to_string(),
+                        "Not in library".to_string(),
+                        "Split part".to_string(),
+                    ]
+                ),
+                ("SIDE_STORY".to_string(), vec!["Via MAL row".to_string()]),
+                ("SPIN_OFF".to_string(), vec!["MAL sourced".to_string()]),
+            ],
+            "db_id {db_id:?}"
+        );
+        for card in groups.iter().flat_map(|g| &g.entries) {
+            let source = detail
+                .relations
+                .iter()
+                .find(|r| r.title_english == card.title)
+                .expect("card from a relation");
+            assert_eq!(
+                (card.id, card.tracked, card.cover_url.clone()),
+                relation_card_one_by_one(&db, db_id, source).await,
+                "{} with db_id {db_id:?}",
+                card.title
+            );
+        }
+        let card = |title: &str| {
+            groups
+                .iter()
+                .flat_map(|g| &g.entries)
+                .find(|c| c.title == title)
+                .expect("card")
+                .clone()
+        };
+        assert_eq!(
+            (card("Tracked").id, card("Tracked").tracked),
+            (tracked_al, true)
+        );
+        assert_eq!(card("Via MAL row").id, mal_fallback);
+        assert!(card("Via MAL row").tracked);
+        assert_eq!(
+            (card("Split part").id, card("Split part").tracked),
+            (103, false),
+            "a split sibling ({split_sibling}) is not this entry"
+        );
+        assert_eq!(card("MAL sourced").id, mal_target);
+        assert_eq!(
+            card("Another sequel").cover_url,
+            "https://source/Another sequel.jpg"
+        );
+        if db_id.is_some() {
+            assert!(card("Not in library").cover_url.ends_with("?v=2"));
+            assert!(card("Tracked").cover_url.ends_with("?v=1"));
+        } else {
+            assert!(card("Not in library").cover_url.ends_with("?v=3"));
+        }
+        assert!(card("Via MAL row").cover_url.ends_with("?v=4"));
+    }
+}

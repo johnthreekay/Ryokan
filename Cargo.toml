@@ -246,7 +246,7 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 # for us (we only talk to public HTTPS endpoints) and removes the
 # OpenSSL headers dependency on Linux builds; we just have to opt back
 # into `query` + `form`.
-reqwest = { version = "0.13", features = ["json", "cookies", "query", "form", "multipart"] }
+reqwest = { version = "0.13", features = ["json", "cookies", "query", "form", "multipart", "gzip"] }
 
 # Async trait support. Rust's native async-fn-in-traits (stable since
 # 1.75) does not yet produce Send-bound futures by default, which is

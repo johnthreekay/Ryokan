@@ -222,6 +222,132 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
     unset_nyaa_base();
 }
 
+/// A page of two releases, for the compressed-response tests.
+fn two_release_page() -> String {
+    nyaa_results_page(&format!(
+        "{}{}",
+        nyaa_row(
+            "1111111111111111111111111111111111111111",
+            101,
+            "[SubsPlease] Wire Show - 05 (1080p) [ABCD1234].mkv",
+            "1.4 GiB",
+            50,
+        ),
+        nyaa_row(
+            "2222222222222222222222222222222222222222",
+            102,
+            "[Group] Wire Show (01-12) [BD 1080p x265] [Batch]",
+            "8.2 GiB",
+            9,
+        ),
+    ))
+}
+
+/// What a search found, in the fields a caller reads, one line a release.
+fn release_summary(results: &[ryokan::services::nyaa::SearchResult]) -> Vec<String> {
+    results
+        .iter()
+        .map(|r| {
+            format!(
+                "{:?}",
+                (
+                    &r.title,
+                    &r.info_hash,
+                    &r.group,
+                    &r.quality_label,
+                    r.is_batch,
+                    r.score,
+                    r.size_bytes,
+                    &r.torrent,
+                )
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_gzip_encoded_results_page_reads_the_same_as_a_plain_one() {
+    use std::io::Write;
+    let _gate = ENV_LOCK.lock().await;
+    let page = two_release_page();
+    let opts = ryokan::services::nyaa::SearchOptions {
+        query: "wire show".into(),
+        category: "1_2".into(),
+        ..Default::default()
+    };
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(page.clone()))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let plain = ryokan::services::nyaa::search(&opts, 1)
+        .await
+        .expect("plain page");
+
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(page.as_bytes()).unwrap();
+    let compressed = enc.finish().unwrap();
+    assert!(compressed.len() < page.len());
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Encoding", "gzip")
+                .insert_header("Content-Type", "text/html; charset=utf-8")
+                .set_body_bytes(compressed),
+        )
+        .mount(&server)
+        .await;
+    let gzipped = ryokan::services::nyaa::search(&opts, 1)
+        .await
+        .expect("gzip page");
+
+    assert_eq!(plain.results.len(), 2);
+    assert_eq!(
+        release_summary(&gzipped.results),
+        release_summary(&plain.results)
+    );
+
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_nyaa_search_asks_for_gzip() {
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(two_release_page()))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let opts = ryokan::services::nyaa::SearchOptions {
+        query: "wire show".into(),
+        ..Default::default()
+    };
+    ryokan::services::nyaa::search(&opts, 1).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let accept = requests[0]
+        .headers
+        .get("accept-encoding")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        accept.split(',').any(|e| e.trim() == "gzip"),
+        "Accept-Encoding: {accept:?}"
+    );
+
+    unset_nyaa_base();
+}
+
 #[tokio::test]
 async fn an_interactive_search_during_a_nyaa_outage_is_reported_and_not_cached() {
     // The same outage at the handler, with Nyaa as the only source:

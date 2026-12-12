@@ -382,24 +382,16 @@
                     </td>
                     <td class="ep-col-status">
                         {% if ep.on_disk %}
-                        <span class="ep-status-icon ep-have" title="On disk">
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                        </span>
+                        <span class="ep-status-icon ep-have" title="On disk"></span>
                         {% else if ep.downloaded %}
-                        <span class="ep-status-icon ep-have" title="Downloaded, not imported">
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                        </span>
+                        <span class="ep-status-icon ep-have" title="Downloaded, not imported"></span>
                         {% else if ep.unaired %}
                         {# Clock icon, neutral color: nothing is wrong,
                            the episode just hasn't aired yet. Red X is
                            reserved for aired-but-absent (actionable). #}
-                        <span class="ep-status-icon ep-unaired" title="Unaired">
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                        </span>
+                        <span class="ep-status-icon ep-unaired" title="Unaired"></span>
                         {% else %}
-                        <span class="ep-status-icon ep-missing" title="Missing">
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
-                        </span>
+                        <span class="ep-status-icon ep-missing" title="Missing"></span>
                         {% endif %}
                     </td>
                     <td class="ep-col-num">{{ ep.number }}</td>
@@ -452,7 +444,7 @@
                     <td class="ep-col-file" title="{{ ep.filename }}"><span class="ep-file-name">{{ ep.filename }}</span></td>
                     <td class="ep-col-aired">{{ ep.aired }}</td>
                     <td class="ep-col-size">{{ ep.size_display }}</td>
-                    <td class="ep-col-quality" style="text-align:center"
+                    <td class="ep-col-quality"
                         {% if ep.quality_state == "grabbed" %}data-original-html="<span class='tag tag-quality-grabbed'>{{ ep.quality }}</span>"{% endif %}>
                         {% if ep.quality_state == "grabbed" %}
                         <div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:0%"></div></div><span class="dl-progress-text">0.0%</span></div>
@@ -477,38 +469,18 @@
                     </td>
                     <td class="ep-col-actions">
                         {% if ep.can_auto_search %}
-                        <button class="icon-btn btn-episode-search" type="button" onclick="autoSearchEpisode({{ ep.number }}, this)" title="Auto search episode {{ ep.number }}" aria-label="Auto search episode {{ ep.number }}" style="margin-right:4px">
-                            <span class="icon-btn-inner">
-                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-                            </span>
-                        </button>
-                        <button class="icon-btn btn-episode-isearch" type="button" onclick="openInteractiveSearch({{ ep.number }}, this)" title="Interactive search episode {{ ep.number }}" aria-label="Interactive search episode {{ ep.number }}" style="margin-right:4px">
-                            <span class="icon-btn-inner">
-                                {# List-with-magnifying-glass: reads as
-                                   "search through a list of releases and
-                                   pick one." Clearer than the prior
-                                   paper-plane icon for "interactive search". #}
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="12" y2="6"/><line x1="3" y1="12" x2="10" y2="12"/><line x1="3" y1="18" x2="9" y2="18"/><circle cx="17" cy="15" r="3"/><line x1="19.2" y1="17.2" x2="21" y2="19"/></svg>
-                            </span>
-                        </button>
-                        <button class="icon-btn btn-episode-override{% if ep.manual_override %} is-manual-override{% endif %}" type="button" onclick="openManualOverride({{ ep.number }}, '{{ ep.class_source }}', '{{ ep.class_resolution }}', {{ ep.class_is_remux }}, {{ ep.class_is_bdmv }}, '{{ ep.class_web_kind }}')" title="{% if ep.manual_override %}Edit pinned tag{% else %}Override tag{% endif %}" aria-label="{% if ep.manual_override %}Edit pinned source/resolution tag for episode {{ ep.number }}{% else %}Override source/resolution tag for episode {{ ep.number }}{% endif %}">
-                            <span class="icon-btn-inner">
-                                {# Vertical sliders (Lucide sliders-vertical):
-                                   reads as "adjust these values" — matches
-                                   the act of overriding a source/resolution
-                                   classification more directly than a
-                                   generic pencil/edit icon. The button
-                                   itself flips to a red highlight via the
-                                   `is-manual-override` class when an
-                                   override is active — the prior
-                                   📌 emoji on the quality tag was a
-                                   weaker signal: easy to miss in dense
-                                   episode lists, and pinned/unpinned
-                                   states drifted apart from where the
-                                   user clicks to change them. #}
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-                            </span>
-                        </button>
+                        {# Auto search, interactive search (a list with a
+                           magnifying glass: pick one of the releases) and
+                           the tag override (vertical sliders; red through
+                           `is-manual-override` while a tag is pinned).
+                           Their icons, like the bookmark's and the
+                           status icon's, are masks drawn by
+                           pages/series.css, so a row holds no SVG: on a
+                           1,000-episode series inline icons were half the
+                           page's elements. #}
+                        <button class="icon-btn btn-episode-search" type="button" onclick="autoSearchEpisode({{ ep.number }}, this)" title="Auto search episode {{ ep.number }}" aria-label="Auto search episode {{ ep.number }}"></button>
+                        <button class="icon-btn btn-episode-isearch" type="button" onclick="openInteractiveSearch({{ ep.number }}, this)" title="Interactive search episode {{ ep.number }}" aria-label="Interactive search episode {{ ep.number }}"></button>
+                        <button class="icon-btn btn-episode-override{% if ep.manual_override %} is-manual-override{% endif %}" type="button" onclick="openManualOverride({{ ep.number }}, '{{ ep.class_source }}', '{{ ep.class_resolution }}', {{ ep.class_is_remux }}, {{ ep.class_is_bdmv }}, '{{ ep.class_web_kind }}')" title="{% if ep.manual_override %}Edit pinned tag{% else %}Override tag{% endif %}" aria-label="{% if ep.manual_override %}Edit pinned source/resolution tag for episode {{ ep.number }}{% else %}Override source/resolution tag for episode {{ ep.number }}{% endif %}"></button>
                         {% else %}
                         <span class="ep-action-placeholder">—</span>
                         {% endif %}

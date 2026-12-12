@@ -182,9 +182,29 @@ function pollLogs() {
         });
 }
 
+// A hidden tab does not poll; Live stays on and picks up again with
+// one poll at once when the tab is shown (`onLogsVisibility`).
 function startPolling() {
     stopPolling();
-    window.__ryokanLogsPollTimer = setInterval(pollLogs, 3000);
+    if (!document.hidden) window.__ryokanLogsPollTimer = setInterval(pollLogs, 3000);
+}
+
+function onLogsVisibility() {
+    if (document.hidden) {
+        stopPolling();
+    } else if (window.__ryokanLogsLive) {
+        pollLogs();
+        startPolling();
+    }
+}
+
+// Kept on `window` so a later copy of this script can remove the
+// listener an earlier copy added.
+function unbindLogsVisibility() {
+    if (window.__ryokanLogsVisibility) {
+        document.removeEventListener('visibilitychange', window.__ryokanLogsVisibility);
+        window.__ryokanLogsVisibility = null;
+    }
 }
 
 function stopPolling() {
@@ -215,8 +235,12 @@ window.ryokanRegisterPageInit('system-logs-poll', {
         // has to show the state kept across visits.
         showLogsLive();
         if (window.__ryokanLogsLive) startPolling(); else stopPolling();
+        unbindLogsVisibility();
+        window.__ryokanLogsVisibility = onLogsVisibility;
+        document.addEventListener('visibilitychange', onLogsVisibility);
     },
     unmount: function () {
+        unbindLogsVisibility();
         stopPolling();
     },
 });

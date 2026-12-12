@@ -1037,6 +1037,24 @@ where
     missing > JIKAN_MAL_LAG_TOLERANCE
 }
 
+/// The file shown for each episode `1..=ep_count`: the first file in
+/// scan order that is in Ryokan's own numbering (no season or season 1)
+/// and holds the episode. A multi-episode file (issue #246) answers for
+/// every episode in its span, so `S01E05-E06` fills both rows. Built
+/// once so the page does not scan every file for every episode.
+fn disk_files_by_episode(
+    disk_files: &[media::EpisodeFile],
+    ep_count: i32,
+) -> HashMap<i32, &media::EpisodeFile> {
+    let mut by_episode = HashMap::new();
+    for f in disk_files.iter().filter(|f| f.is_own_season()) {
+        for ep in f.episode_number.max(1)..=f.episode_last.min(ep_count) {
+            by_episode.entry(ep).or_insert(f);
+        }
+    }
+    by_episode
+}
+
 /// Build the episode list for a single series (no chain walking).
 pub(super) async fn build_episodes(
     db: &SqlitePool,
@@ -1201,16 +1219,9 @@ pub(super) async fn build_episodes(
     }
     .or_else(|| detail.next_airing_episode.map(|n| i64::from(n) - 1));
 
+    let disk_by_episode = disk_files_by_episode(&disk_files, ep_count);
     for ep_num in 1..=ep_count.max(0) {
-        // `holds`: a multi-episode file (issue #246) answers for every
-        // episode in its span, so `S01E05-E06` fills both rows.
-        let disk_match = disk_files.iter().find(|f| {
-            if let Some(s) = f.season_number {
-                s == 1 && f.holds(ep_num)
-            } else {
-                f.holds(ep_num)
-            }
-        });
+        let disk_match = disk_by_episode.get(&ep_num).copied();
 
         let (on_disk, quality, size_display, size_bytes, filename) = match disk_match {
             Some(f) => (
@@ -1594,38 +1605,111 @@ pub(super) async fn build_episodes(
     )
 }
 
-/// Resolve the best link ID for a relation card.  If the related entry is
-/// tracked in the library (by AniList ID or MAL ID), return the DB series ID
-/// so the link always navigates to `/series/<db_id>`.  Otherwise fall back to
-/// the provider ID (which may be negative for MAL-sourced entries, but the
-/// detail resolver in `resolve_series_context` knows how to handle that).
-/// The relation card's link id and whether it is in the library: the
-/// series id when tracked, else the provider (AniList) id.
-async fn resolve_relation_card_id(
+/// A library row a relation card can link to: (series id, AniList id,
+/// MAL id).
+type RelationLibraryRow = (i64, i64, Option<i64>);
+
+/// The library rows any of the relations could resolve to, in one
+/// query: every row whose AniList id is a relation's provider id or
+/// whose MAL id is a relation's MAL id, oldest first. A failed read
+/// leaves every card untracked, as a failed per-card lookup did.
+async fn relation_library_rows(
     db: &SqlitePool,
+    relations: &[&anilist::RelatedEntry],
+) -> Vec<RelationLibraryRow> {
+    let mut anilist_ids: Vec<i64> = relations
+        .iter()
+        .map(|r| r.id)
+        .filter(|id| *id != 0)
+        .collect();
+    anilist_ids.sort_unstable();
+    anilist_ids.dedup();
+    let mut mal_ids: Vec<i64> = relations
+        .iter()
+        .filter_map(|r| r.id_mal)
+        .filter(|mid| *mid > 0)
+        .collect();
+    mal_ids.sort_unstable();
+    mal_ids.dedup();
+    if anilist_ids.is_empty() && mal_ids.is_empty() {
+        return Vec::new();
+    }
+    let in_list = |n: usize| {
+        if n == 0 {
+            "NULL".to_string()
+        } else {
+            vec!["?"; n].join(",")
+        }
+    };
+    let sql = format!(
+        "SELECT id, anilist_id, mal_id FROM series WHERE anilist_id IN ({}) OR mal_id IN ({}) ORDER BY id",
+        in_list(anilist_ids.len()),
+        in_list(mal_ids.len()),
+    );
+    let mut q = sqlx::query_as::<_, RelationLibraryRow>(sqlx::AssertSqlSafe(sql));
+    for id in anilist_ids.iter().chain(mal_ids.iter()) {
+        q = q.bind(*id);
+    }
+    q.fetch_all(db).await.unwrap_or_default()
+}
+
+/// Resolve the best link ID for a relation card from the rows
+/// `relation_library_rows` read. If the related entry is tracked in the
+/// library (by AniList ID or MAL ID), return the DB series ID so the
+/// link always navigates to `/series/<db_id>`. Otherwise fall back to
+/// the provider ID (which may be negative for MAL-sourced entries, but
+/// the detail resolver in `resolve_series_context` knows how to handle
+/// that). The rules are `series::get_by_anilist_id`'s and
+/// `series::get_by_mal_id_for_entry`'s, tried in the same order.
+fn relation_card_id(
+    rows: &[RelationLibraryRow],
     provider_id: i64,
     mal_id: Option<i64>,
 ) -> (i64, bool) {
+    let by_anilist = |aid: i64| rows.iter().find(|(_, a, _)| *a == aid).map(|(id, ..)| *id);
     // Try AniList ID first (positive IDs).
     if provider_id > 0
-        && let Ok(Some(row)) = series::get_by_anilist_id(db, provider_id).await
+        && let Some(id) = by_anilist(provider_id)
     {
-        return (row.id, true);
+        return (id, true);
     }
     // Try MAL ID: only a MAL-fallback row for an AniList entry, since
-    // a sequel AniList splits off can share its MAL id (#292).
-    if let Some(mid) = mal_id
-        && let Ok(Some(row)) = series::get_by_mal_id_for_entry(db, provider_id, mid).await
+    // a sequel AniList splits off can share its MAL id (#292). Rows are
+    // oldest first, so this is the lowest id, as in that query.
+    if let Some(mid) = mal_id.filter(|mid| *mid > 0)
+        && let Some((id, ..)) = rows
+            .iter()
+            .find(|(_, a, m)| *m == Some(mid) && (provider_id <= 0 || *a < 0))
     {
-        return (row.id, true);
+        return (*id, true);
     }
     // For MAL-sourced entries, the anilist_id column stores -mal_id.
     if provider_id < 0
-        && let Ok(Some(row)) = series::get_by_anilist_id(db, provider_id).await
+        && let Some(id) = by_anilist(provider_id)
     {
-        return (row.id, true);
+        return (id, true);
     }
     (provider_id, false)
+}
+
+/// The artwork keys tried for a relation card's cover, best first; empty
+/// when the card has no identity to look up and keeps its source URL.
+fn relation_cover_keys(db_id: Option<i64>, rel_id: i64, rel_mal: Option<i64>) -> Vec<String> {
+    if let Some(series_id) = db_id {
+        vec![
+            artwork::series_relation_cover_key(series_id, rel_id, rel_mal),
+            format!("series-{}-relation-{}-cover", series_id, rel_id),
+            artwork::provider_cover_key(rel_id, rel_mal),
+            format!("provider-{}-cover", rel_id),
+        ]
+    } else if rel_id != 0 || rel_mal.is_some() {
+        vec![
+            artwork::provider_cover_key(rel_id, rel_mal),
+            format!("provider-{}-cover", rel_id),
+        ]
+    } else {
+        Vec::new()
+    }
 }
 
 fn relation_richness(rel: &anilist::RelatedEntry) -> i32 {
@@ -1811,61 +1895,34 @@ async fn build_relation_groups(
         "ADAPTATION",
     ];
 
-    // Resolve the per-relation card_id + cover_url concurrently.
-    let mut join_set: tokio::task::JoinSet<(usize, i64, bool, String)> =
-        tokio::task::JoinSet::new();
+    // Resolve every card's link id and cover with two batched reads: the
+    // library rows of all the related ids, and their cached artwork.
+    let card_relations: Vec<&anilist::RelatedEntry> = relations
+        .iter()
+        .filter(|r| matches!(r.media_type.as_str(), "ANIME" | "MUSIC"))
+        .collect();
+    let library_rows = relation_library_rows(db, &card_relations).await;
+    let mut cover_keys: Vec<String> = card_relations
+        .iter()
+        .flat_map(|r| relation_cover_keys(db_id, r.id, r.id_mal))
+        .collect();
+    cover_keys.sort_unstable();
+    cover_keys.dedup();
+    let cached_covers = crate::models::artwork_cache::get_local_urls_batch(db, &cover_keys)
+        .await
+        .unwrap_or_default();
+
+    let mut resolved: HashMap<usize, (i64, bool, String)> = HashMap::new();
     for (idx, related) in relations.iter().enumerate() {
         if !matches!(related.media_type.as_str(), "ANIME" | "MUSIC") {
             continue;
         }
-        let db = db.clone();
-        let rel_id = related.id;
-        let rel_mal = related.id_mal;
-        let rel_cover = related.cover_url.clone();
-        join_set.spawn(async move {
-            let (card_id, tracked) = resolve_relation_card_id(&db, rel_id, rel_mal).await;
-            let cover_url = if let Some(series_id) = db_id {
-                artwork::first_cached_url(
-                    &db,
-                    &[
-                        artwork::series_relation_cover_key(series_id, rel_id, rel_mal),
-                        format!("series-{}-relation-{}-cover", series_id, rel_id),
-                        artwork::provider_cover_key(rel_id, rel_mal),
-                        format!("provider-{}-cover", rel_id),
-                    ],
-                    &rel_cover,
-                )
-                .await
-            } else if rel_id != 0 || rel_mal.is_some() {
-                artwork::first_cached_url(
-                    &db,
-                    &[
-                        artwork::provider_cover_key(rel_id, rel_mal),
-                        format!("provider-{}-cover", rel_id),
-                    ],
-                    &rel_cover,
-                )
-                .await
-            } else {
-                rel_cover
-            };
-            (idx, card_id, tracked, cover_url)
-        });
-    }
-
-    let mut resolved: HashMap<usize, (i64, bool, String)> = HashMap::new();
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok((idx, card_id, tracked, cover_url)) => {
-                resolved.insert(idx, (card_id, tracked, cover_url));
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "build_relation_groups: relation resolver task failed; skipping one relation card"
-                );
-            }
-        }
+        let (card_id, tracked) = relation_card_id(&library_rows, related.id, related.id_mal);
+        let cover_url = relation_cover_keys(db_id, related.id, related.id_mal)
+            .iter()
+            .find_map(|k| cached_covers.get(k).cloned())
+            .unwrap_or_else(|| related.cover_url.clone());
+        resolved.insert(idx, (card_id, tracked, cover_url));
     }
 
     let mut groups: HashMap<String, Vec<RelationCard>> = HashMap::new();

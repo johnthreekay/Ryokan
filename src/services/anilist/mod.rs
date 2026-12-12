@@ -66,8 +66,8 @@ const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
 const DETAIL_CACHE_TTL_SECS: u64 = 15 * 60;
 
 /// Maximum number of entries in the in-memory detail cache. When exceeded,
-/// expired entries are evicted first; if still over limit the oldest entry
-/// is removed.
+/// expired entries are evicted first, then the oldest until it is back
+/// at this size (`trim_detail_cache`).
 const DETAIL_CACHE_MAX_ENTRIES: usize = 500;
 
 /// In-memory cache for AniList detail responses to avoid rate limiting.
@@ -78,6 +78,44 @@ struct CacheEntry {
 
 static DETAIL_CACHE: LazyLock<RwLock<HashMap<i64, CacheEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Puts fetched details into the detail cache and trims it to
+/// `DETAIL_CACHE_MAX_ENTRIES`: the MAL-id lookup and the batch. (The
+/// single-id fetch keys its entry by the id it asked for, and trims the
+/// same way.)
+fn remember_details(
+    cache: &mut HashMap<i64, CacheEntry>,
+    details: impl IntoIterator<Item = AnimeDetail>,
+) {
+    for detail in details {
+        cache.insert(
+            detail.id,
+            CacheEntry {
+                detail,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+    trim_detail_cache(cache);
+}
+
+/// Expired entries go first, then the oldest, until the cache holds at
+/// most `DETAIL_CACHE_MAX_ENTRIES`.
+fn trim_detail_cache(cache: &mut HashMap<i64, CacheEntry>) {
+    if cache.len() <= DETAIL_CACHE_MAX_ENTRIES {
+        return;
+    }
+    cache.retain(|_, e| e.fetched_at.elapsed().as_secs() < DETAIL_CACHE_TTL_SECS);
+    let excess = cache.len().saturating_sub(DETAIL_CACHE_MAX_ENTRIES);
+    if excess > 0 {
+        let mut by_age: Vec<(Instant, i64)> =
+            cache.iter().map(|(id, e)| (e.fetched_at, *id)).collect();
+        by_age.sort_unstable();
+        for (_, id) in by_age.into_iter().take(excess) {
+            cache.remove(&id);
+        }
+    }
+}
 
 /// Shared reqwest client. Each `reqwest::Client::new()` call previously
 /// rebuilt the TLS context and connection pool from scratch — wasteful
@@ -1013,23 +1051,7 @@ pub async fn get_anime_detail_with_options(
                 fetched_at: Instant::now(),
             },
         );
-        // Evict stale/oldest entries when the cache grows too large.
-        if cache.len() > DETAIL_CACHE_MAX_ENTRIES {
-            let expired: Vec<i64> = cache
-                .iter()
-                .filter(|(_, e)| e.fetched_at.elapsed().as_secs() >= DETAIL_CACHE_TTL_SECS)
-                .map(|(k, _)| *k)
-                .collect();
-            for k in &expired {
-                cache.remove(k);
-            }
-            // If still over limit, drop the oldest entry.
-            if cache.len() > DETAIL_CACHE_MAX_ENTRIES
-                && let Some((&oldest_key, _)) = cache.iter().min_by_key(|(_, e)| e.fetched_at)
-            {
-                cache.remove(&oldest_key);
-            }
-        }
+        trim_detail_cache(&mut cache);
     }
 
     Ok(detail)
@@ -1374,17 +1396,10 @@ fn parse_media_node(m: &serde_json::Value) -> Option<AnimeDetail> {
 /// (Sonarr/Radarr fan-outs, metadata_sync BFS, relation walks) hit.
 pub async fn find_anime_details_by_mal_id(mal_id: i64) -> Result<Vec<AnimeDetail>, String> {
     let found = fetch_media_detail(MediaSelector::IdMal(mal_id)).await?;
-    let mut cache = DETAIL_CACHE.write().await;
-    for detail in found.iter().filter(|d| d.id > 0) {
-        cache.insert(
-            detail.id,
-            CacheEntry {
-                detail: detail.clone(),
-                fetched_at: Instant::now(),
-            },
-        );
-    }
-    drop(cache);
+    remember_details(
+        &mut *DETAIL_CACHE.write().await,
+        found.iter().filter(|d| d.id > 0).cloned(),
+    );
     Ok(found)
 }
 
@@ -1397,6 +1412,20 @@ pub async fn find_anime_details_by_mal_id(mal_id: i64) -> Result<Vec<AnimeDetail
 /// which matters for the BFS hydrator that needs the next layer of
 /// relations on every node it processes.
 const ANILIST_BATCH_SIZE: usize = 25;
+
+/// `ids` less those `DETAIL_CACHE` holds a fresh detail for, so a
+/// prefetch asks AniList only for what the per-id path would fetch.
+pub async fn ids_without_fresh_detail(ids: &[i64]) -> Vec<i64> {
+    let cache = DETAIL_CACHE.read().await;
+    ids.iter()
+        .copied()
+        .filter(|id| {
+            !cache
+                .get(id)
+                .is_some_and(|e| e.fetched_at.elapsed().as_secs() < DETAIL_CACHE_TTL_SECS)
+        })
+        .collect()
+}
 
 /// Fetch full `AnimeDetail` payloads for many AniList ids in one
 /// `Page(media(id_in:[...]))` request — replacing the historical
@@ -1549,41 +1578,13 @@ pub async fn get_anime_details_batch(ids: &[i64]) -> Result<HashMap<i64, AnimeDe
         if let Some(media) = media_arr {
             // Eagerly populate DETAIL_CACHE so subsequent single-id
             // `get_anime_detail` calls for these ids hit the cache.
-            let mut cache = DETAIL_CACHE.write().await;
-            for node in media {
-                let Some(detail) = parse_media_node(node) else {
-                    continue;
-                };
-                cache.insert(
-                    detail.id,
-                    CacheEntry {
-                        detail: detail.clone(),
-                        fetched_at: Instant::now(),
-                    },
-                );
-                out.insert(detail.id, detail);
-            }
-            // Light eviction — same shape as the single-id path so a
-            // big batch can't unbounded-grow the cache. Drop expired
-            // entries first; if still over cap (typical when many
-            // batches in a row insert fresh ids), drop the oldest
-            // entry. Without this oldest-drop fallback, the cache
-            // grows monotonically until the TTL window finally ticks.
-            if cache.len() > DETAIL_CACHE_MAX_ENTRIES {
-                let expired: Vec<i64> = cache
-                    .iter()
-                    .filter(|(_, e)| e.fetched_at.elapsed().as_secs() >= DETAIL_CACHE_TTL_SECS)
-                    .map(|(k, _)| *k)
-                    .collect();
-                for k in &expired {
-                    cache.remove(k);
-                }
-                if cache.len() > DETAIL_CACHE_MAX_ENTRIES
-                    && let Some((&oldest_key, _)) = cache.iter().min_by_key(|(_, e)| e.fetched_at)
-                {
-                    cache.remove(&oldest_key);
-                }
-            }
+            // `remember_details` trims back to the cap after each
+            // batch: a library sweep sends batch after batch well inside
+            // the TTL, and dropping one entry per batch let it grow by
+            // 24 entries a batch.
+            let details: Vec<AnimeDetail> = media.iter().filter_map(parse_media_node).collect();
+            remember_details(&mut *DETAIL_CACHE.write().await, details.iter().cloned());
+            out.extend(details.into_iter().map(|d| (d.id, d)));
         }
     }
 
@@ -2074,5 +2075,38 @@ mod tests {
         blob.as_object_mut().unwrap().remove("is_adult");
         let back: AnimeDetail = serde_json::from_value(blob).unwrap();
         assert!(!back.is_adult);
+    }
+
+    #[test]
+    fn the_detail_cache_stays_at_its_cap_when_batches_come_faster_than_it_expires() {
+        // A library sweep sends one 25-id batch after another, all well
+        // inside the TTL. Dropping one oldest entry per batch let the
+        // cache grow by 24 entries a batch, past a thousand on a big
+        // library, each with a description and streaming episodes.
+        let base = parse_media_node(&serde_json::json!({
+            "id": 1,
+            "title": { "romaji": "Batch Entry" },
+            "format": "TV",
+            "status": "FINISHED",
+            "episodes": 12
+        }))
+        .expect("parses");
+        let mut cache: HashMap<i64, CacheEntry> = HashMap::new();
+        let batches = DETAIL_CACHE_MAX_ENTRIES / ANILIST_BATCH_SIZE + 10;
+        for batch in 0..batches {
+            let first = (batch * ANILIST_BATCH_SIZE) as i64 + 1;
+            let ids = first..first + ANILIST_BATCH_SIZE as i64;
+            remember_details(&mut cache, ids.map(|id| AnimeDetail { id, ..base.clone() }));
+            assert!(
+                cache.len() <= DETAIL_CACHE_MAX_ENTRIES,
+                "after batch {batch}: {} entries",
+                cache.len()
+            );
+        }
+        assert_eq!(cache.len(), DETAIL_CACHE_MAX_ENTRIES);
+        // The oldest went, and the newest batch is all there.
+        let last = (batches * ANILIST_BATCH_SIZE) as i64;
+        assert!(!cache.contains_key(&1));
+        assert!((last - ANILIST_BATCH_SIZE as i64 + 1..=last).all(|id| cache.contains_key(&id)));
     }
 }

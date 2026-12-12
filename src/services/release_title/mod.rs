@@ -217,7 +217,11 @@ pub struct ReleaseFields {
 }
 
 pub fn release_fields(title: &str) -> ReleaseFields {
-    let parsed = parse(title);
+    release_fields_of(parse(title))
+}
+
+/// [`release_fields`] from a reading the caller already has.
+pub fn release_fields_of(parsed: ParsedTitle) -> ReleaseFields {
     ReleaseFields {
         is_batch: parsed.is_batch(),
         resolution: parsed

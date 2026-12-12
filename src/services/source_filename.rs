@@ -68,9 +68,8 @@ impl FilenameClassification {
 /// the title's own metadata tokens (`metadata_tokens`) and a raw-title
 /// keyword scan, with weighted scoring rules on top.
 pub fn classify_filename(title: &str) -> FilenameClassification {
-    let mut result = FilenameClassification::empty();
     if title.trim().is_empty() {
-        return result;
+        return FilenameClassification::empty();
     }
 
     // Anitomy rejects NUL bytes; strip them defensively. Real torrent titles
@@ -80,18 +79,32 @@ pub fn classify_filename(title: &str) -> FilenameClassification {
     } else {
         title.to_string()
     };
-    let tokens = metadata_tokens(&clean);
+    let parsed = crate::services::release_title::parse(&clean);
+    classify_filename_parsed(&clean, &parsed)
+}
+
+/// [`classify_filename`] for a caller that already holds the title's
+/// reading, so the title is parsed once. `parsed` must be
+/// `release_title::parse(title)` of a title with no NUL byte.
+pub fn classify_filename_parsed(
+    clean: &str,
+    parsed: &crate::services::release_title::ParsedTitle,
+) -> FilenameClassification {
+    let mut result = FilenameClassification::empty();
+    if clean.trim().is_empty() {
+        return result;
+    }
+    let tokens = metadata_tokens(clean);
 
     // ── Resolution and release group ──────────────────────────────────────
     // `release_title` reads both, as every other path does. A height
     // between the standard ones lands in the tier below it (`540p` is
     // the 480p tier), the same loose bounds as a `WxH` dimension.
-    let parsed = crate::services::release_title::parse(&clean);
     result.resolution = parsed
         .resolution
         .map(|h| Resolution::from_dimensions(0, h))
         .unwrap_or(Resolution::Unknown);
-    result.release_group = parsed.group;
+    result.release_group = parsed.group.clone();
     // The DVD override reads only a disc's own heights: `BD 540p` is a
     // downscaled BD encode in the 480p tier, not a DVD.
     let dvd_height = match parsed.resolution {

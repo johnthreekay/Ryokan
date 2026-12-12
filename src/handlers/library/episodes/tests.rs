@@ -941,6 +941,125 @@ mod episodes_ci {
         assert_eq!(grab_state(&db, grab).await, "pending");
     }
 
+    /// A client whose `list_scoped` never answers, like one that hangs.
+    struct HangingListClient;
+
+    #[async_trait::async_trait]
+    impl crate::services::download_client::DownloadClient for HangingListClient {
+        async fn test(&self) -> Result<String, String> {
+            Ok("stub".into())
+        }
+        async fn add_torrent(
+            &self,
+            _u: &str,
+            _h: &str,
+        ) -> Result<crate::services::download_client::AddOutcome, String> {
+            Ok(crate::services::download_client::AddOutcome::Added)
+        }
+        async fn add_torrent_with_file_filter(
+            &self,
+            _u: &str,
+            _h: &str,
+            _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
+            Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
+        }
+        async fn list_scoped(
+            &self,
+        ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(vec![])
+        }
+        async fn get_files(
+            &self,
+            _h: &str,
+        ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
+            Ok(vec![])
+        }
+        async fn pause(&self, _h: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn resume(&self, _h: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
+            Ok(())
+        }
+        async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn sonarr_impl_name(&self) -> &'static str {
+            "QBittorrent"
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_answers_leaves_its_grabs_pending_and_the_rest_report() {
+        // Each client's listing had no limit of its own, so a hung
+        // client held the poll for its own 10 to 30 second timeout. Cut
+        // off, it must count as a failed listing: its grab stays
+        // pending, never marked removed for being slow.
+        use crate::services::download_client::DownloadItemState;
+        let db = in_memory_pool().await;
+        let anilist_id: i64 = 509;
+        let series_id = seed_series(&db, anilist_id, "One Client Hangs").await;
+        let healthy_hash = "abababababababababababababababababababab";
+        let hung_hash = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        let healthy =
+            crate::test_support::seed_grabbed_torrent(&db, series_id, healthy_hash, "a", &[3])
+                .await;
+        let hung =
+            crate::test_support::seed_grabbed_torrent(&db, series_id, hung_hash, "b", &[4]).await;
+        for (grab, client_id) in [(healthy, 1), (hung, 2)] {
+            sqlx::query(
+                "UPDATE grabbed_torrents SET download_client_id = ?, \
+                 grabbed_at = datetime('now', '-1 hour') WHERE id = ?",
+            )
+            .bind(client_id)
+            .bind(grab)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let state = build_test_app_state(db.clone(), None);
+        let mut clients: std::collections::HashMap<
+            i64,
+            std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
+        > = std::collections::HashMap::new();
+        clients.insert(
+            1,
+            std::sync::Arc::new(ListingClient(vec![client_item(
+                healthy_hash,
+                0.25,
+                DownloadItemState::Downloading,
+                false,
+            )])),
+        );
+        clients.insert(2, std::sync::Arc::new(HangingListClient));
+        *state.download_clients.write().await = std::sync::Arc::new(crate::DownloadClientPool {
+            clients,
+            default_torrent_id: Some(1),
+            default_usenet_id: None,
+        });
+
+        let started = std::time::Instant::now();
+        let AxumJson(progress) =
+            download_progress_within(state, anilist_id, std::time::Duration::from_millis(200))
+                .await
+                .expect("progress must succeed");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+
+        let got: Vec<i32> = progress.iter().map(|p| p.episode).collect();
+        assert_eq!(got, vec![3], "the healthy client's download is reported");
+        assert!((progress[0].progress - 0.25).abs() < f64::EPSILON);
+        assert_eq!(grab_state(&db, hung).await, "pending");
+        assert_eq!(grab_state(&db, healthy).await, "pending");
+    }
+
     #[tokio::test]
     async fn a_grab_missing_from_a_listing_that_came_back_is_removed() {
         // The other half: the client answered and the torrent isn't in

@@ -1144,6 +1144,28 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await?;
 
+    // The validators of the response an image came with, for a
+    // conditional request on the next refresh. Empty for a reference
+    // written before these columns, which is then fetched in full once.
+    sqlx::query("ALTER TABLE image_refs ADD COLUMN etag TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+    sqlx::query("ALTER TABLE image_refs ADD COLUMN last_modified TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+    // The time (Unix seconds) before which the image's host is not
+    // asked again. Zero for a reference written before the column,
+    // which is then asked about on the next refresh.
+    sqlx::query("ALTER TABLE image_refs ADD COLUMN ask_after INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
+
+    // Provider artwork never had a library series as its parent.
+    crate::models::artwork_cache::detach_provider_refs(db).await?;
+
     // Episode quality tags: store the latest grabbed release for each episode.
     sqlx::query(
         r#"
