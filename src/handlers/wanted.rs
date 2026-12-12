@@ -1,4 +1,4 @@
-//! The Wanted page: Sonarr's Wanted → Missing / Quality cutoff unmet across
+//! The Wanted page: Sonarr's Wanted → Missing / Quality Cutoff Unmet across
 //! the whole library, with "search selected" / "search all".
 //!
 //! **Missing** is every monitored episode of a monitored series that
@@ -116,26 +116,14 @@ pub fn build_missing_rows(
             continue;
         };
         let total = i64::from(s.episodes.unwrap_or(0));
-        let bound = match aired.get(&s.id) {
-            Some(&n) if n > 0 => n,
-            _ if s.status == "NOT_YET_RELEASED" => 0,
-            _ => total,
-        };
+        let bound = local_metadata::aired_bound(&s.status, total, aired.get(&s.id).copied());
         if bound <= 0 {
             continue;
         }
-        let mut have: HashSet<i32> = HashSet::new();
-        if let Some(files) = disk.get(&s.id) {
-            for f in files {
-                if f.episode_number <= 0 {
-                    continue;
-                }
-                if total > 0 && matches!(f.season_number, Some(n) if n != 1) {
-                    continue;
-                }
-                have.extend(f.episodes());
-            }
-        }
+        let mut have: HashSet<i32> = disk
+            .get(&s.id)
+            .map(|files| media::main_list_episodes(files, total))
+            .unwrap_or_default();
         if let Some(eps) = completed.get(&s.id) {
             have.extend(eps);
         }
@@ -244,9 +232,33 @@ fn tab_name(tab: Option<&str>) -> String {
     }
 }
 
+/// The folders the Missing tab has to scan: those of series that still
+/// want an episode by the database's account (monitor mode, monitored
+/// rows, aired bound, completed and grabbed tags). Files on disk only
+/// take episodes away, so a series with nothing missing here gets no
+/// row whatever its folder holds.
+fn missing_scan_folders(
+    folders: Vec<(i64, String)>,
+    library: &[series::Series],
+    tag_rows: &[(i64, i32, String)],
+    aired: &HashMap<i64, i64>,
+    monitored: &HashMap<i64, HashSet<i32>>,
+) -> Vec<(i64, String)> {
+    let wanting: HashSet<i64> =
+        build_missing_rows(library, &HashMap::new(), tag_rows, aired, monitored, "")
+            .into_iter()
+            .map(|r| r.series_id)
+            .collect();
+    folders
+        .into_iter()
+        .filter(|(id, _)| wanting.contains(id))
+        .collect()
+}
+
 /// The rows for one tab over the given series (the whole library for
 /// the page, one series for the search menu): scan their folders, then
-/// apply the tab's rule.
+/// apply the tab's rule. The Missing tab applies the database's filters
+/// first and scans only the series that can still want an episode.
 async fn rows_for(
     state: &AppState,
     cfg: &config::Config,
@@ -258,8 +270,8 @@ async fn rows_for(
         .filter(|s| !s.folder_name.is_empty())
         .map(|s| (s.id, s.folder_name.clone()))
         .collect();
-    let disk = media::scan_series_folders_batch(&cfg.media_root, folders).await;
     if tab == "cutoff" {
+        let disk = media::scan_series_folders_batch(&cfg.media_root, folders).await;
         let tags = episode_tags::get_for_all_series(&state.db)
             .await
             .unwrap_or_default();
@@ -270,12 +282,19 @@ async fn rows_for(
             episode_tags::active_states_all_series(&state.db),
             monitoring::get_monitored_all_series(&state.db),
         );
+        let (aired, tag_rows, monitored) = (
+            aired.unwrap_or_default(),
+            tag_rows.unwrap_or_default(),
+            monitored.unwrap_or_default(),
+        );
+        let folders = missing_scan_folders(folders, library, &tag_rows, &aired, &monitored);
+        let disk = media::scan_series_folders_batch(&cfg.media_root, folders).await;
         build_missing_rows(
             library,
             &disk,
-            &tag_rows.unwrap_or_default(),
-            &aired.unwrap_or_default(),
-            &monitored.unwrap_or_default(),
+            &tag_rows,
+            &aired,
+            &monitored,
             &cfg.title_language,
         )
     }
@@ -393,7 +412,7 @@ pub async fn search_menu(
     let Some(row) = rows.into_iter().next() else {
         return Err((
             StatusCode::NOT_FOUND,
-            "Nothing is wanted for this series on this tab.".to_string(),
+            "Nothing is wanted for this series on this page.".to_string(),
         ));
     };
     let episodes: Vec<i32> = row.slots.iter().map(|s| s.episode).collect();
@@ -686,6 +705,7 @@ mod tests {
             custom_query_tokens: String::new(),
             restrict_to_uploader: String::new(),
             alternate_titles: String::new(),
+            only_groups: String::new(),
             cumulative_prior_episodes: 0,
             cumulative_offset_source: String::new(),
             cumulative_offset_season: None,
@@ -708,6 +728,33 @@ mod tests {
             modified_secs: None,
             is_special: false,
         }
+    }
+
+    /// An ended series has aired all of its episodes, whichever of
+    /// them the cached list has dates for (`local_metadata::aired_bound`).
+    /// With 14 of 28 dated, episodes 15 to 28 were never listed here
+    /// while the series page called them missing.
+    #[test]
+    fn an_ended_series_wants_its_undated_episodes_too() {
+        let library = vec![
+            show(1, "all", Some(28), "FINISHED"),
+            show(2, "all", Some(28), "RELEASING"),
+        ];
+        let first_half = || (1..=14).map(|ep| file(ep, ep, Some(1))).collect::<Vec<_>>();
+        let disk = HashMap::from([(1, first_half()), (2, first_half())]);
+        let aired = HashMap::from([(1, 14), (2, 14)]);
+        let all = || (1..=28).collect::<HashSet<i32>>();
+        let monitored = HashMap::from([(1, all()), (2, all())]);
+        let rows = build_missing_rows(&library, &disk, &[], &aired, &monitored, "romaji");
+        let by_id: HashMap<i64, Vec<i32>> = rows
+            .iter()
+            .map(|r| (r.series_id, r.slots.iter().map(|s| s.episode).collect()))
+            .collect();
+        assert_eq!(by_id.get(&1), Some(&(15..=28).collect::<Vec<i32>>()));
+        assert!(
+            !by_id.contains_key(&2),
+            "a series still airing goes by what has aired: {by_id:?}"
+        );
     }
 
     #[test]
@@ -752,6 +799,54 @@ mod tests {
         assert_eq!(rows[0].count(), 3);
     }
 
+    /// The Missing tab scans only series that still want an episode by
+    /// the database's account; the rows come out as from a full scan.
+    #[test]
+    fn missing_tab_scans_only_series_the_database_leaves_wanting() {
+        let library = vec![
+            show(1, "all", Some(3), "FINISHED"),
+            show(2, "all", Some(3), "FINISHED"),
+            show(3, "none", Some(3), "FINISHED"),
+            show(4, "all", Some(3), "NOT_YET_RELEASED"),
+            show(5, "all", Some(3), "FINISHED"),
+        ];
+        // Series 1: every episode completed or downloading by its tags.
+        let tag_rows = vec![
+            (1, 1, "completed".to_string()),
+            (1, 2, "completed".to_string()),
+            (1, 3, "grabbed".to_string()),
+            (2, 1, "completed".to_string()),
+        ];
+        let aired = HashMap::new();
+        let all = || (1..=3).collect::<HashSet<i32>>();
+        // Series 5 has no monitor rows.
+        let monitored = HashMap::from([(1, all()), (2, all()), (3, all()), (4, all())]);
+        let folders: Vec<(i64, String)> = library
+            .iter()
+            .map(|s| (s.id, s.folder_name.clone()))
+            .collect();
+        let scanned = missing_scan_folders(folders, &library, &tag_rows, &aired, &monitored);
+        assert_eq!(scanned, vec![(2, "Show 2".to_string())]);
+
+        // A file in a folder that is not scanned could not have changed
+        // its series' rows: the result matches a scan of every folder.
+        let full_disk: HashMap<i64, Vec<media::EpisodeFile>> =
+            (1..=5).map(|id| (id, vec![file(2, 2, Some(1))])).collect();
+        let scanned_disk: HashMap<i64, Vec<media::EpisodeFile>> = full_disk
+            .iter()
+            .filter(|(id, _)| scanned.iter().any(|(s, _)| s == *id))
+            .map(|(id, f)| (*id, f.clone()))
+            .collect();
+        let rows = |disk| {
+            build_missing_rows(&library, disk, &tag_rows, &aired, &monitored, "romaji")
+                .into_iter()
+                .map(|r| (r.series_id, r.slots.iter().map(|s| s.episode).collect()))
+                .collect::<Vec<(i64, Vec<i32>)>>()
+        };
+        assert_eq!(rows(&scanned_disk), rows(&full_disk));
+        assert_eq!(rows(&scanned_disk), vec![(2, vec![3])]);
+    }
+
     #[tokio::test]
     async fn page_renders_both_tabs_and_the_partial() {
         use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
@@ -767,7 +862,7 @@ mod tests {
         .await
         .0;
         assert!(html.contains("id=\"wanted-page\""), "full page rendered");
-        assert!(html.contains("Quality cutoff unmet"), "{html}");
+        assert!(html.contains("Quality Cutoff Unmet"), "{html}");
         assert!(
             html.contains("id=\"wanted-isearch-modal\""),
             "the interactive search modal ships with the page"
@@ -818,8 +913,10 @@ mod tests {
             "{partial}"
         );
         assert!(partial.contains("data-wanted-isearch=\"1\""), "{partial}");
+        // They are icon buttons, named by their tooltips.
         assert!(
-            partial.contains(">Auto search<") && partial.contains(">Interactive<"),
+            partial.contains("title=\"Auto search\"")
+                && partial.contains("title=\"Interactive search\""),
             "{partial}"
         );
         let cutoff = page(

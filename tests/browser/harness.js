@@ -27,6 +27,15 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const hostBinary =
   process.env.RYOKAN_E2E_HOST || path.join(repoRoot, 'target', 'debug', 'ryokan-e2e-host');
 
+/**
+ * The fixture host's data folder: where a test puts what the app reads
+ * off the disk (a theme of its own, in `themes/`). Under `target/`, so
+ * it is on disk, out of the checkout's own `data/`, and cleared with
+ * the build. Every worker's host shares it, so a test names its files
+ * for itself.
+ */
+export const dataDir = path.join(repoRoot, 'target', 'browser-e2e-data');
+
 /** Start the fixture host and resolve once it has printed its control URL. */
 function startHost() {
   if (!fs.existsSync(hostBinary)) {
@@ -37,7 +46,16 @@ function startHost() {
   }
   // stdin stays open and unused: the host exits when it closes, so it
   // cannot outlive this process. stderr passes through for RUST_LOG.
-  const child = spawn(hostBinary, [], { cwd: repoRoot, stdio: ['pipe', 'pipe', 'inherit'] });
+  // A key of its own: without one the host reads, or creates, the
+  // checkout's `data/.ryokan-key` the first time a seed encrypts
+  // something (the linked account's token).
+  fs.mkdirSync(dataDir, { recursive: true });
+  const env = {
+    ...process.env,
+    RYOKAN_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    RYOKAN_DATA_DIR: dataDir,
+  };
+  const child = spawn(hostBinary, [], { cwd: repoRoot, env, stdio: ['pipe', 'pipe', 'inherit'] });
   return new Promise((resolve, reject) => {
     const lines = createInterface({ input: child.stdout });
     child.once('error', reject);
@@ -80,9 +98,11 @@ class App {
    * Seed a row through the model function the app itself uses.
    * Kinds: series {anilist_id, title}, episode_monitored {series_id,
    * episode, monitored}, indexer {name, api_key?}, download_client {name,
-   * is_default}, custom_format {name}, group {name}, config_default,
-   * config_distinct,
-   * grab {hash, name, series_id, episodes, batch}.
+   * is_default}, custom_format {name}, group {name}, external_account
+   * (a linked AniList account), config_default, config_distinct,
+   * grab {hash, name, series_id, episodes, batch},
+   * import_review (a finished Library Import preview of three series;
+   * resolves to its id for `/library/import?session=<id>`).
    * Resolves to the new row's id where there is one.
    */
   async seed(kind, fields = {}) {
@@ -351,6 +371,35 @@ export async function waitForPath(page, expectedPath, timeout = 5000) {
       );
     }
     await page.waitForTimeout(100);
+  }
+}
+
+/**
+ * Click the app sidebar's link for `href` and wait for the URL's path
+ * to become `expectedPath`. At drawer widths (900px and below) the
+ * sidebar is closed until the top bar's menu button opens it, so that
+ * click comes first. `href` also matches an entry that adds a query
+ * to it: '/downloads' finds Queue (`/downloads?tab=queue`).
+ */
+export async function clickSidebarLink(page, href, expectedPath) {
+  const toggle = page.locator('[data-sidebar-toggle]').first();
+  if (await toggle.isVisible()) {
+    await withMessage(toggle.click(), 'open the sidebar drawer');
+    await withMessage(
+      page.locator('#app-sidebar.is-open').waitFor({ state: 'visible', timeout: 5000 }),
+      'sidebar drawer open',
+    );
+  }
+  const link = page
+    .locator(`#app-sidebar a[href="${href}"], #app-sidebar a[href^="${href}?"]`)
+    .first();
+  await withMessage(link.waitFor({ state: 'attached', timeout: 5000 }), `sidebar link ${href}`);
+  await withMessage(link.click(), `click ${href}`);
+  await waitForPath(page, expectedPath, 5000);
+  // A link to another tab of the page already open changes the query
+  // and not the path, so the wait above returned at once.
+  if (href.includes('?')) {
+    await waitForJsTruthy(page, `location.pathname + location.search === ${JSON.stringify(href)}`, 5000);
   }
 }
 

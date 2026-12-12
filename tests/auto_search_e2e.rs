@@ -222,6 +222,234 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
     unset_nyaa_base();
 }
 
+/// A page of two releases, for the compressed-response tests.
+fn two_release_page() -> String {
+    nyaa_results_page(&format!(
+        "{}{}",
+        nyaa_row(
+            "1111111111111111111111111111111111111111",
+            101,
+            "[SubsPlease] Wire Show - 05 (1080p) [ABCD1234].mkv",
+            "1.4 GiB",
+            50,
+        ),
+        nyaa_row(
+            "2222222222222222222222222222222222222222",
+            102,
+            "[Group] Wire Show (01-12) [BD 1080p x265] [Batch]",
+            "8.2 GiB",
+            9,
+        ),
+    ))
+}
+
+/// What a search found, in the fields a caller reads, one line a release.
+fn release_summary(results: &[ryokan::services::nyaa::SearchResult]) -> Vec<String> {
+    results
+        .iter()
+        .map(|r| {
+            format!(
+                "{:?}",
+                (
+                    &r.title,
+                    &r.info_hash,
+                    &r.group,
+                    &r.quality_label,
+                    r.is_batch,
+                    r.score,
+                    r.size_bytes,
+                    &r.torrent,
+                )
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_gzip_encoded_results_page_reads_the_same_as_a_plain_one() {
+    use std::io::Write;
+    let _gate = ENV_LOCK.lock().await;
+    let page = two_release_page();
+    let opts = ryokan::services::nyaa::SearchOptions {
+        query: "wire show".into(),
+        category: "1_2".into(),
+        ..Default::default()
+    };
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(page.clone()))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let plain = ryokan::services::nyaa::search(&opts, 1)
+        .await
+        .expect("plain page");
+
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(page.as_bytes()).unwrap();
+    let compressed = enc.finish().unwrap();
+    assert!(compressed.len() < page.len());
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Encoding", "gzip")
+                .insert_header("Content-Type", "text/html; charset=utf-8")
+                .set_body_bytes(compressed),
+        )
+        .mount(&server)
+        .await;
+    let gzipped = ryokan::services::nyaa::search(&opts, 1)
+        .await
+        .expect("gzip page");
+
+    assert_eq!(plain.results.len(), 2);
+    assert_eq!(
+        release_summary(&gzipped.results),
+        release_summary(&plain.results)
+    );
+
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_nyaa_search_asks_for_gzip() {
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(two_release_page()))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let opts = ryokan::services::nyaa::SearchOptions {
+        query: "wire show".into(),
+        ..Default::default()
+    };
+    ryokan::services::nyaa::search(&opts, 1).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let accept = requests[0]
+        .headers
+        .get("accept-encoding")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        accept.split(',').any(|e| e.trim() == "gzip"),
+        "Accept-Encoding: {accept:?}"
+    );
+
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn an_interactive_search_during_a_nyaa_outage_is_reported_and_not_cached() {
+    // The same outage at the handler, with Nyaa as the only source:
+    // the modal is told Nyaa could not be searched, an API caller gets
+    // the upstream error, and the empty list stays out of the 5-minute
+    // cache. The indexer half of this (and a source that fails beside
+    // one that answers) is in the handler tests, where no Nyaa seam is
+    // needed.
+    use axum::extract::{Path, Query, State};
+    use ryokan::handlers::library::search::interactive_search_episode;
+    use ryokan::services::interactive_search_cache::{self, Key};
+
+    async fn body_text(response: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let state = build_state().await;
+    let series_id = ryokan::test_support::seed_series(&state.db, 1098, "Nyaa Outage Show").await;
+    ryokan::models::metadata_cache::upsert(
+        &state.db,
+        series_id,
+        1098,
+        None,
+        &detail_for(1098, "Nyaa Outage Show"),
+    )
+    .await
+    .unwrap();
+
+    let response = interactive_search_episode(
+        State(state.clone()),
+        axum_htmx::HxRequest(true),
+        Query(Default::default()),
+        Path((series_id, 1)),
+    )
+    .await
+    .expect("the modal gets a page fragment");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let html = body_text(response).await;
+    assert!(html.contains("Nyaa could not be searched."), "{html}");
+    assert!(
+        html.contains(
+            "Nyaa request failed: HTTP 503 Service Unavailable. \
+             This is not an empty result: close this and search again in a moment."
+        ),
+        "{html}"
+    );
+    assert!(!html.contains("No results found"), "{html}");
+    assert!(
+        interactive_search_cache::get(&state.interactive_search_cache, Key::Episode(series_id, 1))
+            .is_none(),
+        "an outage's empty list is not cached"
+    );
+
+    let (status, body) = interactive_search_episode(
+        State(state.clone()),
+        axum_htmx::HxRequest(false),
+        Query(Default::default()),
+        Path((series_id, 1)),
+    )
+    .await
+    .expect_err("an API caller gets an error status");
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(body, "Nyaa request failed: HTTP 503 Service Unavailable");
+
+    // Nyaa answers again, with nothing: the plain empty state, cached.
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&server)
+        .await;
+    let response = interactive_search_episode(
+        State(state.clone()),
+        axum_htmx::HxRequest(true),
+        Query(Default::default()),
+        Path((series_id, 1)),
+    )
+    .await
+    .expect("the modal gets a page fragment");
+    let html = body_text(response).await;
+    assert!(html.contains("No results found."), "{html}");
+    assert!(!html.contains("could not be searched"), "{html}");
+    assert!(
+        interactive_search_cache::get(&state.interactive_search_cache, Key::Episode(series_id, 1))
+            .is_some()
+    );
+
+    unset_nyaa_base();
+}
+
 #[tokio::test]
 async fn find_all_for_target_returns_matching_release_from_nyaa() {
     // Smallest happy-path case: one Nyaa row with a title that shares
@@ -289,7 +517,7 @@ async fn find_all_for_target_returns_matching_release_from_nyaa() {
     let confidence = r
         .score_breakdown
         .iter()
-        .find(|c| c.label == "Title Match Confidence")
+        .find(|c| c.label == "Title match confidence")
         .expect("breakdown always lists the confidence line");
     assert_eq!(confidence.delta, 0);
     assert!(
@@ -833,6 +1061,177 @@ async fn find_all_for_target_dedups_same_info_hash_across_query_passes() {
         1,
         "duplicate info_hash across queries must collapse to one candidate: {matching:?}"
     );
+
+    unset_nyaa_base();
+}
+
+/// Answers after `delay` and notes when each request arrived.
+struct Timed {
+    arrivals: std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    body: String,
+    delay: std::time::Duration,
+}
+
+impl wiremock::Respond for Timed {
+    fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+        self.arrivals
+            .lock()
+            .unwrap()
+            .push(std::time::Instant::now());
+        ResponseTemplate::new(200)
+            .set_body_string(self.body.clone())
+            .set_delay(self.delay)
+    }
+}
+
+#[tokio::test]
+async fn nyaa_and_the_indexers_are_searched_at_the_same_time() {
+    // Each half of a query phase used to wait for the other: the
+    // indexers were asked only once every Nyaa answer was in. Nyaa
+    // answers after `NYAA_DELAY` here, so an indexer request that
+    // arrives sooner than that after the first Nyaa request was sent
+    // while Nyaa was still answering. Both the interactive collector
+    // (`find_all_for_target`) and the automatic one
+    // (`find_best_for_target`) are checked, and both sources' releases
+    // still come back.
+    use ryokan::services::auto_search::find_best_for_target;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    const NYAA_DELAY: Duration = Duration::from_millis(500);
+
+    let _gate = ENV_LOCK.lock().await;
+    let nyaa = MockServer::start().await;
+    let nyaa_arrivals = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Timed {
+            arrivals: nyaa_arrivals.clone(),
+            body: nyaa_results_page(&nyaa_row(
+                "6666666666666666666666666666666666666666",
+                600,
+                "[Group] Overlap Show - 07 (1080p).mkv",
+                "1.0 GiB",
+                50,
+            )),
+            delay: NYAA_DELAY,
+        })
+        .mount(&nyaa)
+        .await;
+    set_nyaa_base(&nyaa.uri());
+
+    let torznab = MockServer::start().await;
+    let torznab_arrivals = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(Timed {
+            arrivals: torznab_arrivals.clone(),
+            body: r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<item>
+  <title>[Other] Overlap Show - 07 (1080p).mkv</title>
+  <guid>g-overlap</guid>
+  <enclosure url="http://server/dl/overlap" length="1000000000" type="application/x-bittorrent"/>
+  <torznab:attr name="seeders" value="40"/>
+  <torznab:attr name="leechers" value="0"/>
+  <torznab:attr name="infohash" value="7777777777777777777777777777777777777777"/>
+  <torznab:attr name="category" value="5070"/>
+</item>
+</channel>
+</rss>"#
+                .to_string(),
+            delay: Duration::from_millis(10),
+        })
+        .mount(&torznab)
+        .await;
+
+    let state = build_state().await;
+    let row = ryokan::models::indexers::Indexer {
+        id: 9101,
+        name: "overlap-indexer".to_string(),
+        kind: ryokan::models::indexers::KIND_TORZNAB.to_string(),
+        url: format!("{}/api", torznab.uri()),
+        api_key: "k".to_string(),
+        priority: 25,
+        enabled: true,
+        is_private_tracker: false,
+        seed_ratio: None,
+        seed_time_minutes: None,
+        min_seeders: 0,
+        request_timeout_secs: Some(5),
+        download_client_id: None,
+        rss_enabled: false,
+        rss_last_polled_at: None,
+        rss_last_poll_error: String::new(),
+        rss_last_item_count: 0,
+        categories: String::new(),
+        caps_json: String::new(),
+        caps_refreshed_at: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let indexer = ryokan::services::indexers::torznab::TorznabIndexer::from_row_arc(&row)
+        .expect("indexer must build");
+    *state.indexers.write().await = Arc::new(vec![indexer]);
+
+    let detail = detail_for(1106, "Overlap Show");
+    let cfg = default_config();
+    let target = SearchTarget::Episode(7);
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let first_gap = |nyaa: &Mutex<Vec<Instant>>, torznab: &Mutex<Vec<Instant>>| {
+        let nyaa_first = *nyaa.lock().unwrap().first().expect("Nyaa was asked");
+        let torznab_first = *torznab
+            .lock()
+            .unwrap()
+            .first()
+            .expect("the indexer was asked");
+        torznab_first.saturating_duration_since(nyaa_first)
+    };
+
+    let results = find_all_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &target,
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let gap = first_gap(&nyaa_arrivals, &torznab_arrivals);
+    assert!(
+        gap < NYAA_DELAY,
+        "interactive: the indexer was asked {gap:?} after Nyaa, so it waited for Nyaa's answers"
+    );
+    assert!(
+        results.iter().any(|r| r.info_hash.starts_with("6666")),
+        "{results:?}"
+    );
+    assert!(
+        results.iter().any(|r| r.info_hash.starts_with("7777")),
+        "{results:?}"
+    );
+
+    nyaa_arrivals.lock().unwrap().clear();
+    torznab_arrivals.lock().unwrap().clear();
+    let best = find_best_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &target,
+        true,
+        false,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let gap = first_gap(&nyaa_arrivals, &torznab_arrivals);
+    assert!(
+        gap < NYAA_DELAY,
+        "automatic: the indexer was asked {gap:?} after Nyaa, so it waited for Nyaa's answers"
+    );
+    assert!(best.is_some(), "a release still wins");
 
     unset_nyaa_base();
 }
@@ -2611,7 +3010,7 @@ async fn find_all_for_target_labels_a_rival_and_drops_one_its_names_give_away() 
         results[1]
             .score_breakdown
             .iter()
-            .any(|p| p.label == "Franchise Identity" && p.delta < 0),
+            .any(|p| p.label == "Franchise identity" && p.delta < 0),
         "{:?}",
         results[1].score_breakdown
     );
@@ -2694,6 +3093,453 @@ async fn find_all_for_target_queries_a_split_part_by_its_absolute_number() {
         vec!["[Erai-raws] Steel Ball Run - 07 [1080p NF WEB-DL AVC AAC]"],
         "{titles:?}"
     );
+
+    unset_nyaa_base();
+}
+
+// ─── #330: the release group filter ─────────────────────────────
+
+/// Two releases of episode 3: `[Other]` with far more seeders (it scores
+/// higher with no group preference), `[Group]` with one.
+async fn group_filter_fixture(anilist_id: i64, only_groups: &str) -> (MockServer, AppState) {
+    let server = MockServer::start().await;
+    let mut rows = String::new();
+    rows.push_str(&nyaa_row(
+        "a330a330a330a330a330a330a330a330a330a330",
+        330,
+        "[Other] Filter Show - 03 (1080p).mkv",
+        "1.0 GiB",
+        500,
+    ));
+    rows.push_str(&nyaa_row(
+        "b330b330b330b330b330b330b330b330b330b330",
+        331,
+        "[Group] Filter Show - 03 (1080p).mkv",
+        "1.0 GiB",
+        1,
+    ));
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    ryokan::test_support::seed_series(&state.db, anilist_id, "Filter Show").await;
+    sqlx::query("UPDATE series SET only_groups = ? WHERE anilist_id = ?")
+        .bind(only_groups)
+        .bind(anilist_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    (server, state)
+}
+
+#[tokio::test]
+async fn auto_search_takes_only_a_group_the_series_filter_allows() {
+    let _gate = ENV_LOCK.lock().await;
+    let (_server, state) = group_filter_fixture(3301, "Group").await;
+    let detail = detail_for(3301, "Filter Show");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let (best, diag) = ryokan::services::auto_search::find_best_for_target_with_diag(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Episode(3),
+        false,
+        false,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let best = best.expect("the allowed group's release is picked");
+    assert_eq!(best.group, "Group", "the higher-scoring [Other] is refused");
+    assert_eq!(
+        diag.outside_group_filter,
+        vec![(
+            "[Other] Filter Show - 03 (1080p).mkv".to_string(),
+            "Group not in the group filter: Other".to_string()
+        )]
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn auto_search_reports_releases_the_group_filter_refused() {
+    let _gate = ENV_LOCK.lock().await;
+    // The strict global list names neither group: nothing is grabbed,
+    // and the report says why.
+    let (_server, state) = group_filter_fixture(3302, "").await;
+    let detail = detail_for(3302, "Filter Show");
+    let cfg = Config {
+        preferred_groups: "SubsPlease".into(),
+        strict_preferred_groups: true,
+        ..default_config()
+    };
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let (best, diag) = ryokan::services::auto_search::find_best_for_target_with_diag(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Episode(3),
+        false,
+        false,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert!(best.is_none(), "got {best:?}");
+    assert_eq!(diag.outside_group_filter.len(), 2, "{diag:?}");
+    let message = diag.describe("release").expect("a report line");
+    assert!(
+        message.contains("2 release(s) came from a group the group filter leaves out"),
+        "{message}"
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn interactive_search_lists_refused_groups_below_the_rest() {
+    let _gate = ENV_LOCK.lock().await;
+    let (_server, state) = group_filter_fixture(3303, "Group").await;
+    let detail = detail_for(3303, "Filter Show");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let results = find_all_for_target(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Episode(3),
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let groups: Vec<&str> = results.iter().map(|r| r.group.as_str()).collect();
+    assert_eq!(
+        groups,
+        ["Group", "Other"],
+        "both listed, the refused one last: {results:?}"
+    );
+    assert!(
+        results[1].score > results[0].score,
+        "the order is the filter's, not the score's"
+    );
+    unset_nyaa_base();
+}
+
+/// A Nyaa page whose every query answers `rows`, plus the series row with
+/// `only_groups`.
+async fn mock_every_query(
+    rows: &str,
+    anilist_id: i64,
+    title: &str,
+    only_groups: &str,
+) -> (MockServer, AppState) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(rows)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    ryokan::test_support::seed_series(&state.db, anilist_id, title).await;
+    sqlx::query("UPDATE series SET only_groups = ? WHERE anilist_id = ?")
+        .bind(only_groups)
+        .bind(anilist_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    (server, state)
+}
+
+#[tokio::test]
+async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
+    // The BD probe runs only when no BluRay candidate was found. An
+    // unlisted group's BluRay used to count, so the probe that finds the
+    // allowed group's BluRay never ran.
+    let _gate = ENV_LOCK.lock().await;
+    let (server, state) = mock_every_query(
+        &nyaa_row(
+            "c330c330c330c330c330c330c330c330c330c330",
+            340,
+            "[Other] Probe Show - 03 (BluRay 1080p).mkv",
+            "1.0 GiB",
+            500,
+        ),
+        3310,
+        "Probe Show",
+        "Judas",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(query_param("q", "Probe Show bluray"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(nyaa_results_page(&nyaa_row(
+                "d330d330d330d330d330d330d330d330d330d330",
+                341,
+                "[Judas] Probe Show - 03 (BluRay 1080p).mkv",
+                "1.0 GiB",
+                5,
+            ))),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let detail = detail_for(3310, "Probe Show");
+    let cfg = Config {
+        finished_series_quality: "prefer_bd".into(),
+        ..default_config()
+    };
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let best = ryokan::services::auto_search::find_best_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Episode(3),
+        false,
+        false,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(
+        best.map(|b| b.group).as_deref(),
+        Some("Judas"),
+        "the probe ran and found the allowed group's BluRay"
+    );
+    unset_nyaa_base();
+}
+
+fn two_packs() -> String {
+    let mut rows = nyaa_row(
+        "e330e330e330e330e330e330e330e330e330e330",
+        350,
+        "[Other] Pack Show 01-12 (1080p) [Batch]",
+        "12.0 GiB",
+        500,
+    );
+    rows.push_str(&nyaa_row(
+        "f330f330f330f330f330f330f330f330f330f330",
+        351,
+        "[Group] Pack Show 01-12 (1080p) [Batch]",
+        "12.0 GiB",
+        1,
+    ));
+    rows
+}
+
+#[tokio::test]
+async fn the_batch_auto_grab_takes_only_an_allowed_groups_pack() {
+    let _gate = ENV_LOCK.lock().await;
+    let (_server, state) = mock_every_query(&two_packs(), 3311, "Pack Show", "Group").await;
+    let detail = detail_for(3311, "Pack Show");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let (best, diag) = ryokan::services::auto_search::find_best_batch_for_target_with_diag(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(best.map(|b| b.group).as_deref(), Some("Group"));
+    assert_eq!(
+        diag.outside_group_filter,
+        vec![(
+            "[Other] Pack Show 01-12 (1080p) [Batch]".to_string(),
+            "Group not in the group filter: Other".to_string()
+        )]
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn the_interactive_batch_list_keeps_refused_packs_last() {
+    use ryokan::services::auto_search::{BatchList, collect_scored_batches_for_target};
+    let _gate = ENV_LOCK.lock().await;
+    let (_server, state) = mock_every_query(&two_packs(), 3312, "Pack Show", "Group").await;
+    let detail = detail_for(3312, "Pack Show");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let results = collect_scored_batches_for_target(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+        BatchList::Interactive,
+    )
+    .await;
+    let groups: Vec<&str> = results.iter().map(|r| r.group.as_str()).collect();
+    assert_eq!(groups, ["Group", "Other"], "{results:?}");
+    assert!(results[1].score > results[0].score);
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn the_episode_set_lists_refused_groups_last_within_each_episode() {
+    let _gate = ENV_LOCK.lock().await;
+    let (_server, state) = group_filter_fixture(3313, "Group").await;
+    let detail = detail_for(3313, "Filter Show");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let hits = ryokan::services::auto_search::find_all_for_episodes(
+        &state.db,
+        &detail,
+        &default_config(),
+        &[3],
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let groups: Vec<&str> = hits.iter().map(|h| h.result.group.as_str()).collect();
+    assert_eq!(groups, ["Group", "Other"], "{hits:?}");
+    assert!(hits[1].result.score > hits[0].result.score);
+    unset_nyaa_base();
+}
+
+/// A torznab answer holding one release.
+fn torznab_feed(title: &str, info_hash: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<item>
+  <title>{title}</title>
+  <guid>guid-{info_hash}</guid>
+  <enclosure url="https://tracker.test/dl/{info_hash}.torrent" length="2000000000" type="application/x-bittorrent"/>
+  <torznab:attr name="seeders" value="20"/>
+  <torznab:attr name="leechers" value="2"/>
+  <torznab:attr name="infohash" value="{info_hash}"/>
+  <torznab:attr name="category" value="5070"/>
+</item>
+</channel>
+</rss>"#
+    )
+}
+
+#[tokio::test]
+async fn a_series_search_takes_no_upgrade_from_a_private_tracker_unless_the_series_allows_it() {
+    // The series' "Upgrades from private trackers" box was read by the
+    // daily upgrade search alone. The series page's search and the
+    // Wanted page's reach the same on-disk episodes through this
+    // handler, and replaced a file with a private tracker's release
+    // whatever the box said.
+    let _gate = ENV_LOCK.lock().await;
+    // Nyaa has nothing; the tracker has a BluRay of episode 1.
+    let nyaa = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&nyaa)
+        .await;
+    set_nyaa_base(&nyaa.uri());
+    let tracker = MockServer::start().await;
+    let hash = format!("{:040x}", 0x9400a);
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(torznab_feed(
+            "[Group] Tracker Show - 01 [BD 1080p].mkv",
+            &hash,
+        )))
+        .mount(&tracker)
+        .await;
+
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, 9400, "Tracker Show").await;
+    // Episode 1 is on disk below the cutoff: an upgrade target.
+    let media_root = tempfile::tempdir().unwrap();
+    let folder = media_root.path().join("Tracker Show");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Tracker Show - 01 (720p) [WEB].mkv"), b"x").unwrap();
+    let cfg = Config {
+        media_root: media_root.path().to_string_lossy().into_owned(),
+        cutoff_source: "bluray".into(),
+        cutoff_resolution: "1080".into(),
+        ..default_config()
+    };
+    ryokan::models::config::save_config(&state.db, &cfg)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, true)
+        .await
+        .unwrap();
+    // The tracker: private, with a ratio of its own.
+    let tracker_url = format!("{}/api", tracker.uri());
+    let indexer_id = ryokan::models::indexers::insert(
+        &state.db,
+        ryokan::models::indexers::IndexerForm {
+            name: "Tracker",
+            kind: ryokan::models::indexers::KIND_TORZNAB,
+            url: &tracker_url,
+            api_key: "key",
+            priority: 25,
+            enabled: true,
+            is_private_tracker: true,
+            seed_ratio: Some(2.0),
+            seed_time_minutes: None,
+            min_seeders: 0,
+            request_timeout_secs: Some(5),
+            download_client_id: None,
+            rss_enabled: false,
+            categories: "",
+        },
+    )
+    .await
+    .unwrap();
+    ryokan::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
+    let client = install_recording_default_torrent_client(&state).await;
+    let search = || async {
+        let axum::response::Json(report) = auto_search_series(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(series_id),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await
+        .expect("series search");
+        report
+    };
+
+    // The box is off, as it is for a new series: the file stays.
+    let report = search().await;
+    assert!(
+        report.grabbed.is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert!(
+        report.skipped.iter().any(|s| s.contains("private tracker")),
+        "the report says why: {report:?}"
+    );
+    assert!(client.add_calls().is_empty());
+
+    // Ticked: the same search takes it, and the grab carries the
+    // tracker's seed rules like any grab from that indexer.
+    ryokan::models::series::update_allow_pt_upgrades(&state.db, series_id, true)
+        .await
+        .unwrap();
+    let report = search().await;
+    assert_eq!(
+        report.grabbed.len(),
+        1,
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    let row: (Option<i64>, bool) =
+        sqlx::query_as("SELECT indexer_id, respect_seed_rules FROM grabbed_torrents")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(row, (Some(indexer_id), true));
 
     unset_nyaa_base();
 }

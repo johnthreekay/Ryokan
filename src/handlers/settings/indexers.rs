@@ -31,15 +31,19 @@ use crate::services::logger;
 /// selected kind. Pre-this-helper the templates hardcoded the torznab
 /// hint and the JS `applyIndexerKindCopy` ran post-paint to swap it
 /// for newznab rows — visible flash on every Edit-on-newznab open.
-/// Keep these strings in lockstep with `INDEXER_KIND_COPY` in
-/// `static/js/settings.js`; the JS path still owns the live
-/// kind-flip case (user toggles the dropdown after the form is open).
-pub const TORZNAB_API_KEY_HINT: &str = "Sent in the request URL per torznab spec; appears in Prowlarr / Jackett access logs and any reverse-proxy logs in front of them. Find this key in Prowlarr Settings \u{2192} General (or Jackett's UI).";
-pub const NEWZNAB_API_KEY_HINT: &str = "Sent in the request URL per newznab spec; the same key Sonarr/Radarr/Prowlarr use against this indexer. For Prowlarr-fronted indexers, find it in Prowlarr Settings \u{2192} General; for direct-to-indexer setups, find it on the indexer's site (e.g. NZBGeek \u{2192} Profile \u{2192} API Key).";
+/// These are the only copy of the strings: each `<option>` of the
+/// Kind dropdown carries its kind's hint and placeholder as `data-`
+/// attributes ([`kind_options`],
+/// `partials/settings/indexers/kind_options.html`), and
+/// `applyIndexerKindCopy` in `static/js/settings.js` reads them from
+/// there when the user picks another kind. The script used to keep a
+/// second copy (`INDEXER_KIND_COPY`) in step with these by hand.
+pub const TORZNAB_API_KEY_HINT: &str =
+    "In Prowlarr under Settings \u{2192} General, or on Jackett's dashboard.";
+pub const NEWZNAB_API_KEY_HINT: &str = "In Prowlarr under Settings \u{2192} General, or from the indexer's own site when this is its address.";
 
 /// Map a kind string to the matching API-key hint text. Falls back
-/// to the torznab hint for unknown values (matches the JS
-/// `INDEXER_KIND_COPY[kind] || INDEXER_KIND_COPY.torznab` shape).
+/// to the torznab hint for unknown values.
 pub fn api_key_hint_for_kind(kind: &str) -> &'static str {
     match kind {
         KIND_NEWZNAB => NEWZNAB_API_KEY_HINT,
@@ -54,6 +58,27 @@ pub fn url_placeholder_for_kind(kind: &str) -> &'static str {
         KIND_NEWZNAB => "https://nzb.indexer.example/api",
         _ => "https://prowlarr.local/{N}/api",
     }
+}
+
+/// One entry of the form's Kind dropdown, with the copy the form shows
+/// while it is picked.
+pub struct IndexerKindOption {
+    pub value: &'static str,
+    /// The type's name in the list.
+    pub label: &'static str,
+    pub api_key_hint: &'static str,
+    pub url_placeholder: &'static str,
+}
+
+/// The Kind dropdown, in the order it is shown. Called from the
+/// template.
+pub fn kind_options() -> [IndexerKindOption; 2] {
+    [(KIND_TORZNAB, "Torznab"), (KIND_NEWZNAB, "Newznab")].map(|(value, label)| IndexerKindOption {
+        value,
+        label,
+        api_key_hint: api_key_hint_for_kind(value),
+        url_placeholder: url_placeholder_for_kind(value),
+    })
 }
 
 /// Section partial — the entire Indexers fieldset (catalog grid +
@@ -947,19 +972,11 @@ pub async fn settings_indexers_test_stateless(
     let categories = crate::services::indexers::rss_categories_for_library(&state.db).await;
     match crate::services::indexers::fetch_indexer_rss(&*indexer, &categories).await {
         Ok(items) => {
-            // ASCII-only message body. The HX-Trigger header is the
-            // transport, and HTTP headers carry no charset metadata.
-            // Non-ASCII bytes survive as raw bytes which htmx then
-            // interprets as Latin-1 when JSON-parsing the header
-            // value, producing mojibake (e.g. an em-dash's UTF-8
-            // bytes \xe2\x80\x94 render as `â\u{80}\u{94}` in the
-            // toast). The first-item title CAN carry arbitrary
-            // UTF-8 (groups put kanji in titles all the time) and
-            // will mojibake the same way; trade-off is accepting
-            // some title garbling vs dropping the title entirely
-            // since the user usually wants confirmation that
-            // SOMETHING is being parsed. ASCII-only on the prefix
-            // keeps the most-load-bearing words readable.
+            // The first item's title confirms that something is being
+            // parsed. Groups put kanji in titles all the time, and the
+            // `HX-Trigger` header is the transport, so the payload goes
+            // out escaped to ASCII (`responses::hx_trigger_value`). Sent
+            // as raw UTF-8, the title reached the toast as mojibake.
             let msg = if items.is_empty() {
                 "Connected. 0 items returned (try a real query to confirm grabs work).".to_string()
             } else {
@@ -986,17 +1003,16 @@ fn indexer_test_trigger(ok: bool, message: &str) -> Response {
     let payload = serde_json::json!({
         "ryokan-indexer-test-result": {
             "ok": ok,
-            "message": message,
+            "message": crate::handlers::responses::trigger_message(message),
         }
     });
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::OK;
+    // The message is a client's or an indexer's own text (an error, a
+    // release title), so it is escaped to ASCII for the header.
     resp.headers_mut().insert(
         "HX-Trigger",
-        payload
-            .to_string()
-            .parse()
-            .unwrap_or_else(|_| "ryokan-indexer-test-result".parse().unwrap()),
+        crate::handlers::responses::hx_trigger_value(&payload),
     );
     resp
 }
@@ -1111,6 +1127,25 @@ fn parse_optional_secs(raw: &Option<String>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_result_naming_a_japanese_title_reaches_the_toast_whole() {
+        // "First:" is the indexer's newest release, which for anime is
+        // often not ASCII. Raw UTF-8 in the header reached the toast as
+        // mojibake, and under `http` 1.6 the header fell back to a bare
+        // event name, so the toast said nothing.
+        let message = "Connected. 3 item(s). First: [SubsPlease] 葬送のフリーレン - 01";
+        let resp = indexer_test_trigger(true, message);
+        let header = resp
+            .headers()
+            .get("HX-Trigger")
+            .unwrap()
+            .to_str()
+            .expect("ASCII only");
+        let payload: serde_json::Value = serde_json::from_str(header).unwrap();
+        assert_eq!(payload["ryokan-indexer-test-result"]["ok"], true);
+        assert_eq!(payload["ryokan-indexer-test-result"]["message"], message);
+    }
 
     #[test]
     fn unsaved_indexers_under_test_do_not_share_a_cooldown() {
@@ -1987,5 +2022,58 @@ mod write_only_secret_tests {
             .await
             .unwrap();
         assert_eq!(key, "ix-secret-456");
+    }
+}
+
+#[cfg(test)]
+mod kind_copy_tests {
+    //! The API key hint and URL placeholder per kind have one home,
+    //! the helpers at the top of this file. Each option of the Kind
+    //! dropdown carries its kind's pair for the script to read when
+    //! the user picks the other kind.
+    use super::*;
+    use crate::test_support::{build_test_app_state, in_memory_pool};
+
+    #[tokio::test]
+    async fn the_add_form_puts_each_kinds_copy_on_its_option() {
+        let state = build_test_app_state(in_memory_pool().await, None);
+        let resp =
+            settings_indexers_add_form(State(state), Query(AddFormQuery { template: None })).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+
+        for option in kind_options() {
+            let start = html
+                .find(&format!("<option value=\"{}\"", option.value))
+                .unwrap_or_else(|| panic!("no option for {}", option.value));
+            let tag = &html[start..html[start..].find('>').unwrap() + start];
+            assert!(
+                tag.contains(&format!(
+                    "data-url-placeholder=\"{}\"",
+                    option.url_placeholder
+                )),
+                "{tag}"
+            );
+            assert!(tag.contains("data-api-key-hint=\""), "{tag}");
+            assert_eq!(
+                tag.contains(" selected"),
+                option.value == KIND_TORZNAB,
+                "{tag}"
+            );
+        }
+        // The hint is on the option escaped, and is the handler's own:
+        // a few words only each type's has.
+        assert!(NEWZNAB_API_KEY_HINT.contains("when this is its address"));
+        assert!(html.contains("when this is its address"));
+        assert!(TORZNAB_API_KEY_HINT.contains("on Jackett"));
+        assert!(html.contains("on Jackett"));
+
+        // A torrent's own settings are in the form for either type, and
+        // hidden only while the type is newznab; a blank form opens on
+        // torznab.
+        assert_eq!(html.matches("data-indexer-torrent-only").count(), 4);
+        assert_eq!(html.matches("data-indexer-torrent-only hidden").count(), 0);
     }
 }

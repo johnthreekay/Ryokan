@@ -1,0 +1,17 @@
+{# The theme, as far as a page can show it before any stylesheet has
+   arrived: which of the browser's own looks to use (scroll bars, form
+   controls), and the page's fill and text color. Included in every
+   `<head>` over the stylesheet links, with `theme_stylesheet.html`
+   under them. `theme` is `services::theme::current()`, which each of
+   those templates sets at its top.
+
+   The values are read out of the theme's own stylesheet
+   (`services::theme`), so nothing here restates a color; they are
+   checked to be plain colors before they reach this style element,
+   where escaping would not help. Without this block the page paints
+   white, or in the browser's own dark, until the stylesheets land. #}
+<meta name="color-scheme" content="{{ theme.scheme }}">
+<style>
+    html { background: {{ theme.bg }}; color: {{ theme.text }}; color-scheme: {{ theme.scheme }}; }
+    body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 15px; line-height: 1.5; }
+</style>

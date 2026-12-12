@@ -64,7 +64,7 @@ Here `/srv/media` holds two folders, `/srv/media/downloads` and `/srv/media/anim
 - Enter `/srv/media/anime` as the **Media Root Path**, during first-run setup or later under Settings → General.
 - Mount the same folder at the same path in your download client, and have the client save into `/srv/media/downloads`. Ryokan looks for a finished file at exactly the path the client reports.
 
-Keep downloads and the library in one mount like this. A hardlink only works inside a single mount, and with hardlinks an imported episode takes no extra space while the torrent keeps seeding. With two separate mounts Ryokan has to copy each file instead. See [Volume layout](docker.md#volume-layout).
+Keep downloads and the library in one mount like this. Ryokan can then hardlink, so an imported episode takes no extra space while the torrent keeps seeding. With two mounts it copies each file instead. See [Volume layout](docker.md#volume-layout).
 
 ## PUID and PGID
 
@@ -74,16 +74,20 @@ environment:
   - PGID=1000
 ```
 
-Ryokan runs as this user and group inside the container. Set them to the user that owns your media, so the files Ryokan writes have the same owner as the rest of your library. To find the values, run `id -u` and `id -g` as that user. On most systems both are 1000.
+Ryokan runs as this user and group inside the container. Set them to the user that owns your media. To find the values, run `id -u` and `id -g` as that user. On most systems both are 1000.
 
 Other containers that follow the [linuxserver.io convention](https://docs.linuxserver.io/general/understanding-puid-and-pgid/) use the same two variables. Give them the same values.
 
-!!! warning "Ryokan does not change the owner of your media"
+!!! note "Ryokan does not change the owner of your media"
     On start, the container takes ownership of its own data folder (`/data`) and nothing else. Your downloads and library folders must already be writable by the user you set here.
+
+To start the container as that user directly, with no root step, see [Running without root](docker.md#running-without-root).
 
 ## First-run setup
 
-The first time you open Ryokan it asks you to create an account. After that the setup page is closed.
+The first time you open Ryokan it asks you to create an account.
+
+A second page then asks where your library is, how finished downloads are placed in it, and for an optional media server. Click **Save and continue**, or **Skip for now** to do it later. If you skip it, Ryokan does not import finished downloads until you fill in the **Media root path** under **Settings → General** and turn on **Enable post-processing** there.
 
 If you forget the password, see [Reset auth](docker.md#reset-auth).
 
@@ -94,16 +98,16 @@ docker compose pull
 docker compose up -d
 ```
 
-Your data is in the volume and is kept. The database is upgraded automatically on start. See [Docker reference → Updating](docker.md#updating) for one command to avoid.
+Your data is kept in the volume. The database is upgraded automatically on start. See [Docker reference → Updating](docker.md#updating) for one command to avoid.
 
-## Where next
+## See also
 
-- **[Configuration](configuration.md)**: the Settings tabs.
-- **[Download clients](download-clients.md)**: setup notes for each client.
-- **[External accounts](external-accounts.md)**: link AniList or MAL.
-- **[Docker reference](docker.md)**: environment variables, reverse proxies and other details.
-- **[Build from source](from-source.md)**: run Ryokan without Docker.
+- [Configuration](configuration.md): the Settings sections.
+- [Download clients](download-clients.md): setup notes for each client.
+- [External accounts](external-accounts.md): link AniList or MAL.
+- [Docker reference](docker.md): environment variables, reverse proxies and other details.
+- [Build from source](from-source.md): run Ryokan without Docker.
 
 ---
 
-*Last updated: 2026-11-18.*
+*Page last edited: 2026-12-11.*

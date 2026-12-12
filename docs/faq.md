@@ -1,18 +1,20 @@
 # FAQ
 
+This page answers common questions about Ryokan: how it compares with Sonarr, what it manages, its API, and backups.
+
 ## How is this different from Sonarr?
 
-Sonarr is built for TV in general and supports anime as a special case. Ryokan only does anime. In practice:
+Sonarr treats anime as a special case of TV, while Ryokan only does anime.
 
-- **Batches.** Ryokan searches for a season pack with one search. Sonarr's anime mode searches every episode separately.
+- **Batches.** Ryokan finds a season pack with one search. Sonarr searches every episode separately.
 - **Release names.** Ryokan reads fansub and BluRay-pack naming, absolute episode numbers and revisions (v2) by default.
 - **Metadata.** Ryokan uses AniList, so seasons and titles match how anime is listed.
 - **[SeaDex](https://releases.moe).** Ryokan can prefer the releases SeaDex recommends.
-- **BluRay or WEB.** Ryokan looks at more than the release title to tell them apart, including the release group, the file itself, and whether the show is still airing.
+- **BluRay or WEB.** Ryokan tells them apart by the title and also by the release group, the file itself and whether the show is still airing.
 
 ## Is this a fork of Sonarr?
 
-No. Ryokan is written from scratch in Rust. It follows some Sonarr conventions on purpose, so that TRaSH-Guides Custom Formats and Seerr work with it.
+No. Ryokan is written from scratch in Rust. It follows some Sonarr conventions to better integrate with the existing *arr ecosystem.
 
 ## Can it manage manga, light novels, or webtoons?
 
@@ -20,54 +22,65 @@ No, only anime. They may come later.
 
 ## Can I run multiple Ryokan instances?
 
-Yes, but they know nothing about each other. Each has its own database and library. If two use the same AniList account, they share its rate limit and will hit it. See [Troubleshooting](troubleshooting.md#anilist-per-account-cooldown-stuck-past-60s).
+Yes, but each has its own database and library. If two use the same AniList account, they share its rate limit and will hit it. See [Troubleshooting](troubleshooting.md#anilist-per-account-cooldown-stuck-past-60s).
 
 To use one library from several machines, run one instance and reach it over your network.
 
 ## Is Ryokan multi-user?
 
-No, and there are no plans for it. Ryokan has one account. To share your library with other people, use Jellyfin, which has its own users, watch progress and parental controls.
+No, and there are no plans for it. To share your library with other people, use your media server. Jellyfin, Emby and Plex each have their own users, watch progress and parental controls.
 
 ## Can I use the API directly?
 
-Yes. The API documentation is at `/api-docs`, and the OpenAPI file at `/api-docs/openapi.json`. Both need you to be logged in.
+Yes. The API documentation is at `/api-docs`, and the OpenAPI file is at `/api-docs/openapi.json`. You need to be logged in to see either.
 
 There are three ways to authenticate:
 
 - **Your login session**, for the same endpoints the web UI uses.
 - **The Sonarr / Radarr API keys** from **Settings → Connections**, for the endpoints Seerr calls. Send the key in the `X-Api-Key` header or as `?apikey=`.
-- **Keys from Settings → API Keys**, for specific features. Currently that is the calendar feed at `/api/calendar.ics`. See [Calendar](calendar.md).
+- **Keys from Settings → API Keys**, for specific features. Send the key the same way. A **calendar** key reads the calendar feed at `/api/calendar.ics` (see [Calendar](calendar.md)). A **library:read** key and a **library:write** key are for the two library requests in [Checking for a series and adding it with a key](#checking-for-a-series-and-adding-it-with-a-key). An **admin** key does everything the others do. Every other endpoint needs your login session.
+
+### Checking for a series and adding it with a key
+
+Both requests take the series' AniList id as `anilist_id`, its MAL id as `mal_id`, or both.
+
+- `GET /api/library/contains?anilist_id=154587` tells you whether the series is in the library. Check `in_library` in the response. This needs a **library:read** key.
+- `POST /api/library/add` with the JSON body `{"anilist_id": 154587}` adds it. This needs a **library:write** key. To choose what's monitored, add `"monitor_mode"` with one of `all`, `future`, `missing`, `existing`, `future_seasons`, `sync` or `none`.
+
+Adding a series that's already in the library changes nothing and returns `"created": false`, so a script can send its whole list every time.
+
+If a MAL entry maps to two or more AniList entries, Ryokan refuses the add and lists them, so you can add the one you want by its `anilist_id`.
 
 ## Does Ryokan handle a file that holds two episodes?
 
-Yes. A release like `Title - 05-06` or `S01E05-E06` is imported as one file named with the range, and both episodes count as present. Deleting the file removes both.
+Yes. Ryokan imports a release like `Title - 05-06` or `S01E05-E06` as one file named with the range, and both episodes count as present. Deleting the file removes both.
 
-Such a file is only replaced by a release that covers both episodes.
+Only a release that covers both episodes will replace a file like that.
 
 ## Where do OVAs and specials go?
 
-A special that comes inside a batch for a TV series, such as `Show - OVA 01` or `Show - SP1`, goes into a `Specials` folder in the series folder and is named `S00E01` style. Jellyfin, Plex and Kodi all recognise that. It does not appear in the episode list.
+A special that comes inside a batch for a TV series, such as `Show - OVA 01` or `Show - SP1`, goes into a `Specials` folder in the series folder and is named `S00E01` style, which Jellyfin, Emby, Plex and Kodi recognize. It doesn't appear in the episode list.
 
-Automatic search and RSS do not grab specials for a TV series. Use interactive search when you want one.
+Automatic search and RSS don't grab specials for a TV series. Use interactive search when you want one.
 
 A series that is itself an OVA on AniList is treated like any other series.
 
 ## Can a .strm file stand in for an episode?
 
-Yes. A `.strm` file is a small text file containing a link to a stream, which Jellyfin, Emby and Kodi play in place of a video. Ryokan counts a `.strm` in the series folder as that episode, so the episode shows as present and is not searched for. Import Library picks them up too.
+Yes. A `.strm` file is a small text file containing a link to a stream, which Jellyfin, Emby and Kodi play in place of a video. Ryokan counts a `.strm` in the series folder as that episode, so it won't search for it. **Library → Library Import** picks them up too.
 
 Ryokan never opens the link. The series page shows **Stream link** where the file size would be.
 
-An upgrade replaces a `.strm` like any other file. To prevent that, turn off **Upgrades** on the series page.
+An upgrade replaces a `.strm` like any other file. To prevent that, open the series page, click **Edit** in the toolbar, untick **Automatic upgrades** and click **Save**.
 
 ## How do I back up?
 
-Use [System → Backup](system.md#backup). You can download a backup, save one to a folder, schedule them, and restore from one.
+Use [System → Backup](system.md#backup). From there you can download, save, schedule and restore backups.
 
 To back up the files yourself, stop Ryokan first and copy the whole data folder: `/srv/docker/ryokan` in the [quick start](quick-start.md), or the Docker volume otherwise. A copy taken while Ryokan is running can miss recent changes.
 
-The data folder contains a hidden `.ryokan-key` file. Keep it with the database. Without it you have to link your AniList and MyAnimeList accounts again.
+The data folder contains a hidden `.ryokan-key` file. Keep it with the database. Without it you have to link your AniList and MAL accounts again.
 
 ---
 
-*Last updated: 2026-08-29.*
+*Page last edited: 2026-12-11.*

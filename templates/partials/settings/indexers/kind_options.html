@@ -1,0 +1,12 @@
+{#- The options of an indexer form's Type list. The including
+    template sets `indexer_selected_kind` first.
+
+    Each option carries the API key hint and URL placeholder the form
+    shows while it is picked; `applyIndexerKindCopy` in settings.js
+    reads them when the user picks another kind, so the copy has one
+    home, `handlers/settings/indexers.rs`. -#}
+{% for k in crate::handlers::settings::indexers::kind_options() %}
+<option value="{{ k.value }}"{% if k.value == indexer_selected_kind %} selected{% endif %}
+        data-url-placeholder="{{ k.url_placeholder }}"
+        data-api-key-hint="{{ k.api_key_hint }}">{{ k.label }}</option>
+{% endfor %}

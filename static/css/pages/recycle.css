@@ -2,13 +2,6 @@
    .rss-table styling; this file covers the page chrome and pins the
    column layout so every date group lines up. */
 
-.recycle-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-}
-
 .recycle-summary {
     display: flex;
     flex-wrap: wrap;
@@ -39,11 +32,6 @@
 
 .recycle-summary-path code {
     font-size: 12px;
-}
-
-.recycle-summary > .btn {
-    flex: 0 0 auto;
-    margin-left: auto;
 }
 
 .recycle-filters {

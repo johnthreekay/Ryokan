@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use axum::{
     Json,
     extract::{Path, State},
-    http::HeaderValue,
     response::{IntoResponse, Response},
 };
 use axum_htmx::HxRequest;
@@ -659,21 +658,18 @@ pub async fn delete_episode_file(
 /// frontend listener in `static/js/series.js` (`ryokan-episode-deleted`)
 /// reads `event.detail` and runs the row update plus the toast.
 ///
-/// **ASCII-only payload, deliberately**. HTTP headers carry no charset
-/// metadata, so any non-ASCII byte round-trips as Latin-1 and either
-/// produces mojibake in the toast or — worse — makes htmx fail to
-/// parse the header value as JSON, in which case the `CustomEvent`
-/// never fires and the JS listener never runs (file deletes silently
-/// without the row stamp or toast). Same constraint as the indexer /
-/// DC test handlers; recorded in the `feedback_hx_trigger_ascii_only`
-/// memory. We **deliberately do NOT echo torrent names back** — group
-/// tags / show titles regularly contain em-dashes, kanji, or other
-/// non-ASCII; the count is enough for the toast wording. Errors from
-/// upstream services flow through `message`, so the helper sanitizes
-/// it to ASCII as a defensive step.
+/// **The header is ASCII, the message is not cut down to it.** HTTP
+/// headers carry no charset, so a non-ASCII byte reaches htmx as
+/// Latin-1: mojibake in the toast, or a header htmx cannot parse as
+/// JSON, in which case the `CustomEvent` never fires (the file is
+/// deleted with no row stamp and no toast). The payload therefore goes
+/// out through `responses::hx_trigger_value`, which escapes it to ASCII
+/// and gives the listener the text as written. Errors from the recycle
+/// bin name paths, which used to arrive with every kana and kanji
+/// turned into `?`. We still **do not echo torrent names back**: the
+/// count is enough for the toast wording.
 /// `recycle_entry_id` is the 8-hex recycle bin entry when the file was
-/// recycled (#123); the page's toast turns it into a one-click Undo. It
-/// is always ASCII, so it can't break the header-safety argument below.
+/// recycled (#123); the page's toast turns it into a one-click Undo.
 /// `episode_numbers` lists every episode the deleted file held (issue
 /// #246), so the page can stamp each row; it is the requested episode
 /// alone on an error.
@@ -685,36 +681,26 @@ fn episode_delete_trigger(
     message: &str,
     recycle_entry_id: Option<&str>,
 ) -> Response {
-    let safe_message: String = message
-        .chars()
-        .map(|c| if c.is_ascii() { c } else { '?' })
-        .collect();
     let payload = serde_json::json!({
         "ryokan-episode-deleted": {
             "ok": ok,
             "episode_number": episode_number,
             "episode_numbers": episode_numbers,
-            "message": safe_message,
+            "message": crate::handlers::responses::trigger_message(message),
             "recycle_entry_id": recycle_entry_id,
         }
     });
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = status;
-    // The parse can't actually fail: `safe_message` is ASCII-only by
-    // construction (the `c.is_ascii()` filter above), `episode_number`
-    // serializes to an integer literal, `ok` to a bool literal — so
-    // the resulting JSON is guaranteed to be valid HTTP-header bytes.
-    // `.expect()` is honest about that contract; the prior fallback
-    // (degrade to bare event-name) silently produced an `event.detail
-    // = "ryokan-episode-deleted"` *string* on the JS side, and the
-    // listener would land in its error branch with "Unknown error"
-    // copy. Better to crash loudly than to ship a parse-failure path
-    // that's reachable by no real input.
-    let header_value: HeaderValue = payload
-        .to_string()
-        .parse()
-        .expect("ASCII-sanitized JSON must parse as a HeaderValue");
-    resp.headers_mut().insert("HX-Trigger", header_value);
+    // Never a bare event name as a fallback: that gave the listener
+    // `event.detail = "ryokan-episode-deleted"`, a string, and it landed
+    // in its error branch with "Unknown error". The escaped payload is
+    // a header value whatever the message holds (a file name with a
+    // DEL in it used to panic the parse that stood here).
+    resp.headers_mut().insert(
+        "HX-Trigger",
+        crate::handlers::responses::hx_trigger_value(&payload),
+    );
     resp
 }
 
@@ -1087,6 +1073,19 @@ pub async fn episode_download_progress(
     State(state): State<AppState>,
     Path(request_id): Path<i64>,
 ) -> Result<Json<Vec<EpisodeProgress>>, (axum::http::StatusCode, String)> {
+    download_progress_within(
+        state,
+        request_id,
+        crate::handlers::downloads::QUEUE_LIST_TIMEOUT,
+    )
+    .await
+}
+
+async fn download_progress_within(
+    state: AppState,
+    request_id: i64,
+    client_limit: std::time::Duration,
+) -> Result<Json<Vec<EpisodeProgress>>, (axum::http::StatusCode, String)> {
     let tracked = resolve_tracked_series(&state.db, request_id)
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1095,7 +1094,7 @@ pub async fn episode_download_progress(
             "Series not in library".to_string(),
         ))?;
 
-    let pending = crate::models::grabbed_torrents::get_all_pending(&state.db)
+    let mut pending = crate::models::grabbed_torrents::get_all_pending(&state.db)
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // Imported grabs whose item Ryokan has not seen leave the client
@@ -1103,7 +1102,7 @@ pub async fn episode_download_progress(
     // the library, and the row describes what the client still holds,
     // so the series page can say "seeding" or "paused" next to the
     // quality tag. Filtered to this series below, like `pending`.
-    let seeding = crate::models::grabbed_torrents::list_imported_in_client(&state.db)
+    let mut seeding = crate::models::grabbed_torrents::list_imported_in_client(&state.db)
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -1116,45 +1115,6 @@ pub async fn episode_download_progress(
         crate::models::grabbed_torrents::get_series_routes_for_grabs(&state.db, &grab_ids)
             .await
             .unwrap_or_default();
-
-    // Fetch list_scoped from EVERY configured client and merge. The
-    // pre-fix code called `state.default_download_client()` which
-    // returns the torrent default specifically — fine for BT-only
-    // setups but wrong as soon as SAB enters the picture, since SAB
-    // grabs land on the usenet default and their `nzo_id` hashes
-    // never appear in qBit's `list_scoped`. Symptom: SAB grabs got
-    // marked "Torrent removed in download client" at the 30s stale
-    // mark even when the SAB job was happily completing.
-    //
-    // Fetching from all clients is cheap (one HTTP call per client
-    // per poll, typical homelab has 1-2 clients) and the merge
-    // doesn't collide because BT v1 infohashes (40-char hex) and
-    // SAB nzo_ids (SABnzbd_nzo_*) share no namespace.
-    let pool = state.download_clients.read().await.clone();
-    if pool.clients.is_empty() {
-        return Ok(Json(Vec::new()));
-    }
-    let mut all_torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
-    let mut failed_clients: HashSet<i64> = HashSet::new();
-    for (client_id, client) in pool.clients.iter() {
-        match client.list_scoped().await {
-            Ok(t) => all_torrents.extend(t),
-            Err(err) => {
-                // One client unreachable shouldn't blank the progress
-                // surface for grabs on other clients. Log + continue.
-                failed_clients.insert(*client_id);
-                tracing::debug!(
-                    "episode-progress poll: list_scoped failed for client #{}: {}",
-                    client_id,
-                    err
-                );
-            }
-        }
-    }
-    let by_hash: HashMap<String, &crate::services::download_client::DownloadItem> = all_torrents
-        .iter()
-        .map(|t| (t.hash.to_lowercase(), t))
-        .collect();
 
     // A grab's episodes on *this* series: its sibling routes when
     // auto-expand wrote any (a batch pack can span series), else its
@@ -1170,6 +1130,81 @@ pub async fn episode_download_progress(
             _ => Vec::new(),
         }
     };
+
+    // Only this series' grabs are reported or reconciled below, so the
+    // other series' grabs never cost a client listing: the page polls
+    // this on every view, and listing five clients for a series with
+    // nothing downloading took over 100 ms.
+    pending.retain(|g| !episodes_for(g).is_empty());
+    seeding.retain(|g| !episodes_for(g).is_empty());
+    if pending.is_empty() && seeding.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+
+    // List the clients these grabs were sent to, all at once, and merge.
+    // A grab with no stamped client, or one whose client row is gone,
+    // could be in any of them, so it still has every client listed (and
+    // waits for a fully clean poll before it is reconciled, below). The
+    // merge doesn't collide because BT v1 infohashes (40-char hex) and
+    // SAB nzo_ids (SABnzbd_nzo_*) share no namespace. Listing the
+    // torrent default alone used to mark SAB grabs "Torrent removed in
+    // download client" while the SAB job was completing.
+    let pool = state.download_clients.read().await.clone();
+    if pool.clients.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let any_unresolved = pending.iter().chain(seeding.iter()).any(|g| {
+        !g.download_client_id
+            .is_some_and(|id| pool.clients.contains_key(&id))
+    });
+    let to_list: Vec<(
+        i64,
+        &std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
+    )> = if any_unresolved {
+        pool.clients.iter().map(|(id, c)| (*id, c)).collect()
+    } else {
+        let ids: HashSet<i64> = pending
+            .iter()
+            .chain(seeding.iter())
+            .filter_map(|g| g.download_client_id)
+            .collect();
+        pool.clients
+            .iter()
+            .filter(|(id, _)| ids.contains(id))
+            .map(|(id, c)| (*id, c))
+            .collect()
+    };
+    // Each client within `client_limit`: one that does not answer in
+    // time is a failed listing, so its grabs are not reconciled below.
+    let listings =
+        futures_util::future::join_all(to_list.into_iter().map(|(id, client)| async move {
+            let listing = tokio::time::timeout(client_limit, client.list_scoped())
+                .await
+                .unwrap_or_else(|_| Err("no answer in time".to_string()));
+            (id, listing)
+        }))
+        .await;
+    let mut all_torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
+    let mut failed_clients: HashSet<i64> = HashSet::new();
+    for (client_id, listing) in listings {
+        match listing {
+            Ok(t) => all_torrents.extend(t),
+            Err(err) => {
+                // One client unreachable shouldn't blank the progress
+                // surface for grabs on other clients. Log + continue.
+                failed_clients.insert(client_id);
+                tracing::debug!(
+                    "episode-progress poll: list_scoped failed for client #{}: {}",
+                    client_id,
+                    err
+                );
+            }
+        }
+    }
+    let by_hash: HashMap<String, &crate::services::download_client::DownloadItem> = all_torrents
+        .iter()
+        .map(|t| (t.hash.to_lowercase(), t))
+        .collect();
 
     let mut results = Vec::new();
 

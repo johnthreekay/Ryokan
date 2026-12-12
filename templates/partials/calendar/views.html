@@ -1,0 +1,28 @@
+{# The Calendar toolbar's view tools: the View menu and Monitored only.
+   The menu is the library's Sort menu in shape (`[data-menu]`, base.js):
+   Week and Month as links, and the row of the view in force leads to
+   its other layout and says the one it is in (`Grid` or `List`), so
+   picking it again turns the grid into a list and back. Monitored only
+   is a flat button that says its state with `aria-pressed` (the accent
+   color while on). Sent again with the grid, like the left group: the
+   rows' addresses and marks are the new page's, and the menu comes
+   back closed. #}
+<div class="calendar-views" id="calendar-views"{% if oob %} hx-swap-oob="true"{% endif %}
+     hx-target:inherited="#calendar-grid" hx-swap:inherited="innerHTML" hx-push-url:inherited="true">
+    <div class="dropdown" data-menu>
+        <button type="button" class="btn btn-flat btn-sm" id="calendar-view-btn" data-menu-trigger aria-haspopup="true" aria-expanded="false" title="View">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18"/><path d="M3 15h18"/><path d="M9 4v16"/><path d="M15 4v16"/></svg>
+            <span class="btn-label">View</span>
+        </button>
+        <div class="dropdown-menu dropdown-menu-end" hidden>
+            {% for l in cal.view_links %}
+            <a class="dropdown-item{% if l.active %} active{% endif %}" data-view="{{ l.view }}" href="{{ l.href }}" hx-get="{{ l.href }}"{% if l.active %} aria-current="true"{% endif %}>{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
+            {% endfor %}
+        </div>
+    </div>
+    <a class="btn btn-flat btn-sm" id="calendar-monitored" role="button" href="{{ cal.monitored_url }}" hx-get="{{ cal.monitored_url }}"
+       aria-pressed="{% if cal.monitored_only %}true{% else %}false{% endif %}" title="Monitored only">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
+        <span class="btn-label">Monitored only</span>
+    </a>
+</div>

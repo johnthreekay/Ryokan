@@ -1,0 +1,39 @@
+/* Kuroblack: the default theme on true black, for a screen whose black
+   pixels are off (OLED). The page and everything that lies on it are
+   #000, so cards, dialogs and the bars are told apart by their edges
+   alone; only what lies on a card (a menu, a notice, a table's heading
+   row) is lifted off black. The text and the palette are the default
+   theme's, a touch brighter against the deeper ground. */
+:root {
+    color-scheme: dark;
+
+    --bg: #000000;
+    --bg-card: #000000;
+    --bg-elevated: #101015;
+    --border: #25252f;
+    --border-accent: #383846;
+
+    --text: #d8d8e4;
+    --text-bright: #f1f1f7;
+    --text-dim: #8484a0;
+
+    --accent: #cba6f7;
+    --accent-hover: #dcc4ff;
+
+    --green: #7dd393;
+    --blue: #7daed3;
+    --red: #d98080;
+    --red-hover: #c46a6a;
+    --orange: #d3b07d;
+    --yellow: #e0c97d;
+    --lavender: #b4a0ff;
+
+    --signal-continuing: #4c9be8;
+    --signal-ended: #2fce5f;
+    --signal-missing: #e5484d;
+    --signal-unmonitored: #f0a030;
+    --signal-downloading: #a06cf5;
+
+    --shadow-color: #000000;
+    --scrim-color: #000000;
+}

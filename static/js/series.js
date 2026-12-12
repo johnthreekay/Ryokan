@@ -151,11 +151,16 @@ function syncDeleteFileButton(epNum) {
 // --- Relations carousel scroll buttons ---
 // The relations list is a horizontal-scroll flexbox. The native scrollbar is
 // styled thin and is easy to miss, so we flank the cards with chevron buttons
-// when the content actually overflows. At the scroll edges the buttons are
-// kept in layout (via visibility:hidden in CSS) so the cards don't jitter as
-// the user crosses the first or last position. For series whose relations
-// already fit in view, the `.no-scroll` class removes the buttons entirely so
-// short lists aren't padded with dead space.
+// when the content actually overflows. At the scroll edges a button is
+// kept in layout and only made invisible (`.is-edge`), so the cards don't
+// jump as the user crosses the first or last position. It used to be
+// given the `hidden` attribute with a rule to keep it in layout, but
+// base.css's `[hidden] { display: none !important }` beat that rule: the
+// button left the row, the track grew by its width, and every card jumped
+// 36px at each end (and a smooth scroll to the end stopped short, having
+// been aimed before the track changed size). For series whose relations
+// already fit in view, the `.no-scroll` class removes the buttons entirely
+// so short lists aren't padded with dead space.
 //
 // Mount via `ryokanRegisterPageInit` so the bind fires on htmx.onLoad
 // (after the body swap commits) rather than at script-load time. On a
@@ -185,17 +190,32 @@ var initRelationsCarousel = function (section) {
     if (section.dataset.ryokanRelationsBound === '1') return;
     section.dataset.ryokanRelationsBound = '1';
 
+    // Invisible and inert at its end of the row, but still taking its
+    // slot. `disabled` takes it out of the tab order too.
+    const setAtEdge = (btn, atEdge) => {
+        btn.classList.toggle('is-edge', atEdge);
+        btn.disabled = atEdge;
+    };
+
     const updateButtons = () => {
-        const scrollable = track.scrollWidth > track.clientWidth + EDGE_SLOP;
+        // Measured against the row, which does not change width, and not
+        // the track, which is two buttons narrower once they show: cards
+        // that fit the row get no arrows, whichever state it was in.
+        const scrollable = track.scrollWidth > row.clientWidth + EDGE_SLOP;
         if (!scrollable) {
             row.classList.add('no-scroll');
-            btnLeft.hidden = true;
-            btnRight.hidden = true;
             return;
         }
         row.classList.remove('no-scroll');
-        btnLeft.hidden = track.scrollLeft <= EDGE_SLOP;
-        btnRight.hidden = track.scrollLeft >= track.scrollWidth - track.clientWidth - EDGE_SLOP;
+        const atStart = track.scrollLeft <= EDGE_SLOP;
+        const atEnd = track.scrollLeft >= track.scrollWidth - track.clientWidth - EDGE_SLOP;
+        // An arrow that reaches its end while it has the focus hands
+        // it to the other one: disabling the focused button would drop
+        // a keyboard user's place to the top of the page.
+        if (atStart && document.activeElement === btnLeft && !atEnd) btnRight.focus();
+        if (atEnd && document.activeElement === btnRight && !atStart) btnLeft.focus();
+        setAtEdge(btnLeft, atStart);
+        setAtEdge(btnRight, atEnd);
     };
 
     const scrollByViewport = direction => {
@@ -222,6 +242,43 @@ var initRelationsCarousel = function (section) {
 
     updateButtons();
 };
+
+// The synopsis is cut to four lines by the stylesheet. This shows the
+// More button only when there is more to show, and measures again when
+// the column changes width, since a wider column may hold all of it.
+// Nothing here writes to an element that has an id: htmx puts such an
+// element's attributes back to the response's after a navigation from
+// one series page to another (templates/AGENTS.md).
+var initSynopsis = function () {
+    var box = document.querySelector('.detail-synopsis');
+    if (!box) return;
+    var body = box.querySelector('.synopsis-body');
+    var btn = box.querySelector('.synopsis-toggle');
+    if (!body || !btn) return;
+    var measure = function () {
+        if (box.classList.contains('is-open')) return;
+        btn.hidden = body.scrollHeight <= body.clientHeight + 1;
+    };
+    btn.addEventListener('click', function () {
+        var open = box.classList.toggle('is-open');
+        btn.textContent = open ? 'Less' : 'More';
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    if (typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(measure).observe(body);
+    }
+    measure();
+};
+
+if (typeof window.ryokanRegisterPageInit === 'function') {
+    window.ryokanRegisterPageInit('series-synopsis', {
+        check: () => !!document.querySelector('.detail-synopsis'),
+        mount: () => initSynopsis(),
+        unmount: () => {
+            // The observer goes with the element it watches.
+        },
+    });
+}
 
 if (typeof window.ryokanRegisterPageInit === 'function') {
     window.ryokanRegisterPageInit('series-relations-carousel', {
@@ -281,9 +338,11 @@ var dlPoll = (window.__ryokanSeriesDlPoll = window.__ryokanSeriesDlPoll || {
 // landing, a grab starting, a file deleted) threw a ReferenceError and
 // left the row on "Importing…". tests/js_constants_audit.rs now fails
 // on an all-caps name used here but defined nowhere.
-var STATUS_ICON_HAVE = '<span class="ep-status-icon ep-have" title="On disk"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg></span>';
-var STATUS_ICON_MISSING = '<span class="ep-status-icon ep-missing" title="Missing"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg></span>';
-var STATUS_ICON_UNAIRED = '<span class="ep-status-icon ep-unaired" title="Unaired"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></span>';
+// The status cell's icon as series.html renders it: the class picks a
+// mask in pages/series.css, so the span is empty.
+var STATUS_ICON_HAVE = '<span class="ep-status-icon ep-have" title="On disk"></span>';
+var STATUS_ICON_MISSING = '<span class="ep-status-icon ep-missing" title="Missing"></span>';
+var STATUS_ICON_UNAIRED = '<span class="ep-status-icon ep-unaired" title="Unaired"></span>';
 var DL_PROGRESS_HTML_ZERO = '<div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:0%"></div></div><span class="dl-progress-text">0.0%</span></div>';
 
 // What the download client says about an item, in the words the
@@ -373,6 +432,21 @@ function syncEpisodeDataset(row, ep) {
     if (typeof ep.unaired === 'boolean') {
         row.dataset.unaired = ep.unaired ? 'true' : 'false';
     }
+    // The optional File name and Size columns (Table options) show the
+    // same two values the dialog reads from the title button.
+    if (typeof ep.size_display === 'string') {
+        const sizeCell = row.querySelector('.ep-col-size');
+        if (sizeCell) sizeCell.textContent = ep.size_display;
+    }
+    if (typeof ep.filename === 'string') {
+        const fileCell = row.querySelector('.ep-col-file');
+        if (fileCell) {
+            // The name sits in a block inside the cell (it carries the
+            // width limit and the ellipsis).
+            (fileCell.querySelector('.ep-file-name') || fileCell).textContent = ep.filename;
+            fileCell.title = ep.filename;
+        }
+    }
     const titleBtn = row.querySelector('.ep-title-btn');
     if (!titleBtn) return;
     if (typeof ep.size_display === 'string') {
@@ -384,23 +458,20 @@ function syncEpisodeDataset(row, ep) {
     titleBtn.dataset.onDisk = ep.on_disk ? 'true' : 'false';
 }
 
-// If the episode-detail modal is currently open and showing this
-// episode, patch its size cell live so a long-open modal sees the
-// import landing without the user having to close-and-reopen.
-// Skips when `renderGrabHistory` has already patched the cell to
-// show a batch total — that view is more useful for batch grabs
-// than the per-file size and re-rendering on the next /episodes
-// patch would clobber it.
+// If the episode dialog is open on this episode, bring its facts up
+// to date, so one left open sees the import land (the file's path and
+// its size) without being closed and opened again. A pack's whole
+// size, once the history has put it there, stays: it says more about
+// a pack than one file's size does.
 function maybeUpdateOpenModalSize(epNum, ep) {
     const modal = document.getElementById('ep-detail-modal');
     if (!modal || modal.style.display !== 'flex') return;
     if (_currentEpNum !== epNum) return;
-    const sizeValueEl = document.querySelector('#ep-detail-body .ep-detail-size-value');
-    if (!sizeValueEl) return;
-    if (sizeValueEl.innerHTML.includes('(batch')) return;
-    sizeValueEl.textContent = ep.size_display && ep.size_display.length > 0
-        ? ep.size_display
-        : '—';
+    if (!_currentFacts.size.includes('whole pack')) {
+        _currentFacts.size = ep.size_display ? escHtml(ep.size_display) : '';
+    }
+    _currentFacts.library = (ep.on_disk && ep.filename) ? episodeLibraryPath(ep.filename) : '';
+    renderEpisodeFacts();
 }
 
 function patchEpisodeRows(episodes, force) {
@@ -656,7 +727,7 @@ function pollDownloadProgress() {
                         // bare percentage read as "still going" for as long
                         // as the torrent sat paused in the client.
                         const paused = kind === 'paused';
-                        const text = paused ? 'Paused · ' + pct + '%' : pct + '%';
+                        const text = paused ? 'Paused at ' + pct + '%' : pct + '%';
                         qualityCell.innerHTML = `<div class="dl-progress-wrap${paused ? ' dl-progress-paused' : ''}"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:${pct}%"></div></div><span class="dl-progress-text">${text}</span></div>`;
                     }
                 } else if (showingProgress) {

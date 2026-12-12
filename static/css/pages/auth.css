@@ -16,6 +16,10 @@
     border-radius: var(--radius-lg);
 }
 
+/* The forgotten password page: the sign-in card, wide enough that a
+   step and its command each keep to one line. It was 520px while the
+   page held one short list; with a section for Docker and one without
+   it, that width wrapped most steps. */
 .recovery-container {
     width: 100%;
     max-width: 720px;
@@ -26,57 +30,75 @@
     border-radius: var(--radius-lg);
 }
 
-.recovery-container .help-content { max-width: none; }
-
-.recovery-container pre {
-    overflow-x: auto;
-    white-space: pre-wrap;
-    word-break: break-word;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 12px 14px;
-    margin: 12px 0;
-    font-family: var(--font-mono);
-    font-size: 13px;
-    line-height: 1.5;
+.recovery-lead,
+.recovery-steps {
+    font-size: 14px;
+    line-height: 1.6;
     color: var(--text);
 }
 
-.recovery-container pre code {
-    background: none;
-    padding: 0;
-    border: none;
-    white-space: inherit;
-    font-size: inherit;
+/* One way of doing it, whole: its name, its steps, and where the
+   docs go into it. A line parts it from what is above. */
+.recovery-section {
+    margin-top: 24px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border);
+}
+
+/* The last one is closed off too, so the way back to the sign-in page
+   does not read as its final step. The same 24px a section leaves
+   over the line that follows it. */
+.recovery-section:last-of-type {
+    padding-bottom: 24px;
+    border-bottom: 1px solid var(--border);
+}
+
+/* The section's name, and at the end of its line the icon that opens
+   the same steps in the docs. */
+.recovery-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 8px;
+}
+
+/* A card's title (forms.css): the display face at 16px. */
+.recovery-section h2 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.005em;
+    line-height: 22px;
+    color: var(--text-bright);
+}
+
+.recovery-steps {
+    margin: 0;
+    padding-left: 22px;
+}
+
+.recovery-steps li + li {
+    margin-top: 10px;
+}
+
+/* A command, on a line of its own so it can be copied whole. */
+.recovery-steps .code-block {
+    margin: 6px 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 
 .recovery-container code {
-    font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: 13px;
     background: var(--bg-elevated);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     padding: 1px 6px;
     color: var(--text);
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
-
-.recovery-container h4 {
-    font-size: 15px;
-    color: var(--text-bright);
-    margin: 20px 0 8px;
-}
-
-.recovery-container ol {
-    margin: 12px 0;
-    padding-left: 22px;
-    color: var(--text);
-    font-size: 14px;
-    line-height: 1.7;
-}
-
-.recovery-container ol li { margin-bottom: 6px; }
 
 @media (max-width: 640px) {
     .recovery-container {
@@ -86,17 +108,29 @@
         border-radius: 0;
         align-self: flex-start;
     }
-    .recovery-container pre {
-        padding: 10px 12px;
-        font-size: 12px;
-    }
 }
 
+/* The mark over the name, both centered. The name is the wordmark
+   the top bar sets (`.nav-brand`, topbar.css): Murecho 600, tracked
+   0.05em. It was the page's body face at 700 here, so the name was in
+   one typeface before signing in and another after. */
 .auth-brand {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    font-family: var(--font-display);
     font-size: 28px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
     color: var(--text-bright);
     text-align: center;
     margin-bottom: 4px;
+}
+
+.auth-brand .brand-mark {
+    width: 46px;
+    height: 46px;
 }
 
 .auth-sub {
@@ -140,16 +174,26 @@
     opacity: 0.7;
 }
 
+/* The error page's text is on the app's sizes. It was sized in rem
+   (16px, not the page's 15px), which put every line between two
+   steps: the title at 25.6px, the message at 16px, the details at
+   13.6px and 12.8px. The title is a page heading (the display face at
+   22px, the size the pages' own headings had before the page toolbar
+   took them over), the message is the page's own text, as an
+   empty state's is, and the technical detail is the size a log
+   entry's detail is. */
 .error-title {
-    font-size: 1.6rem;
-    font-weight: 600;
-    color: var(--text);
+    font-family: var(--font-display);
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.005em;
+    color: var(--text-bright);
     margin: 0 0 12px;
 }
 
 .error-message {
     color: var(--text-dim);
-    font-size: 1rem;
+    font-size: 15px;
     max-width: 520px;
     line-height: 1.6;
     margin: 0 0 24px;
@@ -169,13 +213,13 @@
 .error-details summary {
     cursor: pointer;
     color: var(--text-dim);
-    font-size: 0.85rem;
+    font-size: 13px;
     user-select: none;
 }
 
 .error-details pre {
     margin: 10px 0 0;
-    font-size: 0.8rem;
+    font-size: 12px;
     color: var(--text-dim);
     white-space: pre-wrap;
     word-break: break-all;
@@ -184,24 +228,5 @@
 .error-actions {
     display: flex;
     gap: 12px;
-}
-
-.error-actions .btn-primary {
-    background: var(--mauve);
-    color: var(--bg);
-}
-
-.error-actions .btn-primary:hover {
-    filter: brightness(1.1);
-}
-
-.error-actions .btn-secondary {
-    background: var(--bg-card);
-    color: var(--text);
-    border: 1px solid var(--border);
-}
-
-.error-actions .btn-secondary:hover {
-    background: var(--bg-elevated);
 }
 

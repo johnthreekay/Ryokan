@@ -2,7 +2,7 @@
 
 /* ─── Murecho display font ──────────────────────────────────────────
  * Self-hosted from static/fonts/ (OFL 1.1 — see Murecho-OFL.txt).
- * Used on the brand mark, page-header h2, and series detail-title;
+ * Used on the brand mark, page and card headings, and the series title;
  * body / card / UI-chrome text stays on the Segoe UI stack. Four
  * weights × two subsets (Japanese + Latin) — browsers pick the right
  * file via unicode-range. The Japanese subset carries the full kanji
@@ -158,79 +158,191 @@
 }
 
 :root {
-    /* Surfaces */
+    /* ── The theme ───────────────────────────────────────────────
+       Everything a theme sets, and nothing else in the stylesheets
+       names a color. These values are the default theme, a dark one; a
+       theme is a file that gives the same names other values
+       (static/css/themes/ for the ones that ship, the data folder's
+       themes/ for your own; docs/themes.md).
+
+       One value a color. A tint, a hover block, a label's fill, a
+       shadow: each is mixed from one of these where it is drawn
+       (`color-mix(in srgb, var(--accent) 12%, transparent)`), so a
+       theme never states a color twice and none can fall out of step.
+       They used to come in pairs, the hex and its three channels
+       (`--accent-rgb`), kept alike by hand. */
+
+    /* Which of the browser's own looks goes with it: scroll bars, the
+       date picker, a field's spelling marks. */
+    color-scheme: dark;
+
+    /* Surfaces: the page, what lies on it (cards, dialogs, the three
+       bars), and what lies on that (a notice, a table's heading row, a
+       menu). Then the two lines: a card's edge, and a stronger one for
+       an edge that has to show on any of the three. */
     --bg: #0f0f13;
     --bg-card: #16161d;
     --bg-elevated: #1e1e28;
     --border: #2a2a3a;
     --border-accent: #3a3a4f;
+
+    /* Text: what is read, what stands out (headings, names), and what
+       steps back (captions, hints). Tints of `--text-bright` are the
+       faint blocks under a hovered button or row, so it is the color
+       that contrasts most with the page. */
     --text: #d4d4e0;
     --text-bright: #e8e8f0;
     --text-dim: #7a7a96;
-    /* Palette. Every colored surface in the app derives from these;
-       nothing else in static/css names a hex or rgb value except the
-       black / white overlays used for scrims, shadows, and hairlines. */
+
+    /* The accent: links, the one thing a form is for, whatever is
+       selected or on. `-hover` is the same a step toward the text. */
     --accent: #cba6f7;
     --accent-hover: #d9bfff;
+
+    /* The palette: what a state or a kind is colored with. Each has to
+       read as text on the three surfaces, and under 15% of it as a
+       label's fill. Green is done and good, blue is information,
+       red is wrong or destructive (`-hover`: a solid red button under
+       the pointer), orange and yellow are warnings, lavender a second
+       accent for a kind beside the first. */
     --green: #7dd393;
     --blue: #7daed3;
-    --purple: #cba6f7;
     --red: #d37d7d;
     --red-hover: #c46a6a;
     --orange: #d3b07d;
     --yellow: #e0c97d;
-    --mauve: #cba6f7;
     --lavender: #b4a0ff;
-    /* The same colors as bare channel triples, for tints: write
-       `rgba(var(--accent-rgb), 0.12)` instead of restating the hex. */
-    --bg-rgb: 15, 15, 19;
-    --bg-card-rgb: 22, 22, 29;
-    --border-rgb: 42, 42, 58;
-    --text-bright-rgb: 232, 232, 240;
-    --text-dim-rgb: 122, 122, 150;
-    --accent-rgb: 203, 166, 247;
-    --green-rgb: 125, 211, 147;
-    --blue-rgb: 125, 174, 211;
-    --red-rgb: 211, 125, 125;
-    --orange-rgb: 211, 176, 125;
-    --yellow-rgb: 224, 201, 125;
-    --lavender-rgb: 180, 160, 255;
+
+    /* Signage: saturated colors for a slim state bar, after Sonarr's
+       color key. The palette above is tuned for text and washes out as
+       a bar 3px wide. The library card's count bar names them
+       (CardProgress); a Calendar entry's bar reads the same five under
+       Sonarr's episode key: green is downloaded there, blue not aired
+       yet, orange on the air, red missing, purple downloading. Not for
+       text or labels. */
+    --signal-continuing: #4c9be8;
+    --signal-ended: #2fce5f;
+    --signal-missing: #e5484d;
+    --signal-unmonitored: #f0a030;
+    --signal-downloading: #a06cf5;
+    /* What is written on one of them (the count on the library's
+       bar). The five are bright in every theme that ships, so this is
+       dark in every one of them: it is not the page's color, which on a
+       light theme is white. */
+    --signal-ink: #0f0f13;
+
+    /* What a shadow is cast in, and what dims the page behind a dialog
+       or the drawer. Black on a dark theme; a light one wants a softer
+       shadow than black gives. */
+    --shadow-color: #000000;
+    --scrim-color: #000000;
+
+    /* ── Derived ─────────────────────────────────────────────────
+       Not for a theme to set: they follow from the colors above. */
+
+    /* Older names for the accent, still read by a few rules. */
+    --purple: var(--accent);
+    --mauve: var(--accent);
     /* Standard tint backgrounds for pills and badges. */
-    --green-bg: rgba(var(--green-rgb), 0.1);
-    --blue-bg: rgba(var(--blue-rgb), 0.1);
-    --purple-bg: rgba(var(--accent-rgb), 0.1);
-    --mauve-bg: rgba(var(--accent-rgb), 0.12);
-    --red-bg: rgba(var(--red-rgb), 0.12);
-    --orange-bg: rgba(var(--orange-rgb), 0.12);
-    --yellow-bg: rgba(var(--yellow-rgb), 0.12);
-    --dim-bg: rgba(var(--text-dim-rgb), 0.15);
-    /* Saturated signal colors for the library card's completeness
-       bar only: the pastel palette is tuned for text on dark and
-       washes out as a 4px strip. Not for text or pills. */
-    --signal-green: #2fce5f;
-    --signal-red: #e5484d;
-    --signal-accent: #a06cf5;
-    --signal-accent-rgb: 160, 108, 245;
+    --green-bg: color-mix(in srgb, var(--green) 10%, transparent);
+    --blue-bg: color-mix(in srgb, var(--blue) 10%, transparent);
+    --purple-bg: color-mix(in srgb, var(--accent) 10%, transparent);
+    --mauve-bg: color-mix(in srgb, var(--accent) 12%, transparent);
+    --red-bg: color-mix(in srgb, var(--red) 12%, transparent);
+    --orange-bg: color-mix(in srgb, var(--orange) 12%, transparent);
+    --yellow-bg: color-mix(in srgb, var(--yellow) 12%, transparent);
+    --dim-bg: color-mix(in srgb, var(--text-dim) 15%, transparent);
+
+    /* ── Type and shape ──────────────────────────────────────────
+       A theme may set these too, though the ones that ship do not. */
+
     /* Noto Sans is self-hosted (see the @font-face block above); the
        rest of the stack only covers the swap window and glyphs the
        subsets lack (Cyrillic, Greek, rare kanji). */
     --font-body: 'Noto Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
-    /* Murecho is used for the three display surfaces: nav-brand,
-     * page-header h2, and series detail-title. See @font-face block
-     * at top of this file. */
+    /* Murecho is the display face: the wordmark, the page toolbar's
+     * title, card titles, the series title and the error page's
+     * heading. See @font-face block at top of this file. */
     --font-display: 'Murecho', system-ui, sans-serif;
     --font-mono: 'Noto Sans Mono', 'JetBrains Mono', 'Fira Code', monospace;
-    /* Radii: sm for tags and badges, the default for inputs and
-       buttons, md for tiles, lg for cards and modals, pill for pills. */
+    /* Corners, named by role and not by size:
+       --radius-sm   small parts: labels, posters, bars, tick boxes,
+                     switches, the block under a hovered flat button or
+                     menu row, and tables;
+       --radius      controls (buttons, fields, dropdown triggers)
+                     and the boxes that sit inside a surface: a row
+                     that is its own box, a notice, a menu, a toast;
+       --radius-lg   surfaces: cards, panels, dialogs.
+       The three sizes are one size today, the corner the episodes
+       table and the hover blocks had first, so no two rectangles on a
+       page disagree. The roles stay apart so that a theme can give
+       them different sizes again. There is no round end any more
+       (`--radius-pill` is gone): status pills, chips and switches
+       took the same corner, the owner's call. A circle (a spinner, a
+       radio dot) is still a circle. */
     --radius-sm: 4px;
-    --radius: 6px;
-    --radius-md: 8px;
-    --radius-lg: 10px;
-    --radius-pill: 999px;
-    
+    --radius: 4px;
+    --radius-lg: 4px;
+
     --bp-phone: 640px;
     --bp-tablet: 900px;
     --bp-desktop: 1100px;
+
+    /* App shell (topbar.css): the fixed top bar's height, the
+       sidebar's width, and how far the docked sidebar pushes the
+       page in from the left. topbar.css sets the inset to 0 at
+       and below 900px, where the sidebar is a drawer. */
+    /* The mark of each kind of message, as a mask: a notice on a page
+       and a toast draw it in the kind's own color. Black is the mask's
+       ink, not a color anyone sees. */
+    --icon-info: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='12' y1='16' x2='12' y2='12'/%3E%3Cline x1='12' y1='8' x2='12.01' y2='8'/%3E%3C/svg%3E");
+    --icon-success: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 11.08V12a10 10 0 1 1-5.93-9.14'/%3E%3Cpolyline points='22 4 12 14.01 9 11.01'/%3E%3C/svg%3E");
+    --icon-warn: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z'/%3E%3Cline x1='12' y1='9' x2='12' y2='13'/%3E%3Cline x1='12' y1='17' x2='12.01' y2='17'/%3E%3C/svg%3E");
+    --icon-error: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='12' y1='8' x2='12' y2='12'/%3E%3Cline x1='12' y1='16' x2='12.01' y2='16'/%3E%3C/svg%3E");
+    /* The episode row's icons (pages/series.css), masks for the same
+       reason: 1,000 rows of inline SVG were most of a long series page. */
+    --icon-bookmark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2'%3E%3Cpath d='M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z'/%3E%3C/svg%3E");
+    --icon-bookmark-filled: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='black' stroke='none'%3E%3Cpath d='M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z'/%3E%3C/svg%3E");
+    --icon-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5'%3E%3Cpolyline points='20 6 9 17 4 12'/%3E%3C/svg%3E");
+    --icon-x-circle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='15' y1='9' x2='9' y2='15'/%3E%3Cline x1='9' y1='9' x2='15' y2='15'/%3E%3C/svg%3E");
+    --icon-clock: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpolyline points='12 6 12 12 16 14'/%3E%3C/svg%3E");
+    --icon-search: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cpath d='M21 21l-4.35-4.35'/%3E%3C/svg%3E");
+    --icon-search-list: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cline x1='3' y1='6' x2='12' y2='6'/%3E%3Cline x1='3' y1='12' x2='10' y2='12'/%3E%3Cline x1='3' y1='18' x2='9' y2='18'/%3E%3Ccircle cx='17' cy='15' r='3'/%3E%3Cline x1='19.2' y1='17.2' x2='21' y2='19'/%3E%3C/svg%3E");
+    --icon-sliders: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cline x1='4' y1='21' x2='4' y2='14'/%3E%3Cline x1='4' y1='10' x2='4' y2='3'/%3E%3Cline x1='12' y1='21' x2='12' y2='12'/%3E%3Cline x1='12' y1='8' x2='12' y2='3'/%3E%3Cline x1='20' y1='21' x2='20' y2='16'/%3E%3Cline x1='20' y1='12' x2='20' y2='3'/%3E%3Cline x1='1' y1='14' x2='7' y2='14'/%3E%3Cline x1='9' y1='8' x2='15' y2='8'/%3E%3Cline x1='17' y1='16' x2='23' y2='16'/%3E%3C/svg%3E");
+    --topbar-h: 56px;
+    --page-toolbar-h: 52px;
+    --sidebar-w: 240px;
+    --shell-inset: var(--sidebar-w);
+    /* How wide the area beside the docked sidebar is, for a bar that
+       runs across all of it (`.page-toolbar`, the series page's
+       `.detail-banner`). `100vw` counts the window's scrollbar, whose
+       column is always kept (`scrollbar-gutter` below), in every
+       browser but Chrome since 145, and nothing in CSS says which or
+       by how much: the script in base.html's head measures how far
+       `100vw` is over the page's width into `--scrollbar-w` (0 where
+       scrollbars lie over the page, as on a phone). Without it such a
+       bar was half a scrollbar too long at each end, so with a 15px
+       scrollbar a page toolbar's title stood 7.5px left of the content
+       under it and its last tool 7.5px right of it. */
+    --bleed-w: calc(100vw - var(--scrollbar-w, 0px) - var(--shell-inset));
+
+    /* `--tap`, the tap size, is not set here on purpose: see the rule
+       under this one. */
+}
+
+/* The tap size: how tall a control is at the least where a finger
+   presses it, and how wide when it has no label to make it wider.
+   44px on a phone-sized window and on any touch screen. With a mouse
+   the token does not exist, so a recipe's `min-height: var(--tap,
+   auto)` is no floor at all and the control keeps the size its recipe
+   gives it (in a sum the fallback is `0px`). A recipe never writes the
+   44 itself, and a control drawn smaller on purpose (a 16px tick box)
+   is pressed through its label, which takes the size (`static/AGENTS.md`,
+   "Tap size"). */
+@media (max-width: 640px), (pointer: coarse) {
+    :root {
+        --tap: 44px;
+    }
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -280,9 +392,10 @@
     visibility: hidden;
 }
 
-/* Absorb the scrollbar-width error inherent to the two viewport-
- * breakout shapes (`.detail-banner` on series pages, `.tabbed-page`
- * on Settings/System): `100vw` includes the vertical scrollbar, so
+/* Absorb the scrollbar-width error inherent to the viewport-
+ * breakout shape (`.detail-banner` on series pages) where the script
+ * that measures the scrollbar has not run (`--bleed-w` above): `100vw`
+ * includes the vertical scrollbar, so
  * a full-bleed box's right edge lands ~8px past the client area and
  * mints a horizontal scrollbar on every page tall enough to scroll.
  * `clip` (not `hidden`) crops that overhang without creating a
@@ -292,8 +405,15 @@
  * but leaves the page programmatically scrollable (focus jumps and
  * find-in-page could still shift it sideways); adding `body` clips
  * the overhang at the source so the scrollable-overflow region is
- * truly empty. The mobile media query below predates this rule and
- * keeps its stronger `hidden` form. */
+ * truly empty. The phone rule below used to say `hidden` for the same
+ * reason, from before this rule existed. That made `body` a scroll
+ * container there (`overflow-y` computes to `auto` beside a `hidden`
+ * x), one that never scrolls, since the page does: so nothing sticky
+ * stuck on a phone, and the Settings toolbar with its Save scrolled
+ * away with the page it is pinned over everywhere else. It also said
+ * `max-width: 100vw` on both, which Chrome 156 resolves on the root
+ * element to a scrollbar's width less than the window has: in a narrow
+ * desktop window the page stopped 15px short of its right edge. */
 html, body {
     overflow-x: clip;
 }
@@ -326,15 +446,8 @@ textarea {
 }
 
 @media (max-width: 640px) {
-    html, body {
-        overflow-x: hidden;
-        max-width: 100vw;
-    }
     body {
         font-size: 16px;
-        /* Match the tabbar's zero padding-bottom (see topbar.css for
-         * why env(safe-area-inset-bottom) is dropped on Android). */
-        padding-bottom: 56px;
     }
     input[type="text"],
     input[type="search"],
@@ -365,7 +478,7 @@ textarea {
 
 /* Free-standing links (form-hint copy, alert bodies, descriptions)
    pick up the accent color so they read as actionable across every
-   tab. Buttons styled as anchors (`a.btn`, `.system-tab`,
+   tab. Buttons styled as anchors (`a.btn`, `.side-link`,
    `.cf-card-name`, etc.) keep their per-class color via higher
    specificity, so this rule only catches "naked" `<a>` elements. */
 a {
@@ -405,32 +518,22 @@ a:hover {
     border: 0;
 }
 
-.page-header { margin-bottom: 28px; }
-
-.tabbed-page-header h2,
-.page-header h2 {
-    font-family: var(--font-display);
-    font-weight: 700;
-    font-size: 22px;
-    letter-spacing: -0.005em;
-    color: var(--text-bright);
-    margin-bottom: 4px;
+/* The brand mark (the 東屋 Genji-mon, partials/shell/brand_mark.html)
+   beside the name: the shell's brand and the sign-in pages' heading.
+   One color, the accent. 23px is one pixel to each of its 23 units;
+   the sign-in heading draws it at 46px, two to each. An odd height
+   also centers on a whole pixel in the top bar, whose inside is 55px
+   tall. */
+.brand-mark {
+    flex: none;
+    width: 23px;
+    height: 23px;
+    color: var(--accent);
 }
-
-.page-desc { color: var(--text-dim); font-size: 14px; }
 
 .col-score { width: 55px; text-align: center; }
 
 .col-size { width: 90px; white-space: nowrap; }
-
-.tag {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.5px;
-    padding: 2px 6px;
-    border-radius: var(--radius-sm);
-}
 
 .empty-state {
     text-align: center;
@@ -446,186 +549,17 @@ a:hover {
     margin-top: 16px;
 }
 
-.page-header-row {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 16px;
-}
-
-.series-overlay {
-    position: absolute;
-    top: 0;
-    right: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 6px;
-    opacity: 0;
-    transition: opacity 0.15s;
-}
-
-.series-card:hover .series-overlay {
-    opacity: 1;
-}
-
+/* A toast comes in from the edge its stack is on and leaves the same
+   way: up from the bottom on a desktop, down from under the top bar on
+   a phone (`--toast-shift`, set on the stack in modals.css). */
 @keyframes ryokan-toast-enter {
-    from { opacity: 0; transform: translateX(16px); }
-    to   { opacity: 1; transform: translateX(0); }
+    from { opacity: 0; transform: translateY(var(--toast-shift, 10px)); }
+    to   { opacity: 1; transform: translateY(0); }
 }
 
 @keyframes ryokan-toast-leave {
-    from { opacity: 1; transform: translateX(0); }
-    to   { opacity: 0; transform: translateX(16px); }
-}
-
-.detail-title-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-    margin-bottom: 4px;
-}
-
-.section-title {
-    font-size: 17px;
-    font-weight: 600;
-    color: var(--text-bright);
-    margin-bottom: 16px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-
-.section-count {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-dim);
-    background: var(--bg-elevated);
-    padding: 2px 8px;
-    border-radius: var(--radius-lg);
-}
-
-.relations-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-    gap: 12px;
-}
-
-.relation-card-inert {
-    cursor: default;
-}
-
-.relation-card-inert:hover {
-    border-color: var(--border-accent);
-    transform: none;
-}
-
-.relation-cover {
-    position: relative;
-    flex-shrink: 0;
-    width: 56px;
-    height: 80px;
-    border-radius: var(--radius-sm);
-    overflow: hidden;
-    background: var(--bg-elevated);
-}
-
-.relation-cover img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-}
-
-.relation-type-badge {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    background: rgba(0,0,0,0.75);
-    color: var(--accent);
-    font-size: 9px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-    text-align: center;
-    padding: 2px 4px;
-    backdrop-filter: blur(4px);
-}
-
-.relation-info {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    gap: 4px;
-}
-
-.relation-title {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-bright);
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-}
-
-.relation-meta {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    color: var(--text-dim);
-}
-
-.relation-status-text {
-    text-transform: capitalize;
-}
-
-.episodes-list {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-    gap: 10px;
-}
-
-.episode-card {
-    display: flex;
-    gap: 12px;
-    padding: 10px;
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    text-decoration: none;
-    color: var(--text);
-    transition: border-color 0.15s;
-}
-
-.episode-card:hover {
-    border-color: var(--accent);
-}
-
-.episode-thumb {
-    flex-shrink: 0;
-    width: 120px;
-    height: 68px;
-    border-radius: var(--radius-sm);
-    overflow: hidden;
-    background: var(--bg-elevated);
-}
-
-.episode-thumb img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-}
-
-.episode-thumb-placeholder {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    height: 100%;
-    color: var(--text-dim);
+    from { opacity: 1; transform: translateY(0); }
+    to   { opacity: 0; transform: translateY(var(--toast-shift, 10px)); }
 }
 
 .episode-info {
@@ -645,11 +579,6 @@ a:hover {
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
-}
-
-.episode-site {
-    font-size: 11px;
-    color: var(--text-dim);
 }
 
 .folder-select {
@@ -677,58 +606,18 @@ a:hover {
 .folder-select:focus { outline: none; }
 .folder-select:focus-visible { border-color: var(--accent); }
 
-.season-header-right {
-    display: flex;
-    align-items: center;
-    gap: 6px;
+/* Code text is the mono face wherever it stands. No rule gave a bare
+   `<code>` a family, so it was the browser's own `monospace`: the
+   system's font, a different one on every install, which is what the
+   self-hosted faces are there to stop. A hint's file name, a dialog's
+   key name and a card's path were all in it. Family only: the size is
+   the text's around it unless a rule says otherwise. */
+code,
+kbd,
+samp,
+pre {
+    font-family: var(--font-mono);
 }
-
-.season-chevron {
-    transition: transform 0.15s;
-    color: var(--text-dim);
-    flex-shrink: 0;
-}
-
-.season-subtitle {
-    font-size: 12px;
-    color: var(--text-dim);
-    font-weight: 400;
-    max-width: 300px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.ep-col-size { width: 80px; text-align: right; font-family: var(--font-mono); color: var(--text-dim); font-size: 12px; }
-
-.ep-filename {
-    color: var(--text);
-    font-size: 12px;
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 500px;
-}
-
-.ep-title-name + .ep-filename {
-    color: var(--text-dim);
-    font-size: 11px;
-    margin-top: 2px;
-}
-
-.ep-title-link {
-    color: var(--text-bright);
-    font-size: 13px;
-    font-weight: 500;
-    text-decoration: none;
-}
-
-.ep-title-link:hover {
-    color: var(--accent);
-}
-
-.help-content { max-width: 700px; }
 
 /* A block of literal text the user copies out (a webhook body, a
    path): mono on the elevated fill with the control radius. */
@@ -747,31 +636,77 @@ a:hover {
 
 @media (max-width: 640px) {
     .content { padding: 20px 16px 60px; }
-    .ep-filename { max-width: 180px; }
-    .ep-col-size { display: none; }
+    
     .folder-select { max-width: none; width: 100%; }
-    .ep-col-size { display: none; }
-    .ep-filename { max-width: none; }
+    
+}
+
+/* What a link jumped to (base.js, "Jump to what a link names"): a
+   faint tint behind the row for a moment, then gone. It is a layer of
+   its own behind the row's content, a little larger than the row so
+   the tint does not stop hard against the text, with the corner every
+   box in the app has. It used to be a stronger tint
+   on the row itself with a shadow of the same color spread 8px around
+   it, and a spread shadow rounds its corners by its own width: the
+   result was a 12px-cornered blob (the owner: "a super rounded
+   rectangle thing"). */
+/* Held for about 0.8s, then gone in 0.4s. The fade used to take 1.3s
+   of a 2.2s run, which read as the tint lingering. */
+@keyframes jump-target {
+    0%, 65% { opacity: 1; }
+    100% { opacity: 0; }
+}
+
+.is-jump-target {
+    position: relative;
+    /* Its own layer order, so the tint sits over the card's fill and
+       under the row's words. */
+    isolation: isolate;
+}
+
+.is-jump-target::after {
+    content: '';
+    position: absolute;
+    /* A row keeps its space under itself and none over, so the tint
+       starts 8px above it: the name would otherwise sit on its edge. */
+    inset: -8px -12px 0;
+    z-index: -1;
+    border-radius: var(--radius-sm);
+    /* The lift a results row has under the pointer (`.results-table
+       tbody tr:hover`, pages/search.css): the app's one way of saying
+       "this row". It was a tint of the accent color. */
+    background: color-mix(in srgb, var(--text-bright) 4%, transparent);
+    pointer-events: none;
+    animation: jump-target 1.2s ease-out forwards;
+}
+
+/* A target scrolled to its start stops under the pinned bars. */
+:target,
+.alert,
+.cf-section,
+.form-group,
+.setting-row {
+    scroll-margin-top: calc(var(--topbar-h) + var(--page-toolbar-h) + 16px);
 }
 
 .settings-inline-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 12px;
     margin-top: 8px;
 }
 
-.text-success { color: var(--green); }
+/* A button keeps its label on one line; on a narrow card the status
+   text beside it goes to the next line instead. */
+.settings-inline-actions > .btn {
+    flex: none;
+    white-space: nowrap;
+}
 
 .text-error { color: var(--red); }
 
 .title-option { display: none; }
-
-.season-subtitle {
-    color: var(--text-dim);
-    font-size: 13px;
-    margin-top: 2px;
-}
 
 .content {
     padding-top: 88px;
@@ -796,71 +731,45 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
     to { transform: rotate(360deg); }
 }
 
-/* Horizontal tabs are one segmented control (Downloads, Calendar);
-   the many-tab pages keep the sidebar. 32px items, same size as a
-   toolbar field or a small button. */
-.system-tabs,
-.calendar-range-tabs,
-.wanted-tabs {
-    display: inline-flex;
-    gap: 2px;
-    padding: 3px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+/* Page links under a list that comes in pages (the Search page's
+   results): an arrow back, the page numbers, an arrow on, as small
+   square buttons. The one for this page is the filled one; an arrow
+   with nowhere to go stays in its place, faded, so the row does not
+   shift from page to page. */
+.pager {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 24px 0 8px;
 }
 
-.system-tabs {
-    margin-bottom: 20px;
+.pager .pager-page {
+    min-width: max(32px, var(--tap, 0px));
+    padding-left: 8px;
+    padding-right: 8px;
+    font-variant-numeric: tabular-nums;
 }
 
-.system-tab,
-.calendar-range-tab,
-.wanted-tab {
+.pager .pager-arrow {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 3px 12px;
-    border-radius: var(--radius);
+    justify-content: center;
+    min-width: var(--tap, auto);
+    padding-left: 6px;
+    padding-right: 6px;
+}
+
+.pager .pager-off {
+    opacity: 0.4;
+    cursor: default;
+    pointer-events: none;
+}
+
+.pager-gap {
+    padding: 0 4px;
     color: var(--text-dim);
-    text-decoration: none;
-    font-size: 13px;
-    font-weight: 500;
-    line-height: 18px;
-    white-space: nowrap;
-    transition: color 0.15s, background 0.15s;
-}
-
-.system-tab:hover,
-.calendar-range-tab:hover,
-.wanted-tab:hover {
-    color: var(--text);
-}
-
-.system-tab.active,
-.calendar-range-tab.active,
-.wanted-tab.active {
-    color: var(--accent);
-    background: var(--bg-card);
-}
-
-@media (max-width: 640px) {
-    .system-tabs {
-        flex-wrap: nowrap;
-        overflow-x: auto;
-        scroll-snap-type: x proximity;
-        scrollbar-width: none;
-        -webkit-overflow-scrolling: touch;
-    }
-    .system-tabs::-webkit-scrollbar {
-        display: none;
-    }
-    .system-tab {
-        flex-shrink: 0;
-        scroll-snap-align: start;
-        padding: 10px 14px;
-        font-size: 13px;
-    }
 }
 
 .cf-section {
@@ -881,9 +790,8 @@ html:not([data-title-language]) .title-switcher .title-option[data-title-lang="e
 
 /* Card titles: the same 15px whether the h3 sits in a header wrapper
    (Custom Formats, Debug) or directly in the card (Backup, Misgrabs,
-   Release Groups), and for the API Keys and Import page titles. */
+   Release Groups), and for the Import page's title. */
 .cf-section > h3:not(.settings-subheading),
-.settings-section-title,
 .import-title {
     font-size: 15px;
     font-weight: 600;
@@ -943,6 +851,7 @@ input[type="file"],
     color: var(--text-dim);
     border: 1px solid var(--border);
     border-radius: var(--radius);
+    min-height: var(--tap, auto);
     padding: 6px 12px;
     font-size: 14px;
     max-width: 100%;
@@ -1006,36 +915,8 @@ input[type="file"]::file-selector-button:hover {
     background: var(--accent);
 }
 
-.cf-table .cf-name { font-weight: 600; color: var(--text-bright); }
-
-.cf-origin-badge {
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: var(--radius-pill);
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-}
-
-.cf-origin-default { background: var(--purple-bg); color: var(--accent); }
-
-.cf-origin-import { background: var(--blue-bg);   color: var(--blue); }
-
-.cf-origin-manual { background: var(--bg-elevated); color: var(--text-dim); border: 1px solid var(--border); }
-
-.cf-parse-error {
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: var(--radius-pill);
-    font-size: 11px;
-    font-weight: 600;
-    background: rgba(var(--red-rgb), 0.12);
-    color: var(--red);
-}
-
 @keyframes log-flash {
-    0%   { background: rgba(var(--accent-rgb), 0.12); }
+    0%   { background: color-mix(in srgb, var(--accent) 12%, transparent); }
     100% { background: transparent; }
 }
 
@@ -1050,6 +931,13 @@ input[type="file"]::file-selector-button:hover {
     display: flex;
     flex-direction: column;
     gap: 20px;
+}
+
+/* The panel's gap is what parts its cards: with a card's own bottom
+   margin on top of it they stood 40px apart, twice the distance cards
+   have on Settings. */
+.rss-panel > .cf-section {
+    margin-bottom: 0;
 }
 
 /* `separate` with zero spacing, not `collapse`: Firefox offsets a
@@ -1068,7 +956,7 @@ input[type="file"]::file-selector-button:hover {
     max-height: 680px;
     overflow: auto;
     border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-sm);
 }
 
 /* The whole header row sticks, like the Logs table, so the band spans
@@ -1118,6 +1006,111 @@ input[type="file"]::file-selector-button:hover {
     letter-spacing: 0.04em;
 }
 
+/* ── A table that is a list of blocks on a phone ─────────────────
+   `.table-stacks` on a table: at phone width its heading row goes and
+   each row is a block, a wrapping line of its cells. A cell says where
+   it stands with a class: `.stack-first` is the row's name, on a line
+   of its own at the top; `.stack-line` has a line of its own where it
+   falls; `.stack-last` is the row's buttons, on the last line. A cell
+   that cannot be read without its heading (a date, a count) carries
+   the heading as `data-label`, which is written before the value. The
+   other cells share a line.
+
+   A table of six or seven columns in a phone-wide panel scrolls
+   sideways, and what is at its far end, the row's buttons mostly, is
+   out of sight. The selectors start `table.table-stacks.table-stacks`
+   so that a cell here outranks a page's own rules for its columns
+   (widths by `nth-child`); a page that has to differ adds its table's
+   class to that. */
+.stack-caption {
+    display: none;
+}
+
+@media (max-width: 640px) {
+    /* The list is on the page itself, not in a panel that scrolls
+       inside it. */
+    .rss-table-wrap:has(> .table-stacks) {
+        max-height: none;
+        overflow: visible;
+    }
+    table.table-stacks.table-stacks {
+        display: block;
+        width: auto;
+        min-width: 0;
+    }
+    table.table-stacks.table-stacks thead {
+        display: none;
+    }
+    table.table-stacks.table-stacks tbody {
+        display: block;
+    }
+    table.table-stacks.table-stacks tbody tr {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px 14px;
+        padding: 12px;
+        border-bottom: 1px solid var(--border);
+    }
+    table.table-stacks.table-stacks tbody tr:last-child {
+        border-bottom: 0;
+    }
+    table.table-stacks.table-stacks td {
+        display: block;
+        width: auto;
+        min-width: 0;
+        max-width: none;
+        padding: 0;
+        border: 0;
+        background: none;
+        text-align: left;
+        overflow-wrap: anywhere;
+    }
+    table.table-stacks.table-stacks td:empty {
+        display: none;
+    }
+    table.table-stacks.table-stacks td[data-label]::before {
+        content: attr(data-label) " ";
+        color: var(--text-dim);
+    }
+    table.table-stacks.table-stacks td.stack-first {
+        order: -1;
+        flex: 0 0 100%;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--text-bright);
+    }
+    /* The dim line under a name is not part of the name. */
+    table.table-stacks.table-stacks td.stack-first .rss-release-meta {
+        font-weight: 400;
+    }
+    table.table-stacks.table-stacks td.stack-line {
+        flex: 0 0 100%;
+    }
+    table.table-stacks.table-stacks td.stack-last {
+        order: 9;
+        flex: 0 0 100%;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding-top: 4px;
+    }
+    table.table-stacks.table-stacks td.stack-last .btn {
+        margin-left: 0;
+    }
+    /* A name or a path that the table cut to one line with an ellipsis
+       has the block's width here, and wraps. */
+    table.table-stacks.table-stacks :is(.recycle-path, .import-path, .dl-torrent-name) {
+        max-width: none;
+        overflow: visible;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    .stack-caption {
+        display: inline;
+    }
+}
+
 .rss-table-controls {
     display: flex;
     gap: 12px;
@@ -1130,7 +1123,7 @@ input[type="file"]::file-selector-button:hover {
    Downloads → History and System → RSS controls the odd ones out. */
 .rss-table-controls input,
 .rss-table-controls select {
-    background: var(--bg);
+    background-color: var(--bg);
     border: 1px solid var(--border);
     color: var(--text);
     border-radius: var(--radius);
@@ -1148,6 +1141,19 @@ input[type="file"]::file-selector-button:hover {
 
 .rss-table-controls input {
     flex: 1 1 320px;
+}
+
+/* On a phone the box and the list each take a line: side by side the
+   box kept its 320px and the list was left with its arrow and no
+   words. */
+@media (max-width: 640px) {
+    .rss-table-controls {
+        flex-wrap: wrap;
+    }
+    .rss-table-controls input,
+    .rss-table-controls select {
+        flex: 1 1 100%;
+    }
 }
 
 @keyframes spin-ring {
@@ -1188,14 +1194,6 @@ input[type="file"]::file-selector-button:hover {
    color, and its text says so. */
 .dl-progress-paused .dl-progress-fill {
     background: var(--orange);
-}
-
-.ep-dl-progress {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 2px;
-    margin-top: 4px;
 }
 
 /* Keep a short inline token (a JSON example, a flag) on one line. */

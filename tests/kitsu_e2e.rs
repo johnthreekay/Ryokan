@@ -87,10 +87,10 @@ async fn episode_fallback_resolves_by_mal_id_and_never_title_searches() {
         .respond_with(
             ResponseTemplate::new(200).set_body_json(mapping_response("11518", "Dropout")),
         )
-        // Once per call below: identity is resolved before the episode
-        // cache is consulted. The `== 1` on the episodes mock is what
-        // pins the second call as a cache hit.
-        .expect(2)
+        // Once for both calls below: the mapping answer is remembered in
+        // memory, and the `== 1` on the episodes mock pins the second
+        // call as a hit on the episode cache.
+        .expect(1)
         .mount(&mock)
         .await;
     Mock::given(method("GET"))
@@ -141,8 +141,143 @@ async fn episode_fallback_with_a_mal_id_but_no_mapping_returns_nothing() {
     }
     let db = in_memory_pool().await;
 
-    let eps = kitsu::fetch_episode_titles_fallback(&db, Some(31886)).await;
+    // Its own MAL id: the mapping answers are remembered process-wide,
+    // and under plain `cargo test` the other tests share the process.
+    let eps = kitsu::fetch_episode_titles_fallback(&db, Some(31887)).await;
     assert!(eps.is_empty());
+
+    unsafe {
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+}
+
+#[tokio::test]
+async fn no_mapping_is_remembered_so_the_next_lookup_sends_nothing() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .and(query_param("filter[externalId]", "31889"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [], "included": []})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    mount_tempting_title_search(&mock, 0).await;
+    unsafe {
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+
+    for _ in 0..3 {
+        assert!(
+            kitsu::fetch_episode_titles_fallback(&db, Some(31889))
+                .await
+                .is_empty()
+        );
+    }
+
+    unsafe {
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_mapping_lookup_is_not_remembered_and_is_asked_again() {
+    // #235: a failure is never recorded as "nothing there". The 503 is
+    // not cached, the next call asks again and finds the mapping, and
+    // that answer is then remembered.
+    let _gate = ENV_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .and(query_param("filter[externalId]", "31890"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .and(query_param("filter[externalId]", "31890"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(mapping_response("11520", "Retried")),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/anime/11520/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(episodes_response("Retried")))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    mount_tempting_title_search(&mock, 0).await;
+    unsafe {
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+
+    assert!(
+        kitsu::fetch_episode_titles_fallback(&db, Some(31890))
+            .await
+            .is_empty()
+    );
+    let eps = kitsu::fetch_episode_titles_fallback(&db, Some(31890)).await;
+    assert_eq!(eps.get(&1).map(|e| e.title.as_str()), Some("Retried One"));
+    let again = kitsu::fetch_episode_titles_fallback(&db, Some(31890)).await;
+    assert_eq!(again.len(), 2);
+
+    unsafe {
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+}
+
+#[tokio::test]
+async fn a_200_that_is_not_a_mappings_answer_is_not_remembered_as_no_mapping() {
+    // `{}` and an `errors` object carry no `data` list: Kitsu did not
+    // say there is no mapping, so neither is kept for three days as
+    // one. Each call below asks again until a real answer comes (an
+    // empty `data` list), and that one is remembered.
+    let _gate = ENV_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .and(query_param("filter[externalId]", "31891"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .and(query_param("filter[externalId]", "31891"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "errors": [{ "title": "Internal Server Error", "status": "500" }]
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .and(query_param("filter[externalId]", "31891"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [], "included": []})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    mount_tempting_title_search(&mock, 0).await;
+    unsafe {
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+
+    for _ in 0..4 {
+        assert!(
+            kitsu::fetch_episode_titles_fallback(&db, Some(31891))
+                .await
+                .is_empty()
+        );
+    }
 
     unsafe {
         std::env::remove_var("RYOKAN_KITSU_API_BASE");
@@ -165,7 +300,7 @@ async fn episode_fallback_with_a_failed_mapping_lookup_returns_nothing() {
     }
     let db = in_memory_pool().await;
 
-    let eps = kitsu::fetch_episode_titles_fallback(&db, Some(31886)).await;
+    let eps = kitsu::fetch_episode_titles_fallback(&db, Some(31888)).await;
     assert!(eps.is_empty());
 
     unsafe {

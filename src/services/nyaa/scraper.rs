@@ -22,6 +22,8 @@ static SEL_A: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a").expect(
 static SEL_NEXT: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse("ul.pagination li.next:not(.disabled)").expect("SEL_NEXT parses")
 });
+static SEL_PAGE_INFO: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".pagination-page-info").expect("SEL_PAGE_INFO parses"));
 
 /// Pre-compiled selectors for the single-torrent view page
 /// (`/view/<id>`). Used by [`fetch_view_result`] for the SeaDex-bypass
@@ -46,7 +48,30 @@ static SEL_VIEW_TORRENT: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse("a.card-footer-item[href$='.torrent']").expect("SEL_VIEW_TORRENT parses")
 });
 
-pub(super) fn parse_results(html: &str, opts: &SearchOptions) -> (Vec<SearchResult>, bool) {
+/// One results page as Nyaa listed it.
+pub(super) struct Listing {
+    /// The rows in Nyaa's order, each scored.
+    pub results: Vec<SearchResult>,
+    pub has_next: bool,
+    /// How many results the whole search has, from the page's
+    /// "Displaying results 76-150 out of 1000 results." line. `None`
+    /// when the page does not say (an empty result, a changed layout).
+    pub total: Option<i32>,
+}
+
+/// The "out of N results" figure in a results page's paging line.
+fn total_results(document: &Html) -> Option<i32> {
+    let info: String = document.select(&SEL_PAGE_INFO).next()?.text().collect();
+    let after = info.split("out of").nth(1)?;
+    let digits: String = after
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+pub(super) fn parse_listing(html: &str, opts: &SearchOptions) -> Listing {
     let document = Html::parse_document(html);
     let base = nyaa_base();
 
@@ -130,7 +155,7 @@ pub(super) fn parse_results(html: &str, opts: &SearchOptions) -> (Vec<SearchResu
         // grab-side pipeline's Layer 1 produces, so the label the user
         // sees in interactive search equals the value persisted on grab.
         let classified = classify_search_result(&title);
-        let is_batch = release_title::parse(&title).is_batch();
+        let is_batch = classified.is_batch;
         let info_hash = extract_hash(&magnet);
 
         let mut result = SearchResult {
@@ -168,9 +193,6 @@ pub(super) fn parse_results(html: &str, opts: &SearchOptions) -> (Vec<SearchResu
         results.push(result);
     }
 
-    // Sort by score descending.
-    results.sort_by_key(|r| std::cmp::Reverse(r.score));
-
     // Detect if there's a next page.
     let has_next = {
         let pagination_exists = document.select(&SEL_NEXT).next().is_some();
@@ -178,7 +200,11 @@ pub(super) fn parse_results(html: &str, opts: &SearchOptions) -> (Vec<SearchResu
         pagination_exists || results.len() >= 75
     };
 
-    (results, has_next)
+    Listing {
+        results,
+        has_next,
+        total: total_results(&document),
+    }
 }
 
 /// Classification-derived fields for a single Nyaa row. Bundles the
@@ -193,6 +219,7 @@ struct ClassifiedFields {
     web_kind: String,
     is_remux: bool,
     is_bdmv: bool,
+    is_batch: bool,
 }
 
 /// Run the filename classifier over a release title and reshape the
@@ -205,9 +232,16 @@ struct ClassifiedFields {
 /// [`enrich_results_with_group_map`] after parsing.
 fn classify_search_result(title: &str) -> ClassifiedFields {
     use crate::services::source::{ClassificationResult, DecisionRule, Source};
-    use crate::services::source_filename::classify_filename;
+    use crate::services::source_filename::{classify_filename, classify_filename_parsed};
 
-    let fc = classify_filename(title);
+    // One reading of the title serves the classifier, the group and
+    // resolution, and the batch flag.
+    let parsed = release_title::parse(title);
+    let fc = if title.contains('\0') {
+        classify_filename(title)
+    } else {
+        classify_filename_parsed(title, &parsed)
+    };
 
     // Reduce the filename-layer evidence down to a winning source the
     // same way the multi-layer aggregator would if this were the only
@@ -242,7 +276,7 @@ fn classify_search_result(title: &str) -> ClassifiedFields {
 
     // Group and bare-digit resolution ("1080", which existing templates
     // render as `{{ r.resolution }}p`) as every source reads them.
-    let fields = release_title::release_fields(title);
+    let fields = release_title::release_fields_of(parsed);
 
     ClassifiedFields {
         group: fields.group,
@@ -255,6 +289,7 @@ fn classify_search_result(title: &str) -> ClassifiedFields {
         web_kind: fc.web_kind.as_str().to_string(),
         is_remux: fc.is_remux,
         is_bdmv: fc.is_bdmv,
+        is_batch: fields.is_batch,
     }
 }
 
@@ -393,7 +428,7 @@ pub(super) fn parse_view_page(
         .unwrap_or_default();
 
     let classified = classify_search_result(&title);
-    let is_batch = release_title::parse(&title).is_batch();
+    let is_batch = classified.is_batch;
 
     let mut result = SearchResult {
         match_provenance: None,
@@ -434,6 +469,83 @@ pub(super) fn parse_view_page(
     result.score_breakdown = breakdown;
 
     Some(result)
+}
+
+#[cfg(test)]
+mod listing_tests {
+    //! A results page keeps Nyaa's order and reads the total off its
+    //! paging line.
+    use super::*;
+
+    fn row(id: u32, title: &str, seeders: u32) -> String {
+        format!(
+            r#"<tr class="default">
+                <td><a href="/?c=1_2">Anime</a></td>
+                <td colspan="2"><a href="/view/{id}" title="{title}">{title}</a></td>
+                <td class="text-center"><a href="/download/{id}.torrent">t</a><a href="magnet:?xt=urn:btih:{id:040x}">m</a></td>
+                <td class="text-center">1.4 GiB</td>
+                <td class="text-center" data-timestamp="1700000000">2026-11-30 12:34</td>
+                <td class="text-center">{seeders}</td>
+                <td class="text-center">3</td>
+                <td class="text-center">40</td>
+            </tr>"#
+        )
+    }
+
+    fn page(rows: &[String], info: &str, next: bool) -> String {
+        format!(
+            r#"<html><body><table class="torrent-list"><tbody>{}</tbody></table>
+            {info}
+            <ul class="pagination">{}</ul></body></html>"#,
+            rows.join(""),
+            if next {
+                r#"<li class="next"><a href="/?p=3">&raquo;</a></li>"#
+            } else {
+                r#"<li class="next disabled"><a>&raquo;</a></li>"#
+            }
+        )
+    }
+
+    #[test]
+    fn rows_stay_in_the_order_nyaa_listed_them() {
+        // The second row would score higher (more seeders): a listing
+        // is not re-sorted, so an order of Nyaa's survives the read.
+        let html = page(
+            &[
+                row(1, "[A] Show - 01 (1080p)", 1),
+                row(2, "[B] Show - 01 (1080p)", 500),
+            ],
+            "",
+            false,
+        );
+        let listing = parse_listing(&html, &SearchOptions::default());
+        let titles: Vec<_> = listing.results.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["[A] Show - 01 (1080p)", "[B] Show - 01 (1080p)"]);
+        assert!(listing.results[1].score > listing.results[0].score);
+        assert!(!listing.has_next);
+    }
+
+    #[test]
+    fn the_total_comes_from_the_paging_line() {
+        let info = r#"<div class="pagination-page-info">Displaying results 76-150 out of 1000 results.<br>Please refine your search.</div>"#;
+        let listing = parse_listing(
+            &page(&[row(1, "[A] Show - 01", 1)], info, true),
+            &SearchOptions::default(),
+        );
+        assert_eq!(listing.total, Some(1000));
+        assert!(listing.has_next);
+        // A page that does not say has no total, and is not an error.
+        let silent = parse_listing(
+            &page(&[row(1, "[A] Show - 01", 1)], "", false),
+            &SearchOptions::default(),
+        );
+        assert_eq!(silent.total, None);
+        let odd = r#"<div class="pagination-page-info">Nothing to see.</div>"#;
+        assert_eq!(
+            parse_listing(&page(&[], odd, false), &SearchOptions::default()).total,
+            None
+        );
+    }
 }
 
 #[cfg(test)]

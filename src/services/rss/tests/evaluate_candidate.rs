@@ -30,6 +30,7 @@ fn series(status: &str) -> series::Series {
         custom_query_tokens: String::new(),
         restrict_to_uploader: String::new(),
         alternate_titles: String::new(),
+        only_groups: String::new(),
         cumulative_prior_episodes: 0,
         cumulative_offset_source: String::new(),
         cumulative_offset_season: None,
@@ -93,6 +94,7 @@ fn bluray_policy() -> source::UpgradePolicy {
 fn gate<'a>(policy: &'a source::UpgradePolicy, item: &'a RssItem) -> UpgradeGate<'a> {
     UpgradeGate {
         series_allows_upgrades: true,
+        private_tracker_blocked: false,
         policy,
         cfs: &[],
         now_secs: 0,
@@ -217,6 +219,49 @@ fn upgrades_off_for_the_series_takes_only_missing_episodes() {
     );
     assert!(
         decide("[Group] Test Series - 02 (BD 1080p)", &[2], false)
+            .reject_reason
+            .is_none()
+    );
+}
+
+#[test]
+fn a_private_trackers_item_replaces_nothing_unless_the_series_allows_it() {
+    // The series' "Upgrades from private trackers" box, which only the
+    // daily upgrade search used to read: RSS replaced a file with a
+    // private tracker's release whatever it said. A missing episode is
+    // not an upgrade and is still taken.
+    let policy = bluray_policy();
+    let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
+    let found = series("RELEASING");
+    let disk = vec![disk_file(1, "WEB-1080p")];
+    let quality_tags: HashMap<i32, EpisodeQualityTag> = [web_tag(1)].into_iter().collect();
+    let decide = |title: &str, eps: &[i32], blocked: bool| {
+        let item = item_with(title, false);
+        let mut gate = gate(&policy, &item);
+        gate.private_tracker_blocked = blocked;
+        let parsed_eps: HashSet<i32> = eps.iter().copied().collect();
+        evaluate_candidate(
+            &found,
+            &item,
+            &incoming,
+            &disk,
+            &parsed_eps,
+            &parsed_eps,
+            &gate,
+            &quality_tags,
+        )
+    };
+
+    let upgrade = "[Group] Test Series - 01 (BD 1080p)";
+    assert!(decide(upgrade, &[1], false).reject_reason.is_none());
+    assert_eq!(
+        decide(upgrade, &[1], true).reject_reason.as_deref(),
+        Some(
+            "Episode is already on disk: The release is from a private tracker, which this series does not take upgrades from"
+        )
+    );
+    assert!(
+        decide("[Group] Test Series - 02 (BD 1080p)", &[2], true)
             .reject_reason
             .is_none()
     );

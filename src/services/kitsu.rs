@@ -35,6 +35,61 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 const CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 const NEGATIVE_CACHE_SENTINEL: &str = "__RYOKAN_EMPTY__";
 
+/// The episode-title fallback's MAL id → Kitsu id answers, "no mapping"
+/// (`None`) included, so a sweep does not ask `/mappings` again for an
+/// answer it already has. Only answers are stored: a failed lookup is
+/// never recorded as "no mapping" (#235), and a 200 with no mapping
+/// list is a failed lookup (`candidate_by_mal_id`). A mapping is kept
+/// as long as the episode list it names (`CACHE_TTL_SECS`); "no
+/// mapping" for three days, so one Kitsu adds later is picked up
+/// within that, or at once by "Rebuild metadata cache"
+/// (`forget_mal_mapping`).
+static MAL_TO_KITSU: LazyLock<std::sync::Mutex<HashMap<i64, MappingAnswer>>> =
+    LazyLock::new(Default::default);
+/// When the answer was had, and the Kitsu id (`None`: no mapping).
+type MappingAnswer = (std::time::Instant, Option<i64>);
+const MAPPING_TTL: Duration = Duration::from_secs(CACHE_TTL_SECS as u64);
+const NO_MAPPING_TTL: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+const MAL_TO_KITSU_MAX: usize = 4096;
+
+fn cached_kitsu_id(mal_id: i64) -> Option<Option<i64>> {
+    let cache = MAL_TO_KITSU.lock().unwrap();
+    let (at, kitsu_id) = cache.get(&mal_id)?;
+    let ttl = if kitsu_id.is_some() {
+        MAPPING_TTL
+    } else {
+        NO_MAPPING_TTL
+    };
+    (at.elapsed() < ttl).then_some(*kitsu_id)
+}
+
+fn remember_kitsu_id(mal_id: i64, kitsu_id: Option<i64>) {
+    let mut cache = MAL_TO_KITSU.lock().unwrap();
+    if cache.len() >= MAL_TO_KITSU_MAX && !cache.contains_key(&mal_id) {
+        cache.retain(|_, (at, id)| {
+            at.elapsed()
+                < if id.is_some() {
+                    MAPPING_TTL
+                } else {
+                    NO_MAPPING_TTL
+                }
+        });
+        if cache.len() >= MAL_TO_KITSU_MAX
+            && let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k)
+        {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(mal_id, (std::time::Instant::now(), kitsu_id));
+}
+
+/// Forgets Kitsu's answer for `mal_id`, so the next episode-title
+/// fallback asks `/mappings` again. "Rebuild metadata cache" calls it
+/// for each series' MAL id (`metadata_sync`).
+pub fn forget_mal_mapping(mal_id: i64) {
+    MAL_TO_KITSU.lock().unwrap().remove(&mal_id);
+}
+
 #[derive(Debug, Clone)]
 pub struct EpisodeInfo {
     pub title: String,
@@ -420,6 +475,12 @@ async fn candidate_by_mal_id(mal_id: i64) -> Result<Option<Candidate>, String> {
         .json_capped()
         .await
         .map_err(|e| format!("Failed to parse Kitsu mapping response: {}", e))?;
+    // Only a `data` list says whether there is a mapping (an empty one:
+    // there is none). A 200 without one (`{}`, an `errors` object) said
+    // nothing, and read as "no mapping" it was remembered for days.
+    if body.data.is_none() {
+        return Err("Kitsu mapping response carried no mapping list".to_string());
+    }
 
     Ok(body
         .included
@@ -438,11 +499,15 @@ async fn candidate_by_mal_id(mal_id: i64) -> Result<Option<Candidate>, String> {
 }
 
 /// JSON:API response shape for `GET /mappings?...&include=item`.
-/// The mapping resources themselves live in `data` but we don't
-/// actually need them — the linked anime resource is in `included`,
-/// which is what we want.
+/// The mapping resources themselves live in `data`, which is read only
+/// for whether it is there; the linked anime resource is in
+/// `included`, which is what we want.
 #[derive(Debug, Deserialize)]
 struct MappingLookupResponse {
+    /// Read only to tell a mappings answer (a list, empty when there is
+    /// no mapping) from a body that is not one (`None`).
+    #[serde(default)]
+    data: Option<Vec<serde::de::IgnoredAny>>,
     #[serde(default)]
     included: Vec<MappingIncludedItem>,
 }
@@ -588,8 +653,16 @@ pub async fn fetch_episode_titles_fallback(
     let Some(mid) = mal_id.filter(|id| *id > 0) else {
         return HashMap::new();
     };
-    let candidate = match candidate_by_mal_id(mid).await {
-        Ok(Some(c)) => c,
+    let looked_up = match cached_kitsu_id(mid) {
+        Some(known) => Ok(known),
+        None => candidate_by_mal_id(mid).await.map(|found| {
+            let kitsu_id = found.map(|c| c.id);
+            remember_kitsu_id(mid, kitsu_id);
+            kitsu_id
+        }),
+    };
+    let kitsu_id = match looked_up {
+        Ok(Some(id)) => id,
         Ok(None) => {
             tracing::debug!(
                 target: "ryokan::kitsu",
@@ -609,7 +682,7 @@ pub async fn fetch_episode_titles_fallback(
         }
     };
 
-    if let Ok(Some(cached)) = get_cached_kitsu_episodes(db, candidate.id).await {
+    if let Ok(Some(cached)) = get_cached_kitsu_episodes(db, kitsu_id).await {
         return cached;
     }
 
@@ -618,9 +691,9 @@ pub async fn fetch_episode_titles_fallback(
     let mut pages = 0;
 
     loop {
-        let response = match fetch_episode_page_via_relationship(candidate.id, offset).await {
+        let response = match fetch_episode_page_via_relationship(kitsu_id, offset).await {
             Ok(v) => Ok(v),
-            Err(_) => fetch_episode_page_via_filter(candidate.id, offset).await,
+            Err(_) => fetch_episode_page_via_filter(kitsu_id, offset).await,
         };
 
         let response = match response {
@@ -666,7 +739,7 @@ pub async fn fetch_episode_titles_fallback(
         offset += 20;
     }
 
-    let _ = cache_kitsu_episodes(db, candidate.id, &out).await;
+    let _ = cache_kitsu_episodes(db, kitsu_id, &out).await;
     out
 }
 

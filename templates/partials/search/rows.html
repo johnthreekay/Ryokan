@@ -1,0 +1,45 @@
+{#- One table row per search result, included by search.html. The
+    data attributes are what the Grab button reads off its row
+    (search.js). -#}
+{% for r in results %}
+<tr class="{% if r.is_batch && r.is_trusted %}is-batch is-trusted{% else if r.is_batch %}is-batch{% else if r.is_trusted %}is-trusted{% endif %}"{% if let Some(mark) = self.grab_mark(r) %} data-grab-state="{{ mark.state }}"{% endif %} data-score="{{ r.score }}" data-name="{{ r.title }}" data-size="{{ r.size_bytes }}" data-size-human="{{ r.size }}" data-date="{{ r.upload_date }}" data-seeders="{{ r.seeders }}" data-leechers="{{ r.leechers }}" data-downloads="{{ r.downloads }}" data-info-hash="{{ r.info_hash }}" data-group="{{ r.group }}"{% if let Some(idx) = r.indexer_id %} data-indexer-id="{{ idx }}"{% endif %}>
+    <td class="col-score">
+        <details class="score-details" name="score-breakdown">
+            <summary class="score-badge {% if r.score >= 60 %}score-high{% else if r.score >= 30 %}score-mid{% else %}score-low{% endif %}" title="Score breakdown">{{ r.score }}</summary>
+            {% let breakdown = crate::services::scoring::breakdown_by_size(r.score_breakdown) %}
+            {% include "partials/score_breakdown.html" %}
+        </details>
+    </td>
+    <td class="col-name">
+        <a href="{{ r.safe_link() }}" target="_blank" rel="noopener">{{ r.title }}</a>
+        <div class="result-tags">
+            {# What the library already did with this release, then
+               the two tags that carry a color, then the plain ones:
+               who released it, at what resolution, from what source. #}
+            {% if let Some(mark) = self.grab_mark(r) %}<span class="tag {{ mark.class }}" data-grab-mark>{{ mark.label }}</span>{% endif %}
+            {% if r.is_batch %}<span class="tag tag-batch">BATCH</span>{% endif %}
+            {% if r.is_trusted %}<span class="tag tag-trusted">TRUSTED</span>{% endif %}
+            {% if !r.group.is_empty() %}<span class="tag tag-res">{{ r.group }}</span>{% endif %}
+            {% if !r.resolution.is_empty() %}<span class="tag tag-res">{{ r.resolution }}p</span>{% endif %}
+            {% if !r.source_tag().is_empty() %}<span class="tag tag-res">{{ r.source_tag() }}</span>{% endif %}
+        </div>
+    </td>
+    <td class="col-size">{{ r.size }}</td>
+    {# Date column. Nyaa publishes "YYYY-MM-DD HH:MM" in UTC. The
+       cell shows the date alone, with the full UTC time on hover. No
+       timezone conversion and no "5d ago" (`data-ts`): that mixes
+       relative and absolute dates by age and reads as inconsistent
+       down a column. #}
+    <td class="col-date">{% if !r.upload_date.is_empty() %}<span title="{{ r.upload_date }} UTC">{{ r.upload_date_short() }}</span>{% else %}—{% endif %}</td>
+    <td class="col-seed"><span class="seed-count">{{ r.seeders }}</span></td>
+    <td class="col-leech"><span class="leech-count">{{ r.leechers }}</span></td>
+    <td class="col-dl"><span class="dl-count">{{ r.downloads }}</span></td>
+    <td class="col-actions">
+        {% if !r.magnet.is_empty() %}
+        <button class="btn btn-sm btn-secondary btn-grab" data-grab-url="{{ r.magnet }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
+        {% else if !r.torrent.is_empty() %}
+        <button class="btn btn-sm btn-secondary btn-grab" data-grab-url="{{ r.torrent }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
+        {% endif %}
+    </td>
+</tr>
+{% endfor %}

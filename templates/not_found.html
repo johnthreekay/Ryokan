@@ -1,0 +1,27 @@
+{#- An address no route has. A page of its own in the sign-in pages'
+    shape, not the app shell: it is served with no session, so it shows
+    nothing a signed-out visitor could not already see on the sign-in
+    page. The answer used to be a 404 with an empty body, a blank
+    browser tab. -#}
+{%- let theme = crate::services::theme::current() -%}
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ theme.id }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ryokan - Page not found</title>
+    {% include "partials/shell/favicon.html" %}
+    {% include "partials/shell/theme_first_paint.html" %}
+    <link rel="stylesheet" href="/static/css/base.css?v={{ crate::asset_version() }}">
+    <link rel="stylesheet" href="/static/css/forms.css?v={{ crate::asset_version() }}">
+    <link rel="stylesheet" href="/static/css/pages/auth.css?v={{ crate::asset_version() }}">
+    {% include "partials/shell/theme_stylesheet.html" %}
+</head>
+<body class="auth-page">
+    <div class="auth-container">
+        <h1 class="auth-brand">{% include "partials/shell/brand_mark.html" %}Ryokan</h1>
+        <p class="auth-sub">There is no page at this address.</p>
+        <p class="auth-forgot"><a href="/">Go to the library</a></p>
+    </div>
+</body>
+</html>

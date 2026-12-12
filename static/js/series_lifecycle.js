@@ -7,8 +7,7 @@
 
 function addSeries() {
     const btn = document.getElementById('btn-track');
-    btn.disabled = true;
-    btn.textContent = '...';
+    setBusyButton(btn, true, 'Adding…');
 
     fetch('/api/library/add', {
         method: 'POST',
@@ -24,7 +23,7 @@ function addSeries() {
             format: SD.format,
             status: SD.status,
             episodes: SD.episodes ? parseInt(SD.episodes) : null,
-            // Needed at add time for the folder name; see index.js.
+            // Needed at add time for the folder name; see add_series.js.
             season_year: SD.seasonYear ? parseInt(SD.seasonYear) : null,
         })
     })
@@ -35,8 +34,10 @@ function addSeries() {
         return data;
     })
     .then(data => {
-        btn.textContent = 'Added';
-        btn.className = 'btn btn-success';
+        // Stays disabled: the page reloads into the tracked view.
+        btn.classList.remove('is-loading');
+        const label = btn.querySelector('.btn-label');
+        if (label) label.textContent = 'Added';
         if (data.hydrating) {
             window.ryokanToast({
                 kind: 'info',
@@ -50,8 +51,7 @@ function addSeries() {
         }
     })
     .catch(err => {
-        btn.textContent = 'Error';
-        btn.className = 'btn btn-danger';
+        setBusyButton(btn, false);
         window.ryokanToast({
             kind: 'error',
             category: 'library',
@@ -66,53 +66,56 @@ function removeSeries(dbId) {
     // a ryokanConfirm call because library-remove needs to render concrete
     // stakes (path, file count, size) that the generic confirm primitive
     // can't represent. See the #remove-series-modal block above.
-    const modal = document.getElementById('remove-series-modal');
     const cancelBtn = document.getElementById('remove-series-cancel');
-    const closeBtn = document.getElementById('remove-series-close');
     const confirmBtn = document.getElementById('remove-series-confirm');
-    // A fresh open starts with the sync-exclusion box unticked; a tick
-    // from a dialog that was cancelled must not carry over.
+    // A fresh open starts with both boxes unticked; a tick from a
+    // dialog that was cancelled must not carry over. Unticked, the
+    // files stay, as in Sonarr and the library's bulk delete.
     const excludeBox = document.getElementById('remove-series-exclude');
     if (excludeBox) excludeBox.checked = false;
-
-    function close() {
-        modal.style.display = 'none';
-        cancelBtn.removeEventListener('click', close);
-        closeBtn.removeEventListener('click', close);
-        confirmBtn.removeEventListener('click', doRemove);
-        modal.removeEventListener('click', onBackdrop);
-        document.removeEventListener('keydown', onKey);
+    const filesBox = document.getElementById('remove-series-files');
+    if (filesBox) {
+        filesBox.checked = false;
+        filesBox.onchange = syncRemoveSeriesChoice;
     }
-    function onBackdrop(ev) { if (ev.target === modal) close(); }
-    function onKey(ev) { if (ev.key === 'Escape') close(); }
-    function doRemove() {
-        close();
-        performRemoveSeries(dbId);
-    }
+    syncRemoveSeriesChoice();
 
-    cancelBtn.addEventListener('click', close);
-    closeBtn.addEventListener('click', close);
-    confirmBtn.addEventListener('click', doRemove);
-    modal.addEventListener('click', onBackdrop);
-    document.addEventListener('keydown', onKey);
-    modal.style.display = 'flex';
+    // Cancel, the X, Escape and a click outside are the dialog
+    // controller's (base.js). Assigned, not added, so opening it twice
+    // leaves one handler.
+    if (confirmBtn) {
+        confirmBtn.onclick = function () {
+            window.ryokanModal.close('remove-series-modal');
+            performRemoveSeries(dbId);
+        };
+    }
+    window.ryokanModal.open('remove-series-modal');
     // Focus Cancel by default so a stray Enter keypress can't
     // surprise-trigger the destructive action.
-    setTimeout(function() { cancelBtn.focus(); }, 10);
+    setTimeout(function() { if (cancelBtn) cancelBtn.focus(); }, 10);
+}
+
+// What deleting the files means is shown while the box is ticked, and
+// the button says which of the two it will do.
+function syncRemoveSeriesChoice() {
+    const files = !!(document.getElementById('remove-series-files') || {}).checked;
+    const detail = document.getElementById('remove-series-files-detail');
+    if (detail) detail.hidden = !files;
+    const confirmBtn = document.getElementById('remove-series-confirm');
+    if (confirmBtn) confirmBtn.textContent = files ? 'Remove and delete files' : 'Remove from library';
 }
 
 function performRemoveSeries(dbId) {
     const btn = document.getElementById('btn-track');
-    const originalText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = '...';
+    const deleteFiles = !!(document.getElementById('remove-series-files') || {}).checked;
+    setBusyButton(btn, true, deleteFiles ? 'Deleting…' : 'Removing…');
 
     fetch('/api/library/remove', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
             id: dbId,
-            delete_files: true,
+            delete_files: deleteFiles,
             add_exclusion: !!(document.getElementById('remove-series-exclude') || {}).checked,
         })
     })
@@ -183,7 +186,68 @@ function performRemoveSeries(dbId) {
             title: 'Remove failed',
             body: err && err.message ? err.message : 'unknown error',
         });
-        btn.disabled = false;
-        btn.textContent = originalText;
+        setBusyButton(btn, false);
+    });
+}
+
+// Refresh and scan (the toolbar's first button): this series' metadata
+// and air dates fetched again and the classify scan started, then a
+// reload so the page shows what came back. The toast outlives the reload (live
+// toasts are restored on a full load), so the result is read on the
+// refreshed page. A failure keeps the page as it is: there is nothing
+// new to show, and the message says why.
+// Whether the page on screen is still the series page for this library
+// id (`#series-data` carries it; see series_helpers.js).
+function seriesPageShowing(dbId) {
+    const data = document.getElementById('series-data');
+    return !!data && String(data.dataset.dbId || '') === String(dbId);
+}
+
+function refreshAndScanSeries(btn) {
+    if (!SD.dbId || (btn && btn.disabled)) return;
+    const refreshedId = SD.dbId;
+    setBusyButton(btn, true, 'Refreshing…');
+    const toast = window.ryokanToast({
+        kind: 'info',
+        category: 'library',
+        title: 'Refreshing series',
+        body: SD.titleEnglish || SD.titleRomaji || SD.titleNative || '',
+        sticky: true,
+        busy: true,
+    });
+    fetch('/api/library/refresh', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: new URLSearchParams({ series_id: SD.dbId }),
+    })
+    .then(async r => {
+        // Success is JSON, a failure is the handler's plain-text reason.
+        if (!r.ok) throw new Error((await r.text()) || 'Refresh failed');
+        return r.json().catch(() => ({}));
+    })
+    .then(() => {
+        toast.finalize({
+            kind: 'success',
+            title: 'Series refreshed',
+            body: 'Metadata and air dates updated. Files with no quality tag yet are being classified in the background.',
+        });
+        // Reload to show what came back, but only this series' own
+        // page: the request can take a while, and by now the user may
+        // be somewhere else (a boosted navigation does not cancel a
+        // fetch). Reloading that page would throw away whatever they
+        // were doing there.
+        if (seriesPageShowing(refreshedId)) {
+            window.location.reload();
+        } else {
+            setBusyButton(btn, false);
+        }
+    })
+    .catch(err => {
+        setBusyButton(btn, false);
+        toast.finalize({
+            kind: 'error',
+            title: 'Refresh failed',
+            body: err && err.message ? err.message : 'The request did not complete.',
+        });
     });
 }

@@ -8,8 +8,9 @@
 //! leaves the tab but stays on Downloads > Blocklist.
 //!
 //! Both answer HTMX with an empty 200 and an `HX-Trigger` payload
-//! (ASCII-only, never the torrent name, the same rule as episode
-//! delete) so the row swap and the toast come from one response; a
+//! (escaped to ASCII by `responses::hx_trigger_value`, never the
+//! torrent name, as for episode delete) so the row swap and the toast
+//! come from one response; a
 //! failure adds `HX-Reswap: none` so the row stays. Plain POSTs go
 //! through `htmx_aware_redirect`.
 
@@ -29,25 +30,22 @@ use crate::services::{logger, misgrab, notifications};
 
 /// Build the HTMX response for a Restore or Dismiss outcome.
 pub(crate) fn misgrab_trigger(ok: bool, id: i64, action: &str, message: &str) -> Response {
-    let safe_message: String = message
-        .chars()
-        .map(|c| if c.is_ascii() { c } else { '?' })
-        .collect();
     let payload = serde_json::json!({
         "ryokan-misgrab-action": {
             "ok": ok,
             "id": id,
             "action": action,
-            "message": safe_message,
+            "message": crate::handlers::responses::trigger_message(message),
         }
     });
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::OK;
-    let header_value: HeaderValue = payload
-        .to_string()
-        .parse()
-        .expect("ASCII-sanitized JSON must parse as a HeaderValue");
-    resp.headers_mut().insert("HX-Trigger", header_value);
+    // Escaped to ASCII for the header, so the toast gets a title as it
+    // is written (it used to get a `?` for every kana and kanji).
+    resp.headers_mut().insert(
+        "HX-Trigger",
+        crate::handlers::responses::hx_trigger_value(&payload),
+    );
     if !ok {
         resp.headers_mut()
             .insert("HX-Reswap", HeaderValue::from_static("none"));
@@ -172,7 +170,22 @@ pub async fn restore_misgrab(
             "Cannot restore: no download client is configured",
         );
     };
+    // The new row first, then the client (`AheadGrab`). The failed row
+    // being restored is not live, so it does not stand in the way.
+    let ahead = grabbed_torrents::AheadGrab::write(
+        db,
+        grabbed_torrents::GrabAhead {
+            hash: &row.hash,
+            torrent_name: &row.torrent_name,
+            series_id: row.series_id,
+            is_batch: row.is_batch,
+            download_client_id: row.download_client_id,
+            source_url: &url,
+        },
+    )
+    .await;
     if let Err(e) = client.add_torrent_returning_id(&url, &row.hash).await {
+        ahead.refused().await;
         logger::warn(
             db,
             LogCategory::DownloadClient,
@@ -193,15 +206,15 @@ pub async fn restore_misgrab(
     }
 
     // A fresh pending row; the old failed row points at it as replaced.
-    let new_id = match grabbed_torrents::record_grab(
-        db,
-        &row.hash,
-        &row.torrent_name,
-        row.series_id,
-        &row.episode_numbers,
-        row.is_batch,
-    )
-    .await
+    let new_id = match ahead
+        .sent(
+            &row.hash,
+            &row.torrent_name,
+            row.series_id,
+            &row.episode_numbers,
+            row.is_batch,
+        )
+        .await
     {
         Ok(Some(new_id)) => new_id,
         Ok(None) => {
@@ -247,11 +260,16 @@ pub async fn restore_misgrab(
     }
     let _ = grabbed_torrents::unblock_by_hash(db, &row.hash, new_id, Some(row.series_id)).await;
     let _ = grabbed_torrents::set_download_client(db, new_id, row.download_client_id).await;
-    let _ = grabbed_torrents::set_indexer_attribution(
+    // The re-added torrent is a new one to the client: it gets the
+    // indexer's seed rules again. Carrying the old row's flag over said
+    // "the client stops this one itself" of a torrent nobody had given
+    // a limit to.
+    crate::services::download_client::stamp_seed_rules(
         db,
+        &*client,
         new_id,
+        &row.hash,
         row.indexer_id,
-        row.respect_seed_rules,
     )
     .await;
     let _ = grabbed_torrents::set_source_url(db, new_id, &url).await;
@@ -742,6 +760,13 @@ mod tests {
         assert!(header.is_ascii());
         assert!(header.contains("\"id\":7"));
         assert!(!header.contains("コワレモノ"));
+        // And the listener still gets the title: the header is the
+        // payload escaped, not cut down.
+        let payload: serde_json::Value = serde_json::from_str(&header).unwrap();
+        assert_eq!(
+            payload["ryokan-misgrab-action"]["message"],
+            "コワレモノ — nope"
+        );
         assert_eq!(resp.headers().get("HX-Reswap").unwrap(), "none");
     }
 

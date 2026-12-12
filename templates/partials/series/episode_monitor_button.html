@@ -1,9 +1,16 @@
-<button class="ep-mon-btn {% if ep.monitored %}ep-mon-yes{% else %}ep-mon-no{% endif %}"
-    type="button"
+{# One episode's monitor bookmark, at the left of its row: filled while
+   the episode is monitored, an outline while it is not, and a click
+   flips it (Sonarr's episode bookmark). The handler answers with this
+   partial again, so `hx-vals` always carries the opposite of what is
+   shown. The icon is a mask `pages/series.css` picks by the
+   `ep-mon-yes` / `ep-mon-no` class, so the button is empty.
+   `setEpisodePill` in series_episode_actions.js redraws the same
+   markup when a whole-series change moves many rows at once: keep the
+   two in step. #}
+<button class="ep-mon-btn {% if ep.monitored %}ep-mon-yes{% else %}ep-mon-no{% endif %}" type="button"
     hx-post="/api/library/episode-monitoring"
     hx-vals='{"series_id": {{ id }}, "episode_number": {{ ep.number }}, "monitored": {% if ep.monitored %}false{% else %}true{% endif %}}'
-    hx-target="this"
-    hx-swap="outerHTML"
-    title="{% if ep.monitored %}Unmonitor{% else %}Monitor{% endif %}">
-    {% if ep.monitored %}Yes{% else %}No{% endif %}
-</button>
+    hx-target="this" hx-swap="outerHTML"
+    aria-pressed="{% if ep.monitored %}true{% else %}false{% endif %}"
+    aria-label="Monitor episode {{ ep.number }}"
+    title="{% if ep.monitored %}Monitored. Click to stop monitoring.{% else %}Not monitored. Click to monitor.{% endif %}"></button>

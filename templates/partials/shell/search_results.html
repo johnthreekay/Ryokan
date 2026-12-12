@@ -1,0 +1,34 @@
+{# The dropdown under the top bar's search box
+   (`handlers::library::shell::search`). Series already in the library
+   come first, each linking to its page by library id; the last row
+   opens Add New with the same text. Every title language is rendered
+   and the page's `html[data-title-language]` shows one, as on the
+   library cards; the handler resolved the fallbacks. Blank text never
+   reaches this template: the handler answers it with an empty body,
+   which the page shows as no dropdown. #}
+{% if !matches.is_empty() %}
+<div class="tsr-heading">In library</div>
+{% for m in matches %}
+<a href="/series/{{ m.id }}" class="tsr-item">
+    {% if !m.cover_url.is_empty() %}
+    <img src="{{ m.cover_url }}" alt="" class="tsr-cover">
+    {% else %}
+    <span class="tsr-cover"></span>
+    {% endif %}
+    <span class="tsr-text">
+        <span class="tsr-title title-switcher">
+            <span class="title-option" data-title-lang="english">{{ m.english }}</span>
+            <span class="title-option" data-title-lang="romaji">{{ m.romaji }}</span>
+            <span class="title-option" data-title-lang="native">{{ m.native }}</span>
+        </span>
+        <span class="tsr-sub title-switcher">
+            <span class="title-option" data-title-lang="english">{{ m.alt_english }}</span>
+            <span class="title-option" data-title-lang="romaji">{{ m.alt_romaji }}</span>
+            <span class="title-option" data-title-lang="native">{{ m.alt_native }}</span>
+        </span>
+    </span>
+</a>
+{% endfor %}
+{% endif %}
+<div class="tsr-heading">Add new series</div>
+<a href="/library/add?q={{ query|urlencode }}" class="tsr-item tsr-add">Search for {{ query }}</a>

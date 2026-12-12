@@ -1,151 +1,176 @@
-{# One series in the manual-import preview (#122). Rendered inside the
-   groups loop on import.html and returned whole by the group-action
-   handler for an outerHTML swap. Every control is a real form so the
-   page works without JS; the hx-* attributes swap just this card. #}
+{# One series on the import review (#122). Rendered inside the list
+   (partials/system/import_review.html) and returned whole by the
+   group-action handler for an outerHTML swap. Every control is a real
+   form so the page works without script; the hx-* attributes swap just
+   this row.
+
+   A row, not a card with its file table open (which made a 300-show
+   library 300 tables): the checkbox that says whether the series is
+   imported, the cover, the match and where it came from, and for a
+   new series its monitor choice. The files are behind the line under
+   it, which says how many there are and what happens to them
+   (`details.import-files-panel`; import.js keeps a list open across
+   the swaps its own controls cause). A series with no match has its
+   search open in place and a checkbox that cannot be ticked. #}
 <section class="import-group import-group-{{ g.kind }}" id="import-group-{{ g.idx }}">
-    <header class="import-group-head">
-        <div class="import-group-title">
-            <span class="import-kind-badge import-kind-{{ g.kind }}">{{ g.kind_label }}</span>
-            <h3>{{ g.parsed_title }}{% if !g.season_label.is_empty() %} <span class="import-season">{{ g.season_label }}</span>{% endif %}</h3>
-            <span class="import-group-meta">{{ g.file_count }} file{% if g.file_count != 1 %}s{% endif %} &middot; {{ g.size }}{% if !g.year_label.is_empty() %} &middot; {{ g.year_label }}{% endif %}{% if g.title_from_folder %} &middot; <span title="Name taken from the folder">name from folder</span>{% endif %}</span>
-        </div>
-        <div class="import-group-actions">
-            {% if g.skipped %}
-            <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML">
-                <input type="hidden" name="action" value="unskip">
-                <button type="submit" class="btn btn-secondary btn-sm">Include</button>
-            </form>
-            {% else %}
-            <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML">
-                <input type="hidden" name="action" value="skip">
-                <button type="submit" class="btn btn-secondary btn-sm">Skip</button>
-            </form>
-            {% endif %}
-        </div>
-    </header>
+    <div class="import-row">
+        {# Import this series or leave it out. The same two actions the
+           Skip / Include button posted; the button is still there for
+           a browser without script. #}
+        <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-row-check">
+            <input type="hidden" name="action" value="{% if g.skipped %}unskip{% else %}skip{% endif %}">
+            <input type="checkbox" id="import-pick-{{ g.idx }}"{% if g.selectable && !g.skipped %} checked{% endif %}{% if !g.selectable %} disabled title="Find a match for this series first"{% endif %} onchange="this.form.requestSubmit()" aria-label="Import {{ g.parsed_title }}">
+            {% if g.selectable %}<button type="submit" class="btn btn-ghost btn-sm import-nojs-apply">{% if g.skipped %}Include{% else %}Skip{% endif %}</button>{% endif %}
+        </form>
 
-    {% if !g.action_error.is_empty() %}
-    <div class="alert alert-error import-action-error" role="alert">{{ g.action_error }}</div>
-    {% endif %}
-
-    {% if !g.skipped %}
-    <div class="import-match">
         {% if let Some(p) = g.pick %}
-        {% if !p.cover_url.is_empty() %}<img class="import-cover" src="{{ p.cover_url }}" alt="" loading="lazy">{% endif %}
-        <div class="import-match-info">
-            <p class="import-match-title">
-                {% if !p.external_href.is_empty() %}<a href="{{ p.external_href }}" target="_blank" rel="noopener">{{ p.title }}</a>{% else %}{{ p.title }}{% endif %}
-            </p>
-            {% if !p.subtitle.is_empty() %}<p class="import-match-sub">{{ p.subtitle }}</p>{% endif %}
-            <div class="import-match-meta">
+        {% if !p.cover_url.is_empty() %}<img class="import-cover" src="{{ p.cover_url }}" alt="" loading="lazy">{% else %}<div class="import-cover import-cover-empty" aria-hidden="true"></div>{% endif %}
+        {% else %}
+        <div class="import-cover import-cover-empty" aria-hidden="true"></div>
+        {% endif %}
+
+        <div class="import-row-main">
+            <div class="import-row-title">
+                <h3 class="import-match-title">
+                    {% if let Some(p) = g.pick %}
+                    {% if !p.external_href.is_empty() %}<a href="{{ p.external_href }}" target="_blank" rel="noopener" title="Open on {{ p.source_label }}">{{ p.title }}</a>{% else %}{{ p.title }}{% endif %}
+                    {% else %}
+                    {{ g.parsed_title }}{% if !g.season_label.is_empty() %} <span class="import-season">{{ g.season_label }}</span>{% endif %}
+                    {% endif %}
+                </h3>
+                <span class="import-kind-badge import-kind-{{ g.kind }}">{{ g.kind_label }}</span>
+                {% if g.pick.is_some() && !g.skipped %}
+                {# Change the match, in place: the magnifier opens a small
+                   panel under the title with a search box and the
+                   candidates (Sonarr's idea; the covers are ours, since
+                   seasons of one show are easy to mix up). Native
+                   <details>, so it opens without script; import.js closes
+                   it on a click outside or Escape and puts the cursor in
+                   the box. #}
+                <details class="import-picker import-picker-pop">
+                    <summary class="btn-icon import-picker-toggle" title="Change match">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+                        <span class="visually-hidden">Change match</span>
+                    </summary>
+                    {% include "partials/system/import_picker_body.html" %}
+                </details>
+                {% endif %}
+            </div>
+            <div class="import-row-sub">
+                {% if let Some(p) = g.pick %}
+                <span class="import-row-from" title="The name read from your files{% if g.title_from_folder %} (taken from the folder){% endif %}">From &ldquo;{{ g.parsed_title }}{% if !g.season_label.is_empty() %} {{ g.season_label }}{% endif %}&rdquo;</span>
                 <span class="tag tag-res">{{ p.format }}</span>
                 {% if !p.year.is_empty() %}<span class="tag tag-res">{{ p.year }}</span>{% endif %}
                 <span class="tag tag-res">{{ p.episodes }}</span>
                 {% if g.kind == "merge" %}<span class="tag import-tag-merge">In your library as <a href="/series/{{ g.existing_series_id }}">{{ g.existing_title }}</a></span>{% endif %}
                 {% if g.low_confidence %}<span class="tag import-tag-warn" title="Weak match">Check this match</span>{% endif %}
                 {% if !g.duplicate_of.is_empty() %}<span class="tag import-tag-warn" title="Two folders matched this series">Also matched by &ldquo;{{ g.duplicate_of }}&rdquo;</span>{% endif %}
+                {% else %}
+                <span class="import-row-from">{% if !g.search_error.is_empty() %}Search failed{% else %}No match found{% endif %}</span>
+                {% if !g.search_error.is_empty() %}<span class="form-hint">{{ g.search_error }}</span>{% endif %}
+                {% if !g.year_label.is_empty() %}<span class="tag tag-res">{{ g.year_label }}</span>{% endif %}
+                {% endif %}
             </div>
         </div>
-        {% else %}
-        <div class="import-match-info">
-            <p class="import-match-title">{% if !g.search_error.is_empty() %}Search failed{% else %}No match found{% endif %}</p>
-            {% if !g.search_error.is_empty() %}<p class="form-hint">{{ g.search_error }}</p>{% endif %}
-        </div>
+
+        {# What a series the import creates is monitored as. A series
+           already in the library keeps its own monitoring, so it has
+           no pick list. The bar's Monitor sets this on every ticked
+           row at once.
+           The pick list is the app's dropdown (forms.css) on a native
+           <details>, not a <select>: each row of the menu is the
+           submit button that posts its value, so choosing one applies
+           it, with or without script (a select would need a change
+           handler, and an Apply button without script). import.js
+           closes it on a click outside or Escape and opens it upward
+           when there is no room below.
+           `data-value` is the choice in force. #}
+        {% if g.kind == "new" %}
+        <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-row-monitor">
+            <input type="hidden" name="action" value="set_monitor">
+            <details class="dropdown import-pick" id="import-monitor-{{ g.idx }}" data-value="{{ g.monitor }}">
+                <summary class="dropdown-trigger" title="Which episodes Ryokan looks for once this series is in the library"><span class="visually-hidden">Monitor {{ g.parsed_title }}: </span><span class="dropdown-label">{% for c in monitor_choices %}{% if g.monitor == c.value %}{{ c.label }}{% endif %}{% endfor %}</span></summary>
+                <div class="dropdown-menu dropdown-menu-end">
+                    {% for c in monitor_choices %}
+                    <button type="submit" name="monitor" value="{{ c.value }}" class="dropdown-item{% if g.monitor == c.value %} active{% endif %}" title="{% if c.disabled_reason.is_empty() %}{{ c.desc }}{% else %}{{ c.disabled_reason }}{% endif %}"{% if !c.disabled_reason.is_empty() %} disabled{% endif %}>{{ c.label }}</button>
+                    {% endfor %}
+                </div>
+            </details>
+        </form>
         {% endif %}
     </div>
 
-    {# The picker: one panel for "change the match". Opens closed on a
-       matched card and open on a no-match card. The search box swaps
-       the list below it as you type; the list starts as the ranked
-       candidates. Native <details>, so it works without JS; the
-       <noscript> form is the JS-less search. #}
-    <details class="import-picker"{% if g.pick.is_none() %} open{% endif %}>
-        <summary class="btn btn-secondary btn-sm import-picker-toggle">{% if g.pick.is_some() %}Change match{% else %}Find a match{% endif %}</summary>
-        <div class="import-picker-body">
-            <div class="search-bar import-picker-search">
-                <label for="import-picker-q-{{ g.idx }}" class="visually-hidden">Search for a different title</label>
-                <input type="search" id="import-picker-q-{{ g.idx }}" name="q" value="{{ g.query }}" placeholder="Search for a title&hellip;" autocomplete="off" spellcheck="false"
-                       hx-get="/system/import/{{ session_id }}/group/{{ g.idx }}/candidates"
-                       hx-trigger="keyup changed delay:400ms, search"
-                       hx-target="#import-picker-results-{{ g.idx }}"
-                       hx-swap="innerHTML"
-                       hx-indicator="#import-picker-spinner-{{ g.idx }}">
-                <span id="import-picker-spinner-{{ g.idx }}" class="anilist-search-spinner htmx-indicator" aria-hidden="true"></span>
-            </div>
-            <noscript>
-                <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" class="import-research-form">
-                    <input type="hidden" name="action" value="research">
-                    <input type="text" name="query" value="{{ g.query }}" autocomplete="off">
-                    <button type="submit" class="btn btn-secondary btn-sm">Search</button>
-                </form>
-            </noscript>
-            <div id="import-picker-results-{{ g.idx }}" class="anilist-results import-picker-results">
-                {% include "partials/system/import_picker_results.html" %}
-            </div>
-            {% if g.pick.is_some() %}
-            <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-picker-none">
-                <input type="hidden" name="action" value="unpick">
-                <button type="submit" class="btn btn-ghost btn-sm">None of these</button>
-            </form>
-            {% endif %}
-        </div>
-    </details>
-
-    {% if g.kind == "new" || g.kind == "merge" %}
-    <p class="import-group-counts">
-        <strong>{{ g.counts.import }}</strong> to import{% if g.counts.replace > 0 %}, <strong>{{ g.counts.replace }}</strong> to replace{% endif %}{% if g.counts.present > 0 %}, {{ g.counts.present }} already have{% endif %}{% if g.counts.downloading > 0 %}, {{ g.counts.downloading }} downloading{% endif %}{% if g.counts.pinned > 0 %}, {{ g.counts.pinned }} pinned{% endif %}{% if g.counts.no_episode > 0 %}, {{ g.counts.no_episode }} without an episode number{% endif %}{% if g.counts.deselected > 0 %}, {{ g.counts.deselected }} excluded{% endif %}{% if g.counts.special > 0 %}, {{ g.counts.special }} to the Specials folder{% endif %}.
-    </p>
+    {% if !g.action_error.is_empty() %}
+    <div class="alert alert-error import-action-error" role="alert">{{ g.action_error }}</div>
     {% endif %}
 
-    <div class="rss-table-wrap">
-        <table class="rss-table import-files">
-            <thead>
-                <tr>
-                    <th class="import-col-check">
-                        <span class="import-select-all">
-                            <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
-                                <input type="hidden" name="action" value="select_all">
-                                <button type="submit" class="btn btn-ghost btn-sm" title="Include every file">All</button>
+    {% if g.pick.is_none() && !g.skipped %}
+    {# No match: the search is open in the row, not behind the
+       magnifier, since finding one is what the row is waiting for. #}
+    <details class="import-picker" open>
+        <summary class="btn btn-secondary btn-sm import-picker-toggle">Find a match</summary>
+        {% include "partials/system/import_picker_body.html" %}
+    </details>
+    {% endif %}
+
+    {% if !g.skipped %}
+    <details class="import-files-panel" data-import-files="{{ g.idx }}">
+        <summary class="import-files-summary">
+            <span class="import-files-count">{{ g.file_count }} file{% if g.file_count != 1 %}s{% endif %} ({{ g.size }}){% if g.kind == "new" || g.kind == "merge" %}:{% endif %}</span>
+            {% if g.kind == "new" || g.kind == "merge" %}
+            <span class="import-group-counts"><strong>{{ g.counts.import }}</strong> to import{% if g.counts.replace > 0 %}, <strong>{{ g.counts.replace }}</strong> to replace{% endif %}{% if g.counts.present > 0 %}, {{ g.counts.present }} already have{% endif %}{% if g.counts.downloading > 0 %}, {{ g.counts.downloading }} downloading{% endif %}{% if g.counts.pinned > 0 %}, {{ g.counts.pinned }} pinned{% endif %}{% if g.counts.no_episode > 0 %}, {{ g.counts.no_episode }} without an episode number{% endif %}{% if g.counts.deselected > 0 %}, {{ g.counts.deselected }} excluded{% endif %}{% if g.counts.special > 0 %}, {{ g.counts.special }} to the Specials folder{% endif %}.</span>
+            {% endif %}
+        </summary>
+        <div class="rss-table-wrap">
+            <table class="rss-table import-files">
+                <thead>
+                    <tr>
+                        <th class="import-col-check">
+                            <span class="import-select-all">
+                                <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
+                                    <input type="hidden" name="action" value="select_all">
+                                    <button type="submit" class="btn btn-ghost btn-sm" title="Include every file">All</button>
+                                </form>
+                                <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
+                                    <input type="hidden" name="action" value="select_none">
+                                    <button type="submit" class="btn btn-ghost btn-sm" title="Exclude every file">None</button>
+                                </form>
+                            </span>
+                        </th>
+                        <th>File</th>
+                        <th>Episode</th>
+                        <th>Quality</th>
+                        <th>Action</th>
+                        <th>Destination</th>
+                        <th>Size</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for f in g.files %}
+                    <tr class="import-file import-file-{{ f.status_class }}">
+                        <td class="import-col-check">
+                            <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
+                                <input type="hidden" name="action" value="toggle_file">
+                                <input type="hidden" name="file" value="{{ f.idx }}">
+                                <input type="checkbox" name="on" value="1"{% if f.selected %} checked{% endif %} onchange="this.form.requestSubmit()" aria-label="Include {{ f.file_name }}">
+                                {# No-JS fallback: the checkbox alone can't submit. #}
+                                <button type="submit" class="btn btn-ghost btn-sm import-nojs-apply">Apply</button>
                             </form>
-                            <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
-                                <input type="hidden" name="action" value="select_none">
-                                <button type="submit" class="btn btn-ghost btn-sm" title="Exclude every file">None</button>
-                            </form>
-                        </span>
-                    </th>
-                    <th>File</th>
-                    <th>Episode</th>
-                    <th>Quality</th>
-                    <th>Action</th>
-                    <th>Destination</th>
-                    <th>Size</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for f in g.files %}
-                <tr class="import-file import-file-{{ f.status_class }}">
-                    <td class="import-col-check">
-                        <form method="post" action="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/system/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
-                            <input type="hidden" name="action" value="toggle_file">
-                            <input type="hidden" name="file" value="{{ f.idx }}">
-                            <input type="checkbox" name="on" value="1"{% if f.selected %} checked{% endif %} onchange="this.form.requestSubmit()" aria-label="Include {{ f.file_name }}">
-                            {# No-JS fallback: the checkbox alone can't submit. #}
-                            <button type="submit" class="btn btn-ghost btn-sm import-nojs-apply">Apply</button>
-                        </form>
-                    </td>
-                    <td><span class="import-path" title="{{ f.rel_path }}">{{ f.rel_path }}</span></td>
-                    <td class="import-nowrap">{{ f.episode_label }}{% if !f.episode_note.is_empty() %} <span class="import-have" title="Renumbered">{{ f.episode_note }}</span>{% endif %}</td>
-                    <td class="import-nowrap">{{ f.quality_label }}</td>
-                    <td class="import-nowrap">
-                        <span class="import-status import-status-{{ f.status_class }}">{{ f.status_label }}</span>
-                        {% if !f.existing_quality.is_empty() %}<span class="import-have">have {{ f.existing_quality }}</span>{% endif %}
-                    </td>
-                    <td>{% if !f.dest.is_empty() %}<span class="import-path" title="{{ f.dest }}">{{ f.dest }}</span>{% endif %}</td>
-                    <td class="import-nowrap">{{ f.size }}</td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
+                        </td>
+                        <td><span class="import-path" title="{{ f.rel_path }}">{{ f.rel_path }}</span></td>
+                        <td class="import-nowrap">{{ f.episode_label }}{% if !f.episode_note.is_empty() %} <span class="import-have" title="Renumbered">{{ f.episode_note }}</span>{% endif %}</td>
+                        <td class="import-nowrap">{{ f.quality_label }}</td>
+                        <td class="import-nowrap">
+                            <span class="import-status import-status-{{ f.status_class }}">{{ f.status_label }}</span>
+                            {% if !f.existing_quality.is_empty() %}<span class="import-have">have {{ f.existing_quality }}</span>{% endif %}
+                        </td>
+                        <td>{% if !f.dest.is_empty() %}<span class="import-path" title="{{ f.dest }}">{{ f.dest }}</span>{% endif %}</td>
+                        <td class="import-nowrap">{{ f.size }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </details>
     {% endif %}
 </section>

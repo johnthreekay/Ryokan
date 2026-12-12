@@ -130,6 +130,22 @@ pub async fn commit_grab_and_expand(
                 )
                 .await;
             }
+            // The source indexer's seed rules, as on every grab path.
+            // The preview kept the indexer on its row; the client is the
+            // one the preview added the torrent to.
+            if let Some(client) = state
+                .resolve_grab_client(row.download_client_id, &row.info_hash)
+                .await
+            {
+                crate::services::download_client::stamp_seed_rules(
+                    &state.db,
+                    &*client,
+                    id,
+                    &row.info_hash,
+                    row.indexer_id,
+                )
+                .await;
+            }
             id
         }
         Ok(None) => {

@@ -90,6 +90,10 @@ struct SystemTemplate {
     filter_level: String,
     filter_category: String,
     filter_search: String,
+    /// The time range's two ends as the page's `datetime-local` fields
+    /// take them (`2026-12-09T19:30`), empty for an open end.
+    filter_from: String,
+    filter_to: String,
     /// Numbered Logs pages, `LOG_PAGE_SIZE` rows each, over the active
     /// filter: the current page (clamped to the last one), how many
     /// there are, the neighbors for the Newer / Older links, the
@@ -146,6 +150,11 @@ pub struct SystemQuery {
     level: Option<String>,
     category: Option<String>,
     search: Option<String>,
+    /// The Logs tab's time range (`log::time_bound`): a date, or a
+    /// date and a time as a `datetime-local` field posts it. An end
+    /// that does not read as one is no end.
+    from: Option<String>,
+    to: Option<String>,
     message: Option<String>,
     error: Option<String>,
     /// Cursor for "Older →" pagination on the RSS tab. When set,
@@ -199,10 +208,23 @@ fn page_links(current: i64, total: i64) -> Vec<LogPageLink> {
 }
 
 /// The active filter as a query-string tail (`&level=…&category=…
-/// &search=…`, values encoded) for the page links and the jump box.
-fn log_filter_query_string(level: &str, category: &str, search: &str) -> String {
+/// &search=…&from=…&to=…`, values encoded) for the page links and the
+/// jump box.
+fn log_filter_query_string(
+    level: &str,
+    category: &str,
+    search: &str,
+    from: &str,
+    to: &str,
+) -> String {
     let mut qs = String::new();
-    for (key, value) in [("level", level), ("category", category), ("search", search)] {
+    for (key, value) in [
+        ("level", level),
+        ("category", category),
+        ("search", search),
+        ("from", from),
+        ("to", to),
+    ] {
         if !value.is_empty() {
             qs.push_str(&format!("&{key}={}", urlencoding::encode(value)));
         }
@@ -223,7 +245,6 @@ fn normalize_system_tab(tab: Option<String>) -> String {
         Some("tasks") => "tasks".to_string(),
         Some("review") => "review".to_string(),
         Some("misgrabs") => "misgrabs".to_string(),
-        Some("credits") => "credits".to_string(),
         Some("notifications") => "notifications".to_string(),
         Some("backup") => "backup".to_string(),
         _ => "logs".to_string(),
@@ -276,6 +297,24 @@ pub async fn system_page(
     let filter_level = params.level.unwrap_or_else(|| "info".to_string());
     let filter_category = params.category.unwrap_or_default();
     let filter_search = params.search.unwrap_or_default();
+    let log_from = params
+        .from
+        .as_deref()
+        .and_then(|t| log::time_bound(t, false));
+    let log_to = params.to.as_deref().and_then(|t| log::time_bound(t, true));
+    // A bound is `YYYY-MM-DD HH:MM:SS`; the page links carry it whole,
+    // with a `T`. Cut to the minute (for the two fields the page once
+    // had), a range given to the second was read back by `time_bound`
+    // as the end of that minute on every later page, so page 2 covered
+    // up to 59 seconds more than page 1.
+    let for_field = |bound: &Option<String>| {
+        bound
+            .as_deref()
+            .map(|b| b.replace(' ', "T"))
+            .unwrap_or_default()
+    };
+    let filter_from = for_field(&log_from);
+    let filter_to = for_field(&log_to);
 
     // Fan out every independent lookup in parallel. The previous code ran
     // these six queries sequentially — the wall time was the sum of all
@@ -286,6 +325,8 @@ pub async fn system_page(
         level: Some(filter_level.clone()),
         category: (!filter_category.is_empty()).then(|| filter_category.clone()),
         search: (!filter_search.is_empty()).then(|| filter_search.clone()),
+        from: log_from,
+        to: log_to,
         limit: LOG_PAGE_SIZE,
         offset: (log_page_requested - 1) * LOG_PAGE_SIZE,
         before_id: None,
@@ -471,7 +512,13 @@ pub async fn system_page(
     let log_prev_page = (log_page > 1).then(|| log_page - 1);
     let log_next_page = (log_page < log_pages).then(|| log_page + 1);
     let log_page_links = page_links(log_page, log_pages);
-    let log_filter_qs = log_filter_query_string(&filter_level, &filter_category, &filter_search);
+    let log_filter_qs = log_filter_query_string(
+        &filter_level,
+        &filter_category,
+        &filter_search,
+        &filter_from,
+        &filter_to,
+    );
     let (rss_recent, rss_older_id) = truncate_to_page(rss_recent, 200, |e| e.id);
     let recycle_unwritable = crate::services::recycle::is_unwritable();
     let backup_view = if tab == "backup" {
@@ -493,6 +540,8 @@ pub async fn system_page(
         filter_level,
         filter_category,
         filter_search,
+        filter_from,
+        filter_to,
         log_page,
         log_pages,
         log_prev_page,
@@ -607,6 +656,8 @@ pub async fn debug_settings_submit(
         filter_level: "info".to_string(),
         filter_category: String::new(),
         filter_search: String::new(),
+        filter_from: String::new(),
+        filter_to: String::new(),
         log_page: 1,
         log_pages: 1,
         log_prev_page: None,
@@ -657,6 +708,9 @@ pub struct LogPollQuery {
     /// The page's message / detail substring filter, so a filtered
     /// page only receives rows it would show.
     search: Option<String>,
+    /// The page's time range, as `/system` takes it.
+    from: Option<String>,
+    to: Option<String>,
 }
 
 #[utoipa::path(
@@ -675,6 +729,11 @@ pub async fn api_logs_poll(
     Query(params): Query<LogPollQuery>,
 ) -> Json<Vec<log::LogEntry>> {
     let after_id = params.after.unwrap_or(0);
+    let from = params
+        .from
+        .as_deref()
+        .and_then(|t| log::time_bound(t, false));
+    let to = params.to.as_deref().and_then(|t| log::time_bound(t, true));
     // Level + category are pushed into SQL via entries_after so the
     // 3s poll only materializes matching rows. The old path pulled
     // 100 rows per tick and filtered in memory — fine functionally
@@ -687,11 +746,33 @@ pub async fn api_logs_poll(
         params.level.as_deref(),
         params.category.as_deref(),
         params.search.as_deref(),
+        (from.as_deref(), to.as_deref()),
     )
     .await
     .unwrap_or_default();
 
     Json(entries)
+}
+
+/// The Logs table's rows on their own, for the live poll.
+#[derive(Template)]
+#[template(path = "partials/system/log_rows.html")]
+struct LogRowsPartial {
+    logs: Vec<log::LogEntry>,
+}
+
+/// `GET /system/logs/rows`: the entries newer than `after` that match
+/// the page's filters, as table rows, newest first. Empty when there
+/// are none. `/api/logs/poll` is the same query as JSON.
+///
+/// The Logs tab's live poll used to take that JSON and build each row
+/// in script, a second copy of the row beside the template's.
+pub async fn logs_rows(
+    State(state): State<AppState>,
+    Query(params): Query<LogPollQuery>,
+) -> Html<String> {
+    let Json(logs) = api_logs_poll(State(state), Query(params)).await;
+    Html(LogRowsPartial { logs }.render().unwrap_or_default())
 }
 
 #[utoipa::path(
@@ -750,6 +831,7 @@ pub async fn api_rebuild_cached_metadata(
     }
 
     let db = state.db.clone();
+    let sweep_state = state.clone();
     let outer = tokio::spawn(async move {
         let middle_db = db.clone();
         let middle = tokio::spawn(async move {
@@ -762,7 +844,12 @@ pub async fn api_rebuild_cached_metadata(
 
             let rebuild_db = middle_db.clone();
             let inner = tokio::spawn(async move {
-                metadata_sync::rebuild_cached_metadata_for_all(&rebuild_db).await
+                let result = metadata_sync::rebuild_cached_metadata_for_all(&rebuild_db).await;
+                if result.is_ok() {
+                    // As after the scheduled sweep (`main.rs`).
+                    crate::services::future_seasons::check_all(&sweep_state).await;
+                }
+                result
             });
             inner.await // Result<Result<(usize, usize, usize), String>, JoinError>
         });
@@ -1261,6 +1348,8 @@ pub async fn api_force_metadata_refresh(
         let detail = format!("refreshed={}, failed={}", refreshed, failed);
         let _ =
             scheduled_tasks::mark_finished(&state.db, "metadata_refresh", status, &detail).await;
+        // As after the scheduled sweep (`main.rs`).
+        crate::services::future_seasons::check_all(&state).await;
         Ok(Json(serde_json::json!({
             "ok": failed == 0,
             "message": format!("Metadata refresh complete. Refreshed: {}. Failed: {}.", refreshed, failed),
@@ -1654,9 +1743,9 @@ mod log_pages_tests {
 
     #[test]
     fn filter_tail_encodes_and_skips_empty_values() {
-        assert_eq!(log_filter_query_string("", "", ""), "");
+        assert_eq!(log_filter_query_string("", "", "", "", ""), "");
         assert_eq!(
-            log_filter_query_string("info", "grab", "foo & bar"),
+            log_filter_query_string("info", "grab", "foo & bar", "", ""),
             "&level=info&category=grab&search=foo%20%26%20bar"
         );
     }

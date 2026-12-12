@@ -356,7 +356,10 @@ mod tests {
                 source_url TEXT NOT NULL DEFAULT '',
                 blob_hash TEXT NOT NULL,
                 last_write INTEGER NOT NULL DEFAULT 0,
-                cached_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                cached_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                etag TEXT NOT NULL DEFAULT '',
+                last_modified TEXT NOT NULL DEFAULT '',
+                ask_after INTEGER NOT NULL DEFAULT 0
             )"#,
         )
         .execute(&db)
@@ -438,6 +441,9 @@ mod tests {
                 source_url: "",
                 blob_hash,
                 last_write: 0,
+                etag: "",
+                last_modified: "",
+                unasked_secs: 0,
             },
         )
         .await

@@ -4,7 +4,7 @@
 //!   content type instead of guessing one.
 //! - `Referrer-Policy: same-origin`: links out (Nyaa, AniList, GitHub)
 //!   don't learn the instance's hostname or URLs like
-//!   `/system/import?session=...`. Never `no-referrer`: under that
+//!   `/library/import?session=...`. Never `no-referrer`: under that
 //!   policy browsers send `Origin: null` on POSTs, and the Origin-based
 //!   CSRF check in `handlers::auth` would reject every form. With
 //!   `same-origin` a same-origin POST keeps its real `Origin`.

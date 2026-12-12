@@ -1,0 +1,36 @@
+{#- The inside of a row's match picker: the search box and the result
+    list under it, then "None of these" when the row has a match to
+    drop. Included twice by import_group.html, as the panel behind the
+    magnifier on a matched row and open in place on a row with no
+    match. The search box swaps the list as you type; the list starts
+    as the ranked candidates. The <noscript> form is the search
+    without script. -#}
+<div class="import-picker-body">
+    <div class="search-bar import-picker-search">
+        <label for="import-picker-q-{{ g.idx }}" class="visually-hidden">Search for a different title</label>
+        <input type="search" id="import-picker-q-{{ g.idx }}" name="q" value="{{ g.query }}" placeholder="Search for a title&hellip;" autocomplete="off" spellcheck="false"
+               hx-get="/library/import/{{ session_id }}/group/{{ g.idx }}/candidates"
+               hx-trigger="keyup changed delay:400ms, search"
+               hx-target="#import-picker-results-{{ g.idx }}"
+               hx-swap="innerHTML"
+               hx-sync="this:replace"
+               hx-indicator="#import-picker-spinner-{{ g.idx }}">
+        <span id="import-picker-spinner-{{ g.idx }}" class="anilist-search-spinner htmx-indicator" aria-hidden="true"></span>
+    </div>
+    <noscript>
+        <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" class="import-research-form">
+            <input type="hidden" name="action" value="research">
+            <input type="text" name="query" value="{{ g.query }}" autocomplete="off">
+            <button type="submit" class="btn btn-secondary btn-sm">Search</button>
+        </form>
+    </noscript>
+    <div id="import-picker-results-{{ g.idx }}" class="import-picker-results">
+        {% include "partials/system/import_picker_results.html" %}
+    </div>
+    {% if g.pick.is_some() %}
+    <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-picker-none">
+        <input type="hidden" name="action" value="unpick">
+        <button type="submit" class="btn btn-ghost btn-sm">None of these</button>
+    </form>
+    {% endif %}
+</div>

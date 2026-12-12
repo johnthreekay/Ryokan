@@ -163,6 +163,173 @@ pub async fn record_grab(
     Ok(reactivated)
 }
 
+/// What is known about a grab before the download client is asked.
+/// The episode list is not part of it: most callers work it out after
+/// the client has answered, and [`AheadGrab::sent`] writes it then.
+pub struct GrabAhead<'a> {
+    pub hash: &'a str,
+    pub torrent_name: &'a str,
+    pub series_id: i64,
+    pub is_batch: bool,
+    /// The client the release is about to be sent to. On the row from
+    /// the start: post-processing looks for the download in the client
+    /// the row names, and an unstamped row is looked for in the default
+    /// one.
+    pub download_client_id: Option<i64>,
+    /// The magnet or .torrent URL, which Restore re-adds from.
+    pub source_url: &'a str,
+}
+
+/// A grab's row, written before its release is sent to the client.
+///
+/// The order used to be the other way round everywhere: send, then
+/// [`record_grab`]. A process that died in between (a power cut, a kill
+/// at the end of a stop's grace period) left a download in the client
+/// that Ryokan had no row for, so it was never imported, and the
+/// episode it was for stayed wanted and was grabbed again. Sonarr has
+/// the same order and survives it by adopting whatever sits in its
+/// category by title; a title alone does not say which season or cour
+/// an anime release belongs to, so Ryokan writes down what it meant to
+/// grab first.
+///
+/// With the row first, the same death leaves one of two things, and the
+/// reconcile in `post_processing::run_once` already handles both: a row
+/// whose download is in the client, which is tracked and imported like
+/// any other, or a row whose download never arrived, which is marked
+/// removed within a minute like a download the user deleted.
+///
+/// Three outcomes, each one call:
+///
+/// * [`AheadGrab::sent`]: the client took it. Writes the final hash,
+///   title and episodes onto the row and returns its id, in the place
+///   and with the meaning `record_grab` had.
+/// * [`AheadGrab::refused`]: the client answered with an error. The row
+///   is deleted, so a failed grab leaves no trace, as before.
+/// * Neither is called (the caller's future was dropped, or it died):
+///   the row stays. Nobody knows whether the client has the release, so
+///   the reconcile decides. There is deliberately no `Drop` that
+///   deletes: a request cancelled while the client was still answering
+///   would then lose a download the client went on to accept.
+///
+/// No row is written ahead, and `sent` falls back to `record_grab`,
+/// when the hash is empty (a usenet release: the id is the client's to
+/// give, so there is nothing to find the download by yet) or when a
+/// live row already has it (`pending`: another flow owns it;
+/// `imported`: a re-grab, which `record_grab` reactivates and which
+/// could not be undone if the client then refused).
+#[must_use = "call sent() once the client takes the release, or refused() when it errors"]
+pub struct AheadGrab {
+    db: SqlitePool,
+    id: Option<i64>,
+}
+
+impl AheadGrab {
+    pub async fn write(db: &SqlitePool, grab: GrabAhead<'_>) -> Self {
+        let id = if grab.hash.is_empty() {
+            None
+        } else {
+            sqlx::query_scalar(
+                "INSERT OR IGNORE INTO grabbed_torrents
+                     (hash, torrent_name, series_id, episode_numbers, state, is_batch,
+                      download_client_id, source_url)
+                 VALUES (?, ?, ?, '[]', 'pending', ?, ?, ?)
+                 RETURNING id",
+            )
+            .bind(grab.hash)
+            .bind(grab.torrent_name)
+            .bind(grab.series_id)
+            .bind(i64::from(grab.is_batch))
+            .bind(grab.download_client_id)
+            .bind(grab.source_url)
+            .fetch_optional(db)
+            .await
+            // A failed write is not a failed grab: the caller goes on
+            // and records the grab after sending, as it always did.
+            .unwrap_or(None)
+        };
+        Self { db: db.clone(), id }
+    }
+
+    /// A grab with no row written ahead, for a caller that has no
+    /// series to write one for. `sent` is then `record_grab`.
+    pub fn none(db: &SqlitePool) -> Self {
+        Self {
+            db: db.clone(),
+            id: None,
+        }
+    }
+
+    /// The id of the row written ahead, when one was.
+    pub fn id(&self) -> Option<i64> {
+        self.id
+    }
+
+    /// The client took the release. Same arguments and return value as
+    /// [`record_grab`]; `hash` is the id the client answered with.
+    pub async fn sent(
+        mut self,
+        hash: &str,
+        torrent_name: &str,
+        series_id: i64,
+        episode_numbers: &[i32],
+        is_batch: bool,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        let Some(id) = self.id.take() else {
+            return record_grab(
+                &self.db,
+                hash,
+                torrent_name,
+                series_id,
+                episode_numbers,
+                is_batch,
+            )
+            .await;
+        };
+        let eps_json = serde_json::to_string(episode_numbers).unwrap_or_else(|_| "[]".to_string());
+        let finished: Option<i64> = sqlx::query_scalar(
+            "UPDATE OR IGNORE grabbed_torrents
+             SET hash = ?, torrent_name = ?, series_id = ?, episode_numbers = ?, is_batch = ?
+             WHERE id = ? AND state = 'pending'
+             RETURNING id",
+        )
+        .bind(hash)
+        .bind(torrent_name)
+        .bind(series_id)
+        .bind(&eps_json)
+        .bind(i64::from(is_batch))
+        .bind(id)
+        .fetch_optional(&self.db)
+        .await?;
+        match finished {
+            Some(id) => Ok(Some(id)),
+            // The row is no longer pending (the client was so slow that
+            // the reconcile gave up on it, or someone removed it). The
+            // release is in the client all the same, so record it.
+            None => {
+                record_grab(
+                    &self.db,
+                    hash,
+                    torrent_name,
+                    series_id,
+                    episode_numbers,
+                    is_batch,
+                )
+                .await
+            }
+        }
+    }
+
+    /// The client answered with an error: nothing was grabbed.
+    pub async fn refused(mut self) {
+        if let Some(id) = self.id.take() {
+            let _ = sqlx::query("DELETE FROM grabbed_torrents WHERE id = ? AND state = 'pending'")
+                .bind(id)
+                .execute(&self.db)
+                .await;
+        }
+    }
+}
+
 /// Per-file routing row for a grabbed torrent. Used to drive
 /// post-processing for multi-series batch releases: when a Phase 2
 /// grab detects sibling series in a megapack, one of these gets
@@ -797,6 +964,51 @@ pub async fn is_known_hash(db: &SqlitePool, info_hash: &str) -> bool {
     .is_some()
 }
 
+/// The state of the newest grab of each of `hashes`: `pending`,
+/// `imported` or `failed` (the blocklist), keyed by the hash in lower
+/// case. A hash the table has never held is left out, and so is one
+/// whose newest grab is `removed` or `replaced` (unless an older grab
+/// of it is still on the blocklist): the Search page marks its results
+/// from this, and those two leave nothing to say.
+pub async fn states_for_hashes(
+    db: &SqlitePool,
+    hashes: &[String],
+) -> std::collections::HashMap<String, String> {
+    let wanted: Vec<String> = hashes
+        .iter()
+        .filter(|h| !h.is_empty())
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    if wanted.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let placeholders = vec!["?"; wanted.len()].join(",");
+    let sql = format!(
+        "SELECT lower(hash), state FROM grabbed_torrents \
+         WHERE lower(hash) IN ({placeholders}) ORDER BY id"
+    );
+    let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+    for hash in &wanted {
+        query = query.bind(hash);
+    }
+    let mut states = std::collections::HashMap::new();
+    // Oldest first, so the newest grab of a hash is the one kept. A
+    // `removed` or `replaced` grab has nothing to say itself, but it
+    // does not lift a block an older row still holds: the release was
+    // shown with no tag while `is_blocklisted` (any `failed` row) went
+    // on refusing it on every automatic path. Unblocking turns the
+    // `failed` rows into `replaced`, so a release the user let back in
+    // loses the tag as before.
+    for (hash, state) in query.fetch_all(db).await.unwrap_or_default() {
+        if matches!(state.as_str(), "pending" | "imported" | "failed") {
+            states.insert(hash, state);
+        } else if states.get(&hash).map(String::as_str) != Some("failed") {
+            states.remove(&hash);
+        }
+    }
+    states
+}
+
 /// Resolve a grab's `download_client_id` by hash. Used by the
 /// queue-action endpoints (pause/resume/delete) so a SAB job's
 /// nzo_id routes to the SAB client and a qBit hash routes to qBit
@@ -1106,6 +1318,36 @@ pub async fn mark_failed_by_name(
     .execute(db)
     .await?;
     Ok(result.rows_affected())
+}
+
+/// Give a grab that has no episode list the episodes its import
+/// landed. A row written ahead of a send its process did not survive
+/// ([`AheadGrab`]) is in that state: the list is written once the
+/// client has answered, and nobody was there to hear the answer. The
+/// import goes by the files' own names and does not need the list, but
+/// the lookups below ([`find_imported_for_episode`]: an upgrade's old
+/// torrent, an episode delete) find a grab by it. Never replaces a list
+/// that is there.
+pub async fn fill_episode_numbers(
+    db: &SqlitePool,
+    id: i64,
+    episode_numbers: &[i32],
+) -> Result<(), sqlx::Error> {
+    let mut sorted: Vec<i32> = episode_numbers.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return Ok(());
+    }
+    let eps_json = serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query(
+        "UPDATE grabbed_torrents SET episode_numbers = ? WHERE id = ? AND episode_numbers = '[]'",
+    )
+    .bind(&eps_json)
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Find previously imported grabs for a series that cover a given episode.
@@ -1420,6 +1662,26 @@ pub async fn delete_all_for_series(db: &SqlitePool, series_id: i64) -> Result<u6
     Ok(result.rows_affected())
 }
 
+/// A series' downloads are gone but the series stays (its files were
+/// deleted from the library page): the grabs that were live are marked
+/// `removed`, like a download the user deleted in the client. Unlike
+/// [`delete_all_for_series`] the rows stay, so the history keeps its
+/// trail and the `failed` rows, which are the series' blocklist, keep
+/// blocking.
+pub async fn mark_live_removed_for_series(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'removed'
+         WHERE series_id = ? AND state IN ('pending', 'imported')",
+    )
+    .bind(series_id)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GrabbedTorrentWithSeries {
     pub id: i64,
@@ -1468,6 +1730,12 @@ impl GrabbedTorrentWithSeries {
         crate::services::relative_time::humanize_sqlite_short_now(&self.grabbed_at)
     }
 
+    /// The grab's episodes as the labels of the History and Blocklist
+    /// tabs' Episodes column. See [`episode_run_labels`].
+    pub fn episode_labels(&self) -> Vec<String> {
+        episode_run_labels(&self.episode_numbers)
+    }
+
     /// Label for the Blocklist tab's reason tag; empty when the row
     /// carries no reason. Unknown reasons show as stored.
     pub fn failure_reason_label(&self) -> &str {
@@ -1478,6 +1746,44 @@ impl GrabbedTorrentWithSeries {
             other => other,
         }
     }
+}
+
+/// How many labels [`episode_run_labels`] writes before it counts the
+/// rest: two lines of the Episodes column.
+const EPISODE_LABELS_SHOWN: usize = 6;
+
+/// Episode numbers as the labels the Wanted page and the Calendar use
+/// (`E05`), one label a run of episodes: `E01-E12` for a pack, so a
+/// season is one label and not a line of numbers, and `E03`, `E07` for
+/// two picked apart. Sorted, each number once. Past
+/// [`EPISODE_LABELS_SHOWN`] labels the last one counts the episodes
+/// left out (`+14 more`), as the Wanted page does past its own limit.
+pub fn episode_run_labels(episodes: &[i32]) -> Vec<String> {
+    let mut sorted = episodes.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(i32, i32)> = Vec::new();
+    for ep in sorted {
+        match runs.last_mut() {
+            Some((_, end)) if *end + 1 == ep => *end = ep,
+            _ => runs.push((ep, ep)),
+        }
+    }
+    let mut labels: Vec<String> = Vec::new();
+    let mut left_out = 0_i64;
+    for (i, (start, end)) in runs.into_iter().enumerate() {
+        if i >= EPISODE_LABELS_SHOWN {
+            left_out += i64::from(end) - i64::from(start) + 1;
+        } else if start == end {
+            labels.push(format!("E{start:02}"));
+        } else {
+            labels.push(format!("E{start:02}-E{end:02}"));
+        }
+    }
+    if left_out > 0 {
+        labels.push(format!("+{left_out} more"));
+    }
+    labels
 }
 
 #[cfg(test)]

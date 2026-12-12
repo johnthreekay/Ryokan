@@ -1,41 +1,66 @@
 # Wanted
 
-The Wanted page lists the episodes Ryokan still needs. It has two tabs.
+Wanted lists the episodes Ryokan still needs. It's split into two pages in the sidebar: **Missing** and **Quality Cutoff Unmet**.
 
 ## Missing
 
-Monitored episodes that have aired and are neither in your library nor downloading, grouped by series. Episodes that have not aired yet are not listed, and neither are series you do not monitor.
+This page lists monitored episodes that have aired but aren't in your library or downloading yet, grouped by series.
 
-## Quality cutoff unmet
+## What is monitored
 
-Episodes you have whose quality is below your cutoff (Settings → Quality & Releases), with the quality of the current file. Only series that allow upgrades are listed. The daily upgrade search works through this same list.
+Each series has a monitoring mode, which you pick when you add it. You can change it later with **Episode monitoring** in the series page's toolbar. To change several series at once, press **Select** in the library, tick them and press **Set monitor mode**.
+
+| Mode | What Ryokan looks for |
+|---|---|
+| **All Episodes** | Every episode. |
+| **Future Episodes** | Episodes that have not aired yet. |
+| **Missing Episodes** | Aired episodes that are not in your library. |
+| **Existing Episodes** | Only the episodes you already have. |
+| **Sync from AniList** or **Sync from MyAnimeList** | Follows the series' status on your linked list. See [Watch-list sync](external-accounts.md#watch-list-sync). Until you link an account, the menu shows **Sync from AL/MAL**, greyed out. |
+| **Future Seasons** | None of this series' own episodes. When a sequel is announced or starts airing, Ryokan adds it to your library as **Future Episodes**. |
+| **None** | Nothing. |
+
+To monitor or unmonitor a single episode, click the bookmark at the left of its row.
+
+### Future Seasons
+
+On AniList, each new season is a separate entry linked to the previous one as its sequel. A series set to **Future Seasons** watches for those.
+
+- Ryokan checks about twice a day, and whenever you press **Refresh and scan** on the series page.
+- A sequel is added while it's announced or airing. A season that has already finished is skipped, but the one after it isn't.
+- A film that continues the story counts as a sequel.
+- If you remove a sequel Ryokan added, tick the box that keeps it out. Otherwise it comes back at the next check. You can undo that under Settings → Connections, in **Sync exclusions**.
+- Series added from MAL aren't checked.
+
+## Quality Cutoff Unmet
+
+This page lists episodes you have at a quality below your cutoff (Settings → Quality & Releases), along with the quality of the current file. Only series that allow upgrades show up here. The daily upgrade search works through the same list.
 
 ## Searching
 
-Each row has two buttons:
+Each row ends with two buttons:
 
-- **Auto search** grabs the best release for every episode listed in the row.
-- **Interactive** opens a list of releases for you to choose from.
+- **Auto search** (the magnifier) grabs the best release for every episode listed in the row.
+- **Interactive search** (the list with a magnifier) shows you the releases so you can pick one.
 
-To search several series at once, tick their rows and press **Search selected**, or press **Search all**. Both run automatic searches, one series at a time. A toast shows the progress and how many releases were grabbed. A second run cannot start while one is going.
+To search every series on the page, press **Search all** in the toolbar. If you tick some rows first, the button becomes **Search selected** and only searches those. A toast shows the progress and how many releases were grabbed.
 
 ### Interactive search
 
-The **Search for** menu at the top of the window sets what is listed:
+Use the **Search for** menu at the top of the window to choose what's listed:
 
-- **Episodes 3-11** (the default when a series is missing more than one episode): single-episode releases for all the wanted episodes, sorted by episode. Batches are not shown here.
+- **Episodes 3-11** (the default when a series is missing more than one episode): single-episode releases for all the wanted episodes, sorted by episode.
 - **Episode N**: releases for that one episode.
 - **Batch releases**: season packs and complete releases.
 
 Press **Grab** on the release you want.
 
-Grabbing a batch opens the file picker with only the files for your missing episodes ticked. A twelve-episode pack for two missing episodes downloads two files, unless you tick more.
+Grabbing a batch opens the file picker with only your missing episodes ticked. If you're missing two episodes of a twelve-episode pack, only those two files download unless you tick more.
 
-!!! warning "Closing the picker does not cancel the grab"
-    If you close the picker without confirming, the ticked files are grabbed a couple of minutes later. To cancel, untick everything and then close it.
+Nothing is grabbed until you press **Confirm**. Closing the picker or leaving the page cancels the grab.
 
-When a series is missing a large number of episodes, search for a batch. The **Episodes** search runs a separate query for each of the first twelve wanted episodes only.
+If a series is missing a lot of episodes, search for a batch instead. The **Episodes** search only covers the first twelve.
 
 ## Older gaps
 
-Ryokan does not search for missing episodes on a schedule. RSS picks up new episodes as they are released, and the upgrade search runs daily. For anything older, search from this page.
+Ryokan doesn't search for missing episodes on a schedule. RSS picks up new episodes as they're released, and the upgrade search runs daily. For anything older, search from this page.

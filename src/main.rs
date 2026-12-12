@@ -16,9 +16,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
-use tower_http::compression::CompressionLayer;
-use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
-use tower_http::services::ServeDir;
+use tower_http::services::ServeFile;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use utoipa::OpenApi;
@@ -41,9 +39,11 @@ use services::{
         handlers::library::search::anilist_search,
         handlers::library::search::api_series_detail,
         handlers::library::crud::add_series,
+        handlers::library::crud::library_contains,
         handlers::library::crud::remove_series,
         handlers::library::crud::reconcile_fallbacks,
         handlers::library::crud::set_folder,
+        handlers::library::crud::refresh_series,
         handlers::library::crud::set_monitoring,
         handlers::library::crud::set_episode_monitoring,
         handlers::library::crud::set_allow_upgrades,
@@ -84,7 +84,6 @@ use services::{
         // Settings — Custom Formats
         handlers::settings::custom_formats::settings_custom_formats_upsert,
         handlers::settings::custom_formats::settings_custom_formats_delete,
-        handlers::settings::custom_formats::settings_custom_formats_minimum_score,
         handlers::settings::custom_formats::settings_custom_formats_import,
         handlers::settings::custom_formats::settings_custom_formats_import_resolve,
         handlers::settings::custom_formats::settings_custom_formats_install_defaults,
@@ -135,6 +134,7 @@ use services::{
         handlers::grab::grab_cancel,
         // Library bulk actions + recycle bin (#123)
         handlers::library::bulk::bulk_delete,
+        handlers::library::bulk::bulk_refresh,
         handlers::library::bulk::bulk_monitor,
         handlers::library::crud::bulk_manual_override,
         handlers::library::recycle::restore,
@@ -194,8 +194,10 @@ use services::{
         models::episode_tags::GrabHistoryEntry,
         handlers::system::ClientLogForm,
         handlers::library::AddSeriesForm,
+        handlers::library::LibraryContains,
         handlers::library::RemoveSeriesForm,
         handlers::library::SetFolderForm,
+        handlers::library::RefreshSeriesForm,
         handlers::library::SetMonitoringForm,
         handlers::library::SetEpisodeMonitoringForm,
         handlers::library::SetAllowUpgradesForm,
@@ -216,7 +218,6 @@ use services::{
         handlers::settings::custom_formats::CustomFormatUpsertForm,
         handlers::settings::custom_formats::CfTestRequest,
         handlers::settings::custom_formats::CustomFormatDeleteForm,
-        handlers::settings::custom_formats::CustomFormatMinScoreForm,
         handlers::settings::custom_formats::CustomFormatImportForm,
         handlers::grab::GrabPreviewForm,
         handlers::grab::GrabPreviewCreated,
@@ -384,6 +385,19 @@ async fn main() {
     // One-shot CLI modes run BEFORE tracing init so their output isn't
     // interleaved with startup log lines. Each mode exits the process
     // on completion; falling through means "boot the server normally."
+    if std::env::args().any(|a| a == "--healthcheck") {
+        // The container's HEALTHCHECK: ask the Ryokan that is already
+        // running for `/login` and say so with the exit code. Nothing
+        // else in the image can make the request since curl left it.
+        let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8978".to_string());
+        match services::healthcheck::run(&addr) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("unhealthy: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if std::env::args().any(|a| a == "--sanitize-db-for-debug") {
         run_sanitize_cli().await;
         std::process::exit(0);
@@ -653,6 +667,9 @@ async fn main() {
     // means the first lookup per series pays the round-trip again.
     services::auto_search::seadex_warm_cache_from_db(&db).await;
 
+    // The theme every page's shell is drawn in, from the saved setting.
+    services::theme::load(&db).await;
+
     // Prime the `users_exist` cache at startup so a running instance with
     // an existing admin account never pays the `SELECT COUNT(*) FROM users`
     // cost on the auth hot path.
@@ -697,6 +714,10 @@ async fn main() {
     // from the `notification_providers` table. Empty until the user
     // adds a row in Settings → Notifications; the dispatcher's
     // `is_empty()` early-return makes every hook a no-op until then.
+    // #288: read `RYOKAN_CUSTOM_SCRIPTS` here, so the line it logs (off,
+    // or a value that is not a yes or no) is with the rest of startup
+    // and not at the first save of a script.
+    let _ = services::notifications::script::enabled();
     services::notifications::rebuild_notification_providers_cache(
         &state.notification_providers,
         &db,
@@ -735,6 +756,10 @@ async fn main() {
             "/login",
             get(handlers::auth::login_page).post(handlers::auth::login_submit),
         )
+        // A theme of the person's own, out of the data folder's
+        // `themes/`. With no session, because the sign-in page is
+        // drawn in the theme too.
+        .route("/themes/{file}", get(handlers::themes::custom_css))
         .route(
             "/setup",
             get(handlers::auth::setup_page).post(handlers::auth::setup_submit),
@@ -742,7 +767,7 @@ async fn main() {
         // #39 — Account recovery page. Linked from /login's "Forgot
         // password?" so a locked-out user can read the recipe without
         // needing to authenticate first. Dedicated template so they
-        // don't see the authed top-nav / Logout link they can't use.
+        // don't see the authed navigation / Logout link they can't use.
         .route(
             "/forgot-password",
             get(handlers::auth::forgot_password_page),
@@ -757,30 +782,56 @@ async fn main() {
             get(handlers::library::pages::needs_review_page),
         )
         .route("/library/recycle", get(handlers::library::recycle::page))
+        // Add New: the add-series search as a page under Library, and
+        // the top bar search box's dropdown (an HTML fragment).
+        .route("/library/add", get(handlers::library::shell::add_page))
+        .route("/shell/search", get(handlers::library::shell::search))
         // #122 manual import wizard. Form-POST + server render; the
         // per-group override controls swap a single card via HTMX.
         .route(
-            "/system/import",
+            "/library/import",
             get(handlers::system::manual_import::page).post(handlers::system::manual_import::start),
         )
+        // The wizard's address before it moved under Library: old
+        // bookmarks and history entries go on to the new one.
         .route(
-            "/system/import/{session_id}/group/{idx}",
+            "/system/import",
+            get(handlers::system::manual_import::moved),
+        )
+        // The folder picker behind the start form's Browse button.
+        .route(
+            "/library/import/browse",
+            post(handlers::system::manual_import::browse),
+        )
+        // Take a folder off the start page's "Scanned before" list.
+        .route(
+            "/library/import-folders/{id}/delete",
+            post(handlers::system::manual_import::forget_folder),
+        )
+        // The review's bar: select all or none, the monitor choice of
+        // the selected series, how files reach the media root.
+        .route(
+            "/library/import/{session_id}/bulk",
+            post(handlers::system::manual_import::bulk_action),
+        )
+        .route(
+            "/library/import/{session_id}/group/{idx}",
             post(handlers::system::manual_import::group_action),
         )
         .route(
-            "/system/import/{session_id}/group/{idx}/candidates",
+            "/library/import/{session_id}/group/{idx}/candidates",
             get(handlers::system::manual_import::picker_candidates),
         )
         .route(
-            "/system/import/{session_id}/discard",
+            "/library/import/{session_id}/discard",
             post(handlers::system::manual_import::discard),
         )
         .route(
-            "/system/import/{session_id}/confirm",
+            "/library/import/{session_id}/confirm",
             post(handlers::system::manual_import::confirm),
         )
         .route(
-            "/system/import/{session_id}/cancel",
+            "/library/import/{session_id}/cancel",
             post(handlers::system::manual_import::cancel),
         )
         .route(
@@ -799,17 +850,21 @@ async fn main() {
             "/series/{anilist_id}",
             get(handlers::library::pages::series_detail),
         )
-        .route(
-            "/search",
-            get(handlers::search::search_page).post(handlers::search::search_submit),
-        )
+        .route("/search", get(handlers::search::search_page))
         .route(
             "/api/anilist/search",
             get(handlers::library::search::anilist_search),
         )
+        // These two also answer a scoped API key
+        // (`scoped_auth::KEYED_ROUTES`), so a script can check for a
+        // series and add it without a login session.
         .route(
             "/api/library/add",
             post(handlers::library::crud::add_series),
+        )
+        .route(
+            "/api/library/contains",
+            get(handlers::library::crud::library_contains),
         )
         .route(
             "/api/library/remove",
@@ -826,6 +881,10 @@ async fn main() {
         .route(
             "/api/library/folder",
             post(handlers::library::crud::set_folder),
+        )
+        .route(
+            "/api/library/refresh",
+            post(handlers::library::crud::refresh_series),
         )
         .route(
             "/api/library/monitoring",
@@ -867,6 +926,10 @@ async fn main() {
             "/api/library/bulk/delete",
             post(handlers::library::bulk::bulk_delete),
         )
+        .route(
+            "/api/library/bulk/refresh",
+            post(handlers::library::bulk::bulk_refresh),
+        )
         // Issue #114 — scoped API keys CRUD. All endpoints are
         // cookie-auth gated (the `protected_routes` group's
         // require_auth middleware wraps them). The plaintext is
@@ -883,6 +946,20 @@ async fn main() {
         .route(
             "/api/api-keys/{id}/delete",
             post(handlers::api_keys::delete),
+        )
+        // The Settings tab's own actions: the same handlers, answered
+        // as HTML (the cards partial) for htmx to swap in.
+        .route(
+            "/settings/api-keys/create",
+            post(handlers::api_keys::ui_create),
+        )
+        .route(
+            "/settings/api-keys/{id}/toggle",
+            post(handlers::api_keys::ui_toggle),
+        )
+        .route(
+            "/settings/api-keys/{id}/delete",
+            post(handlers::api_keys::ui_delete),
         )
         .route(
             "/api/series/{anilist_id}/auto-search",
@@ -964,8 +1041,15 @@ async fn main() {
         .route("/api/grab/confirm", post(handlers::grab::grab_confirm))
         .route("/api/grab/cancel", post(handlers::grab::grab_cancel))
         .route("/api/search/page", get(handlers::search::search_page_api))
+        // The download queue as JSON, for other callers; the Activity
+        // page draws its own rows (`/downloads/queue` below).
         .route("/api/torrents", get(handlers::search::get_torrents))
         .route("/downloads", get(handlers::downloads::downloads_page))
+        // The queue's rows again, for the page's five-second poll.
+        .route(
+            "/downloads/queue",
+            get(handlers::downloads::downloads_queue),
+        )
         .route(
             "/api/downloads/pause",
             post(handlers::downloads::api_pause_torrent),
@@ -1077,10 +1161,6 @@ async fn main() {
         .route(
             "/settings/oauth/mal/submit",
             post(handlers::oauth::mal_submit),
-        )
-        .route(
-            "/settings/oauth/preferences",
-            post(handlers::oauth::update_preferences),
         )
         .route("/settings/oauth/unlink", post(handlers::oauth::unlink))
         .route(
@@ -1225,10 +1305,6 @@ async fn main() {
             "/settings/autobrr/regenerate-key",
             post(handlers::settings::autobrr_key::settings_autobrr_regenerate_key),
         )
-        .route(
-            "/settings/custom-formats/minimum-score",
-            post(handlers::settings::custom_formats::settings_custom_formats_minimum_score),
-        )
         // 256 KiB is generous for TRaSH-Guides anime CF JSON (the
         // entire vendored set is ~70 KiB) but well below axum's 2 MiB
         // default — keeps the hidden-field re-echo on the collision
@@ -1327,6 +1403,8 @@ async fn main() {
         .route("/wanted/search-menu", get(handlers::wanted::search_menu))
         .route("/api/wanted/search", post(handlers::wanted::search))
         .route("/api/logs/poll", get(handlers::system::api_logs_poll))
+        // The same entries as table rows, for the Logs tab's live poll.
+        .route("/system/logs/rows", get(handlers::system::logs_rows))
         .route("/api/logs/clear", post(handlers::system::api_logs_clear))
         .route("/api/logs/export", get(handlers::system::api_logs_export))
         .route("/api/logs/client", post(handlers::system::api_logs_client))
@@ -1406,6 +1484,8 @@ async fn main() {
             "/api/v3/command",
             post(handlers::sonarr_compat::execute_command),
         )
+        // #325: Seerr's download-sync job reads this every minute.
+        .route("/api/v3/queue", get(handlers::sonarr_compat::queue))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::sonarr_compat::require_api_key,
@@ -1458,6 +1538,7 @@ async fn main() {
             "/radarr/api/v3/command",
             post(handlers::radarr_compat::execute_command),
         )
+        .route("/radarr/api/v3/queue", get(handlers::radarr_compat::queue))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::radarr_compat::require_api_key,
@@ -1490,42 +1571,41 @@ async fn main() {
         ))
         .with_state(state.clone());
 
-    // Brotli/gzip compression. The series detail template is ~80KB of HTML
-    // and style.css is ~64KB — both highly compressible (lots of repeated
-    // tokens, whitespace), and they ship on every page navigation. Axum
-    // negotiates via the client's Accept-Encoding automatically; if the
-    // client doesn't advertise support, the body is passed through
-    // unchanged.
-    // Archives are already gzip: re-encoding them wastes CPU on the
-    // slowest responses the app serves and, until the download stream
-    // was fused, tripped the layer's end-of-body re-poll into a panic.
-    // The predicate keeps the defaults (size floor, images, SSE) and
-    // adds `application/gzip`.
-    let compression = CompressionLayer::new()
-        .br(true)
-        .gzip(true)
-        .compress_when(DefaultPredicate::new().and(NotForContentType::new("application/gzip")));
+    // Brotli/gzip compression; the level and what is skipped are in
+    // `handlers::response_layers::compression`.
+    let compression = handlers::response_layers::compression();
 
-    // Long-lived Cache-Control on /static/*. Without an explicit header the
-    // browser falls back to heuristic freshness and tends to fire a
-    // conditional GET on every navigation — a 304 still costs a full round
-    // trip, which shows up as a visible stall when tabbing between pages.
-    // One hour is conservative enough that a `cargo run` during development
-    // still picks up edited CSS after a hard reload, but long enough that
-    // the production case (topbar navigation) never re-validates.
+    // Cache-Control on /static/* (`response_layers::static_cache_control`):
+    // a year, immutable, for a URL carrying this process's `?v=` stamp,
+    // an hour for anything else. Without an explicit header the browser
+    // falls back to heuristic freshness and tends to fire a conditional
+    // GET on every navigation. The favicon keeps the hour.
     let static_cache_control = SetResponseHeaderLayer::if_not_present(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=3600"),
     );
-    let static_service = ServeDir::new("static");
+    let static_service = handlers::response_layers::static_files("static");
+    // The tab icon at the site root. Every page links its own icons
+    // under `/static/icons/`, but a dashboard or a bookmark tool asks
+    // for `/favicon.ico` without reading a page. No session, like
+    // `/static`: the sign-in page has an icon too.
+    let favicon_service = ServeFile::new("static/icons/favicon.ico");
 
     let mut browser_routes = Router::new()
         .merge(public_routes)
         .merge(protected_routes)
+        .route_service(
+            "/favicon.ico",
+            tower::ServiceBuilder::new()
+                .layer(static_cache_control)
+                .service(favicon_service),
+        )
         .nest_service(
             "/static",
             tower::ServiceBuilder::new()
-                .layer(static_cache_control)
+                .layer(axum::middleware::from_fn(
+                    handlers::response_layers::apply_static_cache_control,
+                ))
                 .service(static_service),
         );
     // Opt-in DNS-rebinding defense (`handlers::host_check`), off unless
@@ -1545,6 +1625,9 @@ async fn main() {
         .merge(radarr_routes)
         .merge(calendar_routes)
         .merge(webhook_routes)
+        // An address no route has: a page saying so for a browser, the
+        // bare 404 for everything else.
+        .fallback(handlers::responses::not_found)
         .layer(compression)
         .layer(axum::middleware::from_fn_with_state(
             handlers::security_headers::SecurityHeaders::from_env(),
@@ -1558,6 +1641,14 @@ async fn main() {
         .expect("Failed to bind");
 
     tracing::info!("Ryokan listening on {}", addr);
+
+    // Orderly stop (`services::shutdown`): SIGTERM from `docker stop` or
+    // systemd, Ctrl+C in a terminal. Installed here, before anything
+    // long-running starts, and failing loudly: with the handlers half
+    // installed a stop signal would be swallowed and do nothing.
+    let stop_signals = StopSignals::install().expect("Failed to listen for stop signals");
+    tokio::spawn(stop_signals.watch());
+    let shutdown_db = state.db.clone();
 
     // Register background task definitions for the System > Scheduled Tasks tab.
     let _ = models::scheduled_tasks::touch_definition(
@@ -1595,7 +1686,7 @@ async fn main() {
         &db,
         "post_processing",
         "Post-processing",
-        "Every 1 minute (when enabled)",
+        "Every 1 minute",
         false,
     )
     .await;
@@ -1609,7 +1700,7 @@ async fn main() {
         &db,
         "upgrade_search",
         "Quality upgrade search",
-        "Every 24 hours (when enabled)",
+        "Every 24 hours",
         upgrade_enabled,
     )
     .await;
@@ -1772,6 +1863,7 @@ async fn main() {
     // fresh sweep on every `cargo run`.
     {
         let metadata_db = db.clone();
+        let metadata_state = state.clone();
         let task_registry_metadata_refresh = state.tasks.clone();
         tokio::spawn(async move {
             supervise(
@@ -1779,6 +1871,7 @@ async fn main() {
                 "metadata_refresh",
                 move || {
                     let db = metadata_db.clone();
+                    let state = metadata_state.clone();
                     async move {
                         let period = std::time::Duration::from_secs(12 * 60 * 60);
                         let delay = models::scheduled_tasks::duration_until_next_run(
@@ -1815,6 +1908,10 @@ async fn main() {
                                 &detail,
                             )
                             .await;
+                            // The relation caches were just read
+                            // again: add what the Future Seasons
+                            // series are waiting for.
+                            services::future_seasons::check_all(&state).await;
                             tokio::time::sleep(period).await;
                         }
                     }
@@ -1912,7 +2009,7 @@ async fn main() {
                             &db,
                             "backup",
                             "Backup",
-                            "Daily or weekly (Settings → General)",
+                            "Daily or weekly",
                             enabled,
                         )
                         .await;
@@ -2316,7 +2413,7 @@ async fn main() {
                             &pp_state.db,
                             "post_processing",
                             "Post-processing",
-                            "Every 1 minute (when enabled)",
+                            "Every 1 minute",
                             enabled,
                         )
                         .await;
@@ -2465,7 +2562,7 @@ async fn main() {
                             &upgrade_state.db,
                             "upgrade_search",
                             "Quality upgrade search",
-                            "Every 24 hours (when enabled)",
+                            "Every 24 hours",
                             enabled,
                         )
                         .await;
@@ -2828,12 +2925,137 @@ async fn main() {
     // `ConnectInfo<SocketAddr>`. This is the ground-truth IP the rate limiter
     // uses whenever RYOKAN_TRUSTED_PROXY is unset — without it, the only
     // source of an IP is the (spoofable) X-Forwarded-For / X-Real-IP headers.
-    axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await
-    .expect("Server error");
+    // Once a stop is asked for: take no new request, finish the ones in
+    // flight.
+    .with_graceful_shutdown(services::shutdown::wait());
+    tokio::select! {
+        served = std::future::IntoFuture::into_future(server) => served.expect("Server error"),
+        // A request that outlasts the drain (a backup download, a
+        // browser holding a connection open) is cut off.
+        _ = async {
+            services::shutdown::wait().await;
+            tokio::time::sleep(HTTP_DRAIN).await;
+        } => {
+            tracing::warn!(
+                "Requests still open {}s after the stop was asked for were cut off",
+                HTTP_DRAIN.as_secs()
+            );
+        }
+    }
+    // The server only returns once a stop has been asked for.
+    shutdown_gently(&shutdown_db).await;
+}
+
+/// How long requests in flight get to finish once a stop is asked for.
+const HTTP_DRAIN: Duration = Duration::from_secs(5);
+
+/// SIGTERM and SIGINT, as streams. Having a handler at all is what lets
+/// either signal reach Ryokan when it is a container's first process:
+/// Linux does not deliver a signal to PID 1 that it has no handler for,
+/// which is why `docker stop` used to wait out its grace period.
+struct StopSignals {
+    terminate: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn install() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    async fn next(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.terminate.recv() => "SIGTERM",
+            _ = self.interrupt.recv() => "Ctrl+C",
+        }
+    }
+
+    /// The first signal asks for an orderly stop; a second one is
+    /// someone who does not want to wait for it.
+    async fn watch(mut self) {
+        let signal = self.next().await;
+        tracing::info!("{signal} received, shutting down. A second signal exits at once.");
+        services::shutdown::global().request();
+        self.next().await;
+        tracing::warn!("Second stop signal, exiting now");
+        std::process::exit(1);
+    }
+}
+
+/// What happens after the web server has stopped; see
+/// `services::shutdown`. Never returns.
+async fn shutdown_gently(db: &sqlx::SqlitePool) -> ! {
+    use ryokan::models::log::LogCategory;
+    use services::{logger, shutdown};
+    let stop = shutdown::global();
+    logger::info(
+        db,
+        LogCategory::System,
+        "Shutting down",
+        "A stop was requested",
+    )
+    .await;
+
+    // Script runs still in the queue live in memory only.
+    let dropped = services::notifications::script::waiting();
+    if dropped > 0 {
+        logger::warn(
+            db,
+            LogCategory::Notifications,
+            "Script runs dropped",
+            &format!("waiting={dropped} reason=Ryokan is shutting down"),
+        )
+        .await;
+    }
+
+    // Work that must not be cut. No limit of Ryokan's own: whoever asked
+    // for the stop has theirs (Docker's stop grace period, systemd's
+    // TimeoutStopSec, a second Ctrl+C).
+    let mut said = false;
+    loop {
+        let busy = stop.in_progress();
+        if busy.is_empty() {
+            break;
+        }
+        let what = busy.join("; ");
+        tracing::info!("Waiting before stopping for: {what}");
+        if !said {
+            logger::info(
+                db,
+                LogCategory::System,
+                "Waiting for work in progress",
+                &what,
+            )
+            .await;
+            said = true;
+        }
+        if tokio::time::timeout(Duration::from_secs(15), stop.idle())
+            .await
+            .is_ok()
+        {
+            break;
+        }
+    }
+
+    // Closing the pool checkpoints the write-ahead log, so the database
+    // file on disk is whole by itself once Ryokan has stopped. Bounded:
+    // a background loop caught mid-query must not hold the exit.
+    if tokio::time::timeout(Duration::from_secs(5), db.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("The database was still in use after 5s; exiting anyway");
+    }
+    tracing::info!("Ryokan stopped");
+    std::process::exit(0);
 }
 
 #[cfg(test)]

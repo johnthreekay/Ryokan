@@ -26,6 +26,7 @@ import {
   exec,
   assertHtmxHandledInPlace,
   assertHtmxLoaded,
+  clickSidebarLink,
   waitUntilSubstring,
 } from './harness.js';
 
@@ -53,8 +54,10 @@ async function openTab(page, tab) {
 }
 
 /**
- * Submit the visible subform's first `button[type="submit"]` and wait
- * for the "Settings saved." alert to render in the swapped region. This
+ * Press the page toolbar's Save, which belongs to the tab's form by
+ * its `form=` (the forms no longer end on a button of their own), and
+ * wait for "Settings saved." to arrive in the swapped region (the hidden
+ * element the toast is made from; there is no banner for a save). This
  * captures the swap-completion signal: without waiting, the test could
  * read the DB / DOM before htmx has swung the response into place.
  */
@@ -64,13 +67,15 @@ async function submitAndWaitForSave(page, regionSelector) {
     `
             const region = document.querySelector(arguments[0]);
             if (!region) throw new Error('region not found: ' + arguments[0]);
-            const btn = region.querySelector('button[type="submit"]');
-            if (!btn) throw new Error('no submit button in ' + arguments[0]);
+            const form = region.querySelector('form');
+            if (!form || !form.id) throw new Error('no form with an id in ' + arguments[0]);
+            const btn = document.querySelector('.page-toolbar button[type="submit"][form="' + form.id + '"]');
+            if (!btn) throw new Error('no Save in the page toolbar for #' + form.id);
             btn.click();
             `,
     regionSelector,
   );
-  await waitUntilSubstring(page, `${regionSelector} .alert-success`, 'Settings saved', 5000);
+  await waitUntilSubstring(page, `${regionSelector} [data-ryokan-toast="success"]`, 'Settings saved', 5000);
 }
 
 // ─── General tab ────────────────────────────────────────────────────
@@ -111,6 +116,7 @@ test('general_save_persists_swaps_in_place_and_isolates_other_tabs', async ({ ap
   expect(cfg.sonarr_enabled).toBe(1);
   expect(cfg.sonarr_api_key).toBe('seed-sonarr-key-0123456789');
   expect(cfg.preferred_groups).toBe('SeedGroup1, SeedGroup2');
+  expect(cfg.strict_preferred_groups).toBe(1);
   expect(cfg.preferred_resolution).toBe('720');
   expect(cfg.cutoff_source).toBe('bluray_remux');
   expect(cfg.finished_series_quality).toBe('bd_only');
@@ -125,6 +131,37 @@ test('general_save_persists_swaps_in_place_and_isolates_other_tabs', async ({ ap
   expect(cfg.rss_enabled).toBe(0);
   expect(cfg.rss_interval_minutes).toBe(33);
   expect(cfg.disable_nyaa_rss).toBe(1);
+});
+
+// The title language is the saved setting and nothing else: not a copy
+// the browser kept (Ryokan once wrote one whenever the select changed,
+// saved or not, and preferred it), and a save shows on the next page
+// without a reload, though a boosted navigation leaves <html> as it was.
+test('title_language_is_the_saved_setting_on_every_page', async ({ app, page }) => {
+  await app.seed('config_distinct'); // title_language = native
+  const id = await app.seed('series', { anilist_id: 4242, title: 'Romaji Name' });
+  await app.sql(
+    "UPDATE series SET title_english = 'English Name', title_native = 'Native Name' WHERE id = ?",
+    id,
+  );
+  const shown = page.locator('#library-grid .series-title').first();
+
+  await page.goto('/');
+  await page.evaluate(() => localStorage.setItem('titleLanguage', 'english'));
+  await page.reload();
+  await assertHtmxLoaded(page);
+  await expect(page.locator('html')).toHaveAttribute('data-title-language', 'native');
+  await expect(shown).toHaveText('Native Name', { useInnerText: true });
+
+  await openTab(page, 'general');
+  await assertHtmxLoaded(page);
+  await page.locator('#title_language').selectOption('romaji');
+  await submitAndWaitForSave(page, '#settings-general-region');
+  expect((await getConfig(app)).title_language).toBe('romaji');
+
+  await clickSidebarLink(page, '/', '/');
+  await expect(page.locator('html')).toHaveAttribute('data-title-language', 'romaji');
+  await expect(shown).toHaveText('Romaji Name', { useInnerText: true });
 });
 
 // ─── Quality tab ────────────────────────────────────────────────────
@@ -169,6 +206,8 @@ test('quality_save_persists_swaps_in_place_and_isolates_other_tabs', async ({ ap
   // preferred_resolution mutation should land.
   expect(cfg.preferred_groups).toBe('SeedGroup1, SeedGroup2');
   expect(cfg.blocked_groups).toBe('SeedBlocked');
+  // #330: the checkbox renders checked from the row and posts back on.
+  expect(cfg.strict_preferred_groups).toBe(1);
   expect(cfg.preferred_source).toBe('bluray');
   expect(cfg.cutoff_source).toBe('bluray_remux');
   expect(cfg.cutoff_resolution).toBe('1080');
@@ -224,22 +263,21 @@ test('integrations_save_persists_swaps_in_place_and_isolates_other_tabs', async 
   expect(cfg.rss_enabled).toBe(0);
   expect(cfg.post_processing_mode).toBe('copy');
 
-  // Integrations-tab side effect: the failed Jellyfin connection
-  // surfaces as a "connection failed" string somewhere in the alert.
-  // The wait-for-save keyed on "Settings saved", so the success alert is
-  // already there; the failure-side text appears alongside ("Settings
-  // saved. Jellyfin connection failed: ...").
+  // Integrations-tab side effect: the save went through, and the
+  // failed Jellyfin connection is a warning that stays on the page (the
+  // confirmation itself is a toast and nothing on the page). The
+  // wait-for-save keyed on "Settings saved", so the answer is in.
   const alertResult = await exec(
     page,
     `
-                const el = document.querySelector('#settings-integrations-region .alert-success');
+                const el = document.querySelector('#settings-integrations-region .alert-warn');
                 return el ? (el.textContent || '') : '';
                 `,
   );
   const alertText = typeof alertResult === 'string' ? alertResult : '';
   expect(
     alertText.toLowerCase(),
-    `expected Jellyfin connection-test failure notice in save toast; got \`${alertText}\``,
+    `expected the Jellyfin connection failure as a warning on the page; got \`${alertText}\``,
   ).toContain('jellyfin connection failed');
 
   expect(cfg.jellyfin_api_key).toBe('retyped-jellyfin-key');

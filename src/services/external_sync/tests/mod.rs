@@ -101,43 +101,39 @@ fn mal_status_strings_map_to_normalized() {
 }
 
 #[test]
-fn monitor_mode_for_status_matches_plan_decisions() {
-    // Plan decisions #6 + #7 baked in. PTW → Future (NOT None,
-    // overrides the issue body), Watching → All by default,
-    // skip-already-watched flips Watching → Existing only.
-    assert_eq!(
-        monitor_mode_for(NormalizedStatus::Watching, false),
-        MonitorMode::All
-    );
-    assert_eq!(
-        monitor_mode_for(NormalizedStatus::Repeating, false),
-        MonitorMode::All
-    );
-    assert_eq!(
-        monitor_mode_for(NormalizedStatus::Planning, false),
-        MonitorMode::Future
-    );
-    assert_eq!(
-        monitor_mode_for(NormalizedStatus::Paused, false),
-        MonitorMode::Existing
-    );
-    assert_eq!(
-        monitor_mode_for(NormalizedStatus::Completed, false),
-        MonitorMode::Existing
-    );
-    assert_eq!(
-        monitor_mode_for(NormalizedStatus::Dropped, false),
-        MonitorMode::None
-    );
+fn monitor_mode_for_status_follows_the_owners_mapping() {
+    // Watching and Planning are wanted whole. Paused, Dropped and
+    // Completed are not monitored.
+    for status in [
+        NormalizedStatus::Watching,
+        NormalizedStatus::Repeating,
+        NormalizedStatus::Planning,
+    ] {
+        assert_eq!(
+            monitor_mode_for(status, false),
+            MonitorMode::All,
+            "{status:?}"
+        );
+    }
+    for status in [
+        NormalizedStatus::Paused,
+        NormalizedStatus::Dropped,
+        NormalizedStatus::Completed,
+    ] {
+        assert_eq!(
+            monitor_mode_for(status, false),
+            MonitorMode::None,
+            "{status:?}"
+        );
+    }
 }
 
 #[test]
 fn skip_already_watched_flips_only_watching_to_existing() {
-    // The skip toggle is meant for migration-from-streaming
-    // users — they want NEW episodes only, not the back catalog.
-    // It MUST NOT affect Planning (still Future), Paused (still
-    // Existing), or any other status, because those bucket
-    // semantics would change in user-surprising ways.
+    // The skip toggle is for someone moving over from streaming: of a
+    // show they are watching they want the new episodes, not the back
+    // catalog. Nothing of a planned show has been watched, so Planning
+    // stays `all`, and the unmonitored statuses stay unmonitored.
     assert_eq!(
         monitor_mode_for(NormalizedStatus::Watching, true),
         MonitorMode::Existing
@@ -148,20 +144,19 @@ fn skip_already_watched_flips_only_watching_to_existing() {
     );
     assert_eq!(
         monitor_mode_for(NormalizedStatus::Planning, true),
-        MonitorMode::Future
+        MonitorMode::All
     );
-    assert_eq!(
-        monitor_mode_for(NormalizedStatus::Paused, true),
-        MonitorMode::Existing
-    );
-    assert_eq!(
-        monitor_mode_for(NormalizedStatus::Completed, true),
-        MonitorMode::Existing
-    );
-    assert_eq!(
-        monitor_mode_for(NormalizedStatus::Dropped, true),
-        MonitorMode::None
-    );
+    for status in [
+        NormalizedStatus::Paused,
+        NormalizedStatus::Dropped,
+        NormalizedStatus::Completed,
+    ] {
+        assert_eq!(
+            monitor_mode_for(status, true),
+            MonitorMode::None,
+            "{status:?}"
+        );
+    }
 }
 
 #[test]
@@ -714,8 +709,8 @@ async fn merge_skip_already_watched_lands_existing_for_watching_only() {
     );
     assert_eq!(
         planning.monitor_mode,
-        MonitorMode::Future.as_str(),
-        "Planning still maps to future regardless of skip flag"
+        MonitorMode::All.as_str(),
+        "Planning maps to all whatever the skip flag says"
     );
 }
 

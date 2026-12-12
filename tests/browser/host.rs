@@ -32,8 +32,11 @@ use ryokan::models::indexers::IndexerForm;
 use ryokan::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
+use ryokan::services::manual_import::session::{self as import_session, ImportSessionStore};
 use ryokan::services::source::Source;
-use ryokan::test_support::{build_test_app_state, e2e_browser_app, in_memory_pool, seed_series};
+use ryokan::test_support::{
+    build_test_app_state, e2e_browser_app, e2e_import_review_session, in_memory_pool, seed_series,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::sqlite::SqliteRow;
@@ -113,6 +116,9 @@ impl DownloadClient for QueueClient {
 struct App {
     db: SqlitePool,
     queue: Option<Arc<QueueClient>>,
+    /// The app's Library Import previews, which live in memory and not
+    /// in the database, so a seed has to reach them here.
+    imports: ImportSessionStore,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -155,6 +161,9 @@ async fn create_app(
     State(host): State<Host>,
     Json(req): Json<CreateApp>,
 ) -> Result<Json<Value>, Failure> {
+    // The theme in force is the process's, not an app's: each app
+    // starts in the default, whatever the test before it chose.
+    ryokan::services::theme::reset_for_tests();
     let db = in_memory_pool().await;
     let user_id = seed_user(&db).await?;
     let session = ryokan::models::session::create_session(&db, user_id)
@@ -163,6 +172,7 @@ async fn create_app(
     let queue = req.queue_client.then(|| Arc::new(QueueClient::default()));
     let client = queue.clone().map(|q| q as Arc<dyn DownloadClient>);
     let state = build_test_app_state(db.clone(), client);
+    let imports = state.import_sessions.clone();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -174,10 +184,15 @@ async fn create_app(
     });
 
     let id = host.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    host.apps
-        .lock()
-        .unwrap()
-        .insert(id, Arc::new(App { db, queue, server }));
+    host.apps.lock().unwrap().insert(
+        id,
+        Arc::new(App {
+            db,
+            queue,
+            imports,
+            server,
+        }),
+    );
     Ok(Json(json!({
         "id": id,
         "base_url": format!("http://{addr}"),
@@ -251,6 +266,9 @@ enum Seed {
     Group {
         name: String,
     },
+    /// A linked AniList account, so Settings → Connections renders the
+    /// account's import options.
+    ExternalAccount,
     /// The `config` row a fresh install has: `Config::default()` saved.
     ConfigDefault,
     /// A `config` row with a distinct, non-default value in every field
@@ -265,6 +283,11 @@ enum Seed {
         #[serde(default)]
         batch: bool,
     },
+    /// A finished Library Import preview
+    /// (`test_support::e2e_import_review_session`) and the media root
+    /// its review needs. The id it resolves to is the preview's, a
+    /// string: `/library/import?session=<id>`.
+    ImportReview,
 }
 
 async fn seed(
@@ -274,6 +297,17 @@ async fn seed(
 ) -> Result<Json<Value>, Failure> {
     let app = host.app(id)?;
     let db = &app.db;
+    if matches!(seed, Seed::ImportReview) {
+        let cfg = Config {
+            media_root: "/media".to_string(),
+            ..Config::default()
+        };
+        config::save_config(db, &cfg).await.map_err(internal)?;
+        let preview = e2e_import_review_session();
+        let preview_id = preview.id.clone();
+        import_session::insert(&app.imports, preview);
+        return Ok(Json(json!({ "id": preview_id })));
+    }
     let row_id: Option<i64> = match seed {
         Seed::Series { anilist_id, title } => Some(seed_series(db, anilist_id, &title).await),
         Seed::EpisodeMonitored {
@@ -344,6 +378,22 @@ async fn seed(
             .map_err(internal)?;
             None
         }
+        Seed::ExternalAccount => Some(
+            ryokan::models::external_accounts::link(
+                db,
+                ryokan::models::external_accounts::LinkRequest {
+                    provider: ryokan::models::external_accounts::PROVIDER_ANILIST.to_string(),
+                    provider_user_id: "1".to_string(),
+                    username: "fixture-user".to_string(),
+                    access_token: "fixture-token".to_string(),
+                    refresh_token: String::new(),
+                    access_token_expires_at: None,
+                    score_format: "POINT_10".to_string(),
+                },
+            )
+            .await
+            .map_err(internal)?,
+        ),
         Seed::ConfigDefault => {
             config::save_config(db, &Config::default())
                 .await
@@ -367,6 +417,7 @@ async fn seed(
         )
         .await
         .map_err(internal)?,
+        Seed::ImportReview => unreachable!("answered above"),
     };
     Ok(Json(json!({ "id": row_id })))
 }
@@ -386,6 +437,7 @@ fn distinct_config() -> Config {
         // Quality-tab fields.
         preferred_groups: "SeedGroup1, SeedGroup2".to_string(),
         blocked_groups: "SeedBlocked".to_string(),
+        strict_preferred_groups: true,
         preferred_source: "bluray".to_string(),
         preferred_resolution: "720".to_string(),
         cutoff_source: "bluray_remux".to_string(),

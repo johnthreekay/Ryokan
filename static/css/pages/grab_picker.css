@@ -14,6 +14,14 @@
     max-width: min(880px, calc(100vw - 48px));
 }
 
+/* Full screen on a phone, like every dialog (modals.css): the width
+   above took 48px off the sheet there, 24px of backdrop each side. */
+@media (max-width: 640px) {
+    .grab-picker-modal {
+        max-width: none;
+    }
+}
+
 .grab-picker-header-meta {
     display: flex;
     flex-direction: column;
@@ -69,87 +77,41 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
-    padding: 10px 16px;
+    gap: 4px;
+    /* 12px on the left: the box for every file stands over the rows'
+       own boxes (the list's cells are padded 12px). */
+    padding: 6px 12px;
     border-bottom: 1px solid var(--border);
     background: var(--bg-elevated);
-}
-
-.grab-picker-toolbar .btn {
-    /* Same size as `.btn-sm`. */
-    font-size: 13px;
-    padding: 6px 10px;
 }
 
 .grab-picker-toolbar-spacer {
     flex: 1;
 }
 
-/* View toggle — match the .btn.btn-secondary language the rest of
- * the toolbar uses, but with a distinct active state so it still
- * reads as a selector rather than two equally-clickable buttons.
- * The two buttons are regular `.btn.btn-secondary`s (template-
- * side); the `.active` class here inverts colors the same way
- * `.btn-primary` does for the selected view. */
-.grab-picker-view-toggle {
-    display: inline-flex;
-    gap: 6px;
+/* The box has no label, so the label element is its hit area: the
+   bar's height, and the width of the list's tick column (36px less the
+   12px the bar already pads). */
+.grab-picker-all {
+    align-self: stretch;
+    width: 24px;
+    min-height: 32px;
 }
 
-.grab-picker-view-toggle button.active {
-    background: var(--accent);
-    color: var(--bg);
-    border-color: var(--accent);
+/* With the tap size the label is that wide: it reaches out to the
+   dialog's edge and a little over the gap after it, so the box stays
+   over the rows' boxes and the bar's buttons stay where they are. */
+@media (max-width: 640px), (pointer: coarse) {
+    .grab-picker-all {
+        width: var(--tap);
+        margin: 0 -8px 0 -12px;
+        padding-left: 12px;
+    }
 }
 
-/* Checkboxes inside the file-list + tree views. Matches the
- * `.checkbox-label` / `.checkbox-row` / `.cf-export-check` pattern
- * in forms.css so unchecked boxes render dark against the row
- * background instead of the UA-default white square.
- * `accent-color` alone only tints the checked fill — we need
- * `appearance: none` + an explicit background + a `::after`
- * checkmark to theme the unchecked state too. */
-.grab-picker-file-list input[type="checkbox"],
-.grab-picker-tree input[type="checkbox"] {
-    width: 14px;
-    height: 14px;
-    accent-color: var(--accent);
-    appearance: none;
-    -webkit-appearance: none;
-    background: var(--bg);
-    border: 2px solid var(--border-accent);
-    border-radius: var(--radius-sm);
-    box-sizing: border-box;
-    cursor: pointer;
-    position: relative;
-    display: inline-grid;
-    place-items: center;
-    flex-shrink: 0;
-    vertical-align: middle;
-    margin: 0;
-    padding: 0;
-    transition: background 0.15s, border-color 0.15s;
-}
-
-.grab-picker-file-list input[type="checkbox"]:checked,
-.grab-picker-tree input[type="checkbox"]:checked {
-    background: var(--accent);
-    border-color: var(--accent);
-}
-
-.grab-picker-file-list input[type="checkbox"]:checked::after,
-.grab-picker-tree input[type="checkbox"]:checked::after {
-    content: '';
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    width: 4px;
-    height: 8px;
-    border: solid var(--bg);
-    border-width: 0 2px 2px 0;
-    transform: translate(-50%, -58%) rotate(45deg);
-}
-
+/* The tick boxes in the list and the tree are the shared recipe
+   (forms.css names `.grab-picker-file-list` and `.grab-picker-tree`
+   in its list), the same box as "Select all" above them. */
 
 .grab-picker-file-list {
     flex: 1;
@@ -157,10 +119,24 @@
     padding: 0;
 }
 
+/* A row is 34px in both views: a 20px line with 7px above and below
+   (here the hairline is one of the lower seven). */
 .grab-picker-file-list table {
     width: 100%;
     border-collapse: collapse;
     font-size: 13px;
+    line-height: 20px;
+}
+
+/* A file's whole row ticks it, in both views. */
+.grab-picker-file-list tbody tr,
+.grab-picker-tree-file {
+    cursor: pointer;
+}
+
+.grab-picker-file-list tbody tr:hover,
+.grab-picker-tree-file:hover {
+    background: color-mix(in srgb, var(--text-bright) 4%, transparent);
 }
 
 .grab-picker-file-list tbody tr {
@@ -177,7 +153,7 @@
 }
 
 .grab-picker-file-list td {
-    padding: 8px 12px;
+    padding: 7px 12px 6px;
     vertical-align: top;
 }
 
@@ -194,61 +170,89 @@
     width: 90px;
 }
 
+/* A long name breaks at its spaces and hyphens, and inside a word only
+   when the word alone is too long for the line (`break-all` cut
+   "Frieren" and "HEVC" in two on a phone). */
 .grab-picker-file-name {
-    word-break: break-all;
+    overflow-wrap: anywhere;
 }
 
-.grab-picker-file-path {
-    font-size: 11px;
-    color: var(--text-dim);
-    margin-top: 2px;
-    word-break: break-all;
-}
-
-/* Tree view renders nested <details> for each directory. The expand
- * chevron is the native <summary> marker, which is plenty for a
- * utilitarian view. */
-.grab-picker-tree details {
-    margin-left: 12px;
-}
-
-.grab-picker-tree > details {
-    margin-left: 0;
-}
-
-.grab-picker-tree summary {
-    padding: 6px 8px;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    gap: 8px;
+/* The Tree view. Every row is the same three columns and then the
+   size: an arrow (a folder's; empty for a file), a box, the name. A
+   folder's contents sit one column further in (22px: the arrow and
+   the gap), with a line down from under the folder's arrow, so depth
+   reads off the boxes and the line says where a folder ends. No rules
+   between rows: the lines here run down, not across. */
+.grab-picker-tree {
+    padding: 0 12px;
     font-size: 13px;
+    line-height: 20px;
+}
+
+/* 34px, like the Default view's rows. The arrow and the box stand on
+   the name's first line when the name runs to several. */
+.grab-picker-tree-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 7px 0;
+    border-radius: var(--radius-sm);
+}
+
+.grab-picker-tree-arrow {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin-top: 2px;
+    color: var(--text-dim);
+}
+
+.grab-picker-tree .grab-picker-tree-row input[type="checkbox"] {
+    margin-top: 2px;
+}
+
+.grab-picker-tree-dir[open] > summary .grab-picker-tree-arrow {
+    transform: rotate(90deg);
+}
+
+/* The summary is a row like any other; the arrow drawn in it stands
+   in for the browser's own marker. */
+.grab-picker-tree summary {
+    list-style: none;
+    cursor: pointer;
+    border-radius: var(--radius-sm);
     color: var(--text-bright);
+    font-weight: 600;
+}
+
+.grab-picker-tree summary::-webkit-details-marker {
+    display: none;
 }
 
 .grab-picker-tree summary:hover {
-    background: var(--bg-elevated);
+    background: color-mix(in srgb, var(--text-bright) 6%, transparent);
 }
 
-.grab-picker-tree .grab-picker-tree-meta {
-    color: var(--text-dim);
-    font-size: 11px;
-    margin-left: auto;
-    padding-left: 8px;
+.grab-picker-tree summary:hover .grab-picker-tree-arrow {
+    color: var(--text-bright);
 }
 
-.grab-picker-tree .grab-picker-tree-file {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 8px;
-    margin-left: 20px;
-    font-size: 13px;
-    border-bottom: 1px solid var(--border);
+.grab-picker-tree summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
 }
 
-.grab-picker-tree .grab-picker-tree-file:last-child {
-    border-bottom: none;
+/* 7px, the 1px line (under the middle of the folder's 16px arrow),
+   then 14px: the contents' rows start 22px in from the folder's own. */
+.grab-picker-tree-children {
+    margin-left: 7px;
+    padding-left: 14px;
+    border-left: 1px solid var(--border);
+}
+
+.grab-picker-tree .grab-picker-file-name {
+    flex: 1;
+    min-width: 0;
 }
 
 .grab-picker-tree .grab-picker-tree-file.grab-picker-row-unwanted .grab-picker-file-name {
@@ -256,9 +260,13 @@
     text-decoration: line-through;
 }
 
-.grab-picker-tree .grab-picker-tree-file .col-size {
-    margin-left: auto;
+/* The size column is 90px (base.css `.col-size`), as in the Default
+   view's table, and like there its figures end on one edge. */
+.grab-picker-tree .col-size {
+    flex: none;
+    text-align: right;
     color: var(--text-dim);
+    font-weight: 400;
     font-variant-numeric: tabular-nums;
     padding-left: 8px;
     white-space: nowrap;
@@ -333,34 +341,6 @@
  * to status=error. Two buttons per plan decision #1: "Wait another
  * 30s" and "Grab with defaults". Not a separate modal — replaces the
  * status area inline so the backdrop stays single-layer. */
-.grab-picker-retry {
-    padding: 32px 24px;
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-    align-items: center;
-    text-align: center;
-}
-
-.grab-picker-retry-title {
-    font-size: 14px;
-    color: var(--text-bright);
-    font-weight: 600;
-}
-
-.grab-picker-retry-body {
-    font-size: 12px;
-    color: var(--text-dim);
-    max-width: 360px;
-    line-height: 1.5;
-}
-
-.grab-picker-retry-actions {
-    display: flex;
-    gap: 10px;
-    flex-wrap: wrap;
-    justify-content: center;
-}
 
 /* The Wanted page's batch grab pre-selects the wanted episodes' files
    and says so above the list; every file row shows the episode its
@@ -369,8 +349,23 @@
     margin: 12px 16px 0;
 }
 
+/* The tag is as tall as the line (20px), and stands at the line's top
+   so it fills it and does not push it open: aligned on the middle it
+   made a row with a tag a pixel or two taller than one without. */
 .grab-picker-file-ep {
     margin-left: 8px;
     font-family: var(--font-mono);
-    vertical-align: middle;
+    vertical-align: top;
+}
+
+/* Where a row is pressed with a finger (the condition `--tap` is set
+   under, base.css), one line of it is 44px tall. */
+@media (max-width: 640px), (pointer: coarse) {
+    .grab-picker-file-list td {
+        padding: 12px 12px 11px;
+    }
+
+    .grab-picker-tree-row {
+        padding: 12px 0;
+    }
 }

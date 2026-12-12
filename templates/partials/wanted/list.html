@@ -1,5 +1,6 @@
-{# Wanted list partial. Returned on its own for the tab swap
-   (HX-Request without hx-boost) and embedded by wanted.html. #}
+{# Wanted list partial. Embedded by wanted.html, and returned on its
+   own (HX-Request without hx-boost) when wanted.js fetches the rows
+   again after a grab. #}
 {% if rows.is_empty() %}
 <div class="wanted-empty">
     {% if library_is_empty %}
@@ -35,7 +36,7 @@
                        (the row's total sits beside the buttons). #}
                     {% for slot in row.slots %}
                     {% if loop.index0 < crate::handlers::wanted::SLOT_CHIPS_SHOWN %}
-                    <span class="tag wanted-slot"{% if !slot.quality.is_empty() %} title="On disk: {{ slot.quality }}"{% endif %}>{{ slot.label }}{% if !slot.quality.is_empty() %} · {{ slot.quality }}{% endif %}</span>
+                    <span class="tag wanted-slot"{% if !slot.quality.is_empty() %} title="On disk: {{ slot.quality }}"{% endif %}>{{ slot.label }}{% if !slot.quality.is_empty() %} ({{ slot.quality }}){% endif %}</span>
                     {% endif %}
                     {% endfor %}
                     {% if row.slots.len() > crate::handlers::wanted::SLOT_CHIPS_SHOWN %}
@@ -46,8 +47,16 @@
         </a>
         <div class="wanted-row-actions">
             <span class="form-hint">{{ row.count() }} {% if tab == "cutoff" %}below cutoff{% else %}missing{% endif %}</span>
-            <button type="button" class="btn btn-secondary btn-sm" data-wanted-search-one="{{ row.series_id }}" data-wanted-title="{{ row.title }}" title="Grab the best release for every listed episode">Auto search</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-wanted-isearch="{{ row.anilist_id }}" data-series-id="{{ row.series_id }}" data-wanted-title="{{ row.title }}" title="Pick a release yourself">Interactive</button>
+            {# The series page's two search buttons (its episode rows):
+               the magnifier searches and grabs, the list with a
+               magnifier opens the releases to pick from. They were
+               worded buttons here. #}
+            <button type="button" class="icon-btn" data-wanted-search-one="{{ row.series_id }}" data-wanted-title="{{ row.title }}" title="Auto search" aria-label="Auto search {{ row.title }}">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+            </button>
+            <button type="button" class="icon-btn" data-wanted-isearch="{{ row.anilist_id }}" data-series-id="{{ row.series_id }}" data-wanted-title="{{ row.title }}" title="Interactive search" aria-label="Interactive search {{ row.title }}">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="12" y2="6"/><line x1="3" y1="12" x2="10" y2="12"/><line x1="3" y1="18" x2="9" y2="18"/><circle cx="17" cy="15" r="3"/><line x1="19.2" y1="17.2" x2="21" y2="19"/></svg>
+            </button>
         </div>
     </li>
     {% endfor %}

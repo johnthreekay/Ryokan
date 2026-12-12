@@ -43,8 +43,8 @@ use sqlx::SqlitePool;
 use crate::models::{local_metadata, metadata_cache};
 use crate::services::{anibridge, numbering};
 
-/// The vendored rule file. Public so the Credits tab and tests can
-/// read the snapshot's own `last_modified` line.
+/// The vendored rule file. Public so tests can read the snapshot's own
+/// `last_modified` line.
 pub const RULES_TEXT: &str = include_str!("../../static/anime-relations.txt");
 
 /// Provider ids on one side of a rule. `None` is upstream's `?`.
@@ -306,8 +306,7 @@ pub fn offset_for(anilist_id: i64, mal_id: Option<i64>) -> Option<Offset> {
     INDEX.lookup(anilist_id, mal_id)
 }
 
-/// The `last_modified` date of the vendored snapshot, for the Credits
-/// tab and logs.
+/// The `last_modified` date of the vendored snapshot, for logs.
 pub fn snapshot_date() -> String {
     parse(RULES_TEXT).last_modified
 }
@@ -469,7 +468,7 @@ mod tests {
         );
         // Pinned to the snapshot: a refresh bumps this deliberately, a
         // truncated copy fails here.
-        assert_eq!(file.rules.len(), 543);
+        assert_eq!(file.rules.len(), 554);
         assert!(file.rules.iter().any(|r| r.self_rule));
         assert!(
             file.rules

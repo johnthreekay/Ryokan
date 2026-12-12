@@ -131,6 +131,7 @@ struct DownloadsTemplate {
     tab: String,
     queue: Vec<QueueTorrentView>,
     queue_error: String,
+    queue_pointer: &'static str,
     history: Vec<grabbed_torrents::GrabbedTorrentWithSeries>,
     blocklist: Vec<grabbed_torrents::GrabbedTorrentWithSeries>,
     title_language: String,
@@ -169,8 +170,18 @@ pub(crate) struct QueueLoad {
     /// Downloading first, then by progress; whatever answered.
     pub items: Vec<crate::services::download_client::DownloadItem>,
     /// Interface-voice notice, empty when every client answered (and
-    /// at least one is configured).
+    /// at least one is configured). The whole of it as plain text, for
+    /// the JSON queue; the page shows `lead` and words the pointer
+    /// itself, as links.
     pub error: String,
+    /// `error` without the sentences that say where to go (all of it
+    /// when there is no `pointer`).
+    pub lead: String,
+    /// Which pointer the page adds after `lead`: `"add"` (no client is
+    /// configured), `"check"` (one answered with an error or could not
+    /// be reached), or none (a client that only ran out of time is
+    /// working, and its settings are not the thing to look at).
+    pub pointer: &'static str,
     /// No client answered (or none is configured): `items` is empty
     /// because nothing could be read, not because nothing is queued.
     pub nothing_loaded: bool,
@@ -185,20 +196,61 @@ pub(crate) struct QueueLoad {
 /// later replaced it with "No active downloads" while every client was
 /// down.
 pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
+    load_queue_within(state, QUEUE_LIST_TIMEOUT).await
+}
+
+/// How long one client gets to list its queue for the Queue page and
+/// the series page's progress poll (`library::episodes`). The clients'
+/// own timeouts run 10 to 30 seconds, and the page waited for the
+/// slowest of them. A client that works but lists slowly (SABnzbd with
+/// a long history, Deluge on a slow NAS) still answers within this; one
+/// past it is named as not answering in time, never as down and never
+/// as an empty queue. Not the Sonarr / Radarr shims' 5 seconds
+/// (`arr_queue`), which Seerr's own 10-second limit sets.
+pub(crate) const QUEUE_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `limit` in words for the notice, whole seconds rounded up: "15
+/// seconds", "1 second".
+fn seconds_in_words(limit: std::time::Duration) -> String {
+    let secs = limit.as_secs() + u64::from(limit.subsec_nanos() > 0);
+    match secs.max(1) {
+        1 => "1 second".to_string(),
+        n => format!("{n} seconds"),
+    }
+}
+
+async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) -> QueueLoad {
     let pool = state.download_clients.read().await.clone();
     if pool.clients.is_empty() {
         return QueueLoad {
             items: Vec::new(),
             error: "No download client is configured. Add one under Settings → Download Clients to see its queue here.".to_string(),
+            lead: "No download client is configured.".to_string(),
+            pointer: "add",
             nothing_loaded: true,
         };
     }
     let mut torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
+    // Clients that answered with an error (or could not be reached),
+    // and clients that had not answered when `client_limit` ran out.
     let mut errors: Vec<(i64, String)> = Vec::new();
-    for (id, c) in pool.clients.iter() {
-        match c.list_scoped().await {
-            Ok(mut items) => torrents.append(&mut items),
-            Err(e) => errors.push((*id, e)),
+    let mut slow: Vec<i64> = Vec::new();
+    // All clients at once, each within `client_limit`, so one dead
+    // client costs the page that limit rather than its own timeout.
+    let mut lists = futures_util::future::join_all(pool.clients.iter().map(|(id, c)| async move {
+        (
+            *id,
+            tokio::time::timeout(client_limit, c.list_scoped()).await,
+        )
+    }))
+    .await;
+    // By id, so the notice names them in the same order every poll.
+    lists.sort_by_key(|(id, _)| *id);
+    for (id, list) in lists {
+        match list {
+            Ok(Ok(mut items)) => torrents.append(&mut items),
+            Ok(Err(e)) => errors.push((id, e)),
+            Err(_) => slow.push(id),
         }
     }
     let is_downloading = |k: DownloadItemState| {
@@ -219,10 +271,12 @@ pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
                 .unwrap_or(std::cmp::Ordering::Equal),
         )
     });
-    if errors.is_empty() {
+    if errors.is_empty() && slow.is_empty() {
         return QueueLoad {
             items: torrents,
             error: String::new(),
+            lead: String::new(),
+            pointer: "",
             nothing_loaded: false,
         };
     }
@@ -241,20 +295,29 @@ pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
             .map(|r| format!("\"{}\" ({})", r.name, client_kind_display(&r.kind)))
             .unwrap_or_else(|| format!("download client #{}", id))
     };
-    let names = errors
-        .iter()
-        .map(|(id, _)| describe(*id))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let names_of = |ids: &[i64]| {
+        ids.iter()
+            .map(|id| describe(*id))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let error_ids: Vec<i64> = errors.iter().map(|(id, _)| *id).collect();
+    let error_names = names_of(&error_ids);
+    let slow_names = names_of(&slow);
+    let within = seconds_in_words(client_limit);
     // The page's poll comes through here every five seconds: one log
     // row a minute per set of failing clients, not one per poll.
     if crate::services::logger::first_in_window(
-        &format!("queue-load-failed:{names}"),
+        &format!("queue-load-failed:{error_names}|{slow_names}"),
         std::time::Duration::from_secs(60),
     ) {
         let detail = errors
             .iter()
             .map(|(id, e)| format!("{}: {}", describe(*id), e))
+            .chain(
+                slow.iter()
+                    .map(|id| format!("{}: no answer within {}", describe(*id), within)),
+            )
             .collect::<Vec<_>>()
             .join("; ");
         crate::services::logger::warn(
@@ -265,25 +328,89 @@ pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
         )
         .await;
     }
-    let lead = if errors.len() == 1 {
-        format!("Can't reach the download client {}.", names)
+    // A client that answered with an error is unreachable, and the
+    // pointer to its connection details follows. One that only ran out
+    // of time is working, so it is named as slow and nothing is said
+    // about its settings.
+    let mut sentences: Vec<String> = Vec::new();
+    match errors.len() {
+        0 => {}
+        1 => sentences.push(format!("Can't reach the download client {error_names}.")),
+        n => sentences.push(format!("Can't reach {n} download clients: {error_names}.")),
+    }
+    match slow.len() {
+        0 => {}
+        1 => sentences.push(format!(
+            "The download client {slow_names} did not answer within {within}."
+        )),
+        n => sentences.push(format!(
+            "{n} download clients did not answer within {within}: {slow_names}."
+        )),
+    }
+    let nothing_loaded = errors.len() + slow.len() == pool.clients.len();
+    if !nothing_loaded {
+        sentences.push("Queues from the other clients are still shown.".to_string());
+    }
+    let lead = sentences.join(" ");
+    let (error, pointer) = if errors.is_empty() {
+        (lead.clone(), "")
     } else {
-        format!("Can't reach {} download clients: {}.", errors.len(), names)
-    };
-    let nothing_loaded = errors.len() == pool.clients.len();
-    let partial = if nothing_loaded {
-        ""
-    } else {
-        " Queues from the other clients are still shown."
+        (
+            format!(
+                "{lead} Check the connection details under Settings → Download Clients. The full error is in System → Logs."
+            ),
+            "check",
+        )
     };
     QueueLoad {
         items: torrents,
-        error: format!(
-            "{}{} Check the connection details under Settings → Download Clients; the full error is in System → Logs.",
-            lead, partial
-        ),
+        error,
+        lead,
+        pointer,
         nothing_loaded,
     }
+}
+
+/// The queue as the page shows it: a row per item, and the notice
+/// about the clients that did not answer (empty when all did).
+async fn queue_views(state: &AppState) -> (Vec<QueueTorrentView>, String, &'static str) {
+    let loaded = load_queue(state).await;
+    let views = loaded.items.iter().map(torrent_to_view).collect();
+    (views, loaded.lead, loaded.pointer)
+}
+
+/// The queue's own part of the Downloads page, which the page includes
+/// and its poll fetches again.
+#[derive(Template)]
+#[template(path = "partials/downloads/queue.html")]
+struct QueuePartial {
+    queue: Vec<QueueTorrentView>,
+    queue_error: String,
+    /// `QueueLoad::pointer`.
+    queue_pointer: &'static str,
+}
+
+/// `GET /downloads/queue`: the queue, rendered. The Downloads page
+/// polls this every five seconds and puts the answer where the last
+/// one was. Always 200: a client that did not answer is the notice
+/// inside the markup, as on the page itself. (`/api/torrents` is the
+/// same queue as JSON, for other callers.)
+///
+/// The page used to draw each poll in script from that JSON, a second
+/// copy of the rows beside the template's. The copies had drifted: the
+/// script's rows had no tooltip on the name and its empty state had
+/// lost a line, so both changed five seconds after the page loaded.
+pub async fn downloads_queue(State(state): State<AppState>) -> Html<String> {
+    let (queue, queue_error, queue_pointer) = queue_views(&state).await;
+    Html(
+        QueuePartial {
+            queue,
+            queue_error,
+            queue_pointer,
+        }
+        .render()
+        .unwrap_or_default(),
+    )
 }
 
 pub async fn downloads_page(
@@ -302,12 +429,10 @@ pub async fn downloads_page(
         .map(|c| c.title_language)
         .unwrap_or_else(|| "english".to_string());
 
-    let (queue, queue_error) = if tab == "queue" {
-        let loaded = load_queue(&state).await;
-        let views = loaded.items.iter().map(torrent_to_view).collect();
-        (views, loaded.error)
+    let (queue, queue_error, queue_pointer) = if tab == "queue" {
+        queue_views(&state).await
     } else {
-        (Vec::new(), String::new())
+        (Vec::new(), String::new(), "")
     };
 
     let history = if tab == "history" {
@@ -331,6 +456,7 @@ pub async fn downloads_page(
         tab,
         queue,
         queue_error,
+        queue_pointer,
         history,
         blocklist,
         title_language: title_language.clone(),
@@ -483,6 +609,8 @@ mod tests {
     /// A client whose queue either lists one item or fails.
     struct QueueClient {
         item: Option<&'static str>,
+        /// Never answers, like a client that hangs.
+        hang: bool,
     }
 
     #[async_trait]
@@ -502,6 +630,9 @@ mod tests {
             Ok(SelectiveOutcome::FullDownload)
         }
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+            if self.hang {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
             match self.item {
                 None => Err("SAB returned HTTP 500 Internal Server Error".into()),
                 Some(name) => Ok(vec![DownloadItem {
@@ -555,7 +686,10 @@ mod tests {
             default_usenet_id: None,
         };
         for (i, item) in clients.iter().enumerate() {
-            let client: Arc<dyn DownloadClient> = Arc::new(QueueClient { item: *item });
+            let client: Arc<dyn DownloadClient> = Arc::new(QueueClient {
+                item: *item,
+                hang: false,
+            });
             pool.clients.insert(i as i64 + 1, client);
         }
         *state.download_clients.write().await = Arc::new(pool);
@@ -615,6 +749,162 @@ mod tests {
         );
     }
 
+    /// App state whose pool holds one client per entry, keyed 1, 2, ...
+    async fn state_with_queue_clients(clients: Vec<QueueClient>) -> AppState {
+        let state = build_test_app_state(in_memory_pool().await, None);
+        let mut pool = crate::DownloadClientPool {
+            clients: std::collections::HashMap::new(),
+            default_torrent_id: Some(1),
+            default_usenet_id: None,
+        };
+        for (i, client) in clients.into_iter().enumerate() {
+            let client: Arc<dyn DownloadClient> = Arc::new(client);
+            pool.clients.insert(i as i64 + 1, client);
+        }
+        *state.download_clients.write().await = Arc::new(pool);
+        state
+    }
+
+    /// The Queue notice as the page draws it from `loaded`.
+    fn rendered_notice(loaded: &QueueLoad) -> String {
+        QueuePartial {
+            queue: loaded.items.iter().map(torrent_to_view).collect(),
+            queue_error: loaded.lead.clone(),
+            queue_pointer: loaded.pointer,
+        }
+        .render()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_client_past_the_time_limit_is_named_as_slow_not_unreachable() {
+        // The clients were listed one after another with no limit, so a
+        // hung client held the page for its own 10 to 30 second timeout.
+        // Cut off at the limit, a client that works but lists slowly (a
+        // long SABnzbd history, Deluge on a slow NAS) was then worded
+        // like one that is down, with a pointer to its connection
+        // settings. It is cut off, and said to be slow.
+        let state = state_with_queue_clients(vec![
+            QueueClient {
+                item: Some("[G] Show - 02.mkv"),
+                hang: false,
+            },
+            QueueClient {
+                item: Some("never listed"),
+                hang: true,
+            },
+        ])
+        .await;
+
+        let started = std::time::Instant::now();
+        let loaded = load_queue_within(&state, std::time::Duration::from_secs(1)).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+
+        let names: Vec<&str> = loaded.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["[G] Show - 02.mkv"]);
+        assert!(!loaded.nothing_loaded);
+        assert_eq!(
+            loaded.lead,
+            "The download client download client #2 did not answer within 1 second. \
+             Queues from the other clients are still shown."
+        );
+        assert_eq!(loaded.pointer, "", "no pointer to the connection settings");
+        assert!(!loaded.error.contains("Can't reach"), "{}", loaded.error);
+        assert!(!loaded.error.contains("connection"), "{}", loaded.error);
+
+        let html = rendered_notice(&loaded);
+        assert!(html.contains("did not answer within 1 second."), "{html}");
+        assert!(!html.contains("Check the connection details"), "{html}");
+        assert!(html.contains("[G] Show - 02.mkv"), "{html}");
+    }
+
+    #[test]
+    fn the_queue_gives_a_client_fifteen_seconds_and_says_so() {
+        assert_eq!(QUEUE_LIST_TIMEOUT, std::time::Duration::from_secs(15));
+        assert_eq!(seconds_in_words(QUEUE_LIST_TIMEOUT), "15 seconds");
+        assert_eq!(
+            seconds_in_words(std::time::Duration::from_secs(1)),
+            "1 second"
+        );
+        assert_eq!(
+            seconds_in_words(std::time::Duration::from_millis(1500)),
+            "2 seconds"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_and_a_failing_one_are_each_named_for_what_happened() {
+        let state = state_with_queue_clients(vec![
+            QueueClient {
+                item: Some("[G] Show - 03.mkv"),
+                hang: false,
+            },
+            QueueClient {
+                item: None,
+                hang: false,
+            },
+            QueueClient {
+                item: Some("never listed"),
+                hang: true,
+            },
+        ])
+        .await;
+
+        let loaded = load_queue_within(&state, std::time::Duration::from_secs(1)).await;
+
+        assert_eq!(
+            loaded.lead,
+            "Can't reach the download client download client #2. \
+             The download client download client #3 did not answer within 1 second. \
+             Queues from the other clients are still shown."
+        );
+        // The client that returned an error still gets the pointer.
+        assert_eq!(loaded.pointer, "check");
+        assert!(
+            loaded
+                .error
+                .contains("Check the connection details under Settings → Download Clients."),
+            "{}",
+            loaded.error
+        );
+        let html = rendered_notice(&loaded);
+        assert!(html.contains("Check the connection details"), "{html}");
+        assert!(html.contains("[G] Show - 03.mkv"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn only_slow_clients_say_so_and_show_no_rows() {
+        let state = state_with_queue_clients(vec![
+            QueueClient {
+                item: Some("never listed"),
+                hang: true,
+            },
+            QueueClient {
+                item: Some("never listed either"),
+                hang: true,
+            },
+        ])
+        .await;
+
+        let loaded = load_queue_within(&state, std::time::Duration::from_secs(1)).await;
+
+        assert!(loaded.nothing_loaded);
+        assert!(loaded.items.is_empty());
+        assert_eq!(
+            loaded.lead,
+            "2 download clients did not answer within 1 second: \
+             download client #1, download client #2."
+        );
+        assert_eq!(loaded.pointer, "");
+        assert_eq!(loaded.error, loaded.lead);
+        let html = rendered_notice(&loaded);
+        assert!(!html.contains("No active downloads."), "{html}");
+    }
+
     #[tokio::test]
     async fn no_client_answering_is_never_an_empty_queue() {
         let state = state_with_clients(&[None, None]).await;
@@ -642,6 +932,53 @@ mod tests {
             body.starts_with("No download client is configured"),
             "{body}"
         );
+    }
+
+    /// What sits inside the page's `#queue-panel`.
+    fn panel_of(page: &str) -> &str {
+        let open = r#"<div id="queue-panel">"#;
+        let start = page.find(open).expect("the page has the queue panel") + open.len();
+        let end = page[start..]
+            .find("</div>\n\n")
+            .expect("the panel closes before the next block");
+        &page[start..start + end]
+    }
+
+    #[tokio::test]
+    async fn the_poll_fragment_is_the_page_s_own_queue_markup() {
+        // One client answering, one not: rows and the notice at once.
+        let state = state_with_clients(&[Some("[G] Show - 01.mkv"), None]).await;
+        let page = queue_page(&state).await;
+        let fragment = downloads_queue(State(state.clone())).await.0;
+
+        assert!(fragment.contains("[G] Show - 01.mkv"), "{fragment}");
+        assert!(
+            fragment.contains("Queues from the other clients are still shown."),
+            "{fragment}"
+        );
+        assert!(
+            fragment.contains(r#"title="[G] Show - 01.mkv""#),
+            "the name keeps its tooltip after a poll: {fragment}"
+        );
+        // The poll skips the swap when the answer is what is shown, so
+        // the two must be the same text, not merely alike.
+        assert_eq!(panel_of(&page).trim(), fragment.trim());
+    }
+
+    #[tokio::test]
+    async fn the_poll_fragment_never_calls_an_unread_queue_empty() {
+        let down = state_with_clients(&[None, None]).await;
+        let fragment = downloads_queue(State(down)).await.0;
+        assert!(fragment.contains("download clients"), "{fragment}");
+        assert!(!fragment.contains("No active downloads."), "{fragment}");
+
+        let idle = state_with_clients(&[]).await;
+        let fragment = downloads_queue(State(idle)).await.0;
+        assert!(
+            fragment.contains("No download client is configured"),
+            "{fragment}"
+        );
+        assert!(!fragment.contains("No active downloads."), "{fragment}");
     }
 
     // Mirror of the exhaustive-match pattern in

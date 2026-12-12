@@ -289,7 +289,6 @@ mod e2e {
     use axum::response::Html;
     use axum::routing::post;
     use serde::Deserialize;
-    use tower_http::services::ServeDir;
 
     /// Fixture-page query: which series + episode to render the
     /// monitor button for. Both required so the test harness has to
@@ -320,7 +319,9 @@ mod e2e {
     hx-post="/api/library/episode-monitoring"
     hx-vals='{"series_id": {{ series_id }}, "episode_number": {{ episode_number }}, "monitored": {% if monitored %}false{% else %}true{% endif %}}'
     hx-target="this"
-    hx-swap="outerHTML">{% if monitored %}Yes{% else %}No{% endif %}</button>
+    hx-swap="outerHTML"
+    aria-pressed="{% if monitored %}true{% else %}false{% endif %}"
+    aria-label="Monitor episode {{ episode_number }}">bookmark</button>
 </body>
 </html>
 "#,
@@ -430,7 +431,8 @@ document.body.addEventListener('ryokan-dc-test-result', function (ev) {
 <body hx-boost:inherited="true">
 <div id="fixture-page" data-fixture-progress="{{ progress_id }}"></div>
 <a id="fixture-nav" href="/__test/progress-toast-fixture?progress_id={{ progress_id }}-hop">Boosted hop</a>
-<div id="ryokan-toast-stack"></div>
+{# As in base.html: htmx carries the stack itself across the swap. #}
+<div id="ryokan-toast-stack" hx-preserve="true"></div>
 {# Same shape as base.html: the scripts sit at the end of the body,
    so a boosted swap re-executes them with the new body. #}
 <script src="/static/vendor/htmx-4.0.2.min.js" defer></script>
@@ -658,10 +660,14 @@ window.addEventListener('DOMContentLoaded', function () {
         // (cargo flips CWD around) so resolve via CARGO_MANIFEST_DIR.
         let static_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static");
 
-        let public = Router::new().route(
-            "/login",
-            get(crate::handlers::auth::login_page).post(crate::handlers::auth::login_submit),
-        );
+        let public = Router::new()
+            .route(
+                "/login",
+                get(crate::handlers::auth::login_page).post(crate::handlers::auth::login_submit),
+            )
+            // A theme of one's own, served with no session as `main.rs`
+            // wires it (`themes.spec.js`).
+            .route("/themes/{file}", get(crate::handlers::themes::custom_css));
 
         let protected = Router::new()
             .route("/__test/episode-monitor-fixture", get(fixture_page))
@@ -712,7 +718,21 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/api/downloads/blocklist/remove",
                 post(crate::handlers::downloads::api_blocklist_remove),
             )
+            // The library's bulk delete (the dialog's choices) and
+            // Refresh selected.
+            .route(
+                "/api/library/bulk/delete",
+                post(crate::handlers::library::bulk::bulk_delete),
+            )
+            .route(
+                "/api/library/bulk/refresh",
+                post(crate::handlers::library::bulk::bulk_refresh),
+            )
             // The queue's poll and its Pause button.
+            .route(
+                "/downloads/queue",
+                get(crate::handlers::downloads::downloads_queue),
+            )
             .route("/api/torrents", get(crate::handlers::search::get_torrents))
             .route(
                 "/api/downloads/pause",
@@ -763,14 +783,63 @@ window.addEventListener('DOMContentLoaded', function () {
                 get(crate::handlers::settings::setup_library::setup_library_page)
                     .post(crate::handlers::settings::setup_library::setup_library_submit),
             )
-            // The library's add-series Monitor Episodes dialog posts
-            // here (`tests/browser/add-series-monitor.spec.js`).
+            // The Add New page and its Monitor Episodes dialog
+            // (`tests/browser/add-series-monitor.spec.js`, which
+            // answers the add request itself: the real handler starts
+            // a metadata fetch). The second route is the series
+            // page's Episode monitoring menu's.
+            .route(
+                "/library/add",
+                get(crate::handlers::library::shell::add_page),
+            )
+            // Library Import's start form and its folder picker
+            // (`tests/browser/import-browse.spec.js`).
+            .route(
+                "/library/import",
+                get(crate::handlers::system::manual_import::page),
+            )
+            .route(
+                "/library/import/browse",
+                post(crate::handlers::system::manual_import::browse),
+            )
+            // The review's rows and bar
+            // (`tests/browser/import-review.spec.js`, over the preview
+            // `import_review_session` builds).
+            .route(
+                "/library/import/{session_id}/bulk",
+                post(crate::handlers::system::manual_import::bulk_action),
+            )
+            .route(
+                "/library/import/{session_id}/group/{idx}",
+                post(crate::handlers::system::manual_import::group_action),
+            )
+            .route(
+                "/library/import/{session_id}/group/{idx}/candidates",
+                get(crate::handlers::system::manual_import::picker_candidates),
+            )
             .route(
                 "/api/library/monitoring",
                 post(crate::handlers::library::crud::set_monitoring),
             )
+            // The top bar search box's dropdown
+            // (`tests/browser/shell-search.spec.js`).
+            .route(
+                "/shell/search",
+                get(crate::handlers::library::shell::search),
+            )
             .route("/search", get(crate::handlers::search::search_page))
-            .route("/system", get(crate::handlers::system::system_page))
+            // The Wanted page, for the file picker's menus there
+            // (`wanted-picker.spec.js`): its own script closes menus
+            // on the same clicks that `base.js` opens the picker's with.
+            .route("/wanted", get(crate::handlers::wanted::page))
+            .route("/calendar", get(crate::handlers::calendar::page))
+            // System → Debug's Save posts here
+            // (`system_debug_marks_unsaved_changes_and_asks_before_leaving`).
+            .route(
+                "/system",
+                get(crate::handlers::system::system_page)
+                    .post(crate::handlers::system::debug_settings_submit),
+            )
             // Phase D's logout-flow test follows the POST /logout
             // → 303 /login chain, so the logout handler needs to be
             // reachable. /logout must be inside the protected layer
@@ -842,6 +911,25 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/api/indexers/test",
                 post(crate::handlers::settings::indexers::settings_indexers_test_stateless),
             )
+            // Settings → API Keys: the tab's htmx actions and the
+            // reveal endpoint its Show button reads, for
+            // `tests/browser/api-keys.spec.js`.
+            .route(
+                "/settings/api-keys/create",
+                post(crate::handlers::api_keys::ui_create),
+            )
+            .route(
+                "/settings/api-keys/{id}/toggle",
+                post(crate::handlers::api_keys::ui_toggle),
+            )
+            .route(
+                "/settings/api-keys/{id}/delete",
+                post(crate::handlers::api_keys::ui_delete),
+            )
+            .route(
+                "/api/api-keys/{id}/reveal",
+                axum::routing::get(crate::handlers::api_keys::reveal),
+            )
             .route(
                 "/settings/download-clients/delete",
                 post(crate::handlers::settings::download_clients::settings_download_clients_delete),
@@ -855,6 +943,10 @@ window.addEventListener('DOMContentLoaded', function () {
                 post(crate::handlers::settings::custom_formats::settings_custom_formats_delete),
             )
             .route(
+                "/settings/groups",
+                post(crate::handlers::settings::settings_groups_upsert),
+            )
+            .route(
                 "/settings/groups/delete",
                 post(crate::handlers::settings::settings_groups_delete),
             )
@@ -863,16 +955,131 @@ window.addEventListener('DOMContentLoaded', function () {
                 crate::handlers::auth::require_auth,
             ));
 
+        // The iCal feed behind its scoped-key check, as `main.rs` wires
+        // it: the Calendar's dialog writes its address, and
+        // `calendar.spec.js` fetches what that address answers.
+        let feed = Router::new()
+            .route(
+                "/api/calendar.ics",
+                get(crate::handlers::calendar::ical_feed),
+            )
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                crate::handlers::scoped_auth::require_calendar_scope,
+            ));
+
         Router::new()
             .merge(public)
             .merge(protected)
-            .nest_service("/static", ServeDir::new(static_dir))
+            .merge(feed)
+            .nest_service(
+                "/static",
+                crate::handlers::response_layers::static_files(static_dir),
+            )
             .with_state(state)
+    }
+
+    /// A finished Library Import preview for
+    /// `tests/browser/import-review.spec.js`, as a scan would leave
+    /// it: three series read from a folder that is not there (the
+    /// review reads nothing from the source). `Alpha` and `Beta` have
+    /// a match and would be new series, `Alpha` with a second
+    /// candidate to change to; `Gamma` has none. No cover, so the page
+    /// asks for nothing outside the app.
+    pub fn import_review_session() -> crate::services::manual_import::ImportSession {
+        use crate::services::anilist::AnimeEntry;
+        use crate::services::manual_import::parse::TitleSource;
+        use crate::services::manual_import::{
+            CandidateFile, DEFAULT_MONITOR, ImportMode, ImportSession, SeriesGroup, SessionStatus,
+            session,
+        };
+        use std::path::PathBuf;
+
+        fn entry(id: i64, title: &str) -> AnimeEntry {
+            AnimeEntry {
+                id,
+                id_mal: None,
+                title_romaji: title.to_string(),
+                title_english: title.to_string(),
+                title_native: String::new(),
+                cover_url: String::new(),
+                format: "TV".into(),
+                status: "FINISHED".into(),
+                status_display: String::new(),
+                episodes: Some(12),
+                season_year: Some(2020),
+                source: "anilist".into(),
+                average_score: None,
+            }
+        }
+        fn file(show: &str, episode: i32) -> CandidateFile {
+            let name = format!("{show} - {episode:02}.mkv");
+            CandidateFile {
+                path: PathBuf::from(format!("/src/{show}/{name}")),
+                rel_path: format!("{show}/{name}"),
+                file_name: name,
+                size_bytes: 1024,
+                parsed_title: Some(show.to_string()),
+                title_source: TitleSource::Filename,
+                season: None,
+                episode: Some(episode),
+                year: None,
+                group: None,
+                quality_label: "WEB-1080p".into(),
+                selected: true,
+                episode_count: 1,
+                special: false,
+                source_episode: None,
+            }
+        }
+        fn group(show: &str, files: i32, candidates: Vec<AnimeEntry>) -> SeriesGroup {
+            SeriesGroup {
+                key: show.to_lowercase(),
+                parsed_title: show.to_string(),
+                season: None,
+                tmdb_season: None,
+                year: None,
+                query: show.to_string(),
+                files: (1..=files).map(|n| file(show, n)).collect(),
+                pick: (!candidates.is_empty()).then_some(0),
+                candidates,
+                low_confidence: false,
+                search_error: None,
+                skipped: false,
+                existing: None,
+                resolved_by_id: false,
+                mapping_note: None,
+                search_results: Vec::new(),
+                monitor: DEFAULT_MONITOR.to_string(),
+            }
+        }
+
+        let mut s = ImportSession::new(
+            session::mint_id(),
+            PathBuf::from("/src"),
+            ImportMode::Hardlink,
+            false,
+            false,
+        );
+        s.status = SessionStatus::Ready;
+        s.stats.files = 4;
+        s.groups = vec![
+            group(
+                "Alpha",
+                2,
+                vec![entry(100, "Alpha"), entry(101, "Alpha Returns")],
+            ),
+            group("Beta", 1, vec![entry(200, "Beta")]),
+            group("Gamma", 1, Vec::new()),
+        ];
+        s
     }
 }
 
 #[cfg(feature = "browser-e2e")]
 pub use e2e::build as e2e_browser_app;
+#[cfg(feature = "browser-e2e")]
+pub use e2e::import_review_session as e2e_import_review_session;
 
 /// Persist a `Config` row with the Sonarr shim enabled and a known
 /// API key, so arr-compat tests can exercise authenticated paths
@@ -1051,6 +1258,7 @@ pub fn sonarr_router_with_series(state: AppState) -> Router {
             "/api/v3/command",
             post(handlers::sonarr_compat::execute_command),
         )
+        .route("/api/v3/queue", get(handlers::sonarr_compat::queue))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::sonarr_compat::require_api_key,
@@ -1152,6 +1360,7 @@ pub fn radarr_router_with_movie(state: AppState) -> Router {
             "/radarr/api/v3/command",
             post(handlers::radarr_compat::execute_command),
         )
+        .route("/radarr/api/v3/queue", get(handlers::radarr_compat::queue))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::radarr_compat::require_api_key,

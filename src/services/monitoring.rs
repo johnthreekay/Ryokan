@@ -223,6 +223,9 @@ fn resolve_monitored_episodes(
         .filter(|ep| match mode {
             MonitorMode::All => true,
             MonitorMode::None => false,
+            // The entry's own episodes are not what this mode is
+            // for: `services::future_seasons` adds its sequels.
+            MonitorMode::FutureSeasons => false,
             MonitorMode::Existing => existing_eps.contains(ep),
             MonitorMode::Missing => {
                 if existing_eps.contains(ep) {
@@ -328,6 +331,7 @@ mod tests {
             custom_query_tokens: String::new(),
             restrict_to_uploader: String::new(),
             alternate_titles: String::new(),
+            only_groups: String::new(),
             cumulative_prior_episodes: 0,
             cumulative_offset_source: String::new(),
             cumulative_offset_season: None,
@@ -406,6 +410,26 @@ mod tests {
             MonitorMode::None,
         );
         assert!(got.is_empty());
+    }
+
+    #[test]
+    fn future_seasons_mode_monitors_none_of_the_entry_itself() {
+        // Airing or finished, with files or without, with air dates
+        // or without: the mode is about the sequels.
+        let eps: Vec<i32> = (1..=5).collect();
+        let mut info = HashMap::new();
+        info.insert(4, aired(7));
+        for status in ["RELEASING", "FINISHED", "NOT_YET_RELEASED"] {
+            let row = series_with_status(status);
+            let got = resolve_monitored_episodes(
+                &row,
+                &eps,
+                &ep_set(&[1, 2]),
+                &info,
+                MonitorMode::FutureSeasons,
+            );
+            assert!(got.is_empty(), "{status}: {got:?}");
+        }
     }
 
     // ── MonitorMode::Existing ─────────────────────────────────────────
@@ -624,6 +648,7 @@ mod tests {
             MonitorMode::Existing,
             MonitorMode::Missing,
             MonitorMode::Future,
+            MonitorMode::FutureSeasons,
         ] {
             let got = resolve_monitored_episodes(&row, &[], &HashSet::new(), &HashMap::new(), mode);
             assert!(got.is_empty(), "mode {mode:?} should return empty set");

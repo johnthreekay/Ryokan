@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use futures_util::stream::{self, StreamExt};
 
@@ -9,6 +9,7 @@ use crate::services::custom_formats::CompiledCustomFormat;
 use crate::services::source::{self, ClassificationResult, Resolution, Source};
 use crate::services::{
     anilist::AnimeDetail,
+    group_filter::{self, GroupFilter},
     identify, media,
     numbering::{self, Numbering},
     nyaa::{self, SearchOptions, SearchResult},
@@ -91,7 +92,8 @@ pub struct AutoSearchReport {
 /// report: titles that named the series only loosely (an alternate
 /// title would admit them), and titles that named it but fit another
 /// entry of its franchise better (`services::identify`), which no
-/// alternate title should admit.
+/// alternate title should admit. Also the releases the series' group
+/// filter (#330) turned away after the gate let them through.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GateDiagnostics {
     pub inexact: Vec<String>,
@@ -99,11 +101,34 @@ pub struct GateDiagnostics {
     pub looked_like: Vec<(String, String)>,
     /// `(release title, the other library series it fits as well)`.
     pub shared: Vec<(String, String)>,
+    /// `(release title, why the group filter refused it)`
+    /// (`group_filter::Refusal::reason`).
+    pub outside_group_filter: Vec<(String, String)>,
+    /// Releases from groups the filter allows that a later stage (BD
+    /// only, the Custom Format minimum score, the blocklist) turned away.
+    /// The report names them only beside `outside_group_filter`, so it
+    /// never reads as if the group filter alone explained an empty
+    /// result. Not counted by `len` / `is_empty`: those stages have never
+    /// produced a report line of their own.
+    pub dropped_after_group_filter: usize,
 }
 
 impl GateDiagnostics {
     pub fn is_empty(&self) -> bool {
-        self.inexact.is_empty() && self.looked_like.is_empty() && self.shared.is_empty()
+        self.inexact.is_empty()
+            && self.looked_like.is_empty()
+            && self.shared.is_empty()
+            && self.outside_group_filter.is_empty()
+    }
+
+    fn note_outside_group_filter(&mut self, title: &str, reason: String) {
+        if !self
+            .outside_group_filter
+            .iter()
+            .any(|(t, _)| t.eq_ignore_ascii_case(title))
+        {
+            self.outside_group_filter.push((title.to_string(), reason));
+        }
     }
 
     fn note_shared(&mut self, title: &str, entry: &str) {
@@ -180,6 +205,26 @@ impl GateDiagnostics {
                 sample
             ));
         }
+        if !self.outside_group_filter.is_empty() {
+            let sample = self
+                .outside_group_filter
+                .iter()
+                .take(2)
+                .map(|(t, why)| format!("\"{t}\" ({why})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} {noun}(s) came from a group the group filter leaves out, for example {}. Interactive search still lists them.",
+                self.outside_group_filter.len(),
+                sample
+            ));
+            if self.dropped_after_group_filter > 0 {
+                parts.push(format!(
+                    "Another {} {noun}(s) from allowed groups were turned away by the quality settings or the blocklist.",
+                    self.dropped_after_group_filter
+                ));
+            }
+        }
         (!parts.is_empty()).then(|| parts.join(" "))
     }
 
@@ -198,13 +243,40 @@ impl GateDiagnostics {
                     .iter()
                     .map(|(t, entry)| format!("{t} (also {entry})")),
             )
+            .chain(
+                self.outside_group_filter
+                    .iter()
+                    .map(|(t, why)| format!("{t} ({why})")),
+            )
             .collect::<Vec<_>>()
             .join(" | ")
     }
 
     pub fn len(&self) -> usize {
-        self.inexact.len() + self.looked_like.len() + self.shared.len()
+        self.inexact.len()
+            + self.looked_like.len()
+            + self.shared.len()
+            + self.outside_group_filter.len()
     }
+}
+
+/// #330 — The automatic collectors' half of the group filter: drop every
+/// candidate `filter` refuses (a SeaDex pick included) and note it for
+/// the report, so "nothing found" can say a release was there.
+fn drop_refused_groups(
+    candidates: &mut Vec<SearchResult>,
+    filter: &GroupFilter,
+    diag: &std::sync::Mutex<GateDiagnostics>,
+) {
+    candidates.retain(|c| match filter.check(&c.group) {
+        Ok(()) => true,
+        Err(refusal) => {
+            diag.lock()
+                .unwrap()
+                .note_outside_group_filter(&c.title, refusal.reason(&c.group));
+            false
+        }
+    });
 }
 
 /// Return all scored candidates for an episode target without grabbing anything.
@@ -396,12 +468,17 @@ async fn find_all_for_target_with_probes(
     // SubsPlease user page can only return uploads SubsPlease happened to
     // name with "Erai-raws" in them — effectively never. Skip the whole
     // pass to avoid paying N × round-trip cost for zero coverage.
-    if !preferred_groups.is_empty() && series_ctx.restrict_user.is_empty() {
+    // #330 — A series' own group list is queried for too, beside the
+    // preferred groups, since this list shows every group.
+    let query_groups = series_ctx
+        .group_filter
+        .interactive_query_groups(&preferred_groups);
+    if !query_groups.is_empty() && series_ctx.restrict_user.is_empty() {
         let group_queries = append_custom_tokens(
             build_group_queries(
                 detail,
                 &query_target,
-                &preferred_groups,
+                &query_groups,
                 &series_ctx.alternate_titles,
             ),
             &series_ctx.custom_tokens,
@@ -531,6 +608,8 @@ async fn find_all_for_target_with_probes(
     }
 
     scored.sort_by(|a, b| b.score.cmp(&a.score).then(b.seeders.cmp(&a.seeders)));
+    // #330 — Releases the group filter refuses stay listed, below the rest.
+    group_filter::sink_refused(&mut scored, &series_ctx.group_filter);
     scored
 }
 
@@ -672,7 +751,16 @@ pub async fn select_episode_set(
     let (aliases, _) =
         add_alternate_aliases(aliases, canonical_aliases, &series_ctx.alternate_titles);
     let anchors = scoring_anchors(detail, &aliases, &series_ctx.franchise_aliases);
-    select_episode_set_hits(results, &wanted, series_ctx.numbering, &anchors)
+    let mut hits = select_episode_set_hits(results, &wanted, series_ctx.numbering, &anchors);
+    // #330 — Within each episode, releases the group filter refuses come
+    // last (the sort is stable, so score order holds on each side).
+    hits.sort_by_key(|h| {
+        (
+            h.episodes[0],
+            !series_ctx.group_filter.admits(&h.result.group),
+        )
+    });
+    hits
 }
 
 /// The episode-set filter on its own: drop batches and releases whose
@@ -949,24 +1037,30 @@ pub async fn collect_scored_batches_for_target_with_diag(
 
     // Preferred-group queries, scoped to batches. Same fallback rule as
     // `collect_scored_for_target`: only fire if no preferred-group hit
-    // has surfaced yet.
-    let has_preferred_hit = !preferred_groups.is_empty()
+    // has surfaced yet. #330: a series' own group list stands in for the
+    // preferred list on the automatic grab, and joins it on the
+    // interactive list, which shows every group.
+    let query_groups: Vec<String> = match list {
+        BatchList::AutoGrab => series_ctx
+            .group_filter
+            .query_groups(&preferred_groups)
+            .to_vec(),
+        BatchList::Interactive => series_ctx
+            .group_filter
+            .interactive_query_groups(&preferred_groups),
+    };
+    let has_preferred_hit = !query_groups.is_empty()
         && candidates.iter().any(|c| {
-            preferred_groups
+            query_groups
                 .iter()
                 .any(|g| g.eq_ignore_ascii_case(&c.group))
         });
     // #23 follow-up — see the note in `find_all_for_target`. Preferred-
     // group queries are redundant when the `/user/<name>` scope is
     // already active.
-    if !has_preferred_hit && !preferred_groups.is_empty() && series_ctx.restrict_user.is_empty() {
+    if !has_preferred_hit && !query_groups.is_empty() && series_ctx.restrict_user.is_empty() {
         let group_queries = append_custom_tokens(
-            build_group_queries(
-                detail,
-                target,
-                &preferred_groups,
-                &series_ctx.alternate_titles,
-            ),
+            build_group_queries(detail, target, &query_groups, &series_ctx.alternate_titles),
             &series_ctx.custom_tokens,
         );
         run_queries(
@@ -1023,6 +1117,12 @@ pub async fn collect_scored_batches_for_target_with_diag(
         }
     }
     candidates.retain(|c| c.is_batch || is_seadex_match(&c.info_hash, &seadex_hashes));
+    // #330 — The batch auto-grab takes a pack only from a group the
+    // filter allows; the interactive list keeps the rest, sunk below.
+    if list == BatchList::AutoGrab {
+        drop_refused_groups(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
+    }
+    let past_group_filter = candidates.len();
 
     let mut scored: Vec<SearchResult> = Vec::with_capacity(candidates.len());
     let score_anchors = scoring_anchors(detail, &aliases, &series_ctx.franchise_aliases);
@@ -1091,6 +1191,9 @@ pub async fn collect_scored_batches_for_target_with_diag(
     }
 
     scored.sort_by(|a, b| b.score.cmp(&a.score).then(b.seeders.cmp(&a.seeders)));
+    if list == BatchList::Interactive {
+        group_filter::sink_refused(&mut scored, &series_ctx.group_filter);
+    }
     // Misgrab guardrails: never hand back a release the blocklist knows,
     // by hash (any series) or by exact title (this series). One read per
     // search; the interactive picker deliberately skips this so its
@@ -1107,7 +1210,9 @@ pub async fn collect_scored_batches_for_target_with_diag(
             );
         }
     }
-    (scored, fuzzy_rejected.into_inner().unwrap_or_default())
+    let mut diag = fuzzy_rejected.into_inner().unwrap_or_default();
+    diag.dropped_after_group_filter = past_group_filter - scored.len();
+    (scored, diag)
 }
 
 /// Internal: run the full auto-search query sweep (Phase 1 primary →
@@ -1247,10 +1352,18 @@ async fn collect_scored_for_target(
     // Phase 1: standard queries (primary aliases + episode variants).
     run_queries(&queries, ctx, &mut seen, &mut candidates).await;
 
+    // #330 — The fallback phases below run when nothing usable has been
+    // found yet, and a release the group filter will drop is not usable:
+    // counted, it kept an unlisted group's hit from sending the search on
+    // to the extended aliases or the BD probe, where the allowed group's
+    // release was.
+    let filter = &series_ctx.group_filter;
+    let admitted = |c: &SearchResult| filter.admits(&c.group);
+
     // Phase 1.5: if no candidates, try extended aliases (synonyms +
     // decomposed sub-phrases), with the gate rebuilt so the episode check
     // reads them as the series' names.
-    if candidates.is_empty() {
+    if !candidates.iter().any(admitted) {
         let extended = collect_extended_aliases(detail);
         if !extended.is_empty() {
             let ext_queries = append_custom_tokens(
@@ -1277,10 +1390,13 @@ async fn collect_scored_for_target(
         }
     }
 
-    // Phase 2: if no candidate from a preferred group, try group-prefixed queries.
-    let has_preferred_hit = !preferred_groups.is_empty()
+    // Phase 2: if no candidate from a preferred group, try group-prefixed
+    // queries. #330: a series' own group list stands in for the preferred
+    // list here.
+    let query_groups = series_ctx.group_filter.query_groups(&preferred_groups);
+    let has_preferred_hit = !query_groups.is_empty()
         && candidates.iter().any(|c| {
-            preferred_groups
+            query_groups
                 .iter()
                 .any(|g| g.eq_ignore_ascii_case(&c.group))
         });
@@ -1288,12 +1404,12 @@ async fn collect_scored_for_target(
     // #23 follow-up — see the note in `find_all_for_target`. Preferred-
     // group queries are redundant when the `/user/<name>` scope is
     // already active.
-    if !has_preferred_hit && !preferred_groups.is_empty() && series_ctx.restrict_user.is_empty() {
+    if !has_preferred_hit && !query_groups.is_empty() && series_ctx.restrict_user.is_empty() {
         let group_queries = append_custom_tokens(
             build_group_queries(
                 detail,
                 &query_target,
-                &preferred_groups,
+                query_groups,
                 &series_ctx.alternate_titles,
             ),
             &series_ctx.custom_tokens,
@@ -1316,7 +1432,7 @@ async fn collect_scored_for_target(
     if is_finished && finished_mode != quality::FinishedSeriesMode::SameAsAiring {
         let has_bd_candidate = candidates
             .iter()
-            .any(|c| source::looks_like_bluray_filename(&c.title));
+            .any(|c| admitted(c) && source::looks_like_bluray_filename(&c.title));
 
         if !has_bd_candidate {
             let bd_queries = append_custom_tokens(
@@ -1378,6 +1494,13 @@ async fn collect_scored_for_target(
         )
         .await;
     }
+
+    // #330 — Every automatic path behind this collector (auto-search, the
+    // upgrade sweep, the Wanted searches, the re-search after a failed
+    // download) takes a release only from a group the filter allows. A
+    // SeaDex pick gets no pass: the filter is the user's explicit choice.
+    drop_refused_groups(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
+    let past_group_filter = candidates.len();
 
     // Classify + filter + rescore in one pass. Each candidate is classified
     // exactly once, and both the BdOnly filter and the classification-aware
@@ -1458,7 +1581,9 @@ async fn collect_scored_for_target(
             );
         }
     }
-    (scored, fuzzy_rejected.into_inner().unwrap_or_default())
+    let mut diag = fuzzy_rejected.into_inner().unwrap_or_default();
+    diag.dropped_after_group_filter = past_group_filter - scored.len();
+    (scored, diag)
 }
 
 /// Shared context for `run_queries` — everything that stays constant
@@ -1675,6 +1800,31 @@ struct InteractiveQueryCtx<'a> {
     numbering: Numbering,
 }
 
+/// The queries sent to Nyaa: one of each set that asks Nyaa the same
+/// question (`nyaa::query_key`), at the place of the set's first, and
+/// the one Nyaa is sent as written when there is one (`Show 05` over
+/// `Show - 05`). Only the Nyaa half is narrowed; the indexers still get
+/// every query as built.
+fn unique_nyaa_queries(queries: &[String]) -> Vec<&String> {
+    let mut slot: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<&String> = Vec::new();
+    for query in queries {
+        let key = nyaa::query_key(query);
+        match slot.get(&key) {
+            Some(&i) => {
+                if !nyaa::sent_as_written(out[i]) && nyaa::sent_as_written(query) {
+                    out[i] = query;
+                }
+            }
+            None => {
+                slot.insert(key, out.len());
+                out.push(query);
+            }
+        }
+    }
+    out
+}
+
 /// Run a set of queries against Nyaa page 1, collecting valid candidates.
 ///
 /// Queries run concurrently under the process-wide `nyaa::NYAA_CONCURRENCY`
@@ -1698,12 +1848,13 @@ async fn run_queries(
     seen: &mut HashSet<String>,
     candidates: &mut Vec<SearchResult>,
 ) {
+    let nyaa_queries = unique_nyaa_queries(queries);
     let opts_list: Vec<SearchOptions> = ctx
         .categories
         .iter()
         .flat_map(|category| {
-            queries.iter().map(move |query| SearchOptions {
-                query: query.clone(),
+            nyaa_queries.iter().map(move |query| SearchOptions {
+                query: (*query).clone(),
                 category: category.clone(),
                 filter: "0".to_string(),
                 user: ctx.restrict_user.to_string(),
@@ -1715,11 +1866,10 @@ async fn run_queries(
         })
         .collect();
 
-    let responses: Vec<_> = stream::iter(opts_list)
+    let nyaa_half = stream::iter(opts_list)
         .map(|opts| async move { nyaa::search(&opts, 1).await })
         .buffer_unordered(nyaa::NYAA_BUFFER)
-        .collect()
-        .await;
+        .collect::<Vec<_>>();
 
     // Issue #28 — fan out to configured torznab/newznab
     // indexers concurrently with the Nyaa stream. The indexer
@@ -1735,9 +1885,13 @@ async fn run_queries(
     // across indexers reporting the same infohash. Per-query
     // fan-outs run concurrently via `buffer_unordered` so a slow
     // indexer holds up only its own slot, not subsequent queries.
-    let indexer_releases: Vec<crate::services::indexers::Release> = if ctx.indexers.is_empty() {
-        Vec::new()
-    } else {
+    // The indexers get the queries as built (`queries`, not
+    // `nyaa_queries`): `Show - 05` and `Show 05` are one search at Nyaa
+    // only because Ryokan's own Nyaa client drops the lone `-`.
+    let indexer_half = async {
+        if ctx.indexers.is_empty() {
+            return Vec::new();
+        }
         let outcome_streams: Vec<_> = stream::iter(queries.iter().cloned())
             .map(|query| async move {
                 let search_query = crate::services::indexers::SearchQuery {
@@ -1779,6 +1933,11 @@ async fn run_queries(
         // iteration order — nondeterministic.
         crate::services::indexers::dedup_for_auto_search(releases)
     };
+    // Both halves run at once; each keeps its own limits (the Nyaa
+    // semaphore, the fan-out's buffer). The merge below is unchanged:
+    // Nyaa's results first, then the indexers'.
+    let (responses, indexer_releases): (Vec<_>, Vec<crate::services::indexers::Release>) =
+        tokio::join!(nyaa_half, indexer_half);
     let indexer_responses: Vec<crate::services::nyaa::SearchResult> = indexer_releases
         .into_iter()
         .map(|r| r.into_search_result())
@@ -1889,12 +2048,13 @@ async fn run_queries_interactive(
     seen: &mut HashSet<String>,
     candidates: &mut Vec<SearchResult>,
 ) {
+    let nyaa_queries = unique_nyaa_queries(queries);
     let opts_list: Vec<SearchOptions> = ctx
         .categories
         .iter()
         .flat_map(|category| {
-            queries.iter().map(move |query| SearchOptions {
-                query: query.clone(),
+            nyaa_queries.iter().map(move |query| SearchOptions {
+                query: (*query).clone(),
                 category: category.clone(),
                 filter: "0".to_string(),
                 user: ctx.restrict_user.to_string(),
@@ -1906,19 +2066,21 @@ async fn run_queries_interactive(
         })
         .collect();
 
-    let responses: Vec<_> = stream::iter(opts_list)
+    let nyaa_half = stream::iter(opts_list)
         .map(|opts| async move { nyaa::search(&opts, 1).await })
         .buffer_unordered(nyaa::NYAA_BUFFER)
-        .collect()
-        .await;
+        .collect::<Vec<_>>();
 
     // Fan out to configured torznab/newznab indexers in parallel with
     // the Nyaa stream. Empty `ctx.indexers` skips the pass entirely;
     // users without indexer rows configured see Nyaa-only results,
     // identical to v1.4 behavior. Helper is named so it can be
-    // tested in isolation against a wiremock'd torznab/newznab.
-    let indexer_responses: Vec<SearchResult> =
-        fan_out_indexers_for_interactive(queries, ctx.indexers, ctx.indexer_categories).await;
+    // tested in isolation against a wiremock'd torznab/newznab. The
+    // indexers get the queries as built, not `nyaa_queries`.
+    let (responses, indexer_responses): (Vec<_>, Vec<SearchResult>) = tokio::join!(
+        nyaa_half,
+        fan_out_indexers_for_interactive(queries, ctx.indexers, ctx.indexer_categories)
+    );
 
     for resp in responses {
         let results = match resp {
@@ -1933,8 +2095,8 @@ async fn run_queries_interactive(
     // Run torznab/newznab indexer results through the same relaxed-
     // alias / season / episode gate as Nyaa results. Dedup-key collision
     // (same infohash returned by both Nyaa and a torznab Prowlarr
-    // mirror) takes the first-seen — Nyaa wins because it ran first
-    // above, which is fine: per-component scoring is identical.
+    // mirror) takes the first-seen — Nyaa wins because its results are
+    // merged first above, which is fine: per-component scoring is identical.
     for result in indexer_responses {
         apply_interactive_filter_and_push(result, &ctx, seen, candidates);
     }
@@ -2306,6 +2468,11 @@ struct SeriesSearchCtx {
     /// the metadata detail so a title added a minute ago counts on the
     /// next search, cache or no cache.
     alternate_titles: Vec<String>,
+    /// #330 — Which release groups the automatic paths may take: the
+    /// series' own list, else the strict Preferred Group list, minus the
+    /// Blocked Group list. The automatic collectors drop what it refuses
+    /// before scoring; the interactive lists sink it to the bottom.
+    group_filter: GroupFilter,
 }
 
 /// Resolve per-series search overrides + the cumulative-prior-episodes
@@ -2318,10 +2485,7 @@ async fn resolve_search_overrides(
     detail: &AnimeDetail,
     config: &Config,
 ) -> SeriesSearchCtx {
-    let row = crate::models::series::get_by_anilist_id(db, detail.id)
-        .await
-        .ok()
-        .flatten();
+    let row = series_row_for_detail(db, detail).await;
     match row {
         Some(s) => {
             let mut ctx = resolve_search_overrides_from_row_async(db, &s, config).await;
@@ -2355,8 +2519,33 @@ async fn resolve_search_overrides(
             franchise_offset: 0,
             franchise_aliases: Vec::new(),
             alternate_titles: Vec::new(),
+            group_filter: GroupFilter::new(config, ""),
         },
     }
+}
+
+/// The library row a search's detail belongs to. By AniList id first.
+/// A detail from the MAL fallback (an AniList outage, or Force MAL
+/// fallback) carries `id = -mal_id`, which matches only a MAL-sourced
+/// row; an AniList row is then found by its MAL id, but only when one
+/// library row has it (#292: AniList splits some MAL entries, and a
+/// guessed part would apply the wrong part's overrides). Without this
+/// the row's overrides, its group filter included (#330), were dropped
+/// for as long as the outage lasted.
+async fn series_row_for_detail(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+) -> Option<crate::models::series::Series> {
+    use crate::models::series;
+    if let Ok(Some(row)) = series::get_by_anilist_id(db, detail.id).await {
+        return Some(row);
+    }
+    if detail.id >= 0 {
+        return None;
+    }
+    let mal_id = detail.id_mal.filter(|m| *m > 0).unwrap_or(-detail.id);
+    let mut rows = series::get_all_by_mal_id(db, mal_id).await.ok()?;
+    if rows.len() == 1 { rows.pop() } else { None }
 }
 
 /// Nyaa categories for one series, or none at all when the built-in
@@ -2429,6 +2618,7 @@ fn resolve_search_overrides_from_row(
         // the other fields only.
         franchise_aliases: Vec::new(),
         alternate_titles: series.alternate_title_list(),
+        group_filter: GroupFilter::new(config, &series.only_groups),
     }
 }
 
@@ -3142,6 +3332,7 @@ mod tests {
             custom_query_tokens: tokens.to_string(),
             restrict_to_uploader: user.to_string(),
             alternate_titles: String::new(),
+            only_groups: String::new(),
             cumulative_prior_episodes: 0,
             cumulative_offset_source: String::new(),
             cumulative_offset_season: None,
@@ -3290,6 +3481,35 @@ mod tests {
         assert!(out.contains(&"Frieren - 09".to_string()));
         assert!(out.contains(&"Frieren 09".to_string()));
         assert!(out.contains(&"\"Frieren\" 09".to_string()));
+    }
+
+    /// `Show - 05` and `Show 05` reach Nyaa as one search once its
+    /// client drops the lone `-`, so the Nyaa half sends one of them.
+    /// The built list (what the indexers get) keeps both.
+    #[test]
+    fn nyaa_queries_hold_no_two_that_ask_the_same_search() {
+        let canonical = vec!["Frieren".to_string(), "Sousou no Frieren".to_string()];
+        let variants = vec!["Frieren 2nd Season".to_string()];
+        for ep in [5, 12] {
+            let target = SearchTarget::Episode(ep);
+            let built = build_queries_mixed(&canonical, &variants, &target, false);
+            assert!(built.contains(&format!("Frieren - {ep:02}")), "{built:?}");
+            assert!(built.contains(&format!("Frieren {ep:02}")), "{built:?}");
+
+            let sent = unique_nyaa_queries(&built);
+            let keys: Vec<String> = sent.iter().map(|q| nyaa::query_key(q)).collect();
+            let distinct: HashSet<&String> = keys.iter().collect();
+            assert_eq!(distinct.len(), keys.len(), "duplicate at Nyaa: {sent:?}");
+            // Nothing the built list asks is lost: every key is sent.
+            let all: HashSet<String> = built.iter().map(|q| nyaa::query_key(q)).collect();
+            assert_eq!(distinct.len(), all.len());
+            assert!(sent.len() < built.len(), "the `- NN` form was dropped");
+            // Of a pair, the one Nyaa is sent as written goes.
+            assert!(sent.contains(&&format!("Frieren {ep:02}")), "{sent:?}");
+            assert!(!sent.contains(&&format!("Frieren - {ep:02}")), "{sent:?}");
+            // A quoted phrase is a different search and stays.
+            assert!(sent.contains(&&format!("\"Frieren\" {ep:02}")), "{sent:?}");
+        }
     }
 
     #[test]
@@ -4431,5 +4651,105 @@ mod gate_diagnostics_tests {
                 .unwrap()
                 .contains("alternate title")
         );
+    }
+}
+
+#[cfg(test)]
+mod group_filter_tests {
+    use super::*;
+    use crate::test_support::{in_memory_pool, seed_series};
+
+    #[test]
+    fn the_report_names_later_drops_only_beside_group_refusals() {
+        let mut d = GateDiagnostics {
+            dropped_after_group_filter: 3,
+            ..Default::default()
+        };
+        // On its own the count is no report: those stages never had one.
+        assert!(d.is_empty() && d.describe("release").is_none());
+        d.note_outside_group_filter(
+            "[Other] Show - 03",
+            "Group not in the group filter: Other".into(),
+        );
+        let message = d.describe("release").unwrap();
+        assert!(
+            message.contains("1 release(s) came from a group the group filter leaves out"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "Another 3 release(s) from allowed groups were turned away by the quality settings or the blocklist."
+            ),
+            "{message}"
+        );
+        assert_eq!(d.len(), 1);
+    }
+
+    fn fallback_detail(mal_id: i64) -> AnimeDetail {
+        // What the MAL fallback hands back: the negative-id sentinel.
+        AnimeDetail {
+            is_adult: false,
+            id: -mal_id,
+            id_mal: Some(mal_id),
+            title_romaji: "Fallback Show".into(),
+            title_english: "Fallback Show".into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            banner_url: String::new(),
+            format: "TV".into(),
+            status: "FINISHED".into(),
+            status_display: "Finished".into(),
+            episodes: Some(12),
+            duration: Some(24),
+            season: String::new(),
+            season_year: Some(2024),
+            end_year: Some(2024),
+            description: String::new(),
+            genres: vec![],
+            average_score: None,
+            average_score_display: None,
+            score_is_ten_point: false,
+            score_class: String::new(),
+            next_airing_episode: None,
+            next_airing_at: None,
+            synonyms: vec![],
+            streaming_episodes: vec![],
+            relations: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mal_fallback_detail_still_finds_its_anilist_row() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 3305, "Fallback Show").await;
+        sqlx::query("UPDATE series SET mal_id = 9305, only_groups = 'Judas' WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let ctx = resolve_search_overrides(&db, &fallback_detail(9305), &Config::default()).await;
+        assert_eq!(
+            ctx.group_filter.allowed(),
+            ["Judas"],
+            "the row's own list applies"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mal_id_two_rows_share_is_not_guessed() {
+        // #292: AniList splits some MAL entries; which part a MAL-only
+        // detail is cannot be told, so neither row's overrides apply.
+        let db = in_memory_pool().await;
+        for (anilist_id, groups) in [(3306, "Judas"), (3307, "MTBB")] {
+            let id = seed_series(&db, anilist_id, "Split Show").await;
+            sqlx::query("UPDATE series SET mal_id = 9306, only_groups = ? WHERE id = ?")
+                .bind(groups)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let ctx = resolve_search_overrides(&db, &fallback_detail(9306), &Config::default()).await;
+        assert!(ctx.group_filter.allowed().is_empty());
     }
 }

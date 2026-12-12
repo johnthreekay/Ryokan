@@ -51,13 +51,23 @@ const SHORT_STAMP: StaticFormatDescription =
 /// `August 2026`. The calendar's month heading.
 const MONTH_LABEL: StaticFormatDescription = format_description!("[month repr:long] [year]");
 
-/// `Wednesday, Aug 5`. The calendar list's day heading.
+/// `Wednesday, Aug 5`. A day's name where the calendar is a list.
 const DAY_LABEL: StaticFormatDescription =
     format_description!("[weekday], [month repr:short] [day padding:none]");
+
+/// `Aug`. The calendar's mark on the first day of a month.
+const MONTH_SHORT: StaticFormatDescription = format_description!("[month repr:short]");
+
+/// `Aug 5`. One end of the calendar's week heading.
+const MONTH_DAY: StaticFormatDescription =
+    format_description!("[month repr:short] [day padding:none]");
 
 /// `20260805T090307Z`, RFC 5545's UTC date-time.
 const ICAL_UTC: StaticFormatDescription =
     format_description!("[year][month][day]T[hour][minute][second]Z");
+
+/// `20260805`, RFC 5545's date: an all-day event's start and end.
+const ICAL_DATE: StaticFormatDescription = format_description!("[year][month][day]");
 
 const FORMATS: &str = "the value has every part its format description names";
 
@@ -132,9 +142,35 @@ pub fn month_label(date: Date) -> String {
     date.format(MONTH_LABEL).expect(FORMATS)
 }
 
-/// Stored seconds as `Wednesday, Aug 5`.
-pub fn day_label(secs: i64) -> Option<String> {
-    from_unix(secs)?.format(DAY_LABEL).ok()
+/// A date as `Wednesday, Aug 5`.
+pub fn day_label(date: Date) -> String {
+    date.format(DAY_LABEL).expect(FORMATS)
+}
+
+/// A date's month as `Aug`.
+pub fn month_short(date: Date) -> String {
+    date.format(MONTH_SHORT).expect(FORMATS)
+}
+
+/// A run of days as `Aug 2 – 8, 2026`. The month is said again when it
+/// changes (`Aug 30 – Sep 5, 2026`) and the year when it does
+/// (`Dec 27, 2026 – Jan 2, 2027`). The calendar's week heading.
+pub fn day_span_label(first: Date, last: Date) -> String {
+    let start = first.format(MONTH_DAY).expect(FORMATS);
+    if first.year() != last.year() {
+        let end = last.format(MONTH_DAY).expect(FORMATS);
+        return format!("{start}, {} \u{2013} {end}, {}", first.year(), last.year());
+    }
+    if first.month() != last.month() {
+        let end = last.format(MONTH_DAY).expect(FORMATS);
+        return format!("{start} \u{2013} {end}, {}", last.year());
+    }
+    format!("{start} \u{2013} {}, {}", last.day(), last.year())
+}
+
+/// A date as RFC 5545's `20260805`.
+pub fn ical_date(date: Date) -> String {
+    date.format(ICAL_DATE).expect(FORMATS)
 }
 
 /// Stored seconds as RFC 5545's `20260805T090307Z`.
@@ -242,14 +278,29 @@ mod tests {
         // `%B %Y`
         assert_eq!(month_label(AT.date()), "August 2026");
         // `%A, %b %-d`: the day loses its zero.
-        assert_eq!(day_label(secs).unwrap(), "Wednesday, Aug 5");
-        assert_eq!(
-            day_label(utc_datetime!(2026-08-28 00:00).unix_timestamp()).unwrap(),
-            "Friday, Aug 28"
-        );
+        assert_eq!(day_label(AT.date()), "Wednesday, Aug 5");
+        assert_eq!(day_label(date!(2026 - 08 - 28)), "Friday, Aug 28");
+        assert_eq!(month_short(AT.date()), "Aug");
         // `%Y%m%dT%H%M%SZ`
         assert_eq!(ical_utc(secs).unwrap(), "20260805T090307Z");
         assert_eq!(ical_utc(0).unwrap(), "19700101T000000Z");
+        assert_eq!(ical_date(AT.date()), "20260805");
+    }
+
+    #[test]
+    fn a_run_of_days_says_each_part_once() {
+        assert_eq!(
+            day_span_label(date!(2026 - 08 - 02), date!(2026 - 08 - 08)),
+            "Aug 2 \u{2013} 8, 2026"
+        );
+        assert_eq!(
+            day_span_label(date!(2026 - 08 - 30), date!(2026 - 09 - 05)),
+            "Aug 30 \u{2013} Sep 5, 2026"
+        );
+        assert_eq!(
+            day_span_label(date!(2026 - 12 - 27), date!(2027 - 01 - 02)),
+            "Dec 27, 2026 \u{2013} Jan 2, 2027"
+        );
     }
 
     #[test]
@@ -259,7 +310,6 @@ mod tests {
             assert_eq!(from_unix(secs), None);
             assert_eq!(minute_label(secs), None);
             assert_eq!(short_stamp(secs), None);
-            assert_eq!(day_label(secs), None);
             assert_eq!(ical_utc(secs), None);
         }
     }

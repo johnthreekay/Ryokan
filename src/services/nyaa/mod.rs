@@ -117,7 +117,7 @@ pub const NYAA_BUFFER: usize = NYAA_MAX_CONCURRENCY * 4;
 
 mod scraper;
 
-use scraper::{parse_results, parse_view_page, sanitize_query_for_nyaa};
+use scraper::{parse_listing, parse_view_page, sanitize_query_for_nyaa};
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SearchResult {
@@ -197,7 +197,7 @@ pub struct SearchResult {
     /// verbatim or fuzzy, which search phase). Stamped by the auto-search
     /// collectors when the candidate passes the title gate; `None` for
     /// manual-search results and for JSON written before the field
-    /// existed. Scoring turns it into the "Title Match Confidence" line.
+    /// existed. Scoring turns it into the "Title match confidence" line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_provenance: Option<crate::services::auto_search::MatchProvenance>,
 }
@@ -211,10 +211,8 @@ impl SearchResult {
     /// `upload_date` trimmed to just the date portion ("YYYY-MM-DD").
     /// Nyaa publishes timestamps as `YYYY-MM-DD HH:MM` UTC; the search
     /// page renders only the date in the cell with the full UTC
-    /// datetime on hover. Server-pre-rendering this avoids the
-    /// "full date flashes for a second" symptom under hx-boost — the
-    /// template emits the trimmed form directly + a `data-utc-rendered`
-    /// marker so the JS renderer skips it via its idempotency guard.
+    /// datetime on hover (`partials/search/rows.html`, which renders
+    /// every page of results; no script touches the cell).
     /// Falls back to the full string when shorter than 10 chars
     /// (defensive — a malformed cell still shows something readable).
     pub fn upload_date_short(&self) -> &str {
@@ -222,6 +220,22 @@ impl SearchResult {
             &self.upload_date[..10]
         } else {
             &self.upload_date
+        }
+    }
+
+    /// The source as a short tag for a results row: "BD", "WEB", "DVD",
+    /// "TV", with a remux or a disc image said so. Empty when the name
+    /// does not give the source away.
+    pub fn source_tag(&self) -> &'static str {
+        match self.source.as_str() {
+            "BluRay" if self.is_bdmv => "BDMV",
+            "BluRay" if self.is_remux => "BD Remux",
+            "BluRay" => "BD",
+            "Web" => "WEB",
+            "DVD" => "DVD",
+            "HDTV" => "HDTV",
+            "TV" => "TV",
+            _ => "",
         }
     }
 }
@@ -261,6 +275,59 @@ pub struct SearchResponse {
     pub results: Vec<SearchResult>,
     pub page: i32,
     pub has_next: bool,
+    /// How many results the whole search has, when Nyaa's page says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<i32>,
+}
+
+/// Nyaa lists 75 results to a page.
+pub const PAGE_SIZE: i32 = 75;
+
+/// A column Nyaa can sort a search by. It sorts the whole result set
+/// before cutting it into pages, so this decides which releases a
+/// page holds, which sorting the rows of one page cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListingSort {
+    /// The upload date: Nyaa's own default, newest first.
+    #[default]
+    Date,
+    Seeders,
+    Leechers,
+    Downloads,
+    Size,
+}
+
+impl ListingSort {
+    /// Nyaa's `s=` value. The date is `id`: ids go up with time.
+    fn param(self) -> &'static str {
+        match self {
+            ListingSort::Date => "id",
+            ListingSort::Seeders => "seeders",
+            ListingSort::Leechers => "leechers",
+            ListingSort::Downloads => "downloads",
+            ListingSort::Size => "size",
+        }
+    }
+}
+
+/// The order of one search's results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ListingOrder {
+    pub sort: ListingSort,
+    /// Smallest or oldest first. Nyaa's default is the other way.
+    pub ascending: bool,
+    /// Sort the page's rows by Ryokan's score once they are read. Off,
+    /// they stay in the order Nyaa listed them.
+    pub by_score: bool,
+}
+
+impl ListingOrder {
+    /// What [`search`] uses: Nyaa's newest results, best score first.
+    pub const BEST_SCORE: ListingOrder = ListingOrder {
+        sort: ListingSort::Date,
+        ascending: false,
+        by_score: true,
+    };
 }
 
 /// The most recent failed [`search`] and when it failed. The search
@@ -285,38 +352,75 @@ pub fn search_failure_since(since: std::time::Instant) -> Option<String> {
         .map(|(_, error)| error.clone())
 }
 
-/// Search Nyaa by scraping the HTML results page.
+/// Search Nyaa by scraping the HTML results page: the newest results,
+/// best score first.
 pub async fn search(opts: &SearchOptions, page: i32) -> Result<SearchResponse, String> {
-    let outcome = search_inner(opts, page).await;
+    search_ordered(opts, page, ListingOrder::BEST_SCORE).await
+}
+
+/// [`search`] with the order chosen: the Search page's Sort list.
+pub async fn search_ordered(
+    opts: &SearchOptions,
+    page: i32,
+    order: ListingOrder,
+) -> Result<SearchResponse, String> {
+    let outcome = search_inner(opts, page, order).await;
     if let Err(error) = &outcome {
         *LAST_SEARCH_FAILURE.lock().unwrap() = Some((std::time::Instant::now(), error.clone()));
     }
     outcome
 }
 
-async fn search_inner(opts: &SearchOptions, page: i32) -> Result<SearchResponse, String> {
-    let sanitized_query = sanitize_query_for_nyaa(&opts.query);
-    let base = nyaa_base();
-    let mut url = format!(
-        "{}/?f={}&c={}&q={}&p={}",
-        base,
-        opts.filter,
-        opts.category,
-        urlencoding::encode(&sanitized_query),
-        page
-    );
+/// The search a query amounts to at Nyaa: sanitized as [`search`] sends
+/// it, whitespace collapsed and lower-cased (Nyaa's search ignores case).
+/// Two queries with the same key ask Nyaa the same question, so the
+/// collectors send only one of them (`Show - 05` and `Show 05`).
+pub fn query_key(query: &str) -> String {
+    sanitize_query_for_nyaa(query)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
 
-    if !opts.user.is_empty() {
-        url = format!(
-            "{}/user/{}?f={}&c={}&q={}&p={}",
-            base,
-            urlencoding::encode(&opts.user),
-            opts.filter,
-            opts.category,
-            urlencoding::encode(&sanitized_query),
-            page
-        );
+/// Whether Nyaa is sent `query` exactly as written: no `-` to drop and
+/// no run of spaces. Of two queries with one [`query_key`], this is the
+/// one to send, so the address reads the way it was built.
+pub fn sent_as_written(query: &str) -> bool {
+    sanitize_query_for_nyaa(query) == query
+        && query.split_whitespace().collect::<Vec<_>>().join(" ") == query
+}
+
+/// The address of one results page. Nyaa's own order (newest first)
+/// is asked for by leaving `s` and `o` out, so every search that does
+/// not choose an order sends the address it always has.
+fn search_url(base: &str, opts: &SearchOptions, page: i32, order: ListingOrder) -> String {
+    let query = urlencoding::encode(&sanitize_query_for_nyaa(&opts.query)).into_owned();
+    let path = if opts.user.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/user/{}", urlencoding::encode(&opts.user))
+    };
+    let mut url = format!(
+        "{base}{path}?f={}&c={}&q={query}&p={page}",
+        opts.filter, opts.category
+    );
+    if order.sort != ListingSort::Date || order.ascending {
+        url.push_str(&format!(
+            "&s={}&o={}",
+            order.sort.param(),
+            if order.ascending { "asc" } else { "desc" }
+        ));
     }
+    url
+}
+
+async fn search_inner(
+    opts: &SearchOptions,
+    page: i32,
+    order: ListingOrder,
+) -> Result<SearchResponse, String> {
+    let url = search_url(&nyaa_base(), opts, page, order);
 
     let _permit = NYAA_CONCURRENCY
         .acquire()
@@ -337,11 +441,15 @@ async fn search_inner(opts: &SearchOptions, page: i32) -> Result<SearchResponse,
     let body = crate::services::http_body::read_capped(resp, SEARCH_BODY_CAP).await?;
     let html = String::from_utf8_lossy(&body);
 
-    let (results, has_next) = parse_results(&html, opts);
+    let mut listing = parse_listing(&html, opts);
+    if order.by_score {
+        listing.results.sort_by_key(|r| std::cmp::Reverse(r.score));
+    }
     Ok(SearchResponse {
-        results,
+        results: listing.results,
         page,
-        has_next,
+        has_next: listing.has_next,
+        total: listing.total,
     })
 }
 
@@ -507,4 +615,69 @@ pub async fn fetch_view_result(
     let html = String::from_utf8_lossy(&body);
 
     parse_view_page(&html, view_url, opts).ok_or_else(|| "Nyaa view page parse failed".to_string())
+}
+
+#[cfg(test)]
+mod order_tests {
+    //! The address a search asks Nyaa for.
+    use super::*;
+
+    fn opts(query: &str, user: &str) -> SearchOptions {
+        SearchOptions {
+            query: query.to_string(),
+            user: user.to_string(),
+            ..SearchOptions::default()
+        }
+    }
+
+    #[test]
+    fn nyaa_s_own_order_sends_the_address_it_always_has() {
+        // No `s` and no `o`: every automatic search, and the Search
+        // page's Best score and Upload date.
+        for order in [ListingOrder::BEST_SCORE, ListingOrder::default()] {
+            assert_eq!(
+                search_url("https://nyaa.si", &opts("frieren", ""), 2, order),
+                "https://nyaa.si/?f=0&c=1_0&q=frieren&p=2"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chosen_order_names_its_column_and_direction() {
+        let url = |sort, ascending| {
+            search_url(
+                "https://nyaa.si",
+                &opts("frieren", ""),
+                1,
+                ListingOrder {
+                    sort,
+                    ascending,
+                    by_score: false,
+                },
+            )
+        };
+        assert!(url(ListingSort::Seeders, false).ends_with("&p=1&s=seeders&o=desc"));
+        assert!(url(ListingSort::Size, true).ends_with("&p=1&s=size&o=asc"));
+        assert!(url(ListingSort::Downloads, false).ends_with("&s=downloads&o=desc"));
+        assert!(url(ListingSort::Leechers, false).ends_with("&s=leechers&o=desc"));
+        // Oldest first is an order too: the date, turned around.
+        assert!(url(ListingSort::Date, true).ends_with("&p=1&s=id&o=asc"));
+    }
+
+    #[test]
+    fn an_uploader_s_releases_are_searched_on_their_page() {
+        assert_eq!(
+            search_url(
+                "https://nyaa.si",
+                &opts("frieren", "Subs Please"),
+                1,
+                ListingOrder {
+                    sort: ListingSort::Seeders,
+                    ascending: false,
+                    by_score: false,
+                },
+            ),
+            "https://nyaa.si/user/Subs%20Please?f=0&c=1_0&q=frieren&p=1&s=seeders&o=desc"
+        );
+    }
 }

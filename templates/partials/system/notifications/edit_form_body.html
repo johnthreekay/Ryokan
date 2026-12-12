@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 {# Modal body for the Edit flow. Returned by
    `GET /system/notifications/{id}/edit-form` and swapped into
    `#notif-modal-body` (innerHTML) when the user clicks a card.
@@ -17,7 +18,7 @@
       hx-target="#notif-section"
       hx-swap="outerHTML">
     <input type="hidden" name="id" value="{{ row.id }}">
-    <div class="modal-body">
+    <div class="modal-body dialog-rows">
         <div class="form-row">
             <div class="form-group">
                 <label for="notif-edit-name-{{ row.id }}">Name</label>
@@ -28,16 +29,18 @@
                 <select id="notif-edit-kind-{{ row.id }}" name="kind" data-notif-kind-select>
                     <option value="webhook" {% if row.kind == "webhook" %}selected{% endif %}>Generic webhook</option>
                     <option value="discord" {% if row.kind == "discord" %}selected{% endif %}>Discord</option>
+                    {# Offered while scripts are allowed, and always for a
+                       row that already is one, so its kind still shows. #}
+                    {% if row.kind == "script" || crate::services::notifications::script::enabled() %}
+                    <option value="script" {% if row.kind == "script" %}selected{% endif %}>Custom script</option>
+                    {% endif %}
                 </select>
             </div>
         </div>
         <div class="setting-rows">
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Enabled</span>
-                </span>
+            {% call ui::setting_row("Enabled") %}
                 <input type="checkbox" name="enabled" {% if row.enabled %}checked{% endif %}>
-            </label>
+            {% endcall %}
         </div>
 
         <div data-notif-field-group="webhook"{% if row.kind != "webhook" %} style="display:none"{% endif %}>
@@ -48,7 +51,7 @@
                 <input id="notif-edit-webhook-url-{{ row.id }}" type="password" name="webhook_url"
                        autocomplete="new-password"
                        placeholder="{% if row.webhook_has_url %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% else %}https://example.com/hook{% endif %}">
-                <span class="form-hint">{% if let Some(origin) = row.webhook_origin.as_ref() %}Saved for {{ origin }}. {% endif %}A saved URL is never shown again, since its path or query often carries a token. Leave the field blank to keep it.</span>
+                <span class="form-hint">{% if let Some(origin) = row.webhook_origin.as_ref() %}Saved for {{ origin }}. {% endif %}Leave blank to keep it.</span>
             </div>
             <div class="form-group">
                 <label for="notif-edit-webhook-secret-{{ row.id }}">HMAC secret <span class="form-hint">(optional)</span></label>
@@ -65,7 +68,7 @@
                 <label for="notif-edit-webhook-headers-{{ row.id }}">Custom headers <span class="form-hint">(optional)</span></label>
                 <textarea id="notif-edit-webhook-headers-{{ row.id }}" name="webhook_headers" rows="3"
                           placeholder="X-Title: Ryokan grab&#10;X-Priority: high">{{ row.webhook_headers_text }}</textarea>
-                <span class="form-hint">One per line, <code>Header-Name: value</code>. Blank lines and <code>#</code> comments allowed. Saved values show as <code>********</code>. Leave one as is to keep it.</span>
+                <span class="form-hint">One per line, <code>Header-Name: value</code>. A saved value shows as <code>********</code>. Leave it as is to keep it.</span>
             </div>
         </div>
 
@@ -76,23 +79,40 @@
                 <input id="notif-edit-discord-webhook-url-{{ row.id }}" type="password" name="discord_webhook_url"
                        autocomplete="new-password"
                        placeholder="{% if row.discord_has_url %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% else %}https://discord.com/api/webhooks/...{% endif %}">
-                <span class="form-hint">From Discord: Server Settings → Integrations → Webhooks → Copy Webhook URL. A saved URL is never shown again. Leave the field blank to keep it.</span>
+                <span class="form-hint">Leave blank to keep the saved URL.</span>
             </div>
         </div>
 
-        <fieldset class="settings-subform" style="margin-top: 12px">
+        <div data-notif-field-group="script"{% if row.kind != "script" %} style="display:none"{% endif %}>
+            {% if row.script_turned_off() %}
+            <div class="alert alert-warn">Custom scripts are turned off by the <code>RYOKAN_CUSTOM_SCRIPTS</code> environment variable. This one is kept as it is but does not run, and it can't be saved or tested until the variable is removed or set to <code>1</code>.</div>
+            {% endif %}
+            <div class="form-group">
+                <label for="notif-edit-script-path-{{ row.id }}">Path</label>
+                <input id="notif-edit-script-path-{{ row.id }}" type="text" name="script_path" autocomplete="off" spellcheck="false"
+                       value="{{ row.script_path }}" placeholder="/config/scripts/after-import.sh">
+                <span class="form-hint">A program Ryokan can run, such as an executable shell script. In Docker, a path inside the container. It gets the event as environment variables.</span>
+            </div>
+            <div class="form-group">
+                <label for="notif-edit-script-timeout-{{ row.id }}">Time limit (minutes)</label>
+                <input id="notif-edit-script-timeout-{{ row.id }}" type="number" name="script_timeout_minutes" min="1" max="{{ crate::services::notifications::script::MAX_TIMEOUT_MINUTES }}" step="1" value="{{ row.script_timeout_minutes }}">
+                <span class="form-hint">A script still running after this long is stopped. Send test runs the saved script once with <code>ryokan_eventtype=Test</code>.</span>
+            </div>
+        </div>
+
+        <fieldset class="settings-subform">
             <legend>Events</legend>
+            {# The rows are siblings in one list, so the list's rule
+               parts them. Each used to sit in a list of its own, where
+               it was both the first and the last row: no rule between
+               events and no room around them. #}
             <div class="setting-rows">
             {% for ev in notification_event_toggles %}
-                <div class="setting-rows">
-                    <label class="setting-row">
-                        <span class="setting-row-text">
-                            <span class="setting-row-title">{{ ev.label }}</span>
-                            <span class="setting-row-desc">{{ ev.description }}</span>
-                        </span>
-                        <input type="checkbox" name="event_{{ ev.kind }}" {% if ev.enabled %}checked{% endif %}>
-                    </label>
-                </div>
+                {%- let title_text %}{{ ev.label }}{% endlet -%}
+                {%- let desc_text %}{{ ev.description }}{% endlet -%}
+                {% call ui::setting_row(title_text, desc_text) %}
+                    <input type="checkbox" name="event_{{ ev.kind }}" {% if ev.enabled %}checked{% endif %}>
+                {% endcall %}
             {% endfor %}
             </div>
         </fieldset>
@@ -102,7 +122,7 @@
                 data-test-provider="{{ row.id }}">Send test</button>
         <span class="notif-modal-test-result" id="notif-modal-test-result-{{ row.id }}"></span>
         <span style="margin-left:auto"></span>
-        <button type="button" class="btn btn-secondary" onclick="closeNotificationModal()">Cancel</button>
+        <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Save</button>
     </div>
 </form>

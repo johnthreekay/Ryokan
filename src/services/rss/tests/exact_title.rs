@@ -33,6 +33,7 @@ fn series_named_with_id(id: i64, title: &str, alternate_titles: &str) -> series:
         custom_query_tokens: String::new(),
         restrict_to_uploader: String::new(),
         alternate_titles: alternate_titles.to_string(),
+        only_groups: String::new(),
         cumulative_prior_episodes: 0,
         cumulative_offset_source: String::new(),
         cumulative_offset_season: None,

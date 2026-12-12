@@ -4,21 +4,39 @@
 {% block title %} - Search{% endblock %}
 
 {% block content %}
-<div class="page-header">
+{# The sub-page shape the Library pages have (`.page-toolbar` with the
+   page's name, then `.subpage`; topbar.css), so the results get the
+   whole page's width: a release name that had a third of the centered
+   column wrapped onto three lines, and a page of 75 was a long scroll.
+   `.search-page` is also the container the form and the results
+   measure themselves against (pages/search.css): the room the page
+   has, which the window's width does not tell. #}
+<div class="page-toolbar">
     <h2>Search Nyaa</h2>
 </div>
 
-<form method="post" action="/search" class="search-bar" id="search-form">
-    <input type="text" name="query" id="search-query" placeholder="Search for anime releases..." value="{{ query }}" autofocus>
-    <select name="category" id="search-category">
-        <option value="1_0">Anime - All</option>
-        <option value="1_2">Anime - English</option>
-        <option value="1_4">Anime - Raw</option>
+<div class="subpage search-page">
+{# A GET, so a results page's address states its search: a refresh
+   repeats it, Back and Forward walk it, and it can be linked. The
+   order in force rides along as hidden `sort` / `dir` fields, so a new
+   search keeps it; the page number does not, so it starts again at
+   the first page. #}
+<form method="get" action="/search" class="search-bar release-search" id="search-form">
+    <input type="text" name="query" id="search-query" placeholder="Search for anime releases..." aria-label="Search for anime releases" value="{{ query }}"{% if !searched %} autofocus{% endif %}>
+    {# The filters are one group, so they stay together: beside the
+       query where the page is wide, on their own line under it where it
+       is not. The Search button follows them here, for the Tab key, and
+       sits at the end of the query's line on the page. #}
+    <div class="release-search-filters">
+    <select name="category" id="search-category" aria-label="Category">
+        <option value="1_0"{% if category == "1_0" %} selected{% endif %}>Anime - All</option>
+        <option value="1_2"{% if category == "1_2" %} selected{% endif %}>Anime - English</option>
+        <option value="1_4"{% if category == "1_4" %} selected{% endif %}>Anime - Raw</option>
     </select>
-    <select name="filter" id="search-filter">
-        <option value="0">No filter</option>
-        <option value="1">No remakes</option>
-        <option value="2">Trusted only</option>
+    <select name="filter" id="search-filter" aria-label="Filter">
+        <option value="0"{% if filter == "0" %} selected{% endif %}>No filter</option>
+        <option value="1"{% if filter == "1" %} selected{% endif %}>No remakes</option>
+        <option value="2"{% if filter == "2" %} selected{% endif %}>Trusted only</option>
     </select>
     {# `name="uploader"` deliberately, NOT `name="user"`: browsers heuristically
        autofill any text input named `user` / `username` / `email` from saved
@@ -27,7 +45,11 @@
        `name="uploader"` doesn't trip the heuristic. `autocomplete="off"` is a
        belt-and-braces defense; some browsers respect it, some don't, but the
        distinct field name is what does the heavy lifting. #}
-    <input type="text" name="uploader" id="search-user" placeholder="Uploader (optional)" class="search-user" autocomplete="off">
+    <input type="text" name="uploader" id="search-user" placeholder="Uploader (optional)" aria-label="Uploader" class="search-user" autocomplete="off" value="{{ uploader }}">
+    </div>
+    {# The order in force goes with a new search. Before any search
+       there is none, and the owner's default applies. #}
+    {% if !sort_slug.is_empty() %}<input type="hidden" name="sort" value="{{ sort_slug }}">{% if ascending %}<input type="hidden" name="dir" value="asc">{% endif %}{% endif %}
     <button type="submit" class="btn btn-primary">Search</button>
 </form>
 {% if searched %}
@@ -39,135 +61,100 @@
         <div class="alert alert-error" role="alert">
             Nyaa could not be searched: {{ search_error }}. Try again in a moment.
         </div>
+    {% else if results.is_empty() && !first_page_url.is_empty() %}
+        {# A page past the last one. The search itself may well have
+           results, so the hint about rewording it does not apply. #}
+        <div class="empty-state">
+            <p>Nothing on page {{ result_page }} for &ldquo;{{ query }}&rdquo;.</p>
+            <p class="form-hint"><a href="{{ first_page_url }}">Back to the first page</a></p>
+        </div>
     {% else if results.is_empty() %}
         <div class="empty-state">
             <p>No results for &ldquo;{{ query }}&rdquo;.</p>
             <p class="form-hint">Try a shorter query, turn off Trusted only, or switch the category to Anime All.</p>
         </div>
     {% else %}
-        <p class="results-count" id="results-count">{{ results.len() }} results</p>
+        <div class="results-bar">
+            <p class="results-count" id="results-count">{{ range }}</p>
+            {# The order, for a page too narrow to show the headings
+               that sort (and for a column this width has dropped). The
+               menu does what a heading does: a pick sorts by it, and
+               picking the one in force turns it around. Every order
+               but the score is sorted by Nyaa across the whole search,
+               so it holds from page to page; the score is Ryokan's
+               number, which Nyaa cannot sort by, and ranks each page
+               of Nyaa's newest results. #}
+            {# It looks like the fields of the search above it (the
+               toolbar size of that look, as a field in a bar is): its
+               fill, edge and chevron, and the order in force for its
+               value, with the way it runs beside it. #}
+            <div class="results-sort">
+                <span id="search-sort-label">Sort</span>
+                <div class="dropdown" data-menu>
+                    <button type="button" class="dropdown-trigger" id="search-sort" data-menu-trigger aria-haspopup="true" aria-expanded="false" aria-labelledby="search-sort-label search-sort">
+                        {% for l in sort_links %}{% if l.active %}<span class="dropdown-label">{{ l.label }}</span><span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}{% endfor %}
+                    </button>
+                <div class="dropdown-menu dropdown-menu-end" hidden>
+                    {% for l in sort_links %}
+                    <a class="dropdown-item{% if l.active %} active{% endif %}" href="{{ l.href }}"{% if l.active %} aria-current="true"{% endif %}{% if !l.title.is_empty() %} title="{{ l.title }}"{% endif %}>{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
+                    {% endfor %}
+                </div>
+                </div>
+            </div>
+        </div>
         <table class="results-table" id="results-table">
             <thead>
+                {# A heading is a button the size of its cell: it sorts
+                   by its column, and a second click turns the order
+                   around. The link fills the cell (search.css), so "S"
+                   is as easy to hit as "Score". The name is not
+                   something Nyaa sorts by. #}
                 <tr>
-                    <th class="col-score sortable sort-desc" data-sort-key="score">Score</th>
-                    <th class="col-name sortable" data-sort-key="name">Name</th>
-                    <th class="col-size sortable" data-sort-key="size">Size</th>
-                    <th class="col-date sortable" data-sort-key="date">Date</th>
-                    <th class="col-seed sortable" data-sort-key="seeders">S</th>
-                    <th class="col-leech sortable" data-sort-key="leechers">L</th>
-                    <th class="col-dl sortable" data-sort-key="downloads">D</th>
+                    <th class="col-score sortable{{ columns.score.class }}" aria-sort="{{ columns.score.aria }}"><a href="{{ columns.score.url }}"><span class="sort-label">Score</span></a></th>
+                    <th class="col-name">Name</th>
+                    <th class="col-size sortable{{ columns.size.class }}" aria-sort="{{ columns.size.aria }}"><a href="{{ columns.size.url }}"><span class="sort-label">Size</span></a></th>
+                    <th class="col-date sortable{{ columns.date.class }}" aria-sort="{{ columns.date.aria }}"><a href="{{ columns.date.url }}"><span class="sort-label">Date</span></a></th>
+                    <th class="col-seed sortable{{ columns.seeders.class }}" aria-sort="{{ columns.seeders.aria }}"><a href="{{ columns.seeders.url }}" title="Seeders"><span class="sort-label">S</span></a></th>
+                    <th class="col-leech sortable{{ columns.leechers.class }}" aria-sort="{{ columns.leechers.aria }}"><a href="{{ columns.leechers.url }}" title="Leechers"><span class="sort-label">L</span></a></th>
+                    <th class="col-dl sortable{{ columns.downloads.class }}" aria-sort="{{ columns.downloads.aria }}"><a href="{{ columns.downloads.url }}" title="Downloads"><span class="sort-label">D</span></a></th>
                     <th class="col-actions"></th>
                 </tr>
             </thead>
             <tbody id="results-body">
-                {% for r in results %}
-                <tr class="{% if r.is_batch && r.is_trusted %}is-batch is-trusted{% else if r.is_batch %}is-batch{% else if r.is_trusted %}is-trusted{% endif %}" data-score="{{ r.score }}" data-name="{{ r.title }}" data-size="{{ r.size_bytes }}" data-size-human="{{ r.size }}" data-date="{{ r.upload_date }}" data-seeders="{{ r.seeders }}" data-leechers="{{ r.leechers }}" data-downloads="{{ r.downloads }}" data-info-hash="{{ r.info_hash }}" data-group="{{ r.group }}"{% if let Some(idx) = r.indexer_id %} data-indexer-id="{{ idx }}"{% endif %}>
-                    <td class="col-score">
-                        <details class="score-details" name="score-breakdown">
-                            <summary class="score-badge {% if r.score >= 60 %}score-high{% else if r.score >= 30 %}score-mid{% else %}score-low{% endif %}" title="Score breakdown">{{ r.score }}</summary>
-                            <div class="score-components">
-                                <div class="score-components-title">Base score breakdown</div>
-                                {% if r.score_breakdown.is_empty() %}
-                                <div class="form-hint">No components fired (score stayed at 0).</div>
-                                {% else %}
-                                <ul>
-                                    {% for c in r.score_breakdown %}
-                                    <li>
-                                        <span class="sc-delta {% if c.delta > 0 %}sc-delta-pos{% else %}sc-delta-neg{% endif %}">{% if c.delta > 0 %}+{% endif %}{{ c.delta }}</span>
-                                        <span class="sc-label">{{ c.label }}</span>
-                                        {% if let Some(detail) = c.detail %}<span class="sc-detail">{{ detail }}</span>{% endif %}
-                                    </li>
-                                    {% endfor %}
-                                </ul>
-                                <div class="form-hint">SeaDex formats cannot match here. Open a series page's interactive search for the full breakdown.</div>
-                                {% endif %}
-                            </div>
-                        </details>
-                    </td>
-                    <td class="col-name">
-                        <a href="{{ r.safe_link() }}" target="_blank" rel="noopener">{{ r.title }}</a>
-                        <div class="result-tags">
-                            {% if r.is_batch %}<span class="tag tag-batch">BATCH</span>{% endif %}
-                            {% if r.is_trusted %}<span class="tag tag-trusted">TRUSTED</span>{% endif %}
-                            {% if !r.group.is_empty() %}<span class="tag tag-group">{{ r.group }}</span>{% endif %}
-                            {% if !r.resolution.is_empty() %}<span class="tag tag-res">{{ r.resolution }}p</span>{% endif %}
-                        </div>
-                    </td>
-                    <td class="col-size">{{ r.size }}</td>
-                    {# Date column. Nyaa publishes "YYYY-MM-DD HH:MM" in UTC.
-                       The cell shows just the date portion (YYYY-MM-DD)
-                       via `renderUploadDates()` in search.js, with the
-                       full UTC datetime on hover via `title`. No timezone
-                       conversion — keeps the column visually uniform and
-                       keeps the data clearly UTC. Server-side default
-                       emits the raw UTC string so the cell has something
-                       visible before the script runs (no FOUC; the
-                       client-side trim is a textContent overwrite). The
-                       global `[data-ts]` "5d ago" treatment from base.js
-                       is deliberately not used here — it mixes "5d ago" /
-                       absolute date depending on age and reads as
-                       inconsistent across rows. #}
-                    <td class="col-date">{% if !r.upload_date.is_empty() %}<span data-utc="{{ r.upload_date }}" data-utc-rendered="1" title="{{ r.upload_date }} UTC">{{ r.upload_date_short() }}</span>{% else %}—{% endif %}</td>
-                    <td class="col-seed"><span class="seed-count">{{ r.seeders }}</span></td>
-                    <td class="col-leech"><span class="leech-count">{{ r.leechers }}</span></td>
-                    <td class="col-dl"><span class="dl-count">{{ r.downloads }}</span></td>
-                    <td class="col-actions">
-                        {% if !r.magnet.is_empty() %}
-                        <button class="btn btn-grab" data-grab-url="{{ r.magnet }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
-                        {% else if !r.torrent.is_empty() %}
-                        <button class="btn btn-grab" data-grab-url="{{ r.torrent }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
-                        {% endif %}
-                    </td>
-                </tr>
-                {% endfor %}
+{% include "partials/search/rows.html" %}
             </tbody>
         </table>
 
-        {# #20 — Dual markup. Cards render on phone viewports via CSS
-           swap; the table above stays the canonical representation
-           for desktop. loadMore() appends rows to both containers so
-           paginated results show up regardless of viewport. #}
+        {# #20 — Dual markup: the same results as cards, which the
+           stylesheet shows in place of the table where the page column
+           is narrow. #}
         <div class="results-cards" id="results-cards">
-            {% for r in results %}
-            <div class="result-card {% if r.is_batch %}is-batch{% endif %} {% if r.is_trusted %}is-trusted{% endif %}" data-name="{{ r.title }}" data-size-human="{{ r.size }}" data-seeders="{{ r.seeders }}" data-info-hash="{{ r.info_hash }}" data-group="{{ r.group }}"{% if let Some(idx) = r.indexer_id %} data-indexer-id="{{ idx }}"{% endif %}>
-                <div class="result-card-header">
-                    <span class="score-badge {% if r.score >= 60 %}score-high{% else if r.score >= 30 %}score-mid{% else %}score-low{% endif %}">{{ r.score }}</span>
-                    <a class="result-card-title" href="{{ r.safe_link() }}" target="_blank" rel="noopener">{{ r.title }}</a>
-                </div>
-                <div class="result-card-tags">
-                    {% if r.is_batch %}<span class="tag tag-batch">BATCH</span>{% endif %}
-                    {% if r.is_trusted %}<span class="tag tag-trusted">TRUSTED</span>{% endif %}
-                    {% if !r.group.is_empty() %}<span class="tag tag-group">{{ r.group }}</span>{% endif %}
-                    {% if !r.resolution.is_empty() %}<span class="tag tag-res">{{ r.resolution }}p</span>{% endif %}
-                </div>
-                <div class="result-card-footer">
-                    <span class="result-card-meta">{{ r.size }}</span>
-                    <span class="result-card-meta"><span class="seed-count">{{ r.seeders }}</span> S</span>
-                    <span class="result-card-meta"><span class="leech-count">{{ r.leechers }}</span> L</span>
-                    {% if !r.magnet.is_empty() %}
-                    <button class="btn btn-grab" data-grab-url="{{ r.magnet }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
-                    {% else if !r.torrent.is_empty() %}
-                    <button class="btn btn-grab" data-grab-url="{{ r.torrent }}" onclick="grabRelease(this.dataset.grabUrl, this)">Grab</button>
-                    {% endif %}
-                </div>
-            </div>
-            {% endfor %}
+{% include "partials/search/cards.html" %}
         </div>
 
-        <div class="load-more-area" id="load-more-area" {% if !has_next %}style="display:none"{% endif %}>
-            <button class="btn btn-load-more" id="load-more-btn" onclick="loadMore()">Load page 2</button>
-            <span class="load-more-status" id="load-more-status"></span>
-        </div>
+        {% if let Some(pager) = pager %}
+        <nav class="pager" aria-label="Pages of results">
+            {# Arrows at the two ends, as on Nyaa's own pages (the owner's
+               choice over the words). #}
+            {% if let Some(url) = pager.prev %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="{{ url }}" rel="prev" aria-label="Previous page" title="Previous page"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></span>{% endif %}
+            {% for link in pager.links %}
+            {% if link.gap %}<span class="pager-gap" aria-hidden="true">&hellip;</span>
+            {% else if link.current %}<span class="btn btn-secondary btn-sm pager-page" aria-current="page">{{ link.number }}</span>
+            {% else %}<a class="btn btn-ghost btn-sm pager-page" href="{{ link.url }}">{{ link.number }}</a>
+            {% endif %}
+            {% endfor %}
+            {% if let Some(url) = pager.next %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="{{ url }}" rel="next" aria-label="Next page" title="Next page"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 17l5-5-5-5"/><path d="M6 17l5-5-5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 17l5-5-5-5"/><path d="M6 17l5-5-5-5"/></svg></span>{% endif %}
+        </nav>
+        {% endif %}
     {% endif %}
 </div>
 {% endif %}
+</div>
 
 <script>
 // Server state handoff for search.js — must come before the defer'd
 // external script so window.searchState is set when it loads.
 window.searchState = {
-    hasMore: {% if searched %}{{ has_next }}{% else %}false{% endif %},
-    totalResults: {% if searched %}{{ results.len() }}{% else %}0{% endif %},
     searched: {{ searched }},
     // Enum of two values — emit as literal strings so a future unvalidated
     // config value can't land inside a JS string context via template

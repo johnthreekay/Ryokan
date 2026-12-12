@@ -7,34 +7,10 @@
 // every event fires N callbacks. Surfaced as the "Episode 10 deleted ×7"
 // toast spam after my Phase 2 delete migration. Same pattern applied
 // to all module-scope listeners across system.js, settings.js, series.js.
-if (!window.__ryokanSystemListeners) {
-    window.__ryokanSystemListeners = true;
-
-    // Click-outside-to-close for the log-download dropdown. The .open
-    // toggle on the trigger button is enough to show the menu; this
-    // listener handles dismissal — clicking anywhere outside the menu
-    // (or on a menu item, which navigates) closes it.
-    document.addEventListener('click', function (ev) {
-        const menu = document.getElementById('log-download-options');
-        if (!menu || !menu.classList.contains('open')) return;
-        // The trigger button is inside .log-download-menu — let its
-        // own click open + immediately re-toggle (don't fight it). For
-        // option clicks, the navigation closes the menu naturally; for
-        // any other click, dismiss.
-        if (ev.target.closest('.log-download-menu') && !ev.target.closest('.log-download-option')) {
-            return;
-        }
-        menu.classList.remove('open');
-    });
-
-    // A filter change or page jump swaps #logs-panel in from the
-    // server with the Live checkbox in its default state; put the
-    // user's choice back.
-    document.body.addEventListener('htmx:after:swap', function () {
-        const toggle = document.getElementById('poll-toggle');
-        if (toggle) toggle.checked = window.__ryokanLogsLive;
-    });
-}
+//
+// Nothing on this tab binds a document listener now: the Download menu
+// is the app's own button menu (`[data-menu]`, base.js) and Live is a
+// button outside the swapped panel. Both had a listener here.
 
 // `var` (not `let`) at module scope is deliberate across every per-page
 // JS file: htmx body-swap re-executes the inserted `<script>` tag when
@@ -50,21 +26,21 @@ if (!window.__ryokanSystemListeners) {
 // running, so `stopPolling()` had nothing to clear and each return to
 // the Logs tab added another 3 s poller (three round trips: three
 // polls every 3 s, until a full page load).
-// Initial "latest seen" log id is read from the first rendered row's
-// data-id attribute (server-side Askama writes one on every <tr>) so the
-// JS stays free of Askama templating. 0 when the logs tab isn't rendered.
-var latestId = (function () {
-    const firstRow = document.querySelector('#log-tbody tr[data-id]');
-    return firstRow ? parseInt(firstRow.dataset.id, 10) || 0 : 0;
-})();
 
-// The Live toggle's state outlives the panel: every filter change and
-// page jump swaps #logs-panel (and its checkbox) back in from the
-// server, so the choice is kept here and re-applied after each swap.
+// Live is a button in the page toolbar (`#poll-toggle`), pressed while
+// new entries are being shown as they arrive. Its state is kept here so
+// it survives leaving the tab and coming back; the button is outside
+// `#logs-panel`, so a filter change or a page jump leaves it alone.
 window.__ryokanLogsLive = window.__ryokanLogsLive !== false;
+
+function showLogsLive() {
+    const toggle = document.getElementById('poll-toggle');
+    if (toggle) toggle.setAttribute('aria-pressed', window.__ryokanLogsLive ? 'true' : 'false');
+}
 
 function setLogsLive(on) {
     window.__ryokanLogsLive = !!on;
+    showLogsLive();
     if (on) startPolling(); else stopPolling();
 }
 
@@ -86,6 +62,33 @@ function refreshLogsPanel() {
     if (form) form.requestSubmit();
 }
 
+// One entry as text, for a bug report: its time, level, category and
+// message on a line, and its detail under it. Read off the row, so a
+// row the live poll added copies the same way. The detail's whole text
+// is in its `title` (the cell shows one line of it).
+function copyLogEntry(btn) {
+    const row = btn.closest('tr');
+    if (!row) return;
+    const cell = function (sel) {
+        const el = row.querySelector(sel);
+        return el ? el.textContent.trim() : '';
+    };
+    const detailEl = row.querySelector('.log-detail');
+    const detail = detailEl ? (detailEl.getAttribute('title') || detailEl.textContent).trim() : '';
+    let text = [cell('.log-col-time'), cell('.log-col-level').toUpperCase(), cell('.log-col-cat'), cell('.log-message')]
+        .filter(Boolean).join(' ');
+    if (detail) text += '\n' + detail;
+    window.ryokanCopy(text, btn);
+}
+
+// The filter box filters as it is typed in, a moment after the last
+// key, so there is no button to press. The timer is on `window`: this
+// file runs again on every visit.
+function filterLogsSoon() {
+    clearTimeout(window.__ryokanLogsFilterTimer);
+    window.__ryokanLogsFilterTimer = setTimeout(refreshLogsPanel, 300);
+}
+
 async function clearLogs() {
     const result = await window.ryokanConfirm({
         title: 'Clear logs',
@@ -103,30 +106,12 @@ async function clearLogs() {
     }
 }
 
-function formatTimestamp(iso) {
-    try {
-        const d = new Date(iso + 'Z');
-        const pad = n => String(n).padStart(2, '0');
-        return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-    } catch (_) {
-        return iso;
-    }
-}
-
-function escapeHtml(s) {
-    // Escapes quotes as well, for attribute values (see series_helpers.js).
-    if (s == null) return '';
-    return String(s)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
+// The live poll: every three seconds, the rows that have arrived since
+// the top one, put above it. The server renders them
+// (partials/system/log_rows.html, the file the tab itself is built
+// from), so there is no copy of a row in this script.
 function pollLogs() {
-    const toggle = document.getElementById('poll-toggle');
-    if (!toggle || !toggle.checked) return;
+    if (!window.__ryokanLogsLive || !document.getElementById('poll-toggle')) return;
     // Only the newest page receives live rows: prepending them to an
     // older page put the newest entries above page 3's, which read as
     // "it jumped back to page 1".
@@ -137,7 +122,7 @@ function pollLogs() {
     // poll asks for rows newer than that and matching the same
     // filters, search included.
     const firstRow = document.querySelector('#log-tbody tr[data-id]');
-    latestId = firstRow ? parseInt(firstRow.dataset.id, 10) || 0 : 0;
+    const latestId = firstRow ? parseInt(firstRow.dataset.id, 10) || 0 : 0;
 
     const level = document.getElementById('filter-level').value;
     const category = document.getElementById('filter-category').value;
@@ -146,41 +131,80 @@ function pollLogs() {
     if (level) params.set('level', level);
     if (category) params.set('category', category);
     if (search) params.set('search', search);
+    // A time range in the address (the page has no fields for one yet)
+    // goes along, so an entry outside it is not added to what is shown.
+    const here = new URLSearchParams(location.search);
+    for (const end of ['from', 'to']) {
+        if (here.get(end)) params.set(end, here.get(end));
+    }
 
-    fetch('/api/logs/poll?' + params.toString())
-        .then(r => r.json())
-        .then(entries => {
-            if (!entries || !entries.length) return;
+    // One request at a time: two sent from the same top row would each
+    // bring the same new rows, and both sets would be put in.
+    // A request that never answers (the database held by a backup's
+    // VACUUM, a stalled proxy) used to leave the flag set for good, and
+    // Live did nothing until a reload. It is given 15 seconds.
+    if (window.__ryokanLogsPolling) return;
+    window.__ryokanLogsPolling = true;
+    const abort = typeof AbortController === 'function' ? new AbortController() : null;
+    const giveUp = abort ? setTimeout(() => abort.abort(), 15000) : null;
+    fetch('/system/logs/rows?' + params.toString(), abort ? { signal: abort.signal } : undefined)
+        .then(r => (r.ok ? r.text() : ''))
+        .then(html => {
+            // Asked for one panel, answered into another: a filter
+            // change, a page jump or Clear swaps #logs-panel while the
+            // request is out, and these rows belong to the old one
+            // (another filter's entries, or rows just cleared).
+            if (document.getElementById('logs-panel') !== panel) return;
+            // Rows parse only where rows may be: a template's content.
+            const fresh = document.createElement('template');
+            fresh.innerHTML = html;
+            const rows = Array.from(fresh.content.querySelectorAll('tr[data-id]'));
             const tbody = document.getElementById('log-tbody');
-            const empty = document.querySelector('.logs-empty');
+            if (!rows.length || !tbody) return;
+            // "No log entries match." no longer holds. This looked for
+            // `.logs-empty`, the class the line had before the redesign,
+            // so the first live rows of an empty list appeared over it.
+            const empty = panel.querySelector('#logs-container > .empty-state');
             if (empty) empty.remove();
-
-            // Entries come newest-first; insert at top in order.
-            for (let i = entries.length - 1; i >= 0; i--) {
-                const e = entries[i];
-                if (e.id > latestId) latestId = e.id;
-                const tr = document.createElement('tr');
-                tr.className = `log-row log-level-${e.level} log-row-new`;
-                tr.dataset.id = e.id;
-                tr.innerHTML = `
-                    <td class="log-col-time" title="${escapeHtml(e.timestamp)}">${escapeHtml(e.timestamp)}</td>
-                    <td class="log-col-level"><span class="log-badge log-badge-${e.level}">${escapeHtml(e.level)}</span></td>
-                    <td class="log-col-cat">${escapeHtml(e.category_label || e.category)}</td>
-                    <td class="log-col-msg">
-                        <span class="log-message">${escapeHtml(e.message)}</span>
-                        ${e.detail ? `<span class="log-detail" title="${escapeHtml(e.detail)}">${escapeHtml(e.detail)}</span>` : ''}
-                    </td>`;
-                tbody.insertBefore(tr, tbody.firstChild);
-                // Remove new-row highlight after animation.
+            // The highlight on a row that has just arrived fades by
+            // itself; the class comes off once it has.
+            rows.forEach(tr => {
+                tr.classList.add('log-row-new');
                 setTimeout(() => tr.classList.remove('log-row-new'), 2000);
-            }
+            });
+            // They come newest first, as the table is.
+            tbody.prepend(...rows);
         })
-        .catch(() => {}); // Silently fail polling.
+        .catch(() => {}) // Silently fail polling.
+        .then(() => {
+            if (giveUp) clearTimeout(giveUp);
+            window.__ryokanLogsPolling = false;
+        });
 }
 
+// A hidden tab does not poll; Live stays on and picks up again with
+// one poll at once when the tab is shown (`onLogsVisibility`).
 function startPolling() {
     stopPolling();
-    window.__ryokanLogsPollTimer = setInterval(pollLogs, 3000);
+    if (!document.hidden) window.__ryokanLogsPollTimer = setInterval(pollLogs, 3000);
+}
+
+function onLogsVisibility() {
+    if (document.hidden) {
+        stopPolling();
+    } else if (window.__ryokanLogsLive) {
+        pollLogs();
+        startPolling();
+    }
+}
+
+// Kept on `window` so a later copy of this script can remove the
+// listener an earlier copy added.
+function unbindLogsVisibility() {
+    if (window.__ryokanLogsVisibility) {
+        document.removeEventListener('visibilitychange', window.__ryokanLogsVisibility);
+        window.__ryokanLogsVisibility = null;
+    }
 }
 
 function stopPolling() {
@@ -207,15 +231,16 @@ window.ryokanRegisterPageInit('system-logs-poll', {
         return !!document.getElementById('poll-toggle');
     },
     mount: function () {
-        const pollToggle = document.getElementById('poll-toggle');
-        if (!pollToggle) return; // defensive; check() should preclude this
-        // The checkbox carries its own `onchange` (setLogsLive), so a
-        // freshly swapped-in panel needs no binding; the toggle only
-        // has to show the state kept across swaps.
-        pollToggle.checked = window.__ryokanLogsLive;
+        // The button carries its own `onclick` (setLogsLive); it only
+        // has to show the state kept across visits.
+        showLogsLive();
         if (window.__ryokanLogsLive) startPolling(); else stopPolling();
+        unbindLogsVisibility();
+        window.__ryokanLogsVisibility = onLogsVisibility;
+        document.addEventListener('visibilitychange', onLogsVisibility);
     },
     unmount: function () {
+        unbindLogsVisibility();
         stopPolling();
     },
 });
@@ -236,9 +261,7 @@ function filterRssRows() {
 }
 
 function runRssSync(btn) {
-    const result = document.getElementById('rss-sync-result');
     btn.disabled = true;
-    result.textContent = 'Syncing...';
     window.ryokanToast({kind: 'info', title: 'RSS sync running', body: 'Checking the feed for new episodes.'});
     // AbortController + pagehide/beforeunload listeners so a user who
     // tabs out mid-sync doesn't see a misleading "RSS sync failed:
@@ -257,7 +280,6 @@ function runRssSync(btn) {
         .then(async r => {
             const data = await r.json();
             if (!r.ok) throw new Error(data.message || 'RSS sync failed');
-            result.textContent = data.message || 'RSS sync finished.';
             // Queue across the reload so the toast survives the
             // navigation that re-renders the RSS decisions table.
             window.ryokanQueueToast({
@@ -269,7 +291,6 @@ function runRssSync(btn) {
         })
         .catch(err => {
             if (controller.signal.aborted) return;
-            result.textContent = err.message;
             window.ryokanToast({
                 kind: 'error',
                 title: 'RSS sync failed',
@@ -390,7 +411,11 @@ function forceRunTask(btn, taskKey) {
 // tells us the abort was ours (navigation) vs. a real network/server
 // failure, and we skip the toast on the navigation case.
 function runDebugAction(btn, opts) {
+    // The button says it is running, as a Scheduled Tasks row's Run
+    // now does, and gets its word back when the job ends.
+    const word = btn.textContent;
     btn.disabled = true;
+    btn.textContent = 'Running...';
     window.ryokanToast({
         kind: 'info',
         title: opts.startTitle,
@@ -438,6 +463,7 @@ function runDebugAction(btn, opts) {
         window.removeEventListener('beforeunload', onLeaving);
         window.removeEventListener('pagehide', onLeaving);
         btn.disabled = false;
+        btn.textContent = word;
     });
 }
 
@@ -491,6 +517,7 @@ async function clearRssHistory(btn) {
         title: 'Clear RSS history',
         body: 'Clear all RSS grab history? Previously grabbed episodes will be re-evaluated on the next RSS sync.',
         yesLabel: 'Clear',
+        danger: true,
     });
     if (!confirmed.ok) return;
     runDebugAction(btn, {
@@ -510,40 +537,16 @@ async function clearRssHistory(btn) {
 // JS for the active page. Boot-order discipline for hx-boost re-execs:
 // `var` (not `let` / `const`) at module scope, one-shot guard via
 // `__ryokanSystemNotifModule` for the listeners.
-function openNotificationModal(title) {
-    var modal = document.getElementById('notif-modal');
-    if (!modal) return;
-    if (typeof title === 'string' && title.length > 0) {
-        var titleEl = document.getElementById('notif-modal-title');
-        if (titleEl) titleEl.textContent = title;
-    }
-    modal.style.display = 'flex';
-    var firstInput = modal.querySelector('input[type="text"], input[type="url"]');
-    if (firstInput) firstInput.focus();
-}
-function closeNotificationModal() {
-    var modal = document.getElementById('notif-modal');
-    if (modal) modal.style.display = 'none';
-}
-function fetchAndOpenNotifModal(url, title) {
-    var body = document.getElementById('notif-modal-body');
-    if (body) body.innerHTML = '';
-    openNotificationModal(title);
-    if (window.htmx) {
-        window.htmx.ajax('GET', url, {
-            target: '#notif-modal-body',
-            swap: 'innerHTML',
-        });
-    }
-}
 function openNotificationEditModal(id, name) {
-    fetchAndOpenNotifModal(
+    window.ryokanModal.load(
+        'notif-modal',
         '/system/notifications/' + encodeURIComponent(id) + '/edit-form',
         'Editing ' + (name || 'notification provider')
     );
 }
 function openNotificationAddModal() {
-    fetchAndOpenNotifModal(
+    window.ryokanModal.load(
+        'notif-modal',
         '/system/notifications/add-form',
         'Add notification provider'
     );
@@ -562,6 +565,16 @@ function bindNotifModalForm(form) {
             form.querySelectorAll('[data-notif-field-group]').forEach(function (g) {
                 g.style.display = (g.dataset.notifFieldGroup === k) ? '' : 'none';
             });
+            // A new custom script starts with Imported alone: one that
+            // re-encodes a file has nothing to do for a grab or a
+            // failure, and would otherwise run for each. The other
+            // kinds get the form's own defaults back. Add form only (no
+            // hidden id); an existing provider keeps what was saved.
+            if (!form.querySelector('input[name="id"]')) {
+                form.querySelectorAll('input[type="checkbox"][name^="event_"]').forEach(function (cb) {
+                    cb.checked = (k === 'script') ? cb.name === 'event_Imported' : cb.defaultChecked;
+                });
+            }
         });
     }
 
@@ -601,7 +614,19 @@ async function notifTestClickHandler() {
             // A wrong or expired webhook URL answers 401 / 404 / 500
             // there, which used to show as a green "OK (500)".
             var receiver = Number(data.status || 200);
-            if (r.ok && receiver >= 200 && receiver < 300) {
+            if (r.ok && typeof data.exit_code === 'number') {
+                // A custom script answers with its exit code and the
+                // end of what it wrote, not a receiver's status.
+                // The end of it: that is where a failing script says why.
+                var wrote = data.output ? ': ' + String(data.output).slice(-200) : '';
+                if (data.exit_code === 0) {
+                    out.textContent = 'OK (exit 0)' + wrote;
+                    out.className += ' ok';
+                } else {
+                    out.textContent = 'The script exited with code ' + data.exit_code + wrote;
+                    out.className += ' err';
+                }
+            } else if (r.ok && receiver >= 200 && receiver < 300) {
                 out.textContent = 'OK (' + receiver + ')';
                 out.className += ' ok';
             } else if (r.ok) {
@@ -632,37 +657,6 @@ if (!window.__ryokanSystemNotifModule) {
             if (firstInput) firstInput.focus();
         }
     });
-    // Re-bind backdrop-click after every section-partial swap. The
-    // modal element is replaced when #notif-section re-renders, so
-    // a one-shot listener attached at boot would lose its target.
-    document.body.addEventListener('htmx:after:swap', function(ev) {
-        if (window.ryokanSwapTargetId(ev) === 'notif-section') {
-            bindNotificationModalDismiss();
-        }
-    });
-    // Escape key — global listener; `display !== 'none'` gate keeps
-    // it cheap when the modal isn't open.
-    document.addEventListener('keydown', function(ev) {
-        var modal = document.getElementById('notif-modal');
-        if (!modal) return;
-        if (ev.key === 'Escape' && modal.style.display !== 'none') {
-            closeNotificationModal();
-        }
-    });
-}
-// Click on the backdrop (any space outside the inner `.modal` panel)
-// closes the modal. `ev.target === modal` is the contract — clicks
-// inside `.modal` (the panel) bubble up with `ev.target` set to
-// whatever child got clicked, so they don't match. Same shape as the
-// DC backdrop dismiss.
-function bindNotificationModalDismiss() {
-    var modal = document.getElementById('notif-modal');
-    if (!modal) return;
-    if (modal.dataset.ryokanNotifDismissBound === '1') return;
-    modal.dataset.ryokanNotifDismissBound = '1';
-    modal.addEventListener('click', function (ev) {
-        if (ev.target === modal) closeNotificationModal();
-    });
 }
 // Initial pass for first-paint and boost-nav re-entries — the
 // listener above attaches once via the guard, but the pre-rendered
@@ -671,7 +665,6 @@ function bindNotificationModalDismiss() {
 // itself when the form is wired.)
 function applyNotifInitialBindings() {
     document.querySelectorAll('#notif-modal-body form').forEach(bindNotifModalForm);
-    bindNotificationModalDismiss();
 }
 window.addEventListener('DOMContentLoaded', applyNotifInitialBindings);
 applyNotifInitialBindings();

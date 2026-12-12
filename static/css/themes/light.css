@@ -1,0 +1,41 @@
+/* Light: white cards on a pale gray page, the default theme's violet a few
+   steps deeper so it reads on white.
+
+   A theme is this: one rule that gives the names in base.css's theme
+   block other values. Every tint, hover block, label fill and shadow
+   is mixed from these where it is drawn, so nothing here is stated
+   twice. docs/themes.md has the list and how to add your own. */
+:root {
+    color-scheme: light;
+
+    --bg: #f4f4f7;
+    --bg-card: #ffffff;
+    --bg-elevated: #ececf1;
+    --border: #dcdce5;
+    --border-accent: #c3c3d1;
+
+    --text: #33333f;
+    --text-bright: #15151c;
+    --text-dim: #606076;
+
+    --accent: #7040d6;
+    --accent-hover: #5e30c2;
+
+    --green: #1b703d;
+    --blue: #26669b;
+    --red: #b0312b;
+    --red-hover: #972823;
+    --orange: #8d541a;
+    --yellow: #7c5d06;
+    --lavender: #5d4bd0;
+
+    --signal-continuing: #3b8ae0;
+    --signal-ended: #22b455;
+    --signal-missing: #e0454a;
+    --signal-unmonitored: #e09420;
+    --signal-downloading: #8f58ee;
+
+    /* Black shadows are heavy on white: a slate, at the same strengths. */
+    --shadow-color: #4b4b63;
+    --scrim-color: #1b1b26;
+}

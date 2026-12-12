@@ -28,8 +28,10 @@ docs_dir: docs
 
 theme:
   name: material
+  # The app's tab icon (a copy of `static/icons/favicon.svg`). The mark in
+  # the top bar is drawn by the stylesheet, so it takes each scheme's accent.
+  favicon: images/favicon.svg
   features:
-    - navigation.tabs
     - navigation.sections
     - navigation.top
     - navigation.tracking
@@ -37,11 +39,12 @@ theme:
     - search.highlight
     - content.code.copy
     - content.code.annotate
-  # Palette tokens live in `docs/stylesheets/ryokan.css` so the docs site
-  # exactly matches Ryokan's own UI palette (Catppuccin-mauve `#cba6f7`
-  # accent, `#0f0f13` backgrounds). The `primary` / `accent` keys here
-  # are placeholders Material requires for its toggle plumbing; the CSS
-  # file overrides the actual color values.
+  # The colors live in `docs/stylesheets/ryokan.css`, which gives the two
+  # schemes the app's own themes: `slate` is its Default theme, `default`
+  # its Light theme. The `primary` / `accent` keys here are placeholders
+  # the theme needs for its toggle; the stylesheet sets the real values.
+  # There is no tabs row: the sections are headings in the sidebar, as
+  # in the app.
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
@@ -76,6 +79,7 @@ nav:
     - Configuration (cont.): system.md
     - How releases are scored: scoring.md
     - Calendar: calendar.md
+    - Themes: themes.md
     - Wanted: wanted.md
     - Importing an existing library: manual-import.md
     - Download clients: download-clients.md
@@ -84,7 +88,9 @@ nav:
   - FAQ: faq.md
 
 extra_javascript:
+  - javascripts/sections.js
   - javascripts/picker.js
+  - javascripts/search-look.js
 
 extra_css:
   - stylesheets/ryokan.css

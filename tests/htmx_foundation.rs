@@ -13,7 +13,8 @@
 //!      of the htmx 2 days is needed.
 //!   2. `templates/base.html` references the core before `base.js`
 //!      so custom JS that reads the `htmx.*` global sees it on first
-//!      paint.
+//!      paint, and in the `<head>`, so a boosted navigation does not
+//!      run it again.
 //!   3. `<body hx-boost:inherited="true">`. htmx 4 inherits attributes
 //!      only with the `:inherited` suffix; a bare `hx-boost="true"`
 //!      would boost nothing below it and every nav would become a
@@ -103,6 +104,20 @@ fn base_template_wires_htmx_correctly() {
         htmx_pos < base_js_pos,
         "htmx script tag must appear before base.js so the htmx global is available \
          to any custom JS"
+    );
+    // In the `<head>`, which a boosted navigation never swaps. In the
+    // body it ran again with every boosted page and left one more htmx
+    // instance listening each time (one Back fired the history restore
+    // once per page visited).
+    let head_end = body.find("</head>").expect("base.html has a </head>");
+    assert!(
+        htmx_pos < head_end,
+        "the htmx script tag must be in <head>, not the swapped <body>"
+    );
+    assert_eq!(
+        body.matches("htmx-4.0.2.min.js").count(),
+        1,
+        "base.html must load htmx once"
     );
     assert!(
         !body.contains("htmx-ext-"),

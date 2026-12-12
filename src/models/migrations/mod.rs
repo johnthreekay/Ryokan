@@ -1144,6 +1144,28 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await?;
 
+    // The validators of the response an image came with, for a
+    // conditional request on the next refresh. Empty for a reference
+    // written before these columns, which is then fetched in full once.
+    sqlx::query("ALTER TABLE image_refs ADD COLUMN etag TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+    sqlx::query("ALTER TABLE image_refs ADD COLUMN last_modified TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+    // The time (Unix seconds) before which the image's host is not
+    // asked again. Zero for a reference written before the column,
+    // which is then asked about on the next refresh.
+    sqlx::query("ALTER TABLE image_refs ADD COLUMN ask_after INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
+
+    // Provider artwork never had a library series as its parent.
+    crate::models::artwork_cache::detach_provider_refs(db).await?;
+
     // Episode quality tags: store the latest grabbed release for each episode.
     sqlx::query(
         r#"
@@ -1996,6 +2018,45 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(db)
     .await?;
+
+    // A stored summary is only replaced by the next run, so a task that
+    // has not run since a summary's wording changed (RSS sync, with RSS
+    // off) goes on showing the old line: on Scheduled Tasks from
+    // `scheduled_task_runs.last_detail`, and on System → RSS from the
+    // newest `rss_runs.detail`. Two rewrites of each, both of which
+    // touch nothing once no row holds the old form. The first matches
+    // with GLOB, which tells "matched" from "Matched": SQLite's LIKE
+    // does not, so it matched the new form as well and every start
+    // wrote every RSS run's row again (`rss_runs` is never pruned).
+    //
+    // The RSS summary is "Processed 75 items | Matched 0 | Grabbed 0 |
+    // Skipped 75" (the owner's wording). It was a dot list first, then
+    // a comma list, in lower case.
+    //
+    // Any other summary still holding a dot separator becomes the comma
+    // list those tasks write today.
+    for (table, column) in [
+        ("scheduled_task_runs", "last_detail"),
+        ("rss_runs", "detail"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table}
+             SET {column} = REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE({column},
+                 ' • matched ', ' | Matched '), ' • grabbed ', ' | Grabbed '), ' • skipped ', ' | Skipped '),
+                 ', matched ', ' | Matched '), ', grabbed ', ' | Grabbed '), ', skipped ', ' | Skipped ')
+             WHERE {column} GLOB 'Processed * items*'
+               AND ({column} GLOB '* matched *' OR {column} GLOB '* grabbed *' OR {column} GLOB '* skipped *')"
+        )))
+        .execute(db)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table}
+             SET {column} = REPLACE(REPLACE({column}, ' • ', ', '), ' · ', ', ')
+             WHERE {column} LIKE '% • %' OR {column} LIKE '% · %'"
+        )))
+        .execute(db)
+        .await?;
+    }
 
     // Backfill folder_name for any existing series that have an empty value.
     // Uses English title → Romaji → title, with filesystem-unsafe chars sanitized.
@@ -3056,6 +3117,23 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
+    // Folders Library Import has scanned (`models::import_folders`),
+    // listed on its start page so a folder is scanned again with a
+    // click. The path is the key: one row per folder.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS import_folders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            follow_symlinks INTEGER NOT NULL DEFAULT 0,
+            include_hidden INTEGER NOT NULL DEFAULT 0,
+            last_scanned_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        "#,
+    )
+    .execute(db)
+    .await?;
+
     // Issue #228 — remove finished downloads from the client. The
     // switch is per client (Sonarr's "Remove Completed"), default on.
     // `client_removed_at` is stamped when post-processing removed an
@@ -3116,6 +3194,56 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(db)
     .await?;
+
+    // #330: the release group filter. `strict_preferred_groups` makes the
+    // Preferred Group list a filter for every automatic grab (RSS,
+    // auto-search, upgrades, batches, autobrr); `series.only_groups` is a
+    // series' own list, used in its place for that series.
+    sqlx::query("ALTER TABLE config ADD COLUMN strict_preferred_groups INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
+    sqlx::query("ALTER TABLE series ADD COLUMN only_groups TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+    // The Search page's order when its address names none: a
+    // `handlers::search::SearchSort` slug. `score` is what the page
+    // always did.
+    sqlx::query("ALTER TABLE config ADD COLUMN search_default_sort TEXT NOT NULL DEFAULT 'score'")
+        .execute(db)
+        .await
+        .ok();
+    // The theme the interface is drawn in: a `services::theme` id, the
+    // name of a built-in theme or of a file in the data folder's
+    // `themes/`. `default` is what the app always was.
+    sqlx::query("ALTER TABLE config ADD COLUMN theme TEXT NOT NULL DEFAULT 'default'")
+        .execute(db)
+        .await
+        .ok();
+    // Before the switch, RSS refused every group off a non-empty
+    // Preferred Group list. Turn the switch on once for an install that
+    // has a list, so RSS goes on filtering; the other automatic paths
+    // filter with it from now on.
+    {
+        use crate::models::group_source_map::{
+            ensure_schema_migrations_table, mark_migration_applied, migration_already_applied,
+        };
+        const ID: &str = "strict_preferred_groups_v1";
+        ensure_schema_migrations_table(db).await.ok();
+        if !migration_already_applied(db, ID).await.unwrap_or(false)
+            && let Ok(mut tx) = db.begin().await
+            && sqlx::query(
+                "UPDATE config SET strict_preferred_groups = 1 WHERE TRIM(preferred_groups) != ''",
+            )
+            .execute(&mut *tx)
+            .await
+            .is_ok()
+        {
+            let _ = mark_migration_applied(&mut tx, ID).await;
+            let _ = tx.commit().await;
+        }
+    }
 
     Ok(())
 }

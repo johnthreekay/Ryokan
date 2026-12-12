@@ -23,18 +23,27 @@
    #settings-general-region; keep it that way when adding
    `:inherited` anywhere near a form.) #}
 <div id="settings-general-region">
+    {# The theme in force, for the page that is already open: a save's
+       answer brings this element, and base.js (`ryokanApplyTheme`)
+       swaps the stylesheet in the `<head>`, which no swap reaches. #}
+    {% let theme_now = crate::services::theme::current() %}
+    <span hidden data-ryokan-theme="{{ theme_now.id }}" data-theme-href="{{ theme_now.href }}" data-theme-scheme="{{ theme_now.scheme }}"></span>
     {% if let Some(msg) = message %}
-    <div class="alert alert-success" data-ryokan-toast="success" data-ryokan-toast-title="Settings saved">{{ msg }}</div>
+    <div data-ryokan-toast="success" data-ryokan-toast-title="General" hidden>{{ msg }}</div>
+    {% endif %}
+    {# What went wrong beside a save that went through. It stays here
+       until the next save; the confirmation itself is the toast alone. #}
+    {% if let Some(warn) = warning %}
+    <div class="alert alert-warn" data-ryokan-toast="warn" data-ryokan-toast-title="Saved, with a problem" role="status">{{ warn }}</div>
     {% endif %}
     {% if let Some(err) = error %}
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Settings error">{{ err }}</div>
     {% endif %}
 
-    <form method="post" action="/settings/general" class="settings-form"
+    <form id="settings-general-form" method="post" action="/settings/general" class="settings-form"
           hx-post="/settings/general"
           hx-target="#settings-general-region"
           hx-swap="outerHTML">
 {%~ include "partials/settings/general.html" ~%}
-        <button type="submit" class="btn btn-primary">Save Settings</button>
     </form>
 </div>

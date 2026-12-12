@@ -16,11 +16,33 @@
 //! - `GET /api/api-keys/{id}/reveal` → `{ plaintext }`.
 //! - `POST /api/api-keys/{id}/toggle` (form: enabled) → updated `ApiKeyView`.
 //! - `POST /api/api-keys/{id}/delete` → 204.
+//!
+//! ## The Settings tab's own endpoints
+//!
+//! The tab does not call the JSON endpoints above for its actions (it
+//! used to, and rebuilt each card in script from the JSON, a second
+//! copy of the template's markup). It posts through htmx to
+//! `/settings/api-keys/*`, the `ui_*` handlers at the bottom of this
+//! file, which run the same handler and answer with HTML: the cards
+//! partial, rendered again from the table.
+//!
+//! - `POST /settings/api-keys/create` → the new key to copy, plus out
+//!   of band the list and the form's error line. Any error, a
+//!   validation refusal or a failed write, is a 200 with only the
+//!   error line filled, because `noSwap` in `base.html` skips the swap
+//!   on a 4xx or 5xx and the message would never show (the "always 200
+//!   for an inline result" rule).
+//! - `POST /settings/api-keys/{id}/toggle` → the cards.
+//! - `POST /settings/api-keys/{id}/delete` → the cards.
+//!
+//! Show and Copy still read `GET /api/api-keys/{id}/reveal`.
 
+use askama::Template;
 use axum::{
     Form, Json,
     extract::{Path, State},
     http::StatusCode,
+    response::{Html, IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 
@@ -321,6 +343,97 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The cards on the Settings tab: every key, then the create tile.
+#[derive(Template)]
+#[template(path = "partials/settings/api_keys_cards.html")]
+struct ApiKeyCardsPartial {
+    api_keys: Vec<ApiKey>,
+}
+
+/// The answer to a create from the Settings tab. `plaintext` on
+/// success, `error` on a validation failure, never both. `api_keys` is
+/// the list to swap in beside the new key; `None` leaves the list on
+/// screen alone (nothing was created, or it could not be read back,
+/// and an empty list swapped in would look like every key was gone).
+#[derive(Template)]
+#[template(path = "partials/settings/api_keys_created.html")]
+struct ApiKeyCreatedPartial {
+    plaintext: Option<String>,
+    error: Option<String>,
+    api_keys: Option<Vec<ApiKey>>,
+}
+
+/// The cards, read fresh, after a change that went through. If they
+/// cannot be read the page is told to reload (`HX-Refresh`), not that
+/// the request failed: the change is in the table, and an error status
+/// would have the switch flip back and say "not changed", or leave a
+/// deleted key's card in place.
+async fn cards(state: &AppState) -> Response {
+    match api_key::list(&state.db).await {
+        Ok(api_keys) => {
+            Html(ApiKeyCardsPartial { api_keys }.render().unwrap_or_default()).into_response()
+        }
+        Err(_) => (StatusCode::OK, [("HX-Refresh", "true")]).into_response(),
+    }
+}
+
+/// `POST /settings/api-keys/create`: [`create`], answered as HTML for
+/// the create dialog.
+pub async fn ui_create(
+    State(state): State<AppState>,
+    Form(form): Form<CreateApiKeyForm>,
+) -> Response {
+    let partial = match create(State(state.clone()), Form(form)).await {
+        Ok(Json(created)) => ApiKeyCreatedPartial {
+            plaintext: Some(created.plaintext),
+            error: None,
+            api_keys: api_key::list(&state.db).await.ok(),
+        },
+        // What the user can fix (no name, no scope, an unknown scope)
+        // is shown in the dialog, with the form left as it was.
+        Err((StatusCode::BAD_REQUEST, message)) => ApiKeyCreatedPartial {
+            plaintext: None,
+            error: Some(message),
+            api_keys: None,
+        },
+        // Anything else is shown there too. Passed on as its 5xx it
+        // was never swapped in (`noSwap`), and the dialog sat on the
+        // form with no word of what had happened. The key may or may
+        // not exist by now, so the message says to look before trying
+        // again.
+        Err((_, message)) => ApiKeyCreatedPartial {
+            plaintext: None,
+            error: Some(format!(
+                "Could not create the key: {message}. Reload the page to see whether it was created before trying again."
+            )),
+            api_keys: None,
+        },
+    };
+    Html(partial.render().unwrap_or_default()).into_response()
+}
+
+/// `POST /settings/api-keys/{id}/toggle`: [`toggle`], answered with
+/// the cards.
+pub async fn ui_toggle(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(form): Form<ToggleApiKeyForm>,
+) -> Response {
+    match toggle(State(state.clone()), Path(id), Form(form)).await {
+        Ok(_) => cards(&state).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /settings/api-keys/{id}/delete`: [`delete`], answered with
+/// the cards.
+pub async fn ui_delete(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match delete(State(state.clone()), Path(id)).await {
+        Ok(_) => cards(&state).await,
+        Err(e) => e.into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +615,147 @@ mod tests {
         let state = build_test_app_state(pool, None);
         let status = delete(State(state), Path(99_999)).await.unwrap();
         assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    // ── The Settings tab's endpoints: the same actions, answered as
+    // HTML for htmx to swap in. ──
+
+    async fn html(resp: Response) -> (StatusCode, String) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    async fn seed_key(state: &AppState, name: &str) -> i64 {
+        let form = CreateApiKeyForm {
+            name: name.into(),
+            scopes: "calendar".into(),
+        };
+        let Json(created) = create(State(state.clone()), Form(form)).await.unwrap();
+        created.view.id
+    }
+
+    #[tokio::test]
+    async fn ui_create_answers_with_the_key_and_the_list_out_of_band() {
+        let pool = in_memory_pool().await;
+        let state = build_test_app_state(pool.clone(), None);
+        let form = CreateApiKeyForm {
+            name: "Phone calendar".into(),
+            scopes: "calendar".into(),
+        };
+        let (status, body) = html(ui_create(State(state.clone()), Form(form)).await).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The key, in the field the dialog shows it in.
+        let plaintext = api_key::get_plaintext(&pool, 1).await.unwrap().unwrap();
+        assert_eq!(plaintext.len(), 64);
+        assert!(
+            body.contains(&format!("value=\"{plaintext}\"")),
+            "the new key is in the answer for the dialog to show"
+        );
+        // The list comes along out of band, with the new card in it.
+        let list_at = body
+            .find("id=\"api-keys-list\"")
+            .expect("the list is in the answer");
+        assert!(body[list_at..].contains("hx-swap-oob=\"true\""));
+        assert!(body[list_at..].contains("Phone calendar"));
+        // So does the form's error line, emptied.
+        let error_at = body
+            .find("id=\"api-keys-create-error\"")
+            .expect("the error line is in the answer");
+        let error_tag = &body[error_at..body[error_at..].find('>').unwrap() + error_at];
+        assert!(
+            error_tag.contains("hidden"),
+            "no error to show: {error_tag}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ui_create_shows_what_is_wrong_and_leaves_the_list_alone() {
+        let pool = in_memory_pool().await;
+        let state = build_test_app_state(pool.clone(), None);
+        let form = CreateApiKeyForm {
+            name: "No scopes".into(),
+            scopes: String::new(),
+        };
+        let (status, body) = html(ui_create(State(state.clone()), Form(form)).await).await;
+        // A 200, or htmx would not swap the message in (`noSwap`).
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Pick at least one scope"));
+        let error_at = body.find("id=\"api-keys-create-error\"").unwrap();
+        let error_tag = &body[error_at..body[error_at..].find('>').unwrap() + error_at];
+        assert!(
+            !error_tag.contains("hidden"),
+            "the error shows: {error_tag}"
+        );
+        // Nothing for the result step, and no list: an empty list
+        // swapped in here would look like every key had been deleted.
+        assert!(!body.contains("api-keys-plaintext"));
+        assert!(!body.contains("id=\"api-keys-list\""));
+        assert!(api_key::list(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ui_toggle_answers_with_the_cards_as_they_are_now() {
+        let pool = in_memory_pool().await;
+        let state = build_test_app_state(pool.clone(), None);
+        let id = seed_key(&state, "Seerr").await;
+
+        let (status, body) = html(
+            ui_toggle(
+                State(state.clone()),
+                Path(id),
+                Form(ToggleApiKeyForm { enabled: false }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // A fragment for `#api-keys-list`, not a page.
+        assert!(!body.contains("<html"));
+        assert!(
+            body.contains("api-key-card-disabled"),
+            "the card is the disabled one"
+        );
+        assert!(body.contains("api-key-status-pill-off"));
+        assert!(
+            body.contains("id=\"api-keys-create-btn\""),
+            "the create tile is still last"
+        );
+        assert!(!api_key::list(&pool).await.unwrap()[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn ui_toggle_for_a_key_that_is_gone_is_an_error_not_a_list() {
+        let pool = in_memory_pool().await;
+        let state = build_test_app_state(pool.clone(), None);
+        let (status, body) = html(
+            ui_toggle(
+                State(state),
+                Path(999),
+                Form(ToggleApiKeyForm { enabled: true }),
+            )
+            .await,
+        )
+        .await;
+        // htmx does not swap a 4xx, and the switch flips itself back.
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("api-key-card-grid"));
+    }
+
+    #[tokio::test]
+    async fn ui_delete_answers_with_the_cards_without_the_key() {
+        let pool = in_memory_pool().await;
+        let state = build_test_app_state(pool.clone(), None);
+        let gone = seed_key(&state, "Old tablet").await;
+        seed_key(&state, "Seerr").await;
+
+        let (status, body) = html(ui_delete(State(state.clone()), Path(gone)).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("Old tablet"));
+        assert!(body.contains("Seerr"));
+        assert!(body.contains("id=\"api-keys-create-btn\""));
+        assert_eq!(api_key::list(&pool).await.unwrap().len(), 1);
     }
 }

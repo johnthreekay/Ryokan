@@ -73,10 +73,11 @@ pub struct BulkFailure {
 pub struct BulkMonitorRequest {
     pub series_ids: Vec<i64>,
     /// Monitor mode value (`all` / `future` / `missing` / `existing` /
-    /// `none`) or the [`MONITOR_MODE_SYNC_SENTINEL`] string `"sync"`.
-    /// Picking the sentinel clears the per-series manual-override flag
-    /// so the next AL/MAL sync tick computes the mode; any other value
-    /// pins the mode and sets the manual-override flag.
+    /// `future_seasons` / `none`) or the [`MONITOR_MODE_SYNC_SENTINEL`]
+    /// string `"sync"`. Picking the sentinel clears the per-series
+    /// manual-override flag and starts one watch-list pass for the
+    /// whole selection, which computes the modes; any other value pins
+    /// the mode and sets the manual-override flag.
     ///
     /// [`MONITOR_MODE_SYNC_SENTINEL`]: super::crud::MONITOR_MODE_SYNC_SENTINEL
     pub mode: String,
@@ -148,7 +149,196 @@ pub async fn bulk_monitor(
     )
     .await;
 
+    // What follows from the choice, once for the whole selection and
+    // not waited for: the list's statuses for a sync choice, the
+    // sequel check for Future Seasons (`crud::apply_monitor_choice`
+    // does the same for one series).
+    if !succeeded.is_empty() {
+        if req.mode == super::crud::MONITOR_MODE_SYNC_SENTINEL {
+            let sync_state = state.clone();
+            tokio::spawn(async move {
+                crate::services::external_sync::sync_after_choice(&sync_state).await;
+            });
+        } else if canonical_mode == crate::models::monitoring::MonitorMode::FutureSeasons.as_str() {
+            let check_state = state.clone();
+            let ids = succeeded.clone();
+            tokio::spawn(async move {
+                for id in ids {
+                    crate::services::future_seasons::check_series(&check_state, id).await;
+                }
+            });
+        }
+    }
+
     Json(BulkOutcome { succeeded, failed })
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct BulkRefreshRequest {
+    pub series_ids: Vec<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BulkRefreshQuery {
+    /// The id the page follows the job with on `/api/progress/{id}`.
+    #[serde(default)]
+    pub progress_id: Option<String>,
+}
+
+/// One Refresh selected at a time: a second one while the first runs
+/// is answered 409, as a second wanted search is
+/// (`handlers::wanted::WANTED_SEARCH_LOCK`). The guard moves into the
+/// detached task, so it is held until the last series is done.
+pub static BULK_REFRESH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// `POST /api/library/bulk/refresh?progress_id=<id>`: Refresh and scan
+/// for a list of series, the library toolbar's "Refresh selected".
+/// Each series gets what the series page's Refresh and scan does
+/// (`crud::refresh_one_series`: metadata and air dates fetched again,
+/// the classify scan started), one after another, since the providers
+/// pace requests anyway.
+///
+/// A background job. The answer is 202 at once, and the work runs in a
+/// detached task that reports on the progress id: a line per series,
+/// then one terminal line with how many were refreshed and, if any
+/// failed, the first reason. It used to run inside the request, which
+/// for a long selection is many minutes: a reverse proxy cut the
+/// request off, the page said the refresh had failed, and it carried
+/// on unseen. The same line goes to the log.
+#[utoipa::path(
+    post,
+    path = "/api/library/bulk/refresh",
+    tag = "Library",
+    summary = "Refresh and scan a list of series",
+    description = "Starts a background refresh of the listed series, one after another. Pass ?progress_id= to follow it on /api/progress/{id}. 409 while another is running.",
+    request_body = BulkRefreshRequest,
+    responses(
+        (status = 202, description = "Started", body = serde_json::Value),
+        (status = 400, description = "No series listed", body = serde_json::Value),
+        (status = 409, description = "A refresh of selected series is already running", body = serde_json::Value),
+    ),
+)]
+pub async fn bulk_refresh(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<BulkRefreshQuery>,
+    Json(req): Json<BulkRefreshRequest>,
+) -> axum::response::Response {
+    use crate::services::progress;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let mut seen = std::collections::HashSet::new();
+    let series_ids: Vec<i64> = req
+        .series_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+    if series_ids.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "message": "No series to refresh."})),
+        )
+            .into_response();
+    }
+    let Ok(guard) = BULK_REFRESH_LOCK.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "message": "A refresh of selected series is already running. Wait for it to finish."
+            })),
+        )
+            .into_response();
+    };
+    let handle = match progress::sanitize_progress_id(q.progress_id.as_deref()) {
+        Some(id) => Some(state.progress.register(id).await),
+        None => None,
+    };
+
+    let queued = series_ids.len();
+    let task_state = state.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let state = task_state;
+        let total = series_ids.len();
+        let loop_state = state.clone();
+        let loop_handle = handle.clone();
+        // The loop runs in its own task so a panic inside one refresh
+        // still ends with a terminal event: a toast with no end would
+        // spin for good.
+        let loop_task = tokio::spawn(async move {
+            let state = loop_state;
+            let mut refreshed = 0usize;
+            let mut failures: Vec<(i64, String)> = Vec::new();
+            for (i, series_id) in series_ids.into_iter().enumerate() {
+                let result = match series::get_by_id(&state.db, series_id).await {
+                    Ok(Some(tracked)) => {
+                        if let Some(h) = &loop_handle {
+                            h.emit(
+                                "refresh",
+                                "info",
+                                format!("Refreshing {}", tracked.title),
+                                Some(format!("{} of {total}", i + 1)),
+                                false,
+                            )
+                            .await;
+                        }
+                        super::crud::refresh_one_series(&state, tracked)
+                            .await
+                            .map_err(|(_, message)| message)
+                    }
+                    Ok(None) => Err("Series not found".to_string()),
+                    Err(e) => Err(format!("lookup: {e}")),
+                };
+                match result {
+                    Ok(()) => refreshed += 1,
+                    Err(reason) => failures.push((series_id, reason)),
+                }
+            }
+            (refreshed, failures)
+        });
+        let (summary, detail, kind) = match loop_task.await {
+            Ok((refreshed, failures)) if failures.is_empty() => (
+                format!("{refreshed} series refreshed"),
+                String::new(),
+                "success",
+            ),
+            Ok((refreshed, failures)) => {
+                let failed_ids: Vec<i64> = failures.iter().map(|(id, _)| *id).collect();
+                (
+                    format!("{refreshed} refreshed, {} failed", failures.len()),
+                    format!(
+                        "First failure: {}. failed_ids={failed_ids:?}",
+                        failures[0].1
+                    ),
+                    if refreshed > 0 { "warn" } else { "error" },
+                )
+            }
+            Err(join_error) => (
+                format!("Refresh of selected series stopped early: {join_error}"),
+                String::new(),
+                "error",
+            ),
+        };
+        let title = format!("Refresh selected: {summary}");
+        if kind == "error" {
+            logger::error(&state.db, LogCategory::Library, &title, &detail).await;
+        } else {
+            logger::info(&state.db, LogCategory::Library, &title, &detail).await;
+        }
+        if let Some(h) = &handle {
+            let body = (!detail.is_empty()).then_some(detail);
+            h.emit("done", kind, summary, body, true).await;
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({"ok": true, "queued": queued})),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -162,10 +352,23 @@ pub struct BulkDeleteRequest {
     /// NULL-out via [`series::remove`]); files stay on disk and
     /// active torrents stay in their download clients.
     pub delete_files: bool,
+    /// Take each series out of the library. Default true, which is
+    /// what this endpoint always did. False with `delete_files: true`
+    /// deletes a series' files and downloads and keeps the series: its
+    /// episodes go back to missing, and its grab history and blocklist
+    /// stay. False with `delete_files: false` asks for nothing and
+    /// does nothing.
+    #[serde(default = "default_true")]
+    pub remove_series: bool,
     /// Keep each series off the AniList / MAL watch-list sync after
     /// the removal (Sonarr's "add list exclusion"). Default false.
+    /// Only for a series that is removed.
     #[serde(default)]
     pub add_exclusion: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// `POST /api/library/bulk/delete` — remove a list of series from the
@@ -190,7 +393,7 @@ pub async fn bulk_delete(
     State(state): State<AppState>,
     Json(req): Json<BulkDeleteRequest>,
 ) -> Json<BulkOutcome> {
-    if req.series_ids.is_empty() {
+    if req.series_ids.is_empty() || !(req.remove_series || req.delete_files) {
         return Json(BulkOutcome {
             succeeded: vec![],
             failed: vec![],
@@ -224,20 +427,25 @@ pub async fn bulk_delete(
     let mut failed = Vec::new();
     for series_id in &series_ids {
         // Read before the row goes, written only after it is gone.
-        let exclusion = if req.add_exclusion {
+        let exclusion = if req.add_exclusion && req.remove_series {
             super::crud::sync_exclusion_snapshot(&state.db, *series_id).await
         } else {
             None
         };
-        match delete_one_series(
-            &state,
-            *series_id,
-            req.delete_files,
-            media_root.as_deref(),
-            &recycle_bin_path,
-        )
-        .await
-        {
+        let outcome = if req.remove_series {
+            delete_one_series(
+                &state,
+                *series_id,
+                req.delete_files,
+                media_root.as_deref(),
+                &recycle_bin_path,
+            )
+            .await
+        } else {
+            delete_one_series_files(&state, *series_id, media_root.as_deref(), &recycle_bin_path)
+                .await
+        };
+        match outcome {
             Ok(()) => {
                 if let Some(snapshot) = exclusion {
                     super::crud::record_sync_exclusion(&state.db, snapshot).await;
@@ -273,8 +481,8 @@ pub async fn bulk_delete(
             failed.len()
         ),
         &format!(
-            "action=delete delete_files={} failed_ids={:?} removed_with_leftovers={}",
-            req.delete_files, failed_ids, leftovers
+            "action=delete remove_series={} delete_files={} failed_ids={:?} removed_with_leftovers={}",
+            req.remove_series, req.delete_files, failed_ids, leftovers
         ),
     )
     .await;
@@ -296,6 +504,71 @@ impl DeleteFailure {
             reason,
             removed: false,
         }
+    }
+}
+
+/// The worker for a series that stays ("Delete files" without "Remove
+/// from Ryokan"): its downloads are removed from their clients, its
+/// folder goes the way the recycle-bin setting says, its live grabs are
+/// marked removed and its episode tags cleared, so every episode reads
+/// as missing again. Monitoring is left as it is: a monitored episode
+/// is wanted again, as it is after a single episode's file is deleted.
+/// A cleanup that left something behind is a failure with its reason;
+/// the tags are cleared all the same, since the folder is what decides
+/// whether an episode is here.
+async fn delete_one_series_files(
+    state: &AppState,
+    series_id: i64,
+    media_root: Option<&str>,
+    recycle_bin_path: &str,
+) -> Result<(), DeleteFailure> {
+    let tracked = series::get_by_id(&state.db, series_id)
+        .await
+        .map_err(|e| DeleteFailure::kept(format!("lookup: {e}")))?
+        .ok_or_else(|| DeleteFailure::kept("Series not found".to_string()))?;
+    let report = super::cleanup::cleanup_series_files_keeping_series(
+        state,
+        series_id,
+        &tracked.folder_name,
+        &tracked.title,
+        media_root,
+        recycle_bin_path,
+    )
+    .await
+    .map_err(DeleteFailure::kept)?;
+
+    // The tags go only when the folder did (recycled, removed, or
+    // already missing). A folder that was kept (another series shares
+    // it, the path guard refused it, the delete failed) still holds
+    // the files, and their tags are what says so.
+    if matches!(report.folder_status, "recycled" | "removed" | "missing") {
+        let tagged: Vec<i32> = crate::models::episode_tags::get_for_series(&state.db, series_id)
+            .await
+            .map(|tags| tags.into_keys().collect())
+            .map_err(|e| DeleteFailure::kept(format!("read episode tags: {e}")))?;
+        // The grab history is marked removed and the unpinned tags go.
+        if let Err(e) =
+            crate::models::episode_tags::clear_tags_for_removal(&state.db, series_id, &tagged).await
+        {
+            return Err(DeleteFailure::kept(format!("clear episode tags: {e}")));
+        }
+        // That helper is for a download that went away, so it leaves a
+        // pinned row's state alone: the file may still be on disk. Here
+        // the file is gone, and a pinned episode left `completed` kept
+        // reading as on disk. `clear_episode_tag` is what deleting one
+        // episode's file uses, and it resets the pinned row too.
+        for episode in tagged {
+            if let Err(e) =
+                crate::models::episode_tags::clear_episode_tag(&state.db, series_id, episode).await
+            {
+                return Err(DeleteFailure::kept(format!("clear episode tags: {e}")));
+            }
+        }
+    }
+    if report.is_clean() {
+        Ok(())
+    } else {
+        Err(DeleteFailure::kept(report.partial_failure_reason()))
     }
 }
 
@@ -524,6 +797,7 @@ mod tests {
         let req = BulkDeleteRequest {
             series_ids: vec![a, b],
             delete_files: false,
+            remove_series: true,
             add_exclusion: false,
         };
         let state = crate::test_support::build_test_app_state(pool.clone(), None);
@@ -547,6 +821,7 @@ mod tests {
         let req = BulkDeleteRequest {
             series_ids: vec![],
             delete_files: false,
+            remove_series: true,
             add_exclusion: false,
         };
         let state = crate::test_support::build_test_app_state(pool, None);
@@ -567,6 +842,213 @@ mod tests {
         crate::models::config::save_config(db, &cfg)
             .await
             .expect("save config");
+    }
+
+    /// "Delete files" without "Remove from Ryokan": the folder and the
+    /// downloads go, the series stays, its episodes read as missing
+    /// again, and its grab history is kept, the blocklist with it.
+    #[tokio::test]
+    async fn bulk_delete_files_only_keeps_the_series_and_its_blocklist() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let media_root = tmp.path().join("media");
+        let folder = media_root.join("Show");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Show - S01E01.mkv"), b"video").unwrap();
+
+        let pool = in_memory_pool().await;
+        let series_id = insert_series(&pool, 1001, "Show").await;
+        sqlx::query("UPDATE series SET folder_name = 'Show' WHERE id = ?")
+            .bind(series_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // No hash on either grab (as for usenet), so no download client
+        // has to be asked.
+        for state in ["imported", "failed"] {
+            sqlx::query(
+                "INSERT INTO grabbed_torrents (series_id, hash, torrent_name, episode_numbers, state) \
+                 VALUES (?, '', ?, '[1]', ?)",
+            )
+            .bind(series_id)
+            .bind(format!("[Group] Show - 01 ({state})"))
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        crate::models::episode_tags::record_grab(
+            &pool,
+            series_id,
+            1,
+            &crate::services::source::ClassificationResult::unknown(),
+            "[Group] Show - 01",
+            "Group",
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        // A second episode whose quality is pinned. A download going
+        // away leaves such a row alone; a file going away must not, or
+        // the episode keeps reading as on disk.
+        crate::models::episode_tags::record_grab(
+            &pool,
+            series_id,
+            2,
+            &crate::services::source::ClassificationResult::unknown(),
+            "[Group] Show - 02",
+            "Group",
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE episode_quality_tags SET manual_override = 1, state = 'completed' \
+             WHERE series_id = ? AND episode_number = 2",
+        )
+        .bind(series_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        save_media_root(&pool, media_root.to_str().unwrap()).await;
+        let state = crate::test_support::build_test_app_state(pool.clone(), None);
+
+        let req = BulkDeleteRequest {
+            series_ids: vec![series_id],
+            delete_files: true,
+            remove_series: false,
+            // Asked for, and ignored: nothing is removed from the
+            // library, so there is nothing to keep off the sync.
+            add_exclusion: true,
+        };
+        let Json(outcome) = bulk_delete(axum::extract::State(state), Json(req)).await;
+        assert_eq!(
+            outcome.succeeded,
+            vec![series_id],
+            "{:?}",
+            outcome.failed.len()
+        );
+        assert!(outcome.failed.is_empty());
+
+        assert!(!folder.exists(), "the series folder is gone");
+        assert!(media_root.exists());
+        let series_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series WHERE id = ?")
+            .bind(series_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(series_rows, 1, "the series stays in the library");
+        let mut states: Vec<String> = sqlx::query_scalar(
+            "SELECT state FROM grabbed_torrents WHERE series_id = ? ORDER BY id",
+        )
+        .bind(series_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        states.sort();
+        assert_eq!(
+            states,
+            vec!["failed".to_string(), "removed".to_string()],
+            "the imported grab is marked removed and the blocklist row is kept"
+        );
+        let rows: Vec<(i32, i64, String)> = sqlx::query_as(
+            "SELECT episode_number, COALESCE(manual_override, 0), COALESCE(state, '') \
+             FROM episode_quality_tags WHERE series_id = ?",
+        )
+        .bind(series_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![(2, 1, String::new())],
+            "the unpinned tag is gone, and the pinned one keeps its pin and loses its \
+             `completed`, so both episodes read as missing again"
+        );
+        let exclusions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM external_sync_exclusions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(exclusions, 0);
+    }
+
+    /// Refresh selected is a background job: the answer comes at once,
+    /// and the outcome is the terminal event on the progress id. A
+    /// series that is not there is a failure with a reason, never a
+    /// silent success; an empty list is refused; and a second one
+    /// while the first runs is turned away. (The fetch itself is
+    /// `metadata_sync`'s, covered by tests/metadata_sync_e2e.rs.)
+    #[tokio::test]
+    async fn bulk_refresh_runs_in_the_background_and_reports_on_its_progress_id() {
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        let pool = in_memory_pool().await;
+        let state = crate::test_support::build_test_app_state(pool.clone(), None);
+        let call = |ids: Vec<i64>, progress_id: Option<&str>| {
+            bulk_refresh(
+                axum::extract::State(state.clone()),
+                Query(BulkRefreshQuery {
+                    progress_id: progress_id.map(str::to_string),
+                }),
+                Json(BulkRefreshRequest { series_ids: ids }),
+            )
+        };
+
+        assert_eq!(call(vec![], None).await.status(), StatusCode::BAD_REQUEST);
+        {
+            let _held = BULK_REFRESH_LOCK.lock().await;
+            assert_eq!(call(vec![4242], None).await.status(), StatusCode::CONFLICT);
+        }
+
+        let resp = call(vec![4242, 4242], Some("bulkrefreshtest01")).await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let mut terminal = None;
+        for _ in 0..500 {
+            if let Some(poll) = state.progress.poll("bulkrefreshtest01", 0).await
+                && let Some(ev) = poll.events.iter().find(|e| e.terminal)
+            {
+                terminal = Some((ev.kind.clone(), ev.title.clone(), ev.body.clone()));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (kind, title, body) = terminal.expect("the job ends with a terminal event");
+        assert_eq!(kind, "error");
+        assert_eq!(
+            title, "0 refreshed, 1 failed",
+            "a repeated id is handled once"
+        );
+        assert!(
+            body.as_deref()
+                .unwrap_or_default()
+                .contains("Series not found"),
+            "{body:?}"
+        );
+        // The job is over: the next one is taken.
+        let _free = BULK_REFRESH_LOCK.lock().await;
+    }
+
+    /// Neither box ticked asks for nothing.
+    #[tokio::test]
+    async fn bulk_delete_with_nothing_chosen_does_nothing() {
+        let pool = in_memory_pool().await;
+        let series_id = insert_series(&pool, 1001, "Show").await;
+        let state = crate::test_support::build_test_app_state(pool.clone(), None);
+        let req = BulkDeleteRequest {
+            series_ids: vec![series_id],
+            delete_files: false,
+            remove_series: false,
+            add_exclusion: false,
+        };
+        let Json(outcome) = bulk_delete(axum::extract::State(state), Json(req)).await;
+        assert!(outcome.succeeded.is_empty() && outcome.failed.is_empty());
+        let series_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series WHERE id = ?")
+            .bind(series_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(series_rows, 1);
     }
 
     /// CVE-shape: pin the `series_canon.starts_with(&media_root_canon)`
@@ -605,6 +1087,7 @@ mod tests {
         let req = BulkDeleteRequest {
             series_ids: vec![series_id],
             delete_files: true,
+            remove_series: true,
             add_exclusion: false,
         };
         let Json(outcome) = bulk_delete(axum::extract::State(state), Json(req)).await;
@@ -668,6 +1151,7 @@ mod tests {
         let req = BulkDeleteRequest {
             series_ids: vec![series_id],
             delete_files: true,
+            remove_series: true,
             add_exclusion: true,
         };
         let Json(outcome) = bulk_delete(axum::extract::State(state), Json(req)).await;
@@ -706,6 +1190,7 @@ mod tests {
         let req = BulkDeleteRequest {
             series_ids: vec![series_id, series_id],
             delete_files: true,
+            remove_series: true,
             add_exclusion: false,
         };
         let Json(outcome) = bulk_delete(axum::extract::State(state), Json(req)).await;
@@ -817,6 +1302,7 @@ mod tests {
         let req = BulkDeleteRequest {
             series_ids: vec![series_id],
             delete_files: true,
+            remove_series: true,
             add_exclusion: false,
         };
         let Json(_outcome) = bulk_delete(axum::extract::State(state), Json(req)).await;

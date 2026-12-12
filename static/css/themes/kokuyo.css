@@ -1,0 +1,37 @@
+/* Kokuyo: warm paper, named for the notebooks. A cream page with
+   lighter cards, brown ink, and a burnt sienna where the default theme
+   has its violet. The palette is earthier than Light's for the same
+   reason: a cool green or blue looks pasted onto a warm ground. */
+:root {
+    color-scheme: light;
+
+    --bg: #f3ecdc;
+    --bg-card: #faf5e9;
+    --bg-elevated: #ebe2cd;
+    --border: #ddd1b8;
+    --border-accent: #c7b896;
+
+    --text: #4b4237;
+    --text-bright: #2a241c;
+    --text-dim: #685c4d;
+
+    --accent: #904924;
+    --accent-hover: #7a3c1c;
+
+    --green: #48651d;
+    --blue: #2e6280;
+    --red: #a63528;
+    --red-hover: #8c2b20;
+    --orange: #865016;
+    --yellow: #765810;
+    --lavender: #6f4f91;
+
+    --signal-continuing: #3f86c9;
+    --signal-ended: #5a9e2f;
+    --signal-missing: #d1493b;
+    --signal-unmonitored: #d98e1f;
+    --signal-downloading: #8b5fc7;
+
+    --shadow-color: #5c4a2e;
+    --scrim-color: #2a2118;
+}

@@ -18,6 +18,10 @@ When adding new release sources: add an `Indexer` impl. Don't refactor Nyaa.
 - **`tvsearch` with `cat=5070&q=<title>` is the right anime path.** `season`/`ep` params don't translate cleanly because anime trackers key on absolute episode numbers in titles, so `SearchQuery` deliberately omits them.
 - **The RSS poll asks for the library's categories** (`rss_categories`: the union of `search_categories` over every tracked series, so `2000` once a film is tracked and `6000` once an adult title is), passed to `fetch_indexer_rss` and resolved by the client like a search's (row override wins, else narrowed to the caps). It used to send an empty list, which the client reads as `5070` alone, so a Movies- or XXX-filed release never reached RSS on an indexer that carries all three. The Settings test buttons fetch the same set (`rss_categories_for_library`).
 
+## Failed searches
+
+`fan_out_search` is the one place a search reaches the indexers, and the collectors that call it keep only the hits. Each indexer whose search failed is therefore stamped in `LAST_SEARCH_FAILURES` (by id, with the time and the error), and `search_failures_since(started, indexers)` lists those of the given indexers that failed since. The interactive searches read it to tell an outage from an empty result and to keep the outage's empty list out of their cache (root `AGENTS.md`, "Process-wide global state"). A test that makes an indexer fail gives it an id of its own, as the cooldown tests do.
+
 ## Constants
 
 - `TORZNAB_CAT_ANIME = 5070`
@@ -39,6 +43,12 @@ The Nyaa-description-body signal is unavailable here; classification degrades to
 ## `IndexerCache` on `AppState`
 
 `Arc<RwLock<Arc<Vec<Arc<dyn Indexer>>>>>` — same swap-on-write shape as `CompiledCfCache`. Rebuilt by Settings → Indexers add/edit/delete handlers. The inner `Arc<Vec<_>>` is cheap-cloned out under read lock so the search hot path runs lock-free; this avoids rebuilding `reqwest::Client` instances per fan-out.
+
+## What only a torrent has
+
+`min_seeders`, `seed_ratio`, `seed_time_minutes` and `is_private_tracker` mean nothing for a newznab row, and the indexer dialog hides their rows while the type is newznab (`data-indexer-torrent-only`; the fields are still posted). `apply_min_seeders` therefore skips a newznab row: a usenet item has no seeders attribute and parses as 0, and a blank field saves as 1, so any floor dropped every result. `priority` is not a search order or a score: when two indexers list the same release (`dedup`), the lower number's copy is kept.
+
+**`is_private_tracker` is asked through `indexers::private_tracker_ids`, by every automatic upgrade path**: the daily upgrade search, the series and Wanted searches' upgrade targets (`UpgradeContext.allow_pt_upgrades` in the search handler) and RSS (`UpgradeGate.private_tracker_blocked`). Each skips a find from a private tracker unless the series has `allow_pt_upgrades` (`UpgradeRejection::PrivateTracker`); the chosen release is judged, with no fall-back to the next one. Only the daily search asked until 2026-12. A missing episode's first grab and anything picked by hand are not upgrades and are never asked about.
 
 ## Per-indexer download client pin
 

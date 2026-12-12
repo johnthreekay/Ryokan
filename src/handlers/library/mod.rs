@@ -13,91 +13,111 @@ pub mod pages;
 pub mod reconcile;
 pub mod recycle;
 pub mod search;
+pub mod shell;
 
-/// Per-card completeness summary for the library grid's status bar.
-/// Answers exactly one question — "do I have what's aired?" — in
-/// three states, reusing the episode table's color vocabulary
-/// (green complete / red missing-and-actionable / accent in-flight).
-/// Airing status deliberately isn't encoded here: the card's
-/// RELEASING/FINISHED text chip already carries it.
+/// Per-card summary for the library grid's bar, which holds the
+/// episode count ("7 / 8") on a color that follows Sonarr's key, so
+/// the cards read the way a Sonarr user expects:
+///
+/// - `continuing`: every aired episode is here and the series is
+///   still airing (blue). Also a series with nothing aired yet.
+/// - `ended`: every episode is here and the series has finished
+///   (green).
+/// - `missing`: an aired episode that is monitored is missing (red).
+///   The Wanted page lists the same episodes.
+/// - `missing-unmonitored`: aired episodes are missing and none of
+///   them is monitored (orange).
+/// - `downloading`: at least one episode is in flight (purple).
+///
+/// The bar's tooltip (`label`) spells the state out, and the key at
+/// the foot of the page (`#library-key` in `index.html`) names each
+/// color in the same words.
 #[derive(Debug, Clone, Default)]
 pub struct CardProgress {
-    /// `complete` | `missing` | `downloading` | `idle` (nothing
-    /// aired yet, or the series has no episode data at all).
+    /// One of the five states above; the bar's CSS class suffix.
     pub state: String,
     /// Distinct episodes on disk or with a completed grab tag.
     pub downloaded: i64,
-    /// Episodes aired so far (cached air dates <= today), falling
-    /// back to the total episode count when no air dates are cached
-    /// (honest fallback for Jikan-added series with sparse data).
+    /// Episodes aired so far: `local_metadata::aired_bound` (every
+    /// episode of an ended series; otherwise the cached air dates and
+    /// the airing schedule, or the total when neither says anything).
     pub aired: i64,
     /// Fill percentage, `downloaded / aired` clamped to 0..=100.
     pub pct: i64,
-    /// False when `monitor_mode == "none"` — the bar renders dimmed:
-    /// "I'm ignoring this" is a modifier, not a fourth color.
-    pub monitored: bool,
-    /// Pre-built tooltip text for the bar.
+    /// An aired, monitored episode is not here. What the Filter menu's
+    /// "Missing episodes" keeps, whatever color the bar is (a series
+    /// with a download in flight is purple and can still be missing
+    /// others).
+    pub missing: bool,
+    /// Tooltip text for the bar: the state in words, with the counts.
     pub label: String,
+}
+
+/// One row of the library toolbar's Sort or Filter menu: a link to the
+/// library with that choice applied and every other choice kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuLink {
+    pub label: String,
+    pub href: String,
+    /// The choice in force now.
+    pub active: bool,
+    /// Dim text at the row's right edge: the direction a sort is in, or
+    /// how many series a list holds.
+    pub hint: String,
 }
 
 #[derive(Template)]
 #[template(path = "index.html")]
 struct IndexTemplate {
     page: String,
-    /// One entry per rendered card: the series plus its completeness
-    /// summary. Tupled (rather than a wrapper struct) so the card
-    /// template's dense `s.*` field references stay untouched.
+    /// One entry per rendered card: the series plus its bar summary.
+    /// Tupled (rather than a wrapper struct) so the card template's
+    /// dense `s.*` field references stay untouched.
     cards: Vec<(series::Series, CardProgress)>,
     title_language: String,
-    /// #62 — the linked external account's `score_format`,
-    /// used by `Series::user_score_display(...)` to render per-row
-    /// "You: X" badges. Empty string when no account is linked, in
-    /// which case `user_score_display` always returns `None` and
-    /// the template renders no badge.
-    score_format: String,
-    /// #62 — AL custom-list names with member counts, across the
-    /// whole library. Powers the scope-chip row under the title.
-    /// Empty when no memberships have synced yet, in which case the
-    /// template hides the chip row's list entries (the "All" chip
-    /// alone would be noise).
-    list_counts: Vec<(String, i64)>,
-    /// Currently-active filter value from `?list=<name>`. Empty
-    /// means "no filter, show everything." The handler has already
-    /// applied the filter to `library`; this field drives which
-    /// chip renders as active.
-    custom_list_filter: String,
-    /// Currently-active library search query from `?search=<text>`.
-    /// Echoed back so the input's `value` persists across
-    /// navigations.
+    /// The Sort menu: one row per key. The active key's row links to
+    /// the opposite direction, so picking it again flips the order.
+    sort_links: Vec<MenuLink>,
+    /// The linked account's score format while the grid is sorted by
+    /// "My score", empty under any other sort. A card then shows the
+    /// score it is ordered by (`Series::user_score_display`) on a line
+    /// under its title; a grid ordered by a value no card showed read
+    /// as a random order. Under the other sorts the cards stay bare.
+    card_score_format: String,
+    /// The Filter menu's first group: All, then Sonarr's basic set.
+    filter_links: Vec<MenuLink>,
+    /// The Filter menu's second group: the synced custom lists (#62).
+    /// Empty until a list has synced, and the group is left out.
+    list_links: Vec<MenuLink>,
+    /// Text from `?search=` (the top bar box's Enter). The Filter menu
+    /// shows it with a link that drops it, since no box on this page
+    /// holds it any more.
     search_query: String,
-    /// Canonical sort value (`recent` / `oldest` / `title_asc` /
-    /// `title_desc` / `score` / `score_asc`). The handler has
-    /// already applied it to `library`; chips carry it through
-    /// their hrefs so switching scope keeps the ordering.
-    sort_value: String,
-    /// Sort UI decomposition of `sort_value`: which key the select
-    /// shows (`recent` / `title` / `score`)...
-    sort_key: String,
-    /// ...and whether the direction toggle points descending. The
-    /// key+direction pair recomposes to the canonical value in
-    /// static/js/index.js (librarySortNavigate).
-    sort_desc: bool,
-    /// Whole-library size, computed before any filter is applied —
-    /// the identity row describes the collection, not the current
-    /// view (chips carry the per-scope counts).
-    total_count: usize,
-    /// How many of those are currently airing (AL `RELEASING` /
-    /// MAL `CURRENTLY_AIRING`). Renders as "· N airing" next to the
-    /// total; hidden at zero.
-    airing_count: usize,
+    /// The library with the search dropped and everything else kept.
+    search_clear_href: String,
+    /// Active `?list=` value, for the empty state's wording.
+    custom_list_filter: String,
+    /// The active status filter's label, or empty for All.
+    filter_label: String,
+    /// A filter, list or search is narrowing the grid: the Filter
+    /// button shows it, and an empty grid offers to clear them.
+    filtered: bool,
+    /// The library with every filter dropped and the sort kept.
+    clear_href: String,
     /// Recycle bin configured (#123): switches the bulk-delete modal's
     /// "cannot be undone" copy to "moves to the recycle bin".
     recycle_enabled: bool,
-    /// Entries currently in the bin (cached a minute). The toolbar's
-    /// bin control renders only when this is non-zero, with the count as
-    /// a badge, so the control exists exactly when there is something to
-    /// get back.
+    /// Entries in the bin (cached a minute), shown as a count on the
+    /// sidebar's Recycle Bin entry while this page is open, so a
+    /// delete leaves a sign of where the files went. Zero shows
+    /// nothing.
     recycle_count: u64,
+    /// The bulk monitor dialog's rows (`monitor_picker_choices`).
+    monitor_choices: Vec<crate::models::monitoring::MonitorChoice>,
+    /// The sort and status filter in force, for the top bar search
+    /// form's hidden inputs: a search from the library keeps them.
+    sort_value: String,
+    status_filter: String,
 }
 
 /// Issue #219 — an adult title (AniList `isAdult`) can only be found
@@ -177,9 +197,10 @@ struct SeriesTemplate {
     /// instead of "cannot be undone."
     recycle_enabled: bool,
     /// Raw `monitor_mode` (`all` / `future` / `missing` / `existing` /
-    /// `none`). Distinct from `monitor_mode_select_value` which encodes
-    /// the dropdown's display state (the latter says `"sync"` when the
-    /// series is following AL/MAL with no manual override).
+    /// `future_seasons` / `none`). Distinct from
+    /// `monitor_mode_select_value` which encodes the dropdown's display
+    /// state (the latter says `"sync"` when the series is following
+    /// AL/MAL with no manual override).
     #[allow(dead_code)]
     monitor_mode: String,
     /// #62 — `true` when the user has manually pinned monitor_mode
@@ -187,19 +208,27 @@ struct SeriesTemplate {
     /// a small "pinned" hint next to the dropdown.
     monitor_mode_manual_override: bool,
     /// #62 — `true` when an external account is linked AND this
-    /// series carries a `synced_from_external_account_id`. Gates the
-    /// "Sync from AL/MAL" dropdown option; for manually-added series
-    /// not on the user's list, the option doesn't make sense.
+    /// series carries a `synced_from_external_account_id`: the series
+    /// came from the watch-list sync. Gates the menu's "pinned" note
+    /// and the remove dialog's exclusion box. The "Sync from AL/MAL"
+    /// row itself is offered whenever an account is linked.
     can_sync_from_external_account: bool,
     /// "AniList" or "MyAnimeList" — used in the dropdown option label
     /// so the user sees provider-specific copy. Empty when no account
     /// is linked.
     sync_provider_label: String,
     /// #62 — value the dropdown should treat as "selected" so
-    /// only one option highlights. Equals `"sync"` when the series
-    /// is following the external account (sync-tracked + override
-    /// cleared); otherwise equals `monitor_mode`.
+    /// only one option highlights. Equals `"sync"` when an account is
+    /// linked and no manual mode is pinned (the series follows the
+    /// list); otherwise equals `monitor_mode`.
     monitor_mode_select_value: String,
+    /// The Episode monitoring menu's rows
+    /// (`models::monitoring::picker_choices`).
+    monitor_choices: Vec<crate::models::monitoring::MonitorChoice>,
+    /// True when some series in the library is set to Future Seasons.
+    /// The remove dialog then offers its exclusion box for any series,
+    /// since a removed sequel would otherwise be added back.
+    future_seasons_in_use: bool,
     /// #62 — pre-rendered "You: X" badge for the detail page,
     /// formatted per the linked account's `score_format`. `None`
     /// when no account is linked, the user hasn't rated this
@@ -233,6 +262,9 @@ struct SeriesTemplate {
     restrict_to_uploader: String,
     /// Alternate titles the user added for this series, one per line.
     alternate_titles: String,
+    /// #330 — The series' own release group filter, comma separated.
+    /// Empty means "use the global filter".
+    only_groups: String,
     /// #303 — The stored episode numbering choice (empty for automatic,
     /// `anilist`, `absolute`) and the line explaining what it reads.
     episode_numbering: String,
@@ -244,6 +276,10 @@ struct SeriesTemplate {
     /// can see what the per-series field will inherit when left blank.
     default_custom_query_tokens: String,
     default_restrict_to_uploader: String,
+    /// #330 — The global allowed groups a blank `only_groups` falls back
+    /// to (the strict Preferred Group list); empty when any group is
+    /// allowed.
+    default_only_groups: String,
     /// Whether post-processing (file move + rename + NFO) is enabled in
     /// config. Rendered into the page as a JS global so the episode-row
     /// poller knows whether to show "Importing…" between a 100%-download
@@ -369,28 +405,183 @@ pub struct AnilistSearchQuery {
     /// AL-first with MAL only on AL failure.
     #[serde(default)]
     pub source: Option<String>,
-    /// Title-language hint for the HTMX partial response. The browser
-    /// reads `localStorage.titleLanguage` (set by the title-switcher) and
-    /// forwards it via `hx-vals` so the server-rendered card picks the
-    /// same title the rest of the page is using; `None` falls back to
-    /// the config-level `title_language`. Ignored on the JSON path.
+    /// The title language the HTMX partial's cards are written in:
+    /// `english`, `romaji` or `native`. Absent, or anything else, is the
+    /// saved `title_language`, which Add New always relies on (it sent
+    /// the browser's own copy, empty unless Settings had been touched
+    /// in that browser, and an empty one gave English cards under a
+    /// Romaji dialog). Ignored on the JSON path.
     #[serde(default)]
     pub lang: Option<String>,
 }
 
+/// The rows of a monitor picker for the account that is linked now:
+/// the sync row names the provider, or is disabled with none linked.
+/// For the pages that have no account at hand (the library, Add New);
+/// the series page builds its own from the account it already read.
+pub(crate) async fn monitor_picker_choices(
+    db: &sqlx::SqlitePool,
+) -> Vec<crate::models::monitoring::MonitorChoice> {
+    use crate::models::external_accounts;
+    let provider = external_accounts::get_current(db)
+        .await
+        .ok()
+        .flatten()
+        .map(|account| account.provider);
+    let name = match provider.as_deref() {
+        Some(external_accounts::PROVIDER_ANILIST) => Some("AniList"),
+        Some(external_accounts::PROVIDER_MAL) => Some("MyAnimeList"),
+        _ => None,
+    };
+    crate::models::monitoring::picker_choices(name)
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct LibraryContainsQuery {
+    /// The AniList id to look for. At least one of the two ids.
+    #[serde(default)]
+    pub anilist_id: Option<i64>,
+    /// The MyAnimeList id to look for. Beside `anilist_id` it also
+    /// finds the series when the library holds it under MyAnimeList
+    /// alone.
+    #[serde(default)]
+    pub mal_id: Option<i64>,
+}
+
+/// Whether the library holds a series, as `GET /api/library/contains`
+/// answers. Both outcomes are a 200: a 404 would read the same as a
+/// Ryokan too old to have the route, and the caller would add again.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct LibraryContains {
+    pub in_library: bool,
+    /// The series' library id, the one `/series/{id}` and
+    /// `/api/series/{id}` take. Null when it isn't in the library.
+    pub id: Option<i64>,
+    /// The series' AniList id when it is in the library (null for one
+    /// held under MyAnimeList alone), else the id that was asked about.
+    pub anilist_id: Option<i64>,
+    /// The series' MyAnimeList id when it is in the library and has
+    /// one, else the id that was asked about.
+    pub mal_id: Option<i64>,
+    /// The title the library holds it under. Null when it isn't in
+    /// the library.
+    pub title: Option<String>,
+}
+
+/// The two bodies `POST /api/library/add` takes.
+pub(crate) enum AddBody<'a> {
+    /// The series' details came along, as the Add New page sends them.
+    Details(series::SeriesCore<'a>),
+    /// Only an id: Ryokan looks the entry up (`library_add::look_up`).
+    ById {
+        anilist_id: Option<i64>,
+        mal_id: Option<i64>,
+    },
+}
+
+/// Either the series' details (the Add New page: `anilist_id` and the
+/// seven text fields, all of them) or an id alone (`anilist_id`,
+/// `mal_id`, or both), which Ryokan looks up itself.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct AddSeriesForm {
-    anilist_id: i64,
+    /// The AniList id. With the details it may be the Add New page's
+    /// id for a MyAnimeList result (`-mal_id`); alone it is an AniList
+    /// id.
+    #[serde(default)]
+    anilist_id: Option<i64>,
+    /// The MyAnimeList id. Alone, the series is added by it.
+    #[serde(default)]
     mal_id: Option<i64>,
-    title: String,
-    title_romaji: String,
-    title_english: String,
-    title_native: String,
-    cover_url: String,
-    format: String,
-    status: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    title_romaji: Option<String>,
+    #[serde(default)]
+    title_english: Option<String>,
+    #[serde(default)]
+    title_native: Option<String>,
+    #[serde(default)]
+    cover_url: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
     episodes: Option<i32>,
+    #[serde(default)]
     season_year: Option<i32>,
+    /// What the Add New dialog's monitor picker chose: a mode slug or
+    /// `sync` (`models::monitoring::picker_choices`). Left out (the
+    /// series page's own Add button, API callers), a new series gets
+    /// `series::default_monitor_mode`.
+    #[serde(default)]
+    monitor_mode: Option<String>,
+}
+
+impl AddSeriesForm {
+    /// Which of the two bodies this is. The details are all or none: a
+    /// body with some of them used to be refused for the missing field,
+    /// and stored as sent it would leave a series with a blank title
+    /// or format and a folder named from it.
+    pub(crate) fn body(&self) -> Result<AddBody<'_>, String> {
+        let details = [
+            &self.title,
+            &self.title_romaji,
+            &self.title_english,
+            &self.title_native,
+            &self.cover_url,
+            &self.format,
+            &self.status,
+        ];
+        if details.iter().all(|field| field.is_none()) {
+            return Ok(AddBody::ById {
+                anilist_id: self.anilist_id,
+                mal_id: self.mal_id,
+            });
+        }
+        let (
+            Some(anilist_id),
+            Some(title),
+            Some(title_romaji),
+            Some(title_english),
+            Some(title_native),
+            Some(cover_url),
+            Some(format),
+            Some(status),
+        ) = (
+            self.anilist_id,
+            &self.title,
+            &self.title_romaji,
+            &self.title_english,
+            &self.title_native,
+            &self.cover_url,
+            &self.format,
+            &self.status,
+        )
+        else {
+            return Err(
+                "Send anilist_id with title, title_romaji, title_english, title_native, cover_url, format and status, or leave all seven out and Ryokan looks the series up by anilist_id or mal_id."
+                    .to_string(),
+            );
+        };
+        Ok(AddBody::Details(series::SeriesCore {
+            anilist_id,
+            mal_id: self.mal_id,
+            title,
+            title_romaji,
+            title_english,
+            title_native,
+            cover_url,
+            format,
+            status,
+            episodes: self.episodes,
+            season_year: self.season_year,
+            // The search result card carries no end date. The metadata
+            // fetch that follows an add fills it in
+            // (`refresh_core_metadata`).
+            end_year: None,
+        }))
+    }
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -413,6 +604,12 @@ pub struct RemoveSeriesForm {
 pub struct SetFolderForm {
     series_id: i64,
     folder_name: String,
+}
+
+/// The series page's Refresh and scan button.
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct RefreshSeriesForm {
+    series_id: i64,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -459,11 +656,29 @@ pub struct SetSearchOverridesForm {
     /// Alternate titles, one per line. Empty string clears.
     #[serde(default)]
     alternate_titles: String,
+    /// #330 — Only grab from these groups, comma separated. Empty string
+    /// clears, and the series uses the global group filter. Absent leaves
+    /// the stored list as it is: a post from a page or script that does
+    /// not know the field must not open the series to every group.
+    #[serde(default)]
+    only_groups: Option<String>,
     /// #303 — Episode numbering: empty for automatic, `anilist`, or
     /// `absolute` (`numbering::NumberingSetting`). Absent leaves the
     /// stored choice as it is; an unknown value saves as automatic.
     #[serde(default)]
     episode_numbering: Option<String>,
+    /// The Edit dialog's two upgrade boxes, saved with the rest of the
+    /// form. An unticked box posts nothing, so `upgrades` (any value)
+    /// says the boxes were in the form: without it both flags are left
+    /// as they are, as for any caller that does not know them.
+    #[serde(default)]
+    upgrades: Option<String>,
+    /// Ticked: replace an episode when a better release appears.
+    #[serde(default)]
+    allow_upgrades: Option<String>,
+    /// Ticked: an upgrade may come from a private tracker.
+    #[serde(default)]
+    allow_pt_upgrades: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

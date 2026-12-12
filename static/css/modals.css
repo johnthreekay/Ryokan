@@ -3,7 +3,7 @@
 .modal-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0,0,0,0.7);
+    background: color-mix(in srgb, var(--scrim-color) 70%, transparent);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -11,16 +11,45 @@
     padding: 24px;
 }
 
+/* A dialog is one of three widths, and each grows with the window
+   between two stops, so a dialog is a fair share of a large screen
+   and not a fixed box that looks smaller the larger the screen is
+   (the questions were 420px on any window, the owner: "they just
+   look... so tiny"). The idea is Sonarr's, whose question dialogs are
+   720px; the sizes are ours. The default is the middle one, for a
+   form. `.modal-sm` is for a question or a form of a field or two,
+   `.modal-lg` for an editor. A dialog that holds a table of releases
+   or files sizes itself (`.modal-ep`, `.grab-picker-modal`). No
+   template writes a pixel width: `ui::modal` takes the class.
+
+   The box never passes the room the backdrop leaves it (`width:
+   100%`), and a phone gets the full-screen sheet further down. */
 .modal {
     background: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     width: 100%;
-    max-width: 600px;
-    max-height: 80vh;
+    max-width: clamp(600px, 50vw, 820px);
+    max-height: 90vh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
+}
+
+.modal-sm {
+    max-width: clamp(520px, 44vw, 680px);
+}
+
+.modal-lg {
+    max-width: clamp(720px, 62vw, 960px);
+}
+
+/* The dialog controller (base.js) moves focus onto the box when a
+   dialog opens, so the keyboard starts inside it. The box is not a
+   control: it takes the focus without drawing a ring around the whole
+   dialog. */
+.modal:focus {
+    outline: none;
 }
 
 .modal-header {
@@ -56,6 +85,45 @@
     flex: 1;
 }
 
+/* Every dialog has the same padding. A small one (a question, a
+   short form, a result to copy) used to be tighter than a full one,
+   in its body and its footer, which made the smallest dialogs smaller
+   still. */
+.modal-footer-end {
+    justify-content: flex-end;
+}
+
+/* What a dialog says when that is the whole of it (a question, a
+   notice, a prompt, "nothing to choose from yet"): the page's own
+   text size and color. It was a hint (13px, dimmed), which is for a
+   line under a field, not for the one thing the dialog is there to
+   say. `-lines` is for one a script fills in, whose text may carry
+   line breaks of its own. */
+.modal-message {
+    margin: 0;
+    color: var(--text);
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+
+.modal-message-lines {
+    white-space: pre-wrap;
+}
+
+/* The tick boxes a question can carry under its text ("Also delete
+   downloaded files"). Gone when there are none, so a plain question
+   has no gap under it. */
+.modal-extras {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 16px;
+}
+
+.modal-extras:empty {
+    display: none;
+}
+
 @media (max-width: 640px) {
     .modal-backdrop {
         padding: 0;
@@ -68,39 +136,139 @@
         border-radius: 0;
         border: none;
     }
+    /* The sheet is the whole screen, so its body takes what the header
+       and footer leave. A body with a height of its own (the series
+       page's Edit) stopped short and left a strip of empty sheet under
+       the footer. */
+    .modal .modal-body {
+        max-height: none;
+    }
 }
 
+/* Toasts: what just happened, or is happening, said for a few
+   seconds.
+
+   Where the sidebar is docked (above 900px) they sit inside it, at its
+   foot, the newest lowest, as wide as its entries: Sonarr's place for
+   them, and the one spot on the page nothing else uses. A toast there
+   is a compact card (further down). They were floating at the top
+   right, over a page toolbar's buttons, and then at the bottom left
+   half over the sidebar and half over the page (the owner: "a little
+   awkward").
+
+   Without a docked sidebar there is no such spot, so the stack floats
+   under the page toolbar: at the right on a tablet, across the screen
+   on a phone. Not at the bottom there: that is a dialog's Save and
+   Cancel and the library's selection bar. It hung from the top bar,
+   over the page toolbar, so a toast covered Settings' Save, Wanted's
+   Search all and the Calendar's arrows for as long as it was up, and
+   an error is up until it is dismissed. */
 .ryokan-toast-stack {
+    --toast-shift: -10px;
     position: fixed;
-    top: 72px;
-    right: 24px;
+    /* The toolbar's drawn height when base.js has measured it. */
+    top: calc(var(--topbar-h) + var(--toolbar-now, var(--page-toolbar-h)) + 8px);
+    right: 12px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
+    width: 360px;
+    max-width: calc(100vw - 24px);
     z-index: 1100;
     pointer-events: none;
-    max-width: calc(100vw - 48px);
-    /* Never taller than the room under the top bar: a run of toasts
-       (eight on a phone was 1,500px) put the lower ones and their
-       close buttons below the screen with no way to reach them. Past
-       that the stack scrolls; it stays click-through itself, and a
-       wheel or a drag over any toast moves it. `dvh` where supported,
-       so a phone's URL bar is accounted for. */
-    max-height: calc(100vh - 72px - 16px);
-    max-height: calc(100dvh - 72px - 16px);
+    /* Half the window at most, floating over a page (`dvh` where
+       supported, so a phone's URL bar is accounted for); in the docked
+       sidebar the script gives it the room under the last entry
+       (base.js, "The stack's room"). More toasts than that holds, and
+       the stack scrolls, the newest in view. Here it is click-through
+       between its toasts and has no bar: a wheel or a drag over any
+       toast moves it. It had the whole height under the top bar, so a
+       run of toasts covered a phone's page from top to bottom. */
+    max-height: 50vh;
+    max-height: 50dvh;
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-width: none;
 }
 
 @media (max-width: 640px) {
-    /* Stop above the bottom tab bar (the body's 56px bottom padding). */
     .ryokan-toast-stack {
-        max-height: calc(100vh - 72px - 56px - 8px);
-        max-height: calc(100dvh - 72px - 56px - 8px);
+        left: 12px;
+        width: auto;
+        max-width: none;
     }
 }
 
+/* While a pile closes (base.js, `togglePile`) the stack is held at the
+   height it had, `is-holding` with the script's `min-height`: the
+   layout is already the closed one, and the cards are still on their
+   way back from where they stood in the taller box. Held, it cuts them
+   off exactly where it did before, so a card that was scrolled out of
+   sight over the stack's top comes back in under that edge. It used to
+   stop cutting anything off for as long as a pile moved, and a tall
+   pile closing in a stack that had scrolled drew its cards coming down
+   over the sidebar from far above the stack. */
+
+/* In the docked sidebar the stack is the sidebar's foot: its width,
+   its fill and its border, with the sidebar itself ending where the
+   stack begins (`--toast-area`, set by the script as the stack's
+   height; topbar.css). So a toast is never over an entry: with the
+   stack laid over the sidebar's foot, System was under it as soon as
+   three or four toasts were up. Its room is what the entries leave
+   (the script's `max-height`; the one here is for a page without the
+   script's sum), and past that it scrolls like the sidebar over it,
+   with the same thin bar, anywhere in it and not only over a toast.
+   With no toast in it, it is not there at all. */
+@media (min-width: 901px) {
+    .ryokan-toast-stack {
+        --toast-shift: 8px;
+        top: auto;
+        right: auto;
+        left: 0;
+        bottom: 0;
+        box-sizing: border-box;
+        width: var(--sidebar-w);
+        max-width: none;
+        padding: 6px 12px 12px;
+        gap: 6px;
+        /* A rule over it only while something is cut off there, its
+           own toasts or the sidebar's entries (`is-cut`, the script's):
+           a card cut off at the top met an entry cut off at the bottom.
+           Not always: the stack's box is the size it will end at from
+           the first frame of a pile opening or closing, and a rule that
+           is always drawn jumped there ahead of the cards. */
+        border-top: 1px solid transparent;
+        border-right: 1px solid var(--border);
+        background: var(--bg-card);
+        max-height: 50vh;
+        max-height: 50dvh;
+        pointer-events: auto;
+        scrollbar-width: thin;
+        /* The bar's room is always kept and comes out of the margin at
+           the right (`--toast-bar` is its width in this browser, the
+           script's), so the cards are as wide with a bar as without. */
+        scrollbar-gutter: stable;
+        padding-right: max(0px, calc(12px - var(--toast-bar, 0px)));
+    }
+
+    .ryokan-toast-stack.is-cut {
+        border-top-color: var(--border);
+    }
+
+    /* Held taller than what is in it, the stack keeps its toasts at
+       its foot, where they stand when it is its own height. */
+    .ryokan-toast-stack.is-holding {
+        justify-content: flex-end;
+    }
+
+    .ryokan-toast-stack:not(:has(.ryokan-toast)) {
+        display: none;
+    }
+}
+
+/* One toast: the kind's icon (or the ring while a job runs), the
+   title and what it says, and the X. A step lighter than the sidebar
+   it floats over, so it reads as lying on top. */
 .ryokan-toast {
     position: relative;
     display: flex;
@@ -108,16 +276,20 @@
        fit rather than let the stack scroll. */
     flex-shrink: 0;
     align-items: flex-start;
-    gap: 12px;
-    min-width: 280px;
-    max-width: 380px;
-    padding: 12px 14px 12px 18px;
-    background: var(--bg-card);
-    border: 1px solid var(--border);
+    gap: 10px;
+    padding: 12px 10px 12px 14px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-accent);
     border-radius: var(--radius);
-    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 10px 28px color-mix(in srgb, var(--shadow-color) 50%, transparent);
     pointer-events: auto;
-    overflow: hidden;
+}
+
+/* A toast comes in once, when it is first shown. The animation was on
+   the toast itself, so it ran again every time the element was put
+   back in the page: a toast carried to the next page (the stack is
+   rebuilt with each one) flashed in again on every navigation. */
+.ryokan-toast-entering {
     animation: ryokan-toast-enter 180ms ease-out;
 }
 
@@ -125,22 +297,174 @@
     animation: ryokan-toast-leave 200ms ease-in forwards;
 }
 
-.ryokan-toast-accent {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 4px;
-    background: var(--text-dim);
+/* The same toast shown again: no new card, the one on screen says so
+   with its border for a moment (and its count goes up). */
+.ryokan-toast-again {
+    animation: ryokan-toast-again 600ms ease-out;
 }
 
-.ryokan-toast-info  .ryokan-toast-accent { background: var(--accent); }
+@keyframes ryokan-toast-again {
+    from { border-color: var(--accent); }
+}
 
-.ryokan-toast-success .ryokan-toast-accent { background: var(--green); }
+@media (prefers-reduced-motion: reduce) {
+    .ryokan-toast-again {
+        animation: none;
+    }
+}
 
-.ryokan-toast-warn  .ryokan-toast-accent { background: var(--orange); }
+/* ── A pile of toasts ─────────────────────────────────────────────
+   Toasts that say the same kind of thing (base.js, "Piles") share one
+   place in the stack. Closed, the pile is the newest card with the
+   edges of the older ones showing behind it, one edge for one more
+   card and two for two or more, each narrower than the one before:
+   Omarchy's notification piles. Open (a press on the card or on its
+   count), it is its cards, each an ordinary toast the stack's gap from
+   the next, as Omarchy's are: nothing is drawn around them. (They lay
+   in a bordered tray first, and then flush as one block with the older
+   ones darker; the owner wanted them popped out "normally".)
 
-.ryokan-toast-error .ryokan-toast-accent { background: var(--red); }
+   A pile opens away from where the stack is fixed, so the card that
+   was pressed stays under the finger: downward here, where the stack
+   hangs from the top bar (the newest card on top, the older ones
+   under it, the edges at the bottom), and upward in the sidebar,
+   where the stack stands on the window's foot (further down). The
+   cards are in the markup oldest first either way, and the pile's own
+   direction turns them round here.
+
+   The edges are the pile's own two pseudo-elements, not the cards
+   behind it, which are not drawn while it is closed. The pile leaves
+   them 5px each. */
+.ryokan-toast-pile {
+    position: relative;
+    isolation: isolate;
+    display: flex;
+    flex-direction: column-reverse;
+    flex-shrink: 0;
+    gap: inherit;
+}
+
+.ryokan-toast-pile:not(.is-open):not(.is-closing) > .ryokan-toast.is-under:not(.ryokan-toast-leaving) {
+    display: none;
+}
+
+/* The pile's card lies over the ones that come out from behind it and
+   go back behind it (base.js, "A pile opening and closing"). */
+.ryokan-toast-pile > .ryokan-toast:not(.is-under) {
+    z-index: 1;
+}
+
+/* Closing: the cards on their way back are out of the layout, drawn
+   on the pile's card until the script has moved them there. They end
+   as the edges, and the drawn edges are shown the moment they go: no
+   fade, which left a gap between the two. */
+.ryokan-toast-pile.is-closing > .ryokan-toast.is-under {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    pointer-events: none;
+}
+
+.ryokan-toast-pile.is-closing::before,
+.ryokan-toast-pile.is-closing::after {
+    opacity: 0;
+}
+
+.ryokan-toast-pile:not(.is-open)[data-count="2"] {
+    padding-bottom: 5px;
+}
+
+.ryokan-toast-pile:not(.is-open)[data-count="3"] {
+    padding-bottom: 10px;
+}
+
+.ryokan-toast-pile:not(.is-open)[data-count="2"]::before,
+.ryokan-toast-pile:not(.is-open)[data-count="3"]::before,
+.ryokan-toast-pile:not(.is-open)[data-count="3"]::after {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    left: 6px;
+    right: 6px;
+    bottom: 0;
+    height: 14px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-accent);
+    border-radius: var(--radius);
+}
+
+.ryokan-toast-pile:not(.is-open)[data-count="3"]::before {
+    bottom: 5px;
+}
+
+.ryokan-toast-pile:not(.is-open)[data-count="3"]::after {
+    z-index: -2;
+    left: 12px;
+    right: 12px;
+}
+
+/* A card that stands for more than itself can be pressed. */
+.ryokan-toast-pile:not([data-count="1"]) > .ryokan-toast {
+    cursor: pointer;
+}
+
+/* The count at the end of a card's title, a label (badges.css). On a
+   pile's card it is the button that opens the pile, in the accent
+   color; on any other card it only says how many times the toast was
+   shown. */
+.ryokan-toast-count {
+    --tag-color: var(--accent);
+    flex: none;
+    margin-left: auto;
+    border: 0;
+    cursor: pointer;
+}
+
+.ryokan-toast-count:disabled {
+    --tag-color: var(--text-dim);
+    cursor: default;
+}
+
+.ryokan-toast-count:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+/* The kind's icon, the same four a notice uses, in the kind's color. */
+.ryokan-toast-accent {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    background: var(--text-dim);
+    -webkit-mask: var(--icon-info) center / contain no-repeat;
+    mask: var(--icon-info) center / contain no-repeat;
+}
+
+.ryokan-toast-info .ryokan-toast-accent { background: var(--accent); }
+
+.ryokan-toast-success .ryokan-toast-accent {
+    background: var(--green);
+    -webkit-mask-image: var(--icon-success);
+    mask-image: var(--icon-success);
+}
+
+.ryokan-toast-warn .ryokan-toast-accent {
+    background: var(--yellow);
+    -webkit-mask-image: var(--icon-warn);
+    mask-image: var(--icon-warn);
+}
+
+.ryokan-toast-error .ryokan-toast-accent {
+    background: var(--red);
+    -webkit-mask-image: var(--icon-error);
+    mask-image: var(--icon-error);
+}
+
+/* While a job runs the ring stands in the icon's place. */
+.ryokan-toast.is-busy .ryokan-toast-accent {
+    display: none;
+}
 
 .ryokan-toast-content {
     flex: 1;
@@ -161,14 +485,17 @@
     font-size: 13px;
     font-weight: 600;
     color: var(--text-bright);
-    line-height: 1.35;
+    line-height: 18px;
+    overflow-wrap: anywhere;
 }
 
-/* Busy ring next to the title while a job runs; `finalize()` hides it. */
+/* Busy ring while a job runs; `finalize()` hides it. The icon's size,
+   in its slot. */
 .ryokan-toast-spinner {
-    flex: 0 0 auto;
-    width: 14px;
-    height: 14px;
+    flex: none;
+    box-sizing: border-box;
+    width: 18px;
+    height: 18px;
     border-radius: 50%;
     border: 2px solid var(--border-accent);
     border-top-color: var(--accent);
@@ -176,7 +503,7 @@
 }
 
 .ryokan-toast-warn .ryokan-toast-spinner {
-    border-top-color: var(--orange);
+    border-top-color: var(--yellow);
 }
 
 .ryokan-toast-error .ryokan-toast-spinner {
@@ -190,23 +517,25 @@
 }
 
 .ryokan-toast-body {
-    font-size: 12px;
+    font-size: 13px;
     color: var(--text-dim);
     line-height: 1.45;
-    word-wrap: break-word;
+    overflow-wrap: anywhere;
     white-space: pre-wrap;
 }
 
 .ryokan-toast-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     margin-top: 8px;
 }
 
 .ryokan-toast-close {
     flex-shrink: 0;
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
+    margin-top: -3px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -220,8 +549,117 @@
 }
 
 .ryokan-toast-close:hover {
-    background: var(--bg-elevated);
+    background: color-mix(in srgb, var(--text-bright) 8%, transparent);
     color: var(--text-bright);
+}
+
+/* The toast as it sits in the sidebar: 216px to work with, so the
+   icon shares the title's line and what it says takes the card's whole
+   width under it, a size smaller. No shadow: it lies in the sidebar,
+   it does not float over anything. The X is at the end of the title's
+   line, after the count. */
+@media (min-width: 901px) {
+    .ryokan-toast {
+        display: grid;
+        grid-template-columns: 16px minmax(0, 1fr);
+        gap: 3px 8px;
+        align-items: start;
+        padding: 9px 10px;
+        border-color: var(--border);
+        box-shadow: none;
+    }
+
+    .ryokan-toast-accent,
+    .ryokan-toast-spinner {
+        grid-column: 1;
+        grid-row: 1;
+        width: 16px;
+        height: 16px;
+        margin-top: 1px;
+    }
+
+    /* Its children take their places in the card's own grid. */
+    .ryokan-toast-content {
+        display: contents;
+    }
+
+    /* The row ends 20px short of the card's: the X's room, after the
+       count. */
+    .ryokan-toast-title-row {
+        grid-column: 2;
+        grid-row: 1;
+        padding-right: 20px;
+    }
+
+    /* A toast with no title: what it says takes the title's place. */
+    .ryokan-toast-title-row[style*="display: none"] + .ryokan-toast-body {
+        grid-column: 2;
+        grid-row: 1;
+        padding-right: 20px;
+    }
+
+    .ryokan-toast-body,
+    .ryokan-toast-actions {
+        grid-column: 1 / -1;
+    }
+
+    .ryokan-toast-body {
+        font-size: 12px;
+    }
+
+    .ryokan-toast-actions {
+        margin-top: 5px;
+    }
+
+    .ryokan-toast-actions .btn {
+        flex: 1 1 auto;
+    }
+
+    /* The X stands at the end of the title's line, after the count,
+       and is always there, as on a phone. It used to lie over the
+       title's end and show only under the pointer, where it covered a
+       count of one figure and not one of two. */
+    .ryokan-toast-close {
+        position: absolute;
+        top: 7px;
+        right: 5px;
+        width: 22px;
+        height: 22px;
+        margin: 0;
+    }
+
+    /* A pile in the sidebar opens upward: the stack stands on the
+       window's foot there, so the pile's card is the lowest and stays
+       where it is, the older ones go over it, and the edges are at its
+       top. Each rule here turns one of the pile's rules above round. */
+    .ryokan-toast-pile {
+        flex-direction: column;
+    }
+
+    .ryokan-toast-pile.is-closing > .ryokan-toast.is-under {
+        top: auto;
+        bottom: 0;
+    }
+
+    .ryokan-toast-pile:not(.is-open)[data-count="2"] {
+        padding: 5px 0 0;
+    }
+
+    .ryokan-toast-pile:not(.is-open)[data-count="3"] {
+        padding: 10px 0 0;
+    }
+
+    .ryokan-toast-pile:not(.is-open)[data-count="2"]::before,
+    .ryokan-toast-pile:not(.is-open)[data-count="3"]::before,
+    .ryokan-toast-pile:not(.is-open)[data-count="3"]::after {
+        top: 0;
+        bottom: auto;
+        border-color: var(--border);
+    }
+
+    .ryokan-toast-pile:not(.is-open)[data-count="3"]::before {
+        top: 5px;
+    }
 }
 
 /* ── Interactive search modal ─────────────────────────────────────
@@ -245,6 +683,16 @@
     width: 100%;
 }
 
+/* A phone gets the full-screen sheet every dialog is there. The
+   sheet's rule (`.modal { max-width: none }`, further up) is as
+   specific as the one above and comes first, so this dialog kept its
+   96vw and showed a strip of backdrop down each side. */
+@media (max-width: 640px) {
+    .modal-ep {
+        max-width: none;
+    }
+}
+
 /* Centered spinner + hint text for the interactive-search modal's two
    loading states (per-episode search at series_interactive_search.js
    ::openInteractiveSearch, batch at ::openInteractiveBatchSearch).
@@ -263,7 +711,7 @@
 .isearch-loading-spinner {
     width: 32px;
     height: 32px;
-    border: 3px solid rgba(var(--accent-rgb), 0.25);
+    border: 3px solid color-mix(in srgb, var(--accent) 25%, transparent);
     border-top-color: var(--accent);
     border-radius: 50%;
     animation: spin-ring 0.7s linear infinite;
@@ -311,7 +759,7 @@
 
 .interactive-search-table td {
     padding: 8px 10px;
-    border-bottom: 1px solid rgba(var(--border-rgb), 0.35);
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 35%, transparent);
     vertical-align: middle;
 }
 

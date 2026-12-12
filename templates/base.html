@@ -1,15 +1,13 @@
+{% import "ui.html" as ui %}
+{%- let theme = crate::services::theme::current() -%}
 <!DOCTYPE html>
 {# `data-title-language` rendered server-side onto <html> so the
    matching `.title-option[data-title-lang="X"]` CSS rule applies
-   from the very first paint. The inline body-script below still
-   runs to honor a localStorage override (per-browser preference set
-   from Settings), but the synchronous server-render means the
-   English-only fallback only shows in the rare case where (a)
-   server preference is unset AND (b) JS hasn't run yet — instead
-   of always flashing English-then-real-language as it did before.
-   Pattern borrowed from simple-login/app's `data-theme` cookie
-   handoff: server is the authoritative source on cold load. #}
-<html lang="en"{% if !title_language.is_empty() %} data-title-language="{{ title_language }}"{% endif %}>
+   from the very first paint. The saved setting is the only source:
+   the inline body-script below writes it again after a boosted
+   navigation, which leaves <html> as it was. With no value (no config
+   row yet) the CSS shows English. #}
+<html lang="en" data-theme="{{ theme.id }}"{% if !title_language.is_empty() %} data-title-language="{{ title_language }}"{% endif %}>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -25,27 +23,22 @@
        forward (no localStorage snapshot), which is what the htmx 2
        history-cache-off flag used to ask for. #}
     <meta name="htmx-config" content='{"noSwap":[204,304,"4xx","5xx"],"defaultTimeout":0}'>
-    {# Tells the browser to use dark variants for the default UA chrome
-       (scrollbars, form controls, focus rings) before any of our CSS
-       loads. Without this hint, the user briefly sees white scrollbars
-       on a dark page during the flash window between first paint and
-       full external CSS application. #}
-    <meta name="color-scheme" content="dark">
+    {# htmx itself loads here, in the `<head>`, which a boosted
+       navigation never swaps, so it runs once a page load. In the body
+       it ran again with every boosted page (htmx runs the scripts a
+       swap brings, its own too), and each run left one more instance
+       listening: after four pages one Back fired the history restore
+       five times. `defer` keeps it in order ahead of the body's
+       scripts below (`page_lifecycle.js`, `base.js`, a page's own),
+       which run after it as they did. #}
+    <script src="/static/vendor/htmx-4.0.2.min.js?v={{ crate::asset_version() }}" defer></script>
     <title>Ryokan{% block title %}{% endblock %}</title>
-    {# Critical inline CSS — paint background + base text color + body
-       font on the *very first paint*, before any external stylesheet
-       has finished arriving. Five render-blocking `<link>` tags + a
-       body-opening inline script (the title-language guard below)
-       leave a perceptible gap where the page would otherwise paint
-       white-on-default-serif before flipping to its real dark theme.
-       Keep this block tiny (< 1 KB) — anything beyond bg+font is just
-       extra bytes blocking the network round-trip for the real CSS.
-       Values mirror `:root` in `static/css/base.css`; if you re-theme
-       the dark palette there, mirror the bg + text changes here too. #}
-    <style>
-        html { background: #0f0f13; color: #d4d4e0; color-scheme: dark; }
-        body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 15px; line-height: 1.5; }
-    </style>
+    {% include "partials/shell/favicon.html" %}
+    {# The theme's color scheme, fill and text color, for the first
+       paint: five render-blocking `<link>` tags and a body-opening
+       inline script leave a gap in which the page would otherwise
+       paint white. #}
+    {% include "partials/shell/theme_first_paint.html" %}
     <link rel="stylesheet" href="/static/css/base.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/topbar.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/forms.css?v={{ crate::asset_version() }}">
@@ -82,6 +75,37 @@
     <link rel="stylesheet" href="/static/css/pages/series.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/pages/settings.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/pages/system.css?v={{ crate::asset_version() }}">
+    {% include "partials/shell/theme_stylesheet.html" %}
+    {# How much wider `100vw` is than the page, for the bars that run
+       the full width of it (`--bleed-w`, base.css). CSS has no name
+       for that, and browsers differ: `100vw` counts the window's
+       scrollbar in most of them, and leaves it out in Chrome since
+       145 when the scrollbar's column is always kept, as it is here.
+       So both are measured, off one element fixed across the window:
+       its width as `100vw`, and its width from edge to edge, which is
+       the page's. Here, after the stylesheets, so the answer is known
+       before anything is drawn; a zoom changes it and fires `resize`.
+       The head is not swapped by a boosted navigation, so this runs
+       once a page load and the value stays on `<html>`. #}
+    <script>
+    (function () {
+        var root = document.documentElement;
+        function measure() {
+            var probe = document.createElement('div');
+            probe.style.cssText = 'position:fixed;top:0;left:0;height:0;visibility:hidden;pointer-events:none;width:100vw';
+            root.appendChild(probe);
+            var unit = probe.getBoundingClientRect().width;
+            probe.style.width = 'auto';
+            probe.style.right = '0';
+            var page = probe.getBoundingClientRect().width;
+            root.removeChild(probe);
+            var over = unit - page;
+            root.style.setProperty('--scrollbar-w', (over > 0 && over < 40 ? over : 0) + 'px');
+        }
+        measure();
+        window.addEventListener('resize', measure);
+    })();
+    </script>
 </head>
 <body hx-boost:inherited="true">
     {# `hx-boost:inherited="true"` on `<body>` opts every plain `<a>`
@@ -117,88 +141,183 @@
            to fetch the same URL in some htmx versions; cheaper to
            opt-out than version-chase. #}
     <script>
-    // Pre-render FOUC guard: sets the title-language data attribute on
-    // <html> before any content paints. Must stay inline (non-deferred)
-    // so the attribute is set before the first reflow.
-    //
-    // Fallback chain: localStorage (the per-browser override the user
-    // sets via Settings → save) → server-rendered preference baked into
-    // the template by the handler → "english" hard default. Without the
-    // server-side step, opening Ryokan from a fresh browser / device
-    // would silently snap titles back to English even though the user
-    // had `config.title_language` set otherwise — localStorage isn't
-    // shared across devices and starts empty.
+    // The title language, the saved setting and nothing else. A full
+    // load has it on <html> already; a boosted navigation swaps only
+    // the body, so this script (which comes with it) writes the new
+    // page's value onto <html>, and a save in Settings shows on the
+    // next page without a reload. It used to prefer a copy in
+    // localStorage, written whenever the Settings select changed, saved
+    // or not: a browser kept the language it last picked there whatever
+    // was saved since, on this device or another, and the pages whose
+    // titles the server picks (Wanted, Calendar, Activity, Add New's
+    // results) showed the saved one beside it.
     (function() {
-        const serverLang = "{{ title_language }}";
-        const applyTitleLanguage = () => {
-            const lang = localStorage.getItem('titleLanguage') || serverLang || 'english';
-            document.documentElement.setAttribute('data-title-language', lang);
-        };
-        try { applyTitleLanguage(); } catch (_) {}
-        window.addEventListener('storage', applyTitleLanguage);
-        window.addEventListener('DOMContentLoaded', applyTitleLanguage);
+        const lang = "{{ title_language }}";
+        if (lang) document.documentElement.setAttribute('data-title-language', lang);
+    })();
+
+    // The series page's episodes table: which columns it shows and in
+    // which order (its Table options dialog), kept per browser like
+    // Sonarr's. The hidden ones are listed on <html data-ep-hide>
+    // before the table paints, so a column the user turned off never
+    // flashes; pages/series.css hides `.ep-col-<key>` for each key
+    // listed. The order is applied by moving the cells of each row,
+    // which `applyOrder` does; series.html calls it from an inline
+    // script right under the table, again before the first paint. The
+    // monitor bookmark is not in the list: it stays first. A phone
+    // lays the row out as a grid by area name, so the order changes
+    // nothing there. The defaults live here and nowhere else:
+    // series_config.js reads and saves through
+    // `window.ryokanEpisodeColumns`.
+    //
+    // Stored as { order: [keys], hidden: [keys], known: [keys] }. The
+    // first version stored { key: true|false } with no order; `read`
+    // still takes it.
+    (function() {
+        var KEY = 'ryokanEpisodeColumns';
+        var ORDER = ['status', 'num', 'title', 'file', 'aired', 'size', 'quality', 'actions'];
+        var OFF = { file: true, size: true };
+        function read() {
+            var saved = {};
+            try { saved = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (_) {}
+            var order = [];
+            var i, k;
+            if (Array.isArray(saved.order)) {
+                for (i = 0; i < saved.order.length; i++) {
+                    k = saved.order[i];
+                    if (ORDER.indexOf(k) !== -1 && order.indexOf(k) === -1) order.push(k);
+                }
+            }
+            // A column this browser has never seen goes where it sits
+            // by default: right after the one that precedes it there.
+            for (i = 0; i < ORDER.length; i++) {
+                k = ORDER[i];
+                if (order.indexOf(k) !== -1) continue;
+                var at = i === 0 ? -1 : order.indexOf(ORDER[i - 1]);
+                order.splice(at + 1, 0, k);
+            }
+            var hidden = Array.isArray(saved.hidden) ? saved.hidden : null;
+            // The columns that existed when the choice was saved. One
+            // added since is not in `hidden` because it was never
+            // offered, not because it was ticked, so it starts as its
+            // default says. A choice saved before this list was kept
+            // counts every column of that time as known.
+            var known = Array.isArray(saved.known) ? saved.known : null;
+            var show = {};
+            for (i = 0; i < ORDER.length; i++) {
+                k = ORDER[i];
+                if (hidden && known && known.indexOf(k) === -1) show[k] = !OFF[k];
+                else if (hidden) show[k] = hidden.indexOf(k) === -1;
+                else if (typeof saved[k] === 'boolean') show[k] = saved[k];
+                else show[k] = !OFF[k];
+            }
+            return { order: order, show: show };
+        }
+        function isDefaultOrder(order) {
+            for (var i = 0; i < ORDER.length; i++) if (order[i] !== ORDER[i]) return false;
+            return true;
+        }
+        function applyHidden(state) {
+            var hide = [];
+            for (var k in state.show) if (!state.show[k]) hide.push(k);
+            document.documentElement.setAttribute('data-ep-hide', hide.join(' '));
+        }
+        // Appending each row's cells in the chosen order leaves them in
+        // that order after whatever was not named (the bookmark).
+        function moveCells(order) {
+            var rows = document.querySelectorAll('.episode-table tr');
+            for (var r = 0; r < rows.length; r++) {
+                for (var i = 0; i < order.length; i++) {
+                    var cell = rows[r].querySelector(':scope > .ep-col-' + order[i]);
+                    if (cell) rows[r].appendChild(cell);
+                }
+            }
+        }
+        // On a fresh page the cells are already in the default order,
+        // so a browser that never reordered does no work here.
+        function applyOrder() {
+            var state = read();
+            if (!isDefaultOrder(state.order)) moveCells(state.order);
+        }
+        function save(state) {
+            var hidden = [];
+            for (var k in state.show) if (!state.show[k]) hidden.push(k);
+            try { localStorage.setItem(KEY, JSON.stringify({ order: state.order, hidden: hidden, known: ORDER })); } catch (_) {}
+            var now = read();
+            applyHidden(now);
+            moveCells(now.order);
+        }
+        function reset() {
+            try { localStorage.removeItem(KEY); } catch (_) {}
+            var now = read();
+            applyHidden(now);
+            moveCells(now.order);
+        }
+        window.ryokanEpisodeColumns = { read: read, save: save, reset: reset, applyOrder: applyOrder };
+        applyHidden(read());
     })();
     </script>
-    <nav class="nav">
-        <a href="/" class="nav-brand"><span class="brand-kanji">旅館</span><span class="brand-latin">Ryokan</span></a>
-        <div class="nav-links">
-            <a href="/" class="{% if page == "library" %}active{% endif %}">Library</a>
-            {# The bulk-select toggle used to live here (library-only,
-               after the Library link). It moved into the library
-               toolbar next to "+ Add Series" (templates/index.html)
-               so the topbar's item positions stay identical on every
-               page — a page-scoped action in persistent chrome made
-               the whole nav shift left/right between library and
-               non-library pages under hx-boost's instant swaps. #}
-            {# Issue #116 — Calendar entry. Desktop variant always
-               visible in the topbar; the library-only mobile-icon
-               variant lives in the library-only block below so
-               mobile users still reach /calendar from the library
-               page without burning a mobile-tabbar slot. #}
-            <a href="/calendar" class="nav-calendar-desktop {% if page == "calendar" %}active{% endif %}">Calendar</a>
-            <a href="/wanted" class="nav-calendar-desktop {% if page == "wanted" %}active{% endif %}">Wanted</a>
-            {% if page == "library" %}
-            {# Mobile-only icon Calendar — same library-page-only
-               whitelist pattern as bulk-select. Desktop hides this
-               via the mobile filter (nav-links > *:not(...)) but
-               on mobile (where nav-links is forced visible only
-               for whitelisted children), this icon shows up. #}
-            <a href="/calendar" class="nav-action nav-calendar-mobile" aria-label="Calendar" title="Calendar">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="3" y="4" width="18" height="18" rx="2"/>
-                    <path d="M16 2v4"/>
-                    <path d="M8 2v4"/>
-                    <path d="M3 10h18"/>
-                </svg>
-            </a>
-            {# Wanted: same mobile-only icon treatment as the calendar. #}
-            <a href="/wanted" class="nav-action nav-calendar-mobile" aria-label="Wanted" title="Wanted">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="12" cy="12" r="9"/>
-                    <line x1="12" y1="8" x2="12" y2="12"/>
-                    <line x1="12" y1="16" x2="12.01" y2="16"/>
-                </svg>
-            </a>
-            {% endif %}
-            <a href="/search" class="{% if page == "search" %}active{% endif %}">Search</a>
-            <a href="/downloads" class="{% if page == "downloads" %}active{% endif %}">Downloads</a>
-            <a href="/settings" class="{% if page == "settings" %}active{% endif %}">Settings</a>
-            <a href="/system" class="{% if page == "system" %}active{% endif %}">System</a>
-            {# Both Logout buttons submit this one hidden form through
-               their `form` attribute, so the buttons stay direct
-               children of .nav-links, where the mobile filter below
-               --bp-phone picks them by class. #}
+    {# App shell (redesign, slice 1): a top bar and a left sidebar,
+       the arrangement Sonarr users know, in place of the old top
+       links and the phone tab bar.
+
+       - The sidebar is always visible above 900px. At and below it,
+         it is a drawer the top bar's menu button opens
+         (`data-sidebar-toggle`; the handler is in base.js) and the
+         scrim, the drawer's close button, Escape, or any navigation
+         closes: a boosted navigation swaps the body, and the new
+         body's sidebar is closed.
+       - Library's sub-pages (Add New, Library Import, Recycle Bin) show
+         while the Library section is open; each passes its own `page`
+         value (`library_add`, `library_import`, `library_recycle`), so
+         no block is needed.
+       - Settings, System and Downloads fill their own entries through
+         the `nav_*` blocks below, because only their templates know
+         which tab is active. On every other page the Activity links
+         render with no active state and the two sub-lists are empty.
+       - The search box works like Sonarr's. As you type, htmx fetches
+         `/shell/search` into the dropdown under it: series already in
+         the library, then a row that opens Add New with the same text
+         (`handlers::library::shell`). base.js closes the dropdown on a
+         click outside or Escape and moves through it with the arrow
+         keys. Enter, or no script at all, is the form's plain GET to
+         the library with `search`, which the library page filters by.
+       - `/logout` stays a POST form with `hx-boost="false"`: the
+         same-origin check in `require_auth` covers it, and a boosted
+         POST would race the 303 and the cookie clear. The Logout
+         button is in the top bar at every width (the drawer has none
+         of its own) and submits the hidden form through its `form`
+         attribute. #}
+    <header class="topbar">
+        <button type="button" class="btn-icon shell-menu-btn" data-sidebar-toggle aria-label="Open menu" aria-controls="app-sidebar" aria-expanded="false">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+        </button>
+        <a href="/" class="nav-brand">{% include "partials/shell/brand_mark.html" %}<span class="brand-latin">Ryokan</span></a>
+        <form class="topbar-search" method="get" action="/" role="search">
+            <label for="topbar-search-input" class="visually-hidden">Search</label>
+            {# `hx-sync="this:replace"`: a new keystroke's request takes
+               the place of one still out. htmx 4's default ("queue
+               first") holds the second request behind the first and
+               drops the ones after it, so on a slow server the
+               dropdown showed matches for text typed a while ago. #}
+            <input type="search" id="topbar-search-input" class="settings-input" name="search" placeholder="Search&hellip;" autocomplete="off"
+                   title="Press / to search"
+                   aria-controls="topbar-search-results"
+                   hx-get="/shell/search"
+                   hx-trigger="input changed delay:200ms"
+                   hx-target="#topbar-search-results"
+                   hx-swap="innerHTML"
+                   hx-sync="this:replace">
+            {# What a search from this page should keep. The library
+               fills it with its sort, list and filter, as its own
+               search form did, so Enter narrows the grid being looked
+               at and does not reset it. #}
+            {% block topbar_search_scope %}{% endblock %}
+            <div id="topbar-search-results" class="topbar-search-results"></div>
+        </form>
+        <div class="topbar-actions">
             <form id="logout-form" method="post" action="/logout" hx-boost="false" hidden></form>
-            <button type="submit" form="logout-form" class="nav-logout">Logout</button>
-            {# Mobile-only icon-version of Logout. The desktop nav-links
-               group is `display: none` below --bp-phone, but we need a
-               way to log out from mobile (the bottom mobile-tabbar's
-               5 slots don't include Logout). The mobile media query
-               flips .nav-links back on but hides every child except
-               this icon-button — so on mobile the topbar shows the
-               brand + this single logout icon, and on desktop it
-               shows everything else but hides this icon. #}
-            <button type="submit" form="logout-form" class="nav-logout-mobile" aria-label="Logout" title="Logout">
+            <button type="submit" form="logout-form" class="btn-icon nav-logout" aria-label="Logout" title="Logout">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
                     <polyline points="16 17 21 12 16 7"/>
@@ -206,43 +325,46 @@
                 </svg>
             </button>
         </div>
+    </header>
+    <nav class="sidebar" id="app-sidebar" aria-label="Primary">
+        <div class="side-drawer-head">
+            <span class="nav-brand">{% include "partials/shell/brand_mark.html" %}<span class="brand-latin">Ryokan</span></span>
+            <button type="button" class="btn-icon" data-sidebar-close aria-label="Close menu">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+            </button>
+        </div>
+        <div class="side-group">
+            <span class="side-heading">Anime</span>
+            <a href="/" class="side-link{% if page == "library" %} active{% else if page == "library_add" || page == "library_import" || page == "library_recycle" %} active-parent{% endif %}"{% if page == "library" %} aria-current="page"{% endif %}>Library</a>
+            {% if page == "library" || page == "library_add" || page == "library_import" || page == "library_recycle" %}
+            <a href="/library/add" class="side-link side-sub{% if page == "library_add" %} active{% endif %}"{% if page == "library_add" %} aria-current="page"{% endif %}>Add New</a>
+            <a href="/library/import" class="side-link side-sub{% if page == "library_import" %} active{% endif %}"{% if page == "library_import" %} aria-current="page"{% endif %}>Library Import</a>
+            <a href="/library/recycle" class="side-link side-sub{% if page == "library_recycle" %} active{% endif %}"{% if page == "library_recycle" %} aria-current="page"{% endif %}>Recycle Bin{% block nav_recycle_count %}{% endblock %}</a>
+            {% endif %}
+            <a href="/calendar" class="side-link{% if page == "calendar" %} active{% endif %}"{% if page == "calendar" %} aria-current="page"{% endif %}>Calendar</a>
+            <a href="/wanted" class="side-link{% if page == "wanted" %} active-parent{% endif %}">Wanted</a>
+            {% block nav_wanted_sub %}{% endblock %}
+            <a href="/search" class="side-link{% if page == "search" %} active{% endif %}"{% if page == "search" %} aria-current="page"{% endif %}>Search</a>
+        </div>
+        <div class="side-group">
+            <span class="side-heading">Activity</span>
+            {% block nav_activity %}
+            <a href="/downloads?tab=queue" class="side-link">Queue</a>
+            <a href="/downloads?tab=history" class="side-link">History</a>
+            <a href="/downloads?tab=blocklist" class="side-link">Blocklist</a>
+            {% endblock %}
+        </div>
+        <div class="side-group side-group-rule">
+            <a href="/settings" class="side-link{% if page == "settings" %} active-parent{% endif %}">Settings</a>
+            {% block nav_settings_sub %}{% endblock %}
+            <a href="/system" class="side-link{% if page == "system" %} active-parent{% endif %}">System</a>
+            {% block nav_system_sub %}{% endblock %}
+        </div>
     </nav>
+    <div class="sidebar-scrim" data-sidebar-close></div>
     <main class="content">
         {% block content %}{% endblock %}
     </main>
-
-    {# #20 — Fixed bottom tab bar for mobile. Hidden above --bp-phone
-       via CSS; the top nav's .nav-links is hidden below --bp-phone so
-       exactly one nav is visible at any width. Five slots: Library,
-       Search, Downloads, Settings, System. Logout doesn't get a tab
-       — it lives in a Settings-page footer when needed. Icons are
-       inline SVG so no asset pipeline is required.
-
-       (`hx-boost="true"` was on this nav during Phase A of the
-       hx-boost rollout. Now lives on `<body>` for site-wide coverage,
-       so the per-element attribute is redundant.) #}
-    <nav class="mobile-tabbar" aria-label="Primary">
-        <a href="/" class="mobile-tab {% if page == "library" %}active{% endif %}" aria-label="Library">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
-            <span class="mobile-tab-label">Library</span>
-        </a>
-        <a href="/search" class="mobile-tab {% if page == "search" %}active{% endif %}" aria-label="Search">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <span class="mobile-tab-label">Search</span>
-        </a>
-        <a href="/downloads" class="mobile-tab {% if page == "downloads" %}active{% endif %}" aria-label="Downloads">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span class="mobile-tab-label">Downloads</span>
-        </a>
-        <a href="/settings" class="mobile-tab {% if page == "settings" %}active{% endif %}" aria-label="Settings">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-            <span class="mobile-tab-label">Settings</span>
-        </a>
-        <a href="/system" class="mobile-tab {% if page == "system" %}active{% endif %}" aria-label="System">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-            <span class="mobile-tab-label">System</span>
-        </a>
-    </nav>
 
     <!-- Shared confirm modal — used by any page that needs a yes/no
          prompt instead of the browser's native confirm(). Invoked via
@@ -250,20 +372,12 @@
          `extras` is an optional list of {id, label, default} describing
          checkboxes to render inside the modal body; the resolved promise
          carries back their values. -->
-    <div class="modal-backdrop" id="ryokan-confirm-modal" style="display:none">
-        <div class="modal" style="max-width:420px"
-             role="dialog" aria-modal="true" aria-labelledby="ryokan-confirm-title">
-            <div class="modal-header">
-                <h3 id="ryokan-confirm-title">Confirm</h3>
-                <button class="btn-icon" type="button" id="ryokan-confirm-close" aria-label="Close">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                </button>
+    {% call ui::modal("ryokan-confirm-modal", "Confirm", box_class = "modal-sm", heading_id = "ryokan-confirm-title") %}
+            <div class="modal-body">
+                <p id="ryokan-confirm-body" class="modal-message modal-message-lines"></p>
+                <div id="ryokan-confirm-extras" class="modal-extras"></div>
             </div>
-            <div class="modal-body" style="padding:16px 24px">
-                <p id="ryokan-confirm-body" class="form-hint" style="margin-top:0;white-space:pre-wrap"></p>
-                <div id="ryokan-confirm-extras" style="display:flex;flex-direction:column;gap:8px;margin-top:12px"></div>
-            </div>
-            <div class="modal-footer" style="padding:12px 24px;border-top:1px solid var(--border);gap:8px;display:flex;justify-content:flex-end">
+            <div class="modal-footer modal-footer-end">
                 <button class="btn btn-secondary" type="button" id="ryokan-confirm-no">No</button>
                 <!-- `btn-primary` is the load-bearing neutral default for the danger toggle.
                      `static/js/base.js` calls `classList.toggle('btn-primary', !opts.danger)`
@@ -273,77 +387,65 @@
                      will end up with both classes set. -->
                 <button class="btn btn-primary" type="button" id="ryokan-confirm-yes">Yes</button>
             </div>
-        </div>
-    </div>
+    {% endcall %}
 
     <!-- Shared alert modal — in-app replacement for browser alert().
          Invoked via window.ryokanAlert({title, body, okLabel}). Returns
          a promise that resolves when the user dismisses the modal. -->
-    <div class="modal-backdrop" id="ryokan-alert-modal" style="display:none">
-        <div class="modal" style="max-width:420px"
-             role="dialog" aria-modal="true" aria-labelledby="ryokan-alert-title">
-            <div class="modal-header">
-                <h3 id="ryokan-alert-title">Notice</h3>
-                <button class="btn-icon" type="button" id="ryokan-alert-close" aria-label="Close">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                </button>
+    {% call ui::modal("ryokan-alert-modal", "Notice", box_class = "modal-sm", heading_id = "ryokan-alert-title") %}
+            <div class="modal-body">
+                <p id="ryokan-alert-body" class="modal-message modal-message-lines"></p>
             </div>
-            <div class="modal-body" style="padding:16px 24px">
-                <p id="ryokan-alert-body" class="form-hint" style="margin-top:0;white-space:pre-wrap"></p>
-            </div>
-            <div class="modal-footer" style="padding:12px 24px;border-top:1px solid var(--border);gap:8px;display:flex;justify-content:flex-end">
+            <div class="modal-footer modal-footer-end">
                 <button class="btn btn-primary" type="button" id="ryokan-alert-ok">OK</button>
             </div>
-        </div>
-    </div>
+    {% endcall %}
 
     <!-- Shared prompt modal — in-app replacement for browser prompt().
          Invoked via window.ryokanPrompt({title, body, label, defaultValue,
          placeholder, okLabel, cancelLabel, validator}). Returns a promise
          that resolves to the submitted string, or null if cancelled.
          `validator` is an optional sync function (value) => errorString | null. -->
-    <div class="modal-backdrop" id="ryokan-prompt-modal" style="display:none">
-        <div class="modal" style="max-width:420px"
-             role="dialog" aria-modal="true" aria-labelledby="ryokan-prompt-title">
-            <div class="modal-header">
-                <h3 id="ryokan-prompt-title">Enter value</h3>
-                <button class="btn-icon" type="button" id="ryokan-prompt-close" aria-label="Close">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                </button>
-            </div>
-            <div class="modal-body" style="padding:16px 24px">
-                <p id="ryokan-prompt-body" class="form-hint" style="margin-top:0;white-space:pre-wrap"></p>
+    {% call ui::modal("ryokan-prompt-modal", "Enter value", box_class = "modal-sm", heading_id = "ryokan-prompt-title") %}
+            <div class="modal-body">
+                <p id="ryokan-prompt-body" class="modal-message modal-message-lines"></p>
                 <div class="form-group" style="margin-top:12px;margin-bottom:0">
                     <label id="ryokan-prompt-label" for="ryokan-prompt-input"></label>
                     <input type="text" id="ryokan-prompt-input" autocomplete="off">
                 </div>
                 <p id="ryokan-prompt-error" class="form-hint" style="margin-top:8px;color:var(--red);display:none"></p>
             </div>
-            <div class="modal-footer" style="padding:12px 24px;border-top:1px solid var(--border);gap:8px;display:flex;justify-content:flex-end">
+            <div class="modal-footer modal-footer-end">
                 <button class="btn btn-secondary" type="button" id="ryokan-prompt-cancel">Cancel</button>
                 <button class="btn btn-primary" type="button" id="ryokan-prompt-ok">OK</button>
             </div>
-        </div>
-    </div>
+    {% endcall %}
 
-    <!-- Toast stack — transient top-right notifications populated by
-         window.ryokanToast({kind, title, body, duration}). -->
-    <div class="ryokan-toast-stack" id="ryokan-toast-stack" aria-live="polite" aria-atomic="false"></div>
+    {# The toast stack, filled by window.ryokanToast (base.js; where it
+       sits is modals.css). `hx-preserve` has htmx carry this very
+       element, toasts and all, from one page's body into the next's
+       during a boosted navigation. Without it the old body took the
+       stack with it and base.js put each toast back into the new one a
+       moment later: a frame was painted in between with no toasts in
+       it, which showed as a flash on every navigation and a flicker on
+       quick ones. base.js still puts back any toast it finds outside
+       the stack (`carryOver`), for a page that has no such attribute. #}
+    <div class="ryokan-toast-stack" id="ryokan-toast-stack" hx-preserve="true" aria-live="polite" aria-atomic="false"></div>
 
-    {# Vendored htmx 4.0.2 core (no extensions: the progress toast
-       streams over native EventSource, and the head needs no merge)
-       plus the page_lifecycle helper (mount/unmount per-page polling
-       on every boosted swap). All `defer`'d so they evaluate after
-       the body parses but in source order — load chain: htmx core →
-       page_lifecycle → base.js. base.js references `window.htmx` from
-       its `[data-ts]` refresh hook and from the `htmx:confirm` bridge
-       for form-confirm interception, so it must load last.
+    {# The page_lifecycle helper (mount/unmount per-page polling on
+       every boosted swap) and base.js. Both `defer`'d, so they evaluate
+       after the body parses and in source order, after the htmx core
+       in the `<head>` (no extensions: the progress toast streams over
+       native EventSource, and the head needs no merge). base.js
+       references `window.htmx` from its `[data-ts]` refresh hook and
+       from the `htmx:confirm` bridge for form-confirm interception, so
+       it must load last. Unlike htmx, these two run again with every
+       boosted page, and guard what they register (templates/AGENTS.md).
 
        Body-wide `hx-boost:inherited="true"` (see `<body>` above)
        means every plain `<a>` and `<form>` runs through htmx by
        default. Per-page `hx-boost="false"` opt-outs are documented at
        each opt-out site. #}
-    <script src="/static/vendor/htmx-4.0.2.min.js?v={{ crate::asset_version() }}" defer></script>
     <script src="/static/js/page_lifecycle.js?v={{ crate::asset_version() }}" defer></script>
     <script src="/static/js/base.js?v={{ crate::asset_version() }}" defer></script>
     {# Per-page scripts must load AFTER `page_lifecycle.js` + `base.js`
@@ -355,7 +457,7 @@
        scripts, so `downloads.js` would run before `page_lifecycle.js`
        and TypeError on the undefined `ryokanRegisterPageInit`,
        silently aborting the rest of the file (the function-decl
-       hoisting masks it visually since `loadQueue`/`renderQueue` are
+       hoisting masks it visually since `loadQueue` and the rest are
        still defined, but the registration call never lands).
        Surfaced by the boost-phase-b regression test on direct
        /downloads load. Per-page templates render their script tags

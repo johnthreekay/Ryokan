@@ -21,7 +21,10 @@
 //! not covered (`main.rs` layers this on the browser routes only): each
 //! request there carries an API key a rebinding page doesn't have, and
 //! other containers call them by service name. Transmission likewise
-//! skips its whitelist for authenticated requests.
+//! skips its whitelist for authenticated requests. A request that shows
+//! a scoped key on a browser route that takes one
+//! (`scoped_auth::KEYED_ROUTES`) is let through here for the same
+//! reason.
 
 use std::sync::Arc;
 
@@ -196,6 +199,13 @@ fn parse_allowed_hosts(raw: &str) -> Vec<Pattern> {
 /// The middleware: 421 for a request that names Ryokan by a host the
 /// check doesn't allow.
 pub async fn apply(State(check): State<HostCheck>, req: Request, next: Next) -> Response {
+    // A scoped key on a cookie route that takes one is an API-key
+    // request like the shims' and the feed's. `require_auth` answers it
+    // by the key alone, never the cookie, so a made-up key gets a
+    // rebinding page a 401 and nothing else.
+    if crate::handlers::scoped_auth::keyed_request_scope(&req).is_some() {
+        return next.run(req).await;
+    }
     let Some(host) = check.refused(&req) else {
         return next.run(req).await;
     };
@@ -347,6 +357,70 @@ mod tests {
             status(c, Some("192.168.1.5"), Some("attacker.example")).await,
             StatusCode::OK,
             "forwarded headers mean nothing without a trusted proxy"
+        );
+    }
+
+    /// Another container calls `http://ryokan:8978/...` with its key.
+    /// The name isn't on the list, and the request passes anyway, as
+    /// it does on the shims; the key check behind it does the refusing.
+    #[tokio::test]
+    async fn a_scoped_key_on_a_route_that_takes_one_is_past_the_check() {
+        use axum::routing::post;
+
+        let pool = crate::test_support::in_memory_pool().await;
+        let (_, key) =
+            crate::models::api_key::create(&pool, "script", &["library:write".to_string()])
+                .await
+                .unwrap();
+        let state = crate::test_support::build_test_app_state(pool, None);
+        // `main.rs`'s order: the cookie group's `require_auth` inside,
+        // the host check around the browser routes.
+        let app = Router::new()
+            .route("/api/library/add", post(|| async { "ok" }))
+            .route("/api/library/remove", post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                crate::handlers::auth::require_auth,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                check("", None, false),
+                apply,
+            ));
+        let status = |uri: &'static str, key: Option<String>| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, "ryokan:8978");
+                if let Some(key) = key {
+                    req = req.header("x-api-key", key);
+                }
+                app.oneshot(req.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+
+        assert_eq!(
+            status("/api/library/add", Some(key.clone())).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status("/api/library/add", Some("made-up".into())).await,
+            StatusCode::UNAUTHORIZED,
+            "past the host check, and stopped by the key check"
+        );
+        assert_eq!(
+            status("/api/library/add", None).await,
+            StatusCode::MISDIRECTED_REQUEST,
+            "no key: a browser request like any other"
+        );
+        assert_eq!(
+            status("/api/library/remove", Some(key)).await,
+            StatusCode::MISDIRECTED_REQUEST,
+            "a key means nothing on a route that takes none"
         );
     }
 

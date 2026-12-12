@@ -126,6 +126,29 @@ pub async fn scan_series_folder(media_root: &str, folder_name: &str) -> Vec<Epis
         .unwrap_or_default()
 }
 
+/// The episodes of a series' main list that `files` hold: the have-set
+/// the library card, the Wanted page and the calendar count from a
+/// folder scan. A file numbered 0 or below holds none, and once the
+/// series' episode count is known (`known_total > 0`) a file of a
+/// season other than the first is another list's. Every episode of a
+/// multi-episode file counts (#246).
+pub fn main_list_episodes(
+    files: &[EpisodeFile],
+    known_total: i64,
+) -> std::collections::HashSet<i32> {
+    let mut have = std::collections::HashSet::new();
+    for f in files {
+        if f.episode_number <= 0 {
+            continue;
+        }
+        if known_total > 0 && matches!(f.season_number, Some(n) if n != 1) {
+            continue;
+        }
+        have.extend(f.episodes());
+    }
+    have
+}
+
 /// Batch variant of `scan_series_folder` for the library index's
 /// per-card completeness bars: one `spawn_blocking` hop for the whole
 /// library instead of one per series. Each entry is (series_id,
@@ -282,6 +305,45 @@ pub fn is_stream_stub(name: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
 }
 
+/// What a library scan reads off a file's lower-cased name: its span and
+/// its quality label. Both are pure functions of that name alone.
+type FileNameReading = Option<(EpisodeSpan, String)>;
+
+/// Scan readings by lower-cased file name, so the Library, Wanted and
+/// Calendar pages stop parsing every file of the library on every view.
+/// The name is the whole input of [`read_file_name`], so a renamed file
+/// is a new key and a replaced one reads the same; size and mtime are
+/// read from disk on every scan, never from here. Cleared when it passes
+/// [`READING_CACHE_CAP`].
+static READING_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, FileNameReading>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// About 200 bytes an entry, so at most some 13 MB: room for a library of
+/// 65,000 files (a thousand series of a few cours each) without clearing.
+const READING_CACHE_CAP: usize = 65_536;
+
+fn read_file_name(lower: &str) -> FileNameReading {
+    let span = parse_episode_span(lower)?;
+    Some((span, parse_quality(lower)))
+}
+
+/// `read(lower)`, memoized in [`READING_CACHE`]. The parser runs outside
+/// the lock. `read` is a seam for the tests; production passes
+/// [`read_file_name`].
+fn cached_reading(lower: &str, read: impl FnOnce(&str) -> FileNameReading) -> FileNameReading {
+    if let Some(hit) = READING_CACHE.lock().unwrap().get(lower) {
+        return hit.clone();
+    }
+    let reading = read(lower);
+    let mut cache = READING_CACHE.lock().unwrap();
+    if cache.len() >= READING_CACHE_CAP {
+        cache.clear();
+    }
+    cache.insert(lower.to_string(), reading.clone());
+    reading
+}
+
 fn parse_episode_file(path: &Path, series_root: &Path) -> Option<EpisodeFile> {
     let basename = path.file_name()?.to_str()?.to_string();
     let lower = basename.to_lowercase();
@@ -291,9 +353,7 @@ fn parse_episode_file(path: &Path, series_root: &Path) -> Option<EpisodeFile> {
         return None;
     }
 
-    let span = parse_episode_span(&lower)?;
-
-    let quality = parse_quality(&lower);
+    let (span, quality) = cached_reading(&lower, read_file_name)?;
 
     let metadata = std::fs::metadata(path).ok();
     let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -1060,6 +1120,65 @@ mod tests {
     // reshuffle that lets a WebRip filename resolve as plain "WEB"
     // would silently downgrade the label and potentially mislabel the
     // release for scoring/upgrade decisions.
+
+    /// The scan's reading of a name is parsed once and then served from
+    /// the cache, equal to a fresh parse. Names unique to this test keep
+    /// other tests' scans from filling the entries first.
+    #[test]
+    fn a_file_name_is_read_once_and_then_served_from_the_cache() {
+        use super::{cached_reading, read_file_name};
+        use std::cell::Cell;
+        let runs = Cell::new(0);
+        let counted = |lower: &str| {
+            runs.set(runs.get() + 1);
+            read_file_name(lower)
+        };
+        let name = "[cachetest] read once - 05 (1080p) [web-dl].mkv";
+        let first = cached_reading(name, counted);
+        let second = cached_reading(name, counted);
+        assert_eq!(runs.get(), 1, "the second call is a cache hit");
+        assert_eq!(first, second);
+        assert_eq!(first, read_file_name(name));
+        let (span, quality) = first.expect("an episode name");
+        assert_eq!((span.first, span.last), (5, 5));
+        assert_eq!(quality, read_file_name(name).unwrap().1);
+    }
+
+    /// Names that differ only in the episode, the span, the season or
+    /// the quality are separate entries, and a name with no episode is
+    /// cached as no reading.
+    #[test]
+    fn file_names_that_read_differently_do_not_share_an_entry() {
+        use super::{cached_reading, read_file_name};
+        let names = [
+            "[cachetest2] differ - 05 (1080p).mkv",
+            "[cachetest2] differ - 06 (1080p).mkv",
+            "[cachetest2] differ - s01e05-e06 (1080p).mkv",
+            "[cachetest2] differ - s02e05 (1080p).mkv",
+            "[cachetest2] differ - 05 (720p).mkv",
+            "[cachetest2] differ - 05 (1080p).strm",
+            "[cachetest2] differ (1080p).mkv",
+        ];
+        // Fill the cache in one order, then read back in reverse.
+        for name in names {
+            cached_reading(name, read_file_name);
+        }
+        for name in names.iter().rev() {
+            assert_eq!(
+                cached_reading(name, |_| panic!("{name} should be cached")),
+                read_file_name(name),
+                "{name}"
+            );
+        }
+        let read = |n: &str| read_file_name(n).map(|(s, q)| (s.season, s.first, s.last, q));
+        let readings: Vec<_> = names[..5].iter().map(|n| read(n)).collect();
+        for (i, a) in readings.iter().enumerate() {
+            for b in &readings[i + 1..] {
+                assert_ne!(a, b, "{readings:?}");
+            }
+        }
+        assert_eq!(cached_reading(names[6], read_file_name), None);
+    }
 
     #[test]
     fn parse_quality_webrip_wins_over_bare_web_branch() {

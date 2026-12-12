@@ -1,61 +1,59 @@
-{# Calendar month-grid partial (issue #116). Renders the Sun→Sat
-   month grid inside `#calendar-list`. Returned by the
-   `handlers::calendar::page` handler when `view_mode == "grid"`
-   (range=month) and the request carries `HX-Request: true` but
-   not `HX-Boosted: true`. The full page handler embeds it
-   directly into templates/calendar.html. The two render paths
-   share this partial so HTMX swaps and full page loads produce
-   identical markup. #}
-{% if month_grid.weeks.is_empty() %}
-<div class="calendar-empty">
-    {% if library_is_empty %}
-    <p>You don't have any series in your library yet.</p>
-    <p><a class="link-accent" href="/">Go to the library</a> to add some.</p>
-    {% else %}
-    <p>No episodes airing this month.</p>
-    {% endif %}
-</div>
-{% else %}
-<div class="calendar-month">
-    <div class="calendar-month-title">{{ month_grid.month_label }}</div>
-    <div class="calendar-month-dow" aria-hidden="true">
-        <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
-    </div>
-    <div class="calendar-month-grid" role="grid" aria-label="Calendar grid for {{ month_grid.month_label }}">
-        {% for week in month_grid.weeks %}
-        {% for cell in week %}
-        <div class="calendar-month-cell{% if !cell.is_in_current_month %} calendar-month-cell-other{% endif %}{% if cell.is_today %} calendar-month-cell-today{% endif %}"
-             data-day-key="{{ cell.day_key }}"
-             role="gridcell">
-            <div class="calendar-month-cell-num">{{ cell.day_number }}</div>
-            {% if !cell.episodes.is_empty() %}
-            <div class="calendar-month-cell-eps">
-                {% for ep in cell.episodes %}
-                {# Episode label drops the season prefix — each
-                   anime "season" is its own Ryokan series with its
-                   own E1..EN numbering, so a literal `S01` is
-                   meaningless (and misleading when the title
-                   already says "4th Season"). #}
-                <a class="calendar-month-pill{% if ep.monitored %} calendar-month-pill-monitored{% else %} calendar-month-pill-unmon{% endif %}{% if ep.episode == 1 %} calendar-month-pill-premiere{% endif %}"
-                   href="/series/{{ ep.series_id }}"
-                   data-airing-at="{{ ep.airing_at }}"
-                   data-series-name="{{ ep.search_haystack }}"
-                   data-episode="{{ ep.episode }}"
-                   data-monitored="{% if ep.monitored %}1{% else %}0{% endif %}"
-                   title="{{ ep.series_title }}{% if ep.episode == 1 %} · Premiere{% endif %} · Episode {{ ep.episode }}">
-                    <span class="calendar-month-pill-time" data-airing-at="{{ ep.airing_at }}">·</span>
-                    {% if ep.episode == 1 %}
-                    <span class="calendar-month-pill-prem-mark" aria-label="Premiere" title="Premiere">★</span>
-                    {% endif %}
-                    <span class="calendar-month-pill-title">{{ ep.series_title }}</span>
-                    <span class="calendar-month-pill-ep">E{% if ep.episode < 10 %}0{% endif %}{{ ep.episode }}</span>
-                </a>
-                {% endfor %}
-            </div>
-            {% endif %}
-        </div>
-        {% endfor %}
-        {% endfor %}
-    </div>
-</div>
+{# The Calendar's days: rows of seven, one row for a week and four to
+   six for a month, drawn by one stylesheet at two densities: a week's
+   entries are posters, a month's the title and a line under it. Where
+   the page is too narrow for seven columns the same cells are a list
+   of the days that have something (`pages/calendar.css`), and
+   `is-list`, the View menu's list, keeps this wrapper that narrow on a
+   window of any width. `data-tz` is the offset the days were cut at;
+   calendar.js compares it with the browser's and asks again when they
+   differ. #}
+<div class="calendar-view is-{{ cal.layout }}">
+{% if cal.library_is_empty %}
+<p class="calendar-note">Nothing is on the calendar until the library has a series. <a class="link-accent" href="/library/add">Add one</a>.</p>
+{% else if cal.total == 0 %}
+<p class="calendar-note calendar-note-list">No episodes air this {{ cal.view }}.</p>
 {% endif %}
+<div class="calendar-dow" aria-hidden="true">
+    <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
+</div>
+<div class="calendar-days calendar-days-{{ cal.view }}" data-view="{{ cal.view }}" data-layout="{{ cal.layout }}" data-weeks="{{ cal.weeks }}" data-tz="{{ cal.tz_minutes }}">
+    {% for cell in cal.days %}
+    <section class="calendar-cell{% if cell.is_today %} is-today{% endif %}{% if !cell.in_view %} is-outside{% endif %}{% if cell.episodes.is_empty() %} is-empty{% endif %}"
+             data-date="{{ cell.date }}" aria-label="{{ cell.name }}">
+        <h3 class="calendar-cell-day">
+            <span class="calendar-cell-num">{% if !cell.month.is_empty() %}{{ cell.month }} {% endif %}{{ cell.day }}</span>
+            <span class="calendar-cell-name">{{ cell.name }}</span>
+        </h3>
+        {% for ep in cell.episodes %}
+        {# No season in the number: each season is its own series here,
+           counted from 1, and its title already names the season. #}
+        {# The state is the entry's color (`is-downloaded`,
+           `is-missing`, ...: pages/calendar.css) and, in words, the
+           end of its tooltip, so the color is never the only way to
+           learn it. #}
+        <a class="calendar-entry is-{{ ep.state }}"
+           href="/series/{{ ep.series_id }}"
+           data-series-name="{{ ep.search_haystack }}"
+           data-state="{{ ep.state }}"
+           title="{{ ep.series_title }}, episode {{ ep.episode }} ({{ ep.state_label|lower }})">
+            {# Lazy, so a layout that does not show the cover (a
+               month's grid on an ordinary window) never fetches it. #}
+            {% if !ep.cover_url.is_empty() %}
+            <img class="calendar-entry-cover" src="{{ ep.cover_url }}" alt="" loading="lazy">
+            {% else %}
+            <span class="calendar-entry-cover" aria-hidden="true"></span>
+            {% endif %}
+            <span class="calendar-entry-text">
+                <span class="calendar-entry-title">{{ ep.series_title }}</span>
+                <span class="calendar-entry-meta">
+                    <span class="tag">E{% if ep.episode < 10 %}0{% endif %}{{ ep.episode }}</span>
+                    <span class="calendar-entry-time" data-airing-at="{{ ep.airing_at }}"></span>
+                    {% if ep.episode == 1 %}<span class="tag tag-premiere">PREMIERE</span>{% endif %}
+                </span>
+            </span>
+        </a>
+        {% endfor %}
+    </section>
+    {% endfor %}
+</div>
+</div>

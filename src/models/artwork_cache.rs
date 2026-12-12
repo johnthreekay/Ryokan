@@ -67,16 +67,49 @@ pub struct RefUpsert<'a> {
     pub source_url: &'a str,
     pub blob_hash: &'a str,
     pub last_write: i64,
+    /// The `ETag` and `Last-Modified` of the response the image came
+    /// with (empty when the host sent none), for a conditional request
+    /// on the next refresh.
+    pub etag: &'a str,
+    pub last_modified: &'a str,
+    /// How long from now the image's host is not asked again
+    /// (`services::artwork::unasked_secs`).
+    pub unasked_secs: i64,
 }
 
+/// The kinds whose `parent_id` is a library series. The column is a
+/// foreign key to `series(id)` (`ON DELETE CASCADE`), so nothing else
+/// can go in it: a provider's own artwork (`provider`, keyed by its
+/// AniList or MAL id) belongs to no library row and stores NULL.
+pub const SERIES_PARENT_KINDS: [&str; 2] = ["series", "series_relation"];
+
+/// How long a provider's artwork is kept without being written or
+/// confirmed by its host. While a library series' relation tree names
+/// the entry, the metadata sweep does one or the other at least once
+/// in the longest time a host is not asked (a week,
+/// `services::artwork::FRESH_MAX_SECS`, which asserts the distance to
+/// this), so one this old is in no tree any more (the series was
+/// removed, or the relation went away).
+pub const PROVIDER_REF_MAX_AGE_DAYS: i64 = 30;
+
 pub async fn upsert_ref(db: &SqlitePool, r: RefUpsert<'_>) -> Result<(), sqlx::Error> {
+    // Enforced here and not at the call sites: the provider's id used
+    // to be passed as the parent, and the insert then failed its
+    // foreign key unless a series happened to have that number.
+    let parent_id = r
+        .parent_id
+        .filter(|_| SERIES_PARENT_KINDS.contains(&r.parent_kind));
     sqlx::query(
         r#"
         INSERT INTO image_refs (
             cache_key, parent_kind, parent_id, image_kind,
-            source_url, blob_hash, last_write, cached_at
+            source_url, blob_hash, last_write, etag, last_modified,
+            ask_after, cached_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            CAST(strftime('%s', 'now') AS INTEGER) + ?, CURRENT_TIMESTAMP
+        )
         ON CONFLICT(cache_key) DO UPDATE SET
             parent_kind = excluded.parent_kind,
             parent_id = excluded.parent_id,
@@ -84,16 +117,122 @@ pub async fn upsert_ref(db: &SqlitePool, r: RefUpsert<'_>) -> Result<(), sqlx::E
             source_url = excluded.source_url,
             blob_hash = excluded.blob_hash,
             last_write = excluded.last_write,
+            etag = excluded.etag,
+            last_modified = excluded.last_modified,
+            ask_after = excluded.ask_after,
             cached_at = CURRENT_TIMESTAMP
         "#,
     )
     .bind(r.cache_key)
     .bind(r.parent_kind)
-    .bind(r.parent_id)
+    .bind(parent_id)
     .bind(r.image_kind)
     .bind(r.source_url)
     .bind(r.blob_hash)
     .bind(r.last_write)
+    .bind(r.etag)
+    .bind(r.last_modified)
+    .bind(r.unasked_secs)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Startup fix-up for references written before `upsert_ref` kept a
+/// provider's id out of `parent_id`. The few that were saved had a
+/// parent only by coincidence (a library series with the same number
+/// as the entry's AniList id), and deleting that unrelated series
+/// would have cascaded them away. `provider_relation` references were
+/// written by the metadata sweep and read by nothing; the sweep no
+/// longer makes them. Both statements touch no row once they have run.
+pub async fn detach_provider_refs(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM image_refs WHERE parent_kind = 'provider_relation'")
+        .execute(db)
+        .await?;
+    sqlx::query(
+        "UPDATE image_refs SET parent_id = NULL
+         WHERE parent_id IS NOT NULL
+           AND parent_kind NOT IN ('series', 'series_relation')",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// What a reference holds now. `cache_image` reads it before asking the
+/// image's host: to skip the request, to make it conditional, and to
+/// keep the stamp (and so the served URL) of an image whose bytes did
+/// not change.
+pub struct RefState {
+    pub blob_hash: String,
+    pub last_write: i64,
+    pub source_url: String,
+    pub etag: String,
+    pub last_modified: String,
+    /// Seconds left before the image's host is asked again: zero or
+    /// less means now. Counted from the stored `ask_after`, which is
+    /// set whenever the reference is written or confirmed by its host
+    /// (`touch_ref`) and cleared by `ask_again_for_series`.
+    pub unasked_secs: i64,
+}
+
+/// The reference of that key, or `None` when there is none.
+pub async fn get_ref_state(
+    db: &SqlitePool,
+    cache_key: &str,
+) -> Result<Option<RefState>, sqlx::Error> {
+    let row = sqlx::query(
+        r#"SELECT blob_hash, last_write, source_url, etag, last_modified,
+                  ask_after - CAST(strftime('%s', 'now') AS INTEGER) AS unasked_secs
+           FROM image_refs WHERE cache_key = ?"#,
+    )
+    .bind(cache_key)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| RefState {
+        blob_hash: r.get("blob_hash"),
+        last_write: r.get("last_write"),
+        source_url: r.get("source_url"),
+        etag: r.get("etag"),
+        last_modified: r.get("last_modified"),
+        unasked_secs: r.get("unasked_secs"),
+    }))
+}
+
+/// The image's host said it has not changed (a 304): the reference is
+/// as good as written again. `cached_at` is what the provider age rule
+/// in `cleanup_orphans` goes by, and `ask_after` what the skip in
+/// `cache_image` goes by.
+pub async fn touch_ref(
+    db: &SqlitePool,
+    cache_key: &str,
+    unasked_secs: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE image_refs
+         SET cached_at = CURRENT_TIMESTAMP,
+             ask_after = CAST(strftime('%s', 'now') AS INTEGER) + ?
+         WHERE cache_key = ?",
+    )
+    .bind(unasked_secs)
+    .bind(cache_key)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Has the next refresh of this series ask the hosts of its own images
+/// (cover, banner, relation covers) whatever they said about how long
+/// an image stays fresh. For "Rebuild metadata cache", which promises a
+/// fresh fetch: the questions are conditional, so an unchanged image is
+/// still not downloaded. A provider's own artwork has no series and
+/// keeps its time.
+pub async fn ask_again_for_series(db: &SqlitePool, series_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE image_refs SET ask_after = 0
+         WHERE parent_id = ? AND parent_kind IN ('series', 'series_relation')",
+    )
+    .bind(series_id)
     .execute(db)
     .await?;
     Ok(())
@@ -193,15 +332,25 @@ pub async fn cleanup_orphans(
     db: &SqlitePool,
     min_age_days: i64,
 ) -> Result<(u64, u64), sqlx::Error> {
-    // Step 1: orphan refs. Only series-keyed refs are pruned here —
-    // any other parent_kind is left alone since we don't own its
-    // identity table.
-    let refs_deleted = sqlx::query(
+    // Step 1: orphan refs. Series-keyed refs go with their series.
+    let mut refs_deleted = sqlx::query(
         "DELETE FROM image_refs
          WHERE parent_kind IN ('series', 'series_relation')
            AND parent_id IS NOT NULL
            AND parent_id NOT IN (SELECT id FROM series)",
     )
+    .execute(db)
+    .await?
+    .rows_affected();
+
+    // A provider's artwork has no row to go with, so it goes by age:
+    // see `PROVIDER_REF_MAX_AGE_DAYS`. Any other kind is left alone.
+    refs_deleted += sqlx::query(
+        "DELETE FROM image_refs
+         WHERE parent_kind = 'provider'
+           AND cached_at < datetime('now', ?)",
+    )
+    .bind(format!("-{PROVIDER_REF_MAX_AGE_DAYS} days"))
     .execute(db)
     .await?
     .rows_affected();
@@ -266,6 +415,9 @@ mod tests {
             source_url: "https://example/cover.jpg",
             blob_hash,
             last_write: 1234567890,
+            etag: "",
+            last_modified: "",
+            unasked_secs: 0,
         }
     }
 
@@ -415,7 +567,235 @@ mod tests {
         );
     }
 
+    // ── provider artwork: no parent ─────────────────────────────────
+
+    fn provider_ref<'a>(cache_key: &'a str, blob_hash: &'a str) -> RefUpsert<'a> {
+        RefUpsert {
+            cache_key,
+            parent_kind: "provider",
+            // What the metadata sweep used to pass: the entry's AniList id.
+            parent_id: Some(21),
+            image_kind: "cover",
+            source_url: "https://example/cover.jpg",
+            blob_hash,
+            last_write: 1234567890,
+            etag: "",
+            last_modified: "",
+            unasked_secs: 0,
+        }
+    }
+
+    async fn parent_of(db: &SqlitePool, cache_key: &str) -> Option<Option<i64>> {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT parent_id FROM image_refs WHERE cache_key = ?")
+            .bind(cache_key)
+            .fetch_optional(db)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_provider_reference_is_saved_with_no_parent_whatever_id_is_passed() {
+        // No series row at all, so a parent id of 21 would fail the
+        // foreign key, as it did for every provider reference.
+        let db = in_memory_pool().await;
+        upsert_blob(&db, "h-p", "/data/p.jpg", "image/jpeg", 10)
+            .await
+            .unwrap();
+        upsert_ref(&db, provider_ref("provider-al-21-cover", "h-p"))
+            .await
+            .unwrap();
+        assert_eq!(parent_of(&db, "provider-al-21-cover").await, Some(None));
+        assert!(
+            get_local_url(&db, "provider-al-21-cover")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // A series kind still carries its series, and still needs it.
+        assert!(
+            upsert_ref(&db, ref_for("series-21-cover", Some(21), "h-p"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn references_saved_under_a_coincidental_series_are_detached_at_startup() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 9001, "An unrelated show").await;
+        upsert_blob(&db, "h-old", "/data/old.jpg", "image/jpeg", 10)
+            .await
+            .unwrap();
+        // Rows as an older build wrote them, when a library series
+        // happened to have the entry's AniList id as its own id.
+        for (key, kind) in [
+            ("provider-al-7-cover", "provider"),
+            ("provider-al-7-relation-al-8-cover", "provider_relation"),
+            ("series-7-cover", "series"),
+        ] {
+            sqlx::query(
+                "INSERT INTO image_refs (cache_key, parent_kind, parent_id, image_kind, blob_hash)
+                 VALUES (?, ?, ?, 'cover', 'h-old')",
+            )
+            .bind(key)
+            .bind(kind)
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+
+        detach_provider_refs(&db).await.unwrap();
+        // Twice, as on every later start.
+        detach_provider_refs(&db).await.unwrap();
+
+        assert_eq!(parent_of(&db, "provider-al-7-cover").await, Some(None));
+        // Read by nothing, and no longer written.
+        assert_eq!(
+            parent_of(&db, "provider-al-7-relation-al-8-cover").await,
+            None
+        );
+        assert_eq!(
+            parent_of(&db, "series-7-cover").await,
+            Some(Some(series_id))
+        );
+
+        // Removing the unrelated series takes its own artwork and
+        // leaves the provider's, which it used to cascade away.
+        sqlx::query("DELETE FROM series WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(parent_of(&db, "series-7-cover").await, None);
+        assert_eq!(parent_of(&db, "provider-al-7-cover").await, Some(None));
+    }
+
+    #[tokio::test]
+    async fn a_provider_reference_not_written_for_a_month_goes_and_its_blob_with_it() {
+        let db = in_memory_pool().await;
+        for hash in ["h-live", "h-stale"] {
+            upsert_blob(&db, hash, &format!("/data/{hash}.jpg"), "image/jpeg", 10)
+                .await
+                .unwrap();
+        }
+        // Both blobs are old enough for the orphan pass to take.
+        sqlx::query("UPDATE image_blobs SET created_at = datetime('now', '-90 days')")
+            .execute(&db)
+            .await
+            .unwrap();
+        upsert_ref(&db, provider_ref("provider-al-1-cover", "h-live"))
+            .await
+            .unwrap();
+        upsert_ref(&db, provider_ref("provider-al-2-cover", "h-stale"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE image_refs SET cached_at = datetime('now', ?) WHERE cache_key = 'provider-al-2-cover'",
+        )
+        .bind(format!("-{} days", PROVIDER_REF_MAX_AGE_DAYS + 1))
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let (refs_deleted, blobs_deleted) = cleanup_orphans(&db, 7).await.unwrap();
+        assert_eq!((refs_deleted, blobs_deleted), (1, 1));
+        // The one the sweep still writes keeps its reference and its
+        // blob, however old the blob is.
+        assert_eq!(parent_of(&db, "provider-al-1-cover").await, Some(None));
+        assert!(get_blob_path(&db, "h-live").await.unwrap().is_some());
+        assert_eq!(parent_of(&db, "provider-al-2-cover").await, None);
+        assert!(get_blob_path(&db, "h-stale").await.unwrap().is_none());
+
+        // Writing a reference again makes it young again.
+        upsert_ref(&db, provider_ref("provider-al-1-cover", "h-live"))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE image_refs SET cached_at = datetime('now', '-40 days')")
+            .execute(&db)
+            .await
+            .unwrap();
+        upsert_ref(&db, provider_ref("provider-al-1-cover", "h-live"))
+            .await
+            .unwrap();
+        assert_eq!(cleanup_orphans(&db, 7).await.unwrap(), (0, 0));
+    }
+
     // ── cleanup_orphans ──────────────────────────────────────────────
+
+    // ── when a host is asked again ──────────────────────────────────
+
+    async fn unasked(db: &SqlitePool, cache_key: &str) -> i64 {
+        get_ref_state(db, cache_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .unasked_secs
+    }
+
+    #[tokio::test]
+    async fn a_written_or_confirmed_reference_is_not_asked_about_for_the_time_given() {
+        let db = in_memory_pool().await;
+        upsert_blob(&db, "h", "/data/h.jpg", "image/jpeg", 10)
+            .await
+            .unwrap();
+        upsert_ref(
+            &db,
+            RefUpsert {
+                unasked_secs: 3600,
+                ..ref_for("k", None, "h")
+            },
+        )
+        .await
+        .unwrap();
+        assert!((3590..=3600).contains(&unasked(&db, "k").await));
+
+        touch_ref(&db, "k", 86_400).await.unwrap();
+        assert!((86_390..=86_400).contains(&unasked(&db, "k").await));
+
+        // Written again with no time: asked on the next refresh.
+        upsert_ref(&db, ref_for("k", None, "h")).await.unwrap();
+        assert!(unasked(&db, "k").await <= 0);
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_asks_about_the_series_own_images_and_no_others() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 9001, "A show").await;
+        let other_id = seed_series(&db, 9002, "Another show").await;
+        upsert_blob(&db, "h", "/data/h.jpg", "image/jpeg", 10)
+            .await
+            .unwrap();
+        let week = 7 * 86_400;
+        for (key, kind, parent) in [
+            ("series-1-cover", "series", Some(series_id)),
+            (
+                "series-1-relation-al-5-cover",
+                "series_relation",
+                Some(series_id),
+            ),
+            ("series-2-cover", "series", Some(other_id)),
+            ("provider-al-5-cover", "provider", None),
+        ] {
+            upsert_ref(
+                &db,
+                RefUpsert {
+                    parent_kind: kind,
+                    unasked_secs: week,
+                    ..ref_for(key, parent, "h")
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        ask_again_for_series(&db, series_id).await.unwrap();
+
+        assert!(unasked(&db, "series-1-cover").await <= 0);
+        assert!(unasked(&db, "series-1-relation-al-5-cover").await <= 0);
+        assert!(unasked(&db, "series-2-cover").await > week - 10);
+        assert!(unasked(&db, "provider-al-5-cover").await > week - 10);
+    }
 
     #[tokio::test]
     async fn cleanup_orphans_is_a_noop_under_steady_state_fk_enforcement() {

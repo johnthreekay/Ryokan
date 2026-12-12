@@ -1,3 +1,4 @@
+{% import "ui.html" as ui %}
 {# System → Backup (issue #126). `backup` is Some only on this tab. #}
 {% if let Some(b) = backup %}
 <div class="rss-panel" id="backup-tab">
@@ -17,24 +18,15 @@
     </div>
     {% endif %}
 
-    <div class="cf-section">
-        <h3>Backup</h3>
-        <p class="form-hint">A backup holds the database, the encryption key, and the activity log. Treat the file like a password export.</p>
+    {% call ui::card("Backup") %}
+        <p class="form-hint">Holds the database, the encryption key and the activity log. Treat the file like a password export.</p>
         <div class="setting-rows backup-options">
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Include cached artwork</span>
-                    <span class="setting-row-desc">Makes the file much larger.</span>
-                </span>
+            {% call ui::setting_row("Include cached artwork", "Makes the file much larger.") %}
                 <input type="checkbox" id="backup-include-artwork" data-backup-option="include_artwork">
-            </label>
-            <label class="setting-row">
-                <span class="setting-row-text">
-                    <span class="setting-row-title">Sanitize for support</span>
-                    <span class="setting-row-desc">Blanks passwords, keys, and tokens, keeps the last {{ crate::services::backup::SANITIZED_LOG_ROWS }} log lines, and leaves the encryption key out.</span>
-                </span>
+            {% endcall %}
+            {% call ui::setting_row("Sanitize for support", "Blanks passwords, keys and tokens and leaves the encryption key out.") %}
                 <input type="checkbox" id="backup-sanitize" data-backup-option="sanitize">
-            </label>
+            {% endcall %}
         </div>
         <div class="backup-actions">
             {# hx-boost="false": a boosted anchor would AJAX the archive and swap
@@ -44,12 +36,12 @@
                 <button type="submit" class="btn btn-secondary">Save to backup folder</button>
             </form>
         </div>
-        <p class="form-hint">Scheduled backups: {{ b.schedule }}, newest {{ b.retention }} kept in <code>{{ b.backup_dir }}</code>{% if let Some(free) = b.free_space %} ({{ free }} free){% endif %}. Change this in <a href="/settings?tab=general">Settings → General</a>.</p>
+        <p class="form-hint">Scheduled backups: {{ b.schedule }}, newest {{ b.retention }} kept in <code>{{ b.backup_dir }}</code>{% if let Some(free) = b.free_space %} ({{ free }} free){% endif %}. Change this under <a href="/settings?tab=general#backup_schedule">Scheduled backups</a>.</p>
         {% if b.files.is_empty() %}
         <div class="logs-empty">No backups in the folder yet.</div>
         {% else %}
         <div class="rss-table-wrap">
-            <table class="rss-table backup-table">
+            <table class="rss-table backup-table table-stacks">
                 <thead>
                     <tr>
                         <th>File</th>
@@ -61,13 +53,13 @@
                 <tbody>
                     {% for f in b.files %}
                     <tr>
-                        <td>
+                        <td class="stack-first">
                             <div>{{ f.name }}</div>
                             {% if f.pre_restore %}<div class="rss-release-meta">Taken automatically before a restore. Never pruned.</div>{% endif %}
                         </td>
-                        <td><span class="task-time">{{ f.when }}</span></td>
+                        <td data-label="Made"><span class="task-time">{{ f.when }}</span></td>
                         <td>{{ f.size }}</td>
-                        <td class="backup-row-actions">
+                        <td class="backup-row-actions stack-last">
                             <a class="btn btn-secondary btn-sm" href="/api/backup/files/{{ f.name }}" hx-boost="false">Download</a>
                             <form method="post" action="/api/backup/files/{{ f.name }}/delete" class="inline-form"
                                   data-ryokan-confirm-title="Delete this backup?"
@@ -82,11 +74,10 @@
             </table>
         </div>
         {% endif %}
-    </div>
+    {% endcall %}
 
-    <div class="cf-section">
-        <h3>Restore</h3>
-        <p class="form-hint">Upload a backup from this or an older Ryokan. The current state is backed up first, and the restore is applied when Ryokan restarts.</p>
+    {% call ui::card("Restore") %}
+        <p class="form-hint">From this or an older Ryokan. The current state is backed up first, and the restore is applied on the next restart.</p>
         {# Same shape as the Backup section above: the input on its
            own row, the action row under it. The native picker stays
            for the OS dialog and keyboard focus but is visually
@@ -104,6 +95,6 @@
             <button type="button" class="btn btn-primary" id="restore-upload" disabled{% if b.pending.is_some() %} data-pending="1"{% endif %}>Upload and stage restore</button>
         </div>
         <div id="restore-result" class="form-hint backup-result" hidden></div>
-    </div>
+    {% endcall %}
 </div>
 {% endif %}

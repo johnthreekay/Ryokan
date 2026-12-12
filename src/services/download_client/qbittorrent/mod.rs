@@ -74,7 +74,17 @@ pub struct QbitClient {
     /// never fire.
     torrents_fetch_in_flight: Arc<AtomicBool>,
     torrents_fetch_done: Arc<Notify>,
+    /// How long `set_seed_rules` waits for a torrent that was just
+    /// added to show up in the session ([`SESSION_WAIT`]; tests
+    /// shorten it).
+    session_wait: Duration,
 }
+
+/// `torrents/add` answers before the torrent is in the session: the
+/// add is queued, and a `.torrent` URL is fetched first. Ten seconds
+/// covers a slow fetch; a straight magnet is there within a few
+/// hundred milliseconds.
+const SESSION_WAIT: Duration = Duration::from_secs(10);
 
 /// RAII guard that clears the in-flight flag and wakes waiters on
 /// drop — on both the happy and panic paths. Constructed only on the
@@ -176,6 +186,30 @@ impl QbitClient {
             torrents_cache: Arc::new(Mutex::new(None)),
             torrents_fetch_in_flight: Arc::new(AtomicBool::new(false)),
             torrents_fetch_done: Arc::new(Notify::new()),
+            session_wait: SESSION_WAIT,
+        }
+    }
+
+    /// A shorter wait for a torrent to appear, for a test of the case
+    /// where it never does.
+    #[cfg(test)]
+    pub(crate) fn with_session_wait(mut self, wait: Duration) -> Self {
+        self.session_wait = wait;
+        self
+    }
+
+    /// Wait until qBittorrent holds `info_hash`, for as long as
+    /// `session_wait`. True once it does.
+    async fn wait_until_in_session(&self, info_hash: &str) -> bool {
+        let deadline = tokio::time::Instant::now() + self.session_wait;
+        loop {
+            if self.has_torrent(info_hash).await {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -819,6 +853,21 @@ impl DownloadClient for QbitClient {
             return Ok(());
         }
         super::check_info_hash(info_hash)?;
+        // The limits go to a torrent that is in the session, and one
+        // that was added a moment ago may not be there yet: the add is
+        // queued, and `setShareLimits` for a hash the session does not
+        // hold answers 200 and changes nothing. Every straight grab
+        // sent its limits into that gap (found against a real
+        // qBittorrent 5.3.0: the grab was flagged as one the client
+        // stops by itself, and the client had been told nothing). The
+        // file picker's grabs were the exception, their torrent having
+        // sat paused in the client since the preview.
+        if !self.wait_until_in_session(info_hash).await {
+            return Err(format!(
+                "qbit: the torrent was not in the session after {:?}, so its seed limits were not set",
+                self.session_wait
+            ));
+        }
         let ratio = rules
             .ratio
             .map(|r| r.to_string())
@@ -827,11 +876,22 @@ impl DownloadClient for QbitClient {
             .time_minutes
             .map(|m| m.to_string())
             .unwrap_or_else(|| "-2".to_string());
+        // qBittorrent 5.3 (Web API 2.16) answers 400 "Missing required
+        // parameters: shareLimitAction, shareLimitsMode" without the
+        // last two, so on a current qBittorrent no torrent was ever
+        // given its limit, while its grab was still flagged as one the
+        // client stops by itself. `Default` leaves both as the client
+        // has them set (what to do at the limit, and whether any limit
+        // or every limit has to be reached); it is what `torrents/info`
+        // reports for a torrent nobody has touched. An older
+        // qBittorrent does not read the two and ignores them.
         let form = [
             ("hashes", info_hash),
             ("ratioLimit", ratio.as_str()),
             ("seedingTimeLimit", seeding_time.as_str()),
             ("inactiveSeedingTimeLimit", "-2"),
+            ("shareLimitAction", "Default"),
+            ("shareLimitsMode", "Default"),
         ];
         let resp = self
             .do_post_form("/api/v2/torrents/setShareLimits", &form)

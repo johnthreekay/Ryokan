@@ -1,6 +1,6 @@
 //! Manual import for existing libraries (#122).
 //!
-//! The wizard at `/system/import` points Ryokan at a folder the user
+//! The wizard at `/library/import` points Ryokan at a folder the user
 //! already has, walks it ([`walk`]), works out which series and
 //! episode each file is ([`parse`]), matches every series to AniList
 //! ([`matching`]), and renders a per-series preview ([`preview`]) the
@@ -21,6 +21,7 @@
 //! The preview side never mutates the library; [`import`] is the one
 //! place that does, and only from a `Ready` session the user confirmed.
 
+pub mod browse;
 pub mod import;
 pub mod mapping;
 pub mod matching;
@@ -54,6 +55,11 @@ pub const MATCH_CONCURRENCY: usize = 4;
 /// How many next-best AL candidates the preview offers per series.
 pub const MAX_ALTERNATIVES: usize = 4;
 
+/// The monitor choice an imported series gets unless the review says
+/// otherwise: Future Episodes, so importing a library does not start
+/// downloads for everything it is missing.
+pub const DEFAULT_MONITOR: &str = "future";
+
 /// How files reach the media root. All three map onto
 /// `post_processing::do_file_op` strategies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -81,14 +87,6 @@ impl ImportMode {
             Self::Hardlink => "hardlink",
             Self::Copy => "copy",
             Self::Move => "move",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Hardlink => "Hardlink",
-            Self::Copy => "Copy",
-            Self::Move => "Move",
         }
     }
 
@@ -216,6 +214,12 @@ pub struct SeriesGroup {
     /// Results of the picker's last live search, so a "Use" click can
     /// promote one into `candidates` without a second lookup.
     pub search_results: Vec<AnimeEntry>,
+    /// What a monitor picker would send for this series (a
+    /// `MonitorMode` slug, or `SYNC_CHOICE`): the mode a series the
+    /// import creates is given. Set per row on the review, or for
+    /// every selected row from the bar. A series already in the
+    /// library keeps its monitoring whatever this says.
+    pub monitor: String,
 }
 
 impl SeriesGroup {
@@ -265,6 +269,9 @@ pub struct ImportSession {
     /// it between files. Shared with the running job through the Arc
     /// so a session clone sees the same flag.
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The monitor choice the review's bar shows: what "Apply to
+    /// selected" last applied, `DEFAULT_MONITOR` until then.
+    pub monitor_default: String,
 }
 
 impl ImportSession {
@@ -291,6 +298,7 @@ impl ImportSession {
             unmatched_files: Vec::new(),
             groups: Vec::new(),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            monitor_default: DEFAULT_MONITOR.to_string(),
         }
     }
 }
@@ -517,6 +525,7 @@ pub fn group_files(files: Vec<CandidateFile>) -> (Vec<SeriesGroup>, Vec<Candidat
                 resolved_by_id: false,
                 mapping_note: None,
                 search_results: Vec::new(),
+                monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
             }
         });
         g.files.push(f);
@@ -1042,6 +1051,7 @@ mod tests {
             resolved_by_id: false,
             mapping_note: None,
             search_results: Vec::new(),
+            monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
         };
         reread_with_pick(&mut g);
         assert_eq!(g.files[0].episode, None);
@@ -1190,6 +1200,7 @@ mod tests {
             resolved_by_id: false,
             mapping_note: None,
             search_results: Vec::new(),
+            monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
         };
         let alts: Vec<usize> = g.alternatives().into_iter().map(|(i, _)| i).collect();
         assert_eq!(alts, vec![0, 1, 3, 4]);

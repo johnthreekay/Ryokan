@@ -1,15 +1,118 @@
 /* pages/search.css — auto-split from style.css. */
 
-.search-user { max-width: 160px; }
+/* ── The page's container ─────────────────────────────────────────
+   The form and the results lay themselves out by the room the page
+   column gives them, not by the window. The column is the window less
+   the docked sidebar above 900px and the whole window below it, so a
+   window width says little about how wide the results can be. The
+   `@container search` rules below measure this element. */
+.search-page {
+    container: search / inline-size;
+}
+
+/* ── The form ─────────────────────────────────────────────────────
+   The query and its Search button share a line at every width, the
+   button at the end of the box it submits. The three filters join
+   that line where there is room and take a line of their own under it
+   where there is not. They were five items in one wrapping row: at
+   about 1,050px the button dropped alone onto a second line, and each
+   narrower width broke the row somewhere else. */
+.release-search {
+    display: grid;
+    /* The results below use the page's whole width; a search box does
+       not need it. */
+    max-width: 1052px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+        "query submit"
+        "filters filters";
+    gap: 8px;
+}
+
+.release-search > #search-query {
+    grid-area: query;
+    min-width: 0;
+}
+
+.release-search > .btn {
+    grid-area: submit;
+}
+
+.release-search-filters {
+    grid-area: filters;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+}
+
+/* The shared `.search-bar` rule gives a text box a 200px floor, which
+   is what pushed things off the line. In its third of the row the
+   uploader box takes what it is given. */
+.release-search-filters select,
+.release-search-filters input[type="text"] {
+    width: 100%;
+    min-width: 0;
+}
+
+@container search (min-width: 860px) {
+    .release-search {
+        grid-template-columns: minmax(0, 1fr) auto auto;
+        grid-template-areas: "query filters submit";
+    }
+    .release-search-filters {
+        grid-template-columns: auto auto 170px;
+    }
+}
+
+/* A phone: the two lists side by side, the uploader box under them. */
+@container search (max-width: 460px) {
+    .release-search-filters {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .release-search-filters .search-user {
+        grid-column: 1 / -1;
+    }
+}
+
+/* The line over the results: which results these are, and the order
+   they are in. */
+.results-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+    margin-bottom: 12px;
+}
 
 .results-count {
+    margin: 0;
     font-size: 13px;
     color: var(--text-dim);
-    margin-bottom: 12px;
+}
+
+/* The order: a label and a field-look menu button, the toolbar size of
+   the search fields above. */
+.results-sort {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--text-dim);
+}
+
+.results-sort .dropdown-trigger {
+    gap: 8px;
 }
 
 .results-table {
     width: 100%;
+    /* As wide as the page column and no wider: the columns take the
+       widths given below and the name takes the rest, wrapping. Left
+       to size itself, the table grew to fit its longest unbroken
+       release name and pushed the Grab buttons past the right edge of
+       the window, where nothing scrolled to them. */
+    table-layout: fixed;
     /* `separate` (not `collapse`) is load-bearing for the sticky header
        below: with collapsed borders the browser can't apply
        `position: sticky` to <th> because collapsed borders are a shared
@@ -22,10 +125,14 @@
     font-size: 13px;
 }
 
+/* 12px for every heading. The Date heading alone was 12px, and in the
+   mono face: it took the date cells' rule below, written for
+   `.col-date` whatever the element. The owner liked that size, so the
+   rest come up to it, all in the heading's own face. */
 .results-table th {
     text-align: left;
-    padding: 10px 12px;
-    font-size: 11px;
+    padding: 10px;
+    font-size: 12px;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.5px;
@@ -34,56 +141,66 @@
 }
 
 .results-table td {
-    padding: 12px;
+    padding: 12px 10px;
     border-bottom: 1px solid var(--border);
     vertical-align: top;
 }
 
+/* A row carries no tint of its own. Batch and trusted rows used to be
+   filled blue and green with an edge to match, which repeated the tags
+   in the row, and on a search where one trusted group has most of the
+   results turned nearly every row green. */
 .results-table tbody tr {
     transition: background 0.1s;
-    border-left: 3px solid transparent;
 }
 
+/* A faint lift, not the elevated fill: that is the plain tags' own
+   background (group, resolution, source), and a hovered row made
+   them disappear into it. */
 .results-table tbody tr:hover {
-    background: var(--bg-elevated);
+    background: color-mix(in srgb, var(--text-bright) 4%, transparent);
 }
 
-.results-table tbody tr.is-trusted:not(.is-batch) {
-    background: var(--green-bg);
-    border-left: 3px solid var(--green);
+/* Column widths, padding included (the table's layout is fixed). The
+   name has none: it takes what is left. */
+.results-table .col-score { width: 64px; }
+.results-table .col-size { width: 96px; text-align: center; }
+/* The three counts are centered under their one-letter headings, as
+   Nyaa's are: a letter at the right edge of a 60px button stood over
+   the last digit of the number below and off-center in its own
+   button. */
+.results-table .col-seed,
+.results-table .col-leech,
+.results-table .col-dl { width: 60px; text-align: center; }
+.results-table .col-actions { width: 88px; text-align: right; }
+
+/* One width for the button whatever it says (Grab, Sent, Error,
+   Cancel), so a grab does not nudge its column. */
+.results-table .btn-grab {
+    min-width: 66px;
+    white-space: nowrap;
 }
 
-.results-table tbody tr.is-trusted:not(.is-batch):hover {
-    background: rgba(var(--green-rgb), 0.15);
+/* As the column narrows, the table gives up what matters least first:
+   downloads, then leechers, then the date. The name keeps a readable
+   width throughout. Under 540px it is the cards. */
+@container search (max-width: 799px) {
+    .results-table .col-dl { display: none; }
 }
 
-.results-table tbody tr.is-batch:not(.is-trusted) {
-    background: var(--blue-bg);
-    border-left: 3px solid var(--blue);
+@container search (max-width: 719px) {
+    .results-table .col-leech { display: none; }
 }
 
-.results-table tbody tr.is-batch:not(.is-trusted):hover {
-    background: rgba(var(--blue-rgb), 0.15);
+@container search (max-width: 619px) {
+    .results-table .col-date { display: none; }
 }
-
-.results-table tbody tr.is-batch.is-trusted {
-    background: var(--purple-bg);
-    border-left: 3px solid var(--purple);
-}
-
-.results-table tbody tr.is-batch.is-trusted:hover {
-    background: rgba(var(--accent-rgb), 0.15);
-}
-
-.col-seed, .col-leech, .col-dl { width: 50px; text-align: right; }
-
-.col-actions { width: 70px; text-align: right; }
 
 .results-cards {
     display: none;
 }
 
-@media (max-width: 640px) {
+@container search (max-width: 539px) {
     .results-table {
         display: none;
     }
@@ -91,6 +208,11 @@
         display: flex;
         flex-direction: column;
         gap: 10px;
+    }
+    /* The Grab button takes the room left on the card's last line. */
+    .result-card-footer .btn-grab {
+        flex: 1 1 auto;
+        min-width: 0;
     }
 }
 
@@ -102,21 +224,6 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-}
-
-.result-card.is-batch {
-    border-left: 3px solid var(--blue);
-    background: var(--blue-bg);
-}
-
-.result-card.is-trusted {
-    border-left: 3px solid var(--green);
-    background: var(--green-bg);
-}
-
-.result-card.is-batch.is-trusted {
-    border-left: 3px solid var(--purple);
-    background: var(--purple-bg);
 }
 
 .result-card-header {
@@ -163,57 +270,21 @@
 
 .result-card-footer .btn-grab {
     margin-left: auto;
-    padding: 8px 16px;
 }
 
 .col-name a {
     color: var(--text);
     text-decoration: none;
     line-height: 1.4;
+    /* A release name is often one unbroken run of dots and brackets. */
+    overflow-wrap: anywhere;
 }
 
 .col-name a:hover { color: var(--accent); }
 
 .result-tags { display: flex; gap: 4px; margin-top: 4px; flex-wrap: wrap; }
 
-.tag-group { background: rgba(var(--accent-rgb), 0.1); color: var(--accent); }
-
 .dl-count { color: var(--text-dim); font-family: var(--font-mono); }
-
-.load-more-area {
-    text-align: center;
-    padding: 24px 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-}
-
-.btn-load-more {
-    background: var(--bg-elevated);
-    color: var(--text);
-    border: 1px solid var(--border);
-    padding: 10px 24px;
-}
-
-.btn-load-more:hover { border-color: var(--accent); color: var(--accent); }
-
-.btn-load-more:disabled { opacity: 0.6; cursor: default; }
-
-.load-more-status {
-    font-size: 13px;
-    color: var(--text-dim);
-}
-
-@media (max-width: 640px) {
-    .search-user { max-width: none; }
-    .results-table { font-size: 12px; }
-    .col-leech, .col-dl { display: none; }
-    .result-card-footer .btn-grab {
-        flex: 1 1 auto;
-        min-width: 0;
-    }
-}
 
 /* Keep the results-table column alignment override here — the generic
    expander styles live in badges.css (shared with the series page's
@@ -226,66 +297,93 @@
     vertical-align: middle;
 }
 
-/* Sticky results-table header (#6c). Mirror the interactive-search
-   table on the series page: the column headers stay pinned as the
-   result list scrolls, so score/name/size/etc. labels remain visible.
-   `bg-elevated` background matches the interactive picker, so users
-   learn one sticky-row pattern across both surfaces. Only applies on
-   desktop — on mobile the table is replaced by `.results-cards` so
-   there's no header row to pin. */
+/* Sticky results-table header (#6c). As in the interactive search
+   on the series page, the column headers stay in view while the list
+   scrolls, pinned under the top bar. */
+.results-table thead th {
+    position: sticky;
+    top: var(--topbar-h);
+    z-index: 15;
+    background: var(--bg-elevated);
+}
+
+/* Above 640px the page toolbar is pinned under the top bar too, so
+   the headings pin under both. */
 @media (min-width: 641px) {
     .results-table thead th {
-        position: sticky;
-        /* The top nav is `position: sticky; top: 0; height: 56px` on
-           desktop (topbar.css), so our header must pin BELOW it or it
-           vanishes behind the nav as you scroll. Matching 56px keeps
-           the header edge-to-edge with the nav bottom. */
-        top: 56px;
-        z-index: 15;
-        background: var(--bg-elevated);
+        top: calc(var(--topbar-h) + var(--page-toolbar-h));
     }
 }
 
-/* Sortable column headers (#6a). Click a header to sort asc, click
-   again to flip desc. Arrows rendered via pseudo-elements so they
-   don't steal click targets from the label.
-   `white-space: nowrap` is load-bearing: without it, the pseudo-
-   element arrow on narrow columns like .col-score (55px) wrapped to
-   a second line below the text, which inflated the whole column's
-   <th> height and visually shifted the cells in that column down
-   relative to the other columns — read as "the score badge is
-   higher than the rest of the row." Keeping the label + arrow on
-   one line keeps every column's header the same height. */
-.results-table .sortable {
-    cursor: pointer;
-    user-select: none;
+/* Sortable column headings. A heading is a button the size of its
+   cell: the link takes the cell's padding and fills it, so a one-letter
+   heading ("S") is as easy to hit as a word. It sorts the whole search
+   by its column, a second click turns the order around, and the arrow
+   marks the one in force. `white-space: nowrap` keeps the label on one
+   line. */
+.results-table th.sortable {
+    padding: 0;
     white-space: nowrap;
 }
-.results-table .sortable::after {
+
+/* A heading's label is centered, as its column's values are (every
+   column that sorts is centered; the name, which does not, is not). */
+.results-table .sortable a {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: var(--tap, auto);
+    padding: 10px;
+    color: inherit;
+    text-decoration: none;
+    border-radius: var(--radius-sm);
+}
+
+.results-table .sortable a:hover {
+    background: color-mix(in srgb, var(--text-bright) 8%, transparent);
+    color: var(--text-bright);
+}
+
+.results-table .sortable a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+/* The arrow hangs off the label's right and takes no room of its own,
+   so the label of the column in force stays where it stood (as a flex
+   item the arrow pushed a centered "S" off its numbers). */
+.results-table .sort-label {
+    position: relative;
+}
+
+.results-table .sortable.sort-asc .sort-label::after,
+.results-table .sortable.sort-desc .sort-label::after {
     content: "";
-    display: inline-block;
-    width: 0;
-    height: 0;
-    margin-left: 4px;
+    position: absolute;
+    left: calc(100% + 4px);
+    top: 50%;
+    transform: translateY(-50%);
     border-left: 4px solid transparent;
     border-right: 4px solid transparent;
-    opacity: 0.3;
-    vertical-align: middle;
 }
-.results-table .sortable.sort-asc::after {
+
+.results-table .sortable.sort-asc .sort-label::after {
     border-bottom: 5px solid var(--text);
-    opacity: 1;
 }
-.results-table .sortable.sort-desc::after {
+
+.results-table .sortable.sort-desc .sort-label::after {
     border-top: 5px solid var(--text);
-    opacity: 1;
 }
-.results-table .sortable:hover { color: var(--accent); }
-.col-date {
+
+.results-table .col-date {
     width: 96px;
+    text-align: center;
+    white-space: nowrap;
+}
+
+.results-table td.col-date {
     font-family: var(--font-mono);
     font-size: 12px;
     color: var(--text-dim);
-    white-space: nowrap;
 }
 

@@ -4,23 +4,25 @@ Environment variables, volumes, updating, and a few less common setups. For a st
 
 ## Environment variables
 
-Most installs only set `PUID`, `PGID` and `TZ`.
+Most installs only set `PUID` and `PGID`.
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `PUID` / `PGID` | `1000` / `1000` | The user and group Ryokan runs as. See [PUID and PGID](install.md#puid-and-pgid). |
-| `TZ` | UTC | Timezone for times in the UI and logs, such as `America/Chicago` or `Europe/London`. |
+| `UMASK` | `022` | The permissions kept off the folders and files Ryokan creates. `002` leaves them writable by the group. See [UMASK](#umask). |
+| `TZ` | UTC | Ryokan itself doesn't use it. The calendar follows your browser's timezone, and other times in the interface and the container log are in UTC. A [custom script](system.md#custom-scripts) sees it. |
 | `LISTEN_ADDR` | `0.0.0.0:8978` | Address and port Ryokan listens on. |
 | `RUST_LOG` | `ryokan=info` | What is printed to the container log. `ryokan=debug` prints more. |
-| `RYOKAN_DB_LOG_LEVEL` | `info` | The log level for System → Logs: `trace`, `debug`, `info`, `warn` or `error`. Trace is the most verbose while error is the least verbose. |
+| `RYOKAN_DB_LOG_LEVEL` | `info` | The log level for System → Logs: `trace`, `debug`, `info`, `warn` or `error`, from most to least verbose. |
 | `RYOKAN_DATA_DIR` | `/data` | The folder for Ryokan's own files. See [Moving Ryokan's data folder](#moving-ryokans-data-folder). |
 | `RYOKAN_TRUSTED_PROXY` | off | Set to `1` behind a reverse proxy. See [Running behind a reverse proxy](#running-behind-a-reverse-proxy). |
 | `RYOKAN_COOKIE_SECURE` | off | Forces the `Secure` flag on the login cookie. Only needed for an HTTPS proxy that does not send `X-Forwarded-Proto`. With this set you cannot stay logged in over plain HTTP. |
 | `RYOKAN_FRAME_ANCESTORS` | any site | Which pages may show Ryokan inside a frame: `self`, `none`, or one or more origins like `https://dash.example.com`, separated by spaces or commas. Leave it unset, or list your dashboard, if you embed Ryokan in Organizr or Homarr. |
-| `RYOKAN_HOST_CHECK` | off | Set to `1` to turn on the [host check](#host-check). Ryokan's pages will then only answer to an IP address, `localhost`, or a name listed in `RYOKAN_ALLOWED_HOSTS`. |
+| `RYOKAN_HOST_CHECK` | off | Set to `1` to turn on the [host check](#host-check). |
 | `RYOKAN_ALLOWED_HOSTS` | unset | The names you open Ryokan by, for the host check, separated by spaces or commas: `nas ryokan.lan *.example.com`. Leave out `http://` and the port. Setting this turns the host check on, even without `RYOKAN_HOST_CHECK`. |
+| `RYOKAN_CUSTOM_SCRIPTS` | on | Set to `0` to turn off [custom scripts](system.md#custom-scripts). Saved ones are kept but not run, and none can be added. |
 | `RYOKAN_RESET_AUTH` | unset | Used to reset a forgotten password. See [Reset auth](#reset-auth). |
-| `RYOKAN_ENCRYPTION_KEY` | unset | A base64-encoded 32-byte key used to encrypt linked account tokens. When unset, Ryokan generates one and stores it in the data folder. Changing the key will force you to link your accounts again. |
+| `RYOKAN_ENCRYPTION_KEY` | unset | A base64-encoded 32-byte key used to encrypt linked account tokens. When unset, Ryokan generates one and stores it in the data folder. Changing the key means linking your accounts again. |
 
 These override where single files and folders are kept. Most installs should leave them unset and use `RYOKAN_DATA_DIR`.
 
@@ -47,7 +49,7 @@ This is the layout the [Quick start](quick-start.md) generates.
 
 **`/srv/media`** is one folder that holds both your downloads and your library, for example `/srv/media/downloads` and `/srv/media/anime`. Ryokan starts without it but cannot import anything. Mount the same folder at the same path in your download client, so both see a finished file at the same place.
 
-One folder for both matters because a hardlink only works inside a single mount. With hardlinks, an imported episode takes no extra space and the torrent keeps seeding.
+A hardlink only works inside a single mount. With hardlinks, an imported episode takes no extra space and the torrent keeps seeding.
 
 ### Separate downloads and library folders
 
@@ -58,19 +60,60 @@ volumes:
   - /srv/media/anime:/media/anime
 ```
 
-This works, but Ryokan cannot hardlink between two mounts, even when both folders are on the same disk. It copies each file instead, so an episode takes its space twice for as long as the download stays in the client. If that's what you want, set the file operation mode to Copy or Move under Settings → General.
+Ryokan cannot hardlink between two mounts, even on the same disk. It copies each file instead, so an episode takes twice the space while the download stays in the client. If that's what you want, set the file operation mode to Copy or Move under Settings → General.
 
 ### Moving Ryokan's data folder
 
-An install that keeps Ryokan's files in `/data` can move them, to free `/data` for a shared media folder or to match the layout above. The container takes ownership of the folder `RYOKAN_DATA_DIR` names and leaves every other mount alone.
+An install that keeps Ryokan's files in `/data` can move them, to free `/data` for a shared media folder or to match the layout above. The container takes ownership of the folder `RYOKAN_DATA_DIR` names and no other mount.
 
 To move an existing install:
 
 1. Stop Ryokan.
-2. Copy everything from the old data volume to the new one, including the hidden `.ryokan-key` file. Without it you have to link your AniList and MyAnimeList accounts again.
+2. Copy everything from the old data volume to the new one, including the hidden `.ryokan-key` file. Without it you have to link your AniList and MAL accounts again.
 3. If your compose file sets `DATABASE_URL`, `RYOKAN_KEY_FILE_PATH`, `RYOKAN_MEDIA_CACHE_DIR` or `RYOKAN_ANIBRIDGE_CACHE_DIR`, remove them. They would keep pointing at the old location.
 4. Set `RYOKAN_DATA_DIR`, change the volume line, and start Ryokan.
 5. If Settings → General → Backup folder points into the old data folder, such as `/data/backups`, clear it.
+
+### UMASK
+
+Ryokan creates the series and season folders in your library, plus the NFO and artwork files beside the episodes. By default only the user Ryokan runs as can write to them. If another app writes to the same library as a different user in the same group, set `UMASK=002`, the value linuxserver.io images use for this:
+
+```yaml
+environment:
+  - UMASK=002
+```
+
+An episode file keeps the permissions it had in the download folder, so those are your download client's to set. Ryokan's data folder stays private to its own user whatever this says.
+
+## Running without root
+
+By default the container starts as root, gives its data folder to `PUID` and `PGID`, and then runs Ryokan as that user. To skip root, start it as the user yourself:
+
+```yaml
+services:
+  ryokan:
+    user: "1000:1000"
+```
+
+Name the group as well as the user. `PUID` and `PGID` are then ignored.
+
+Ryokan can't change who owns a folder in this mode, so the data folder has to be writable by that user already. If it isn't, the container stops with a message that says so.
+
+- On an existing install the data already belongs to `PUID` and `PGID`, so use those two values.
+- A new named volume at `/data` or `/config` works as it is for `1000:1000`.
+- For any other user, mount a folder on the host that the user owns. Docker hands an empty named volume back to `1000:1000` on every start.
+
+## Read-only container
+
+Ryokan only writes to the folders you mount, so the container also runs with a read-only root filesystem:
+
+```yaml
+services:
+  ryokan:
+    read_only: true
+```
+
+Temporary files then go to a `tmp` folder inside the data folder. If you mount a tmpfs at `/tmp`, they go there.
 
 ## Healthcheck
 
@@ -83,7 +126,7 @@ docker compose pull
 docker compose up -d
 ```
 
-!!! danger "Do not run `docker compose down -v`"
+!!! warning "Do not run `docker compose down -v`"
     `-v` deletes named volumes, which means your database, encryption key and library. It cannot be undone. `docker compose down` without `-v` is safe.
 
 ## Branch and pull request images
@@ -100,6 +143,24 @@ Pull requests from forks cannot publish images. Their build is attached to the p
 docker load -i ryokan-pr-123-linux-amd64.tar
 docker run -p 8978:8978 -v ./data:/data ghcr.io/johnthreekay/ryokan:pr-123
 ```
+
+## Stopping
+
+`docker stop`, `docker compose down`, a restart and an update all ask Ryokan to stop, and it stops in order:
+
+- It finishes the requests it is answering, for up to 5 seconds.
+- It finishes the download it is importing and starts no other, so no pack is left half imported.
+- It stops a custom script that is running.
+
+Docker waits 10 seconds by default and then ends the container whatever it is doing. That is plenty for hardlink imports. If you import by copy or move and your files are large, give it longer in your compose file:
+
+```yaml
+services:
+  ryokan:
+    stop_grace_period: 2m
+```
+
+A download whose import did not start, or was cut off, is picked up again on the next start.
 
 ## Reset auth
 
@@ -120,22 +181,24 @@ If you forget your password, you can delete the account and create a new one. Yo
     docker compose up -d
     ```
 
-    This recreates the container with the new variable. You can optionally use `--force-recreate` to be absolutely certain the container is recreated.
+    This recreates the container with the new variable. Add `--force-recreate` to be certain.
 
 4. Open Ryokan. It asks you to create a new account.
 5. Remove `RYOKAN_RESET_AUTH` from the compose file and run `docker compose up -d` once more.
 
-Both the variable and the file are required, so that a variable left in the compose file cannot delete your account on every restart.
+Both the variable and the file are required.
+
+Not running in Docker? See [Reset auth](from-source.md#reset-auth) on the Build from source page.
 
 ## Host check
 
-The host check makes the web UI answer only when it is opened by an IP address, by `localhost`, or by a name you have listed. It is off by default.
+The host check makes the web UI answer only when it is opened by an IP address, by `localhost`, or by a name you have listed.
 
-It protects against DNS rebinding, where a web page on another site points its own name at your Ryokan's address and then acts as if it were Ryokan's own page.
+It protects against DNS rebinding, where a page on another site points its own name at your Ryokan's address and then acts as Ryokan's own page.
 
 ### Turning it on
 
-1. Work out every name you open Ryokan by. Look at the address bar on each device you use: `http://nas:8978` means `nas`, and `https://ryokan.example.com` means `ryokan.example.com`. IP addresses and `localhost` always work and do not need listing.
+1. Work out every name you open Ryokan by, from the address bar on each device: `http://nas:8978` means `nas`, and `https://ryokan.example.com` means `ryokan.example.com`. IP addresses and `localhost` always work and do not need listing.
 2. Add the names to the environment section of your compose file:
 
     ```yaml
@@ -152,7 +215,7 @@ It protects against DNS rebinding, where a web page on another site points its o
     docker compose up -d
     ```
 
-4. Open Ryokan by each of the names. A name you forgot gets a "421" error page instead of Ryokan. If that happens, open Ryokan by its IP address, which always works, add the name to the list, and run `docker compose up -d` again.
+4. Open Ryokan by each of the names. A name you forgot gets a "421" error page. If that happens, open Ryokan by its IP address, add the name to the list, and run `docker compose up -d` again.
 
 If you only ever open Ryokan by IP address or `localhost`, set `RYOKAN_HOST_CHECK=1` on its own and leave `RYOKAN_ALLOWED_HOSTS` out.
 
@@ -170,8 +233,8 @@ Set `RYOKAN_TRUSTED_PROXY=1`. Ryokan then reads the visitor's address from `X-Fo
 
 Only set it behind a proxy that overwrites `X-Forwarded-For` itself. If the proxy passes along whatever the visitor sent, anyone can fake their address and get around the login rate limit.
 
-The [Quick start](quick-start.md#2-choose-your-stack) can add a proxy to your stack. Caddy works once you put your domain in. Traefik needs three labels added to Ryokan's service, and nginx needs a config you write yourself. The generated file has a starting point for each.
+The [Quick start](quick-start.md#2-choose-your-stack) can add a proxy to your stack. Caddy works once you put your domain in. Traefik needs three labels on Ryokan's service, and nginx needs a config you write yourself. The generated file has a starting point for each.
 
 ---
 
-*Last updated: 2026-11-18.*
+*Page last edited: 2026-12-11.*

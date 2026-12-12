@@ -1,49 +1,130 @@
-/* pages/downloads.css — auto-split from style.css. */
+/* pages/downloads.css: the Activity pages (Queue, History, Blocklist).
 
+   Each is a results table set on the page (`.results-table`,
+   pages/search.css): no card around it, the heading row pinned under
+   the page toolbar, the page itself scrolling. They were tables in a
+   panel that scrolled sideways inside it. The layout follows the room
+   the page column has, not the window (the docked sidebar takes 240px
+   of that), so the rules below measure this container. */
+.activity-page {
+    container: activity / inline-size;
+}
+
+/* History's box and its one list: the box takes the line. Search
+   width, as on Logs; the table under it uses the whole page. */
+.activity-search {
+    display: grid;
+    max-width: 1052px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+}
+
+.activity-search > input[type="text"] {
+    min-width: 0;
+}
+
+/* Columns. The table's layout is fixed, so each width carries its
+   padding; the release name has none and takes what is left. */
+.activity-table .act-col-when {
+    width: 130px;
+    white-space: nowrap;
+}
+
+.activity-table .act-col-series {
+    width: 24%;
+}
+
+.activity-table .act-col-eps {
+    width: 150px;
+}
+
+/* A grab's episodes: the Wanted page's and the Calendar's labels, one
+   a run, wrapping in the column. */
+.act-eps {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    vertical-align: middle;
+}
+
+.activity-table .act-col-status {
+    width: 116px;
+}
+
+.activity-table .act-col-size,
+.activity-table .act-col-speed {
+    width: 92px;
+    white-space: nowrap;
+}
+
+.activity-table .act-col-progress {
+    width: 170px;
+}
+
+.activity-table .act-col-eta {
+    width: 84px;
+    white-space: nowrap;
+}
+
+.activity-table .act-col-actions {
+    width: 60px;
+    text-align: right;
+}
+
+.queue-table .act-col-actions {
+    width: 116px;
+}
+
+/* A series' name links to its page: the accent color, underlined only
+   under the pointer, as the old table had it. */
+.activity-table td a {
+    color: var(--accent);
+    text-decoration: none;
+}
+
+.activity-table td a:hover {
+    color: var(--accent-hover);
+    text-decoration: underline;
+}
+
+/* A release name wraps in its column, as on the Search page. It was
+   cut at 420px with an ellipsis, in a table that grew to fit it. */
 .dl-torrent-name {
-    max-width: 420px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 12px;
+    overflow-wrap: anywhere;
 }
 
-/* `font-size: 0` collapses the ~4px visual gap that adjacent
-   `display: inline-block` <button> siblings get from any source-
-   whitespace between them. The template render keeps newlines +
-   indentation between sibling <button> tags, while the JS poll-
-   rebuild (`container.innerHTML = renderQueue(…)` every 5s)
-   concatenates with `html += ` and produces no whitespace at all.
-   Without the reset, the first render sat at ~8px gap (template
-   whitespace plus the explicit margin below) and the first poll
-   snapped down to 4px — visibly "every button got their padding
-   reduced and they all stuck together". Children carry their own
-   `font-size` from `.btn-sm` so text doesn't disappear. */
+/* A queue row's icon buttons, at the row's right end. */
 .dl-actions {
-    white-space: nowrap;
-    font-size: 0;
+    display: inline-flex;
+    gap: 2px;
 }
 
-/* Explicit gap that doesn't depend on inter-element whitespace,
-   so template and JS renders are pixel-identical. */
-.dl-actions .btn + .btn {
-    margin-left: 4px;
+.blocklist-table form {
+    display: inline;
+}
+
+/* The blocklist's "nothing here" line is always in the page, after
+   the table when there is one: shown when the table has no rows,
+   which is also what is left when the last row is removed in place. */
+.blocklist-table:not(:has(tbody tr)) {
+    display: none;
+}
+
+.blocklist-table:has(tbody tr) + .blocklist-empty {
+    display: none;
 }
 
 /* Secondary info line under a History row's torrent name, used for
    upgrade-chain hints. `.dl-replaced-note` is the generic "this row
    was superseded" style; `.dl-replaced-note-upgrade` colors the other
-   side of the chain — the replacing row's "upgraded N" summary — so
-   the two kinds of note are visually distinct at a glance. */
+   side of the chain (the replacing row's "upgraded N" summary) so the
+   two kinds of note are told apart at a glance. */
 .dl-replaced-note {
     font-size: 11px;
     color: var(--text-dim);
     margin-top: 2px;
     font-style: italic;
-    max-width: 420px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
 }
 
 .dl-replaced-note-upgrade {
@@ -57,3 +138,104 @@
     color: var(--text);
 }
 
+/* Without the room for the columns a row is a block: the release on
+   top, what belongs to it under it. Seven columns in 700px left the
+   name a few characters wide. The heading row is gone there, so a
+   cell whose value would not say what it is says so itself. */
+@container activity (max-width: 759px) {
+    .activity-table thead {
+        display: none;
+    }
+
+    .activity-table,
+    .activity-table tbody {
+        display: block;
+    }
+
+    .activity-table tr {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 4px 12px;
+        align-items: center;
+        margin-bottom: 8px;
+        padding: 12px 14px;
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+    }
+
+    /* Both classes, to outrank the results table's own cell rule
+       (padding and the line under each row), which comes later in the
+       page's stylesheets. */
+    .results-table.activity-table td {
+        width: auto;
+        padding: 0;
+        border: 0;
+    }
+
+    .activity-table .act-col-release {
+        grid-column: 1 / -1;
+        color: var(--text-bright);
+    }
+
+    .activity-table .act-col-when,
+    .activity-table .act-col-eps,
+    .activity-table .act-col-size,
+    .activity-table .act-col-speed,
+    .activity-table .act-col-eta {
+        font-size: 12px;
+        color: var(--text-dim);
+    }
+
+    .activity-table .act-col-when::before {
+        content: 'Grabbed ';
+    }
+
+    /* No word before the episodes: their labels (`E05`) say what they
+       are, where a bare "5" needed "Episodes" in front of it. */
+
+    /* History: the series and its status, then when and which. */
+    .history-table .act-col-release { order: 1; }
+    .history-table .act-col-series { order: 2; }
+    .history-table .act-col-status { order: 3; justify-self: end; }
+    .history-table .act-col-eps { order: 4; }
+    .history-table .act-col-when { order: 5; justify-self: end; }
+
+    /* Blocklist: the same, with the remove button in the status's place. */
+    .blocklist-table .act-col-release { order: 1; }
+    .blocklist-table .act-col-series { order: 2; }
+    .blocklist-table .act-col-actions { order: 3; justify-self: end; }
+    .blocklist-table .act-col-eps { order: 4; }
+    .blocklist-table .act-col-when { order: 5; justify-self: end; }
+
+    /* Queue: the name, its bar, then size, speed and time left on one
+       line, then the state with the buttons beside it. */
+    .queue-table tr {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .queue-table .act-col-release { order: 1; }
+
+    .queue-table .act-col-progress {
+        order: 2;
+        grid-column: 1 / -1;
+    }
+
+    .queue-table .act-col-size { order: 3; }
+    .queue-table .act-col-speed { order: 4; }
+
+    .queue-table .act-col-eta {
+        order: 5;
+        justify-self: end;
+    }
+
+    .queue-table .act-col-status {
+        order: 6;
+        grid-column: 1 / span 2;
+    }
+
+    .queue-table .act-col-actions {
+        order: 7;
+        justify-self: end;
+    }
+}

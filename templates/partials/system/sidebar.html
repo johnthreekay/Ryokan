@@ -1,54 +1,12 @@
-{# System sidebar, shared by templates/system.html (its tabs) and
-   templates/import.html (the import wizard, a separate route that
-   renders inside the same tabbed shell). `tab` is the active entry:
-   one of the ?tab= values, or "import" on the wizard. #}
-<nav class="tabbed-sidebar" aria-label="System sections">
-    <a href="/system?tab=logs" class="tabbed-side-tab {% if tab == "logs" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-        <span>Logs</span>
-    </a>
-    <a href="/system?tab=rss" class="tabbed-side-tab {% if tab == "rss" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11a9 9 0 019 9"/><path d="M4 4a16 16 0 0116 16"/><circle cx="5" cy="19" r="1.5"/></svg>
-        <span>RSS</span>
-    </a>
-    <a href="/system?tab=tasks" class="tabbed-side-tab {% if tab == "tasks" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></svg>
-        <span>Scheduled Tasks</span>
-    </a>
-    {# Manual import (#122) lives here rather than on the Library
-       toolbar: a one-time onboarding job, not a daily control. The
-       wizard is its own route (/system/import) but renders inside
-       this same shell, so the tab reads as active while on it. #}
-    <a href="/system/import" class="tabbed-side-tab {% if tab == "import" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/><path d="M12 11v6"/><path d="M9 14l3 3 3-3"/></svg>
-        <span>Import Library</span>
-    </a>
-    <a href="/system?tab=backup" class="tabbed-side-tab {% if tab == "backup" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
-        <span>Backup</span>
-    </a>
-    <a href="/system?tab=review" class="tabbed-side-tab {% if tab == "review" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>
-        <span>Needs Review</span>
-    </a>
-    <a href="/system?tab=misgrabs" class="tabbed-side-tab {% if tab == "misgrabs" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-        <span>Misgrabs</span>
-    </a>
-    <a href="/system?tab=notifications" class="tabbed-side-tab {% if tab == "notifications" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0112 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10 21a2 2 0 004 0"/></svg>
-        <span>Notifications</span>
-    </a>
-    <a href="https://johnthreekay.github.io/Ryokan/docs/" class="tabbed-side-tab" target="_blank" rel="noopener noreferrer">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 016.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z"/></svg>
-        <span>Docs</span>
-    </a>
-    <a href="/system?tab=credits" class="tabbed-side-tab {% if tab == "credits" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 014 4v14a3 3 0 00-3-3H2z"/><path d="M22 3h-6a4 4 0 00-4 4v14a3 3 0 013-3h7z"/></svg>
-        <span>Credits</span>
-    </a>
-    <a href="/system?tab=debug" class="tabbed-side-tab {% if tab == "debug" %}active{% endif %}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.29 3.86l-7.5 13A2 2 0 004.53 20h14.94a2 2 0 001.74-3l-7.5-13a2 2 0 00-3.42 0z"/></svg>
-        <span>Debug</span>
-    </a>
-</nav>
+{# System section list, rendered in the app sidebar under System
+   (base.html's `nav_system_sub` block, filled by templates/system.html).
+   `tab` is the active entry: one of the ?tab= values. #}
+<a href="/system?tab=logs" class="side-link side-sub{% if tab == "logs" %} active{% endif %}"{% if tab == "logs" %} aria-current="page"{% endif %}>Logs</a>
+<a href="/system?tab=rss" class="side-link side-sub{% if tab == "rss" %} active{% endif %}"{% if tab == "rss" %} aria-current="page"{% endif %}>RSS</a>
+<a href="/system?tab=tasks" class="side-link side-sub{% if tab == "tasks" %} active{% endif %}"{% if tab == "tasks" %} aria-current="page"{% endif %}>Scheduled Tasks</a>
+<a href="/system?tab=backup" class="side-link side-sub{% if tab == "backup" %} active{% endif %}"{% if tab == "backup" %} aria-current="page"{% endif %}>Backup</a>
+<a href="/system?tab=review" class="side-link side-sub{% if tab == "review" %} active{% endif %}"{% if tab == "review" %} aria-current="page"{% endif %}>Needs Review</a>
+<a href="/system?tab=misgrabs" class="side-link side-sub{% if tab == "misgrabs" %} active{% endif %}"{% if tab == "misgrabs" %} aria-current="page"{% endif %}>Misgrabs</a>
+<a href="/system?tab=notifications" class="side-link side-sub{% if tab == "notifications" %} active{% endif %}"{% if tab == "notifications" %} aria-current="page"{% endif %}>Notifications</a>
+<a href="https://johnthreekay.github.io/Ryokan/docs/" class="side-link side-sub" target="_blank" rel="noopener noreferrer">Docs</a>
+<a href="/system?tab=debug" class="side-link side-sub{% if tab == "debug" %} active{% endif %}"{% if tab == "debug" %} aria-current="page"{% endif %}>Debug</a>

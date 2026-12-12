@@ -1208,6 +1208,43 @@ mod handler_endpoints {
         );
     }
 
+    /// #330 — A release the series' group filter refuses keeps its row
+    /// and says so: "blocked group" for the Blocked list, "outside group
+    /// filter" for a group the allowed list leaves out, with the reason
+    /// in the tooltip.
+    #[test]
+    fn interactive_partial_marks_releases_the_group_filter_refuses() {
+        use askama::Template;
+
+        let row = |title: &str, group: &str| SearchResult {
+            group: group.into(),
+            ..empty_search_result(title, "")
+        };
+        let cfg = crate::models::config::Config {
+            blocked_groups: "EMBER".into(),
+            ..Default::default()
+        };
+        let filter = crate::services::group_filter::GroupFilter::new(&cfg, "Judas");
+        let html = super::super::interactive::test_helpers::build_filtered_partial_for_test(
+            vec![
+                row("[Judas] Show - 01", "Judas"),
+                row("[SubsPlease] Show - 01", "SubsPlease"),
+                row("[EMBER] Show - 01", "EMBER"),
+            ],
+            &filter,
+        )
+        .render()
+        .expect("partial renders");
+        assert_eq!(html.matches("tag-group-filter").count(), 2, "{html}");
+        assert_eq!(html.matches(">outside group filter<").count(), 1, "{html}");
+        assert_eq!(html.matches(">blocked group<").count(), 1, "{html}");
+        assert!(
+            html.contains("title=\"Group not in the group filter: SubsPlease."),
+            "{html}"
+        );
+        assert!(html.contains("title=\"Blocked group: EMBER."), "{html}");
+    }
+
     // ─── Interactive-search partial render (issue #166) ─────────
 
     /// HTMX path on `interactive_search_episode` returns a rendered
@@ -1455,6 +1492,154 @@ mod handler_endpoints {
     ///   - format / episode / status badges,
     ///   - the `data-entry` JSON parses back to the same `id`, which
     ///     is what `addSeries(id, this)` in `static/js/index.js` reads.
+    /// A result that is already in the library links to its page; it
+    /// has no Add button. Adding it again went through the monitor
+    /// picker, whose preselected "All episodes" pinned the series'
+    /// monitoring over whatever it had been set to.
+    #[tokio::test]
+    async fn a_result_already_in_the_library_links_to_it() {
+        use crate::services::anilist::AnimeEntry;
+        use askama::Template;
+
+        let entry = |id: i64, id_mal: Option<i64>, title: &str, source: &str| AnimeEntry {
+            id,
+            id_mal,
+            title_romaji: title.into(),
+            title_english: title.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(12),
+            season_year: None,
+            source: source.into(),
+            average_score: None,
+        };
+        let db = crate::test_support::in_memory_pool().await;
+        // One series known by its AniList id, one added through the MAL
+        // fallback (negative id, found by its MAL id).
+        let by_anilist = crate::test_support::seed_series(&db, 21, "Tracked").await;
+        let by_mal = crate::test_support::seed_series(&db, -9876, "Tracked By MAL").await;
+        sqlx::query("UPDATE series SET mal_id = 9876 WHERE id = ?")
+            .bind(by_mal)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let library = super::super::LibraryIds::load(&db).await;
+        let html = super::super::build_search_results_partial(
+            vec![
+                entry(21, None, "Tracked", "al"),
+                entry(-9876, Some(9876), "Tracked By MAL", "mal"),
+                entry(555, None, "Not Tracked", "al"),
+            ],
+            "english",
+            &library,
+        )
+        .render()
+        .expect("partial renders");
+
+        assert!(
+            html.contains(&format!(r#"href="/series/{by_anilist}""#)),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(r#"href="/series/{by_mal}""#)),
+            "{html}"
+        );
+        assert_eq!(html.matches("In library").count(), 2, "{html}");
+        // The poster is the one control: it adds a result that is not
+        // in the library, and is a link for one that is. No card has a
+        // button under it.
+        assert_eq!(
+            html.matches("addSeries(").count(),
+            1,
+            "only the series that is not in the library can be added: {html}"
+        );
+        assert!(html.contains("addSeries(555, this)"), "{html}");
+        assert!(
+            html.contains(r#"aria-label="Add Not Tracked""#),
+            "a poster has no text, so it is labelled: {html}"
+        );
+        assert!(
+            html.contains(r#"aria-label="Open Tracked in your library""#),
+            "{html}"
+        );
+        assert!(!html.contains("add-result-action"), "{html}");
+        assert_eq!(
+            html.matches(r#"class="add-result-status add-result-in-library""#)
+                .count(),
+            2,
+            "the strip is what marks a result as in the library: {html}"
+        );
+    }
+
+    /// #292: AniList splits some MAL entries in two, so a MAL id names
+    /// two series. One part in the library must not mark the other as
+    /// "In library" (it linked to the first part's page and could not
+    /// be added). A MAL-sourced result has only its MAL id, and still
+    /// finds the row that holds it.
+    #[tokio::test]
+    async fn a_split_sibling_sharing_a_mal_id_is_not_in_the_library() {
+        use crate::services::anilist::AnimeEntry;
+        use askama::Template;
+
+        let entry = |id: i64, id_mal: Option<i64>, title: &str, source: &str| AnimeEntry {
+            id,
+            id_mal,
+            title_romaji: title.into(),
+            title_english: title.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(12),
+            season_year: None,
+            source: source.into(),
+            average_score: None,
+        };
+        let db = crate::test_support::in_memory_pool().await;
+        let first = crate::test_support::seed_series(&db, 1001, "First Stage").await;
+        sqlx::query("UPDATE series SET mal_id = 61469 WHERE id = ?")
+            .bind(first)
+            .execute(&db)
+            .await
+            .unwrap();
+        let library = super::super::LibraryIds::load(&db).await;
+
+        let html = super::super::build_search_results_partial(
+            vec![
+                entry(1001, Some(61469), "First Stage", "al"),
+                entry(1002, Some(61469), "Second Stage", "al"),
+            ],
+            "english",
+            &library,
+        )
+        .render()
+        .expect("partial renders");
+        assert_eq!(html.matches("In library").count(), 1, "{html}");
+        assert!(html.contains("addSeries(1002, this)"), "{html}");
+        assert!(
+            html.contains(r#"aria-label="Open First Stage in your library""#),
+            "{html}"
+        );
+
+        // The same series as MAL's own search returns it.
+        let html = super::super::build_search_results_partial(
+            vec![entry(-61469, Some(61469), "First Stage", "mal")],
+            "english",
+            &library,
+        )
+        .render()
+        .expect("partial renders");
+        assert!(
+            html.contains(&format!(r#"href="/series/{first}""#)),
+            "{html}"
+        );
+    }
+
     #[test]
     fn htmx_partial_renders_expected_markers_and_data_entry() {
         use crate::services::anilist::AnimeEntry;
@@ -1493,39 +1678,60 @@ mod handler_endpoints {
             },
         ];
 
-        let partial = super::super::build_search_results_partial(entries, "english");
+        let partial = super::super::build_search_results_partial(
+            entries,
+            "english",
+            &super::super::LibraryIds::default(),
+        );
         let html = partial.render().expect("partial renders");
 
-        // AL row: external link to anilist.co with the AL id, format
-        // underscore replaced, episodes count rendered, status class
-        // lowercased.
+        // AL card: external link to anilist.co with the AL id, and the
+        // series page's tag boxes for format (underscore as a space),
+        // episode count and year, in that order. The airing status is
+        // in the strip under the poster.
         assert!(
             html.contains(r#"href="https://anilist.co/anime/21""#),
-            "AL row must link to anilist.co with the entry id\n{html}"
+            "AL card must link to anilist.co with the entry id\n{html}"
         );
         assert!(
-            html.contains("TV SHORT"),
-            "format underscore must render as space\n{html}"
+            html.contains(concat!(
+                r#"<span class="tag tag-res">TV SHORT</span>"#,
+                r#"<span class="tag tag-res">220 eps</span>"#,
+                r#"<span class="tag tag-res">2002</span>"#,
+            )),
+            "the boxes are format, episodes, year\n{html}"
         );
-        assert!(html.contains("220 eps"), "episodes badge missing\n{html}");
         assert!(
-            html.contains("tag-status-finished"),
-            "status class must lowercase the AL enum\n{html}"
+            html.contains(r#"<div class="add-result-status">Finished</div>"#),
+            "the status strip names the airing status\n{html}"
+        );
+        // The results are the library's grid.
+        assert!(
+            html.contains(r#"class="library-grid add-results-grid""#),
+            "{html}"
         );
 
-        // MAL row: external link uses myanimelist.net + id_mal, episode
-        // fallback "?", source label is "MAL". Empty `format` falls back
-        // to "TBA" per the JS contract this replaced.
+        // MAL card: external link uses myanimelist.net + id_mal. What
+        // the provider does not know (no year, no format, no episode
+        // count) gets no box, not one reading "?" or "TBA", and the
+        // status falls back to the raw enum.
         assert!(
             html.contains(r#"href="https://myanimelist.net/anime/9876""#),
-            "MAL row must link to MAL with id_mal\n{html}"
+            "MAL card must link to MAL with id_mal\n{html}"
         );
+        assert_eq!(
+            html.matches(r#"class="add-result-tags""#).count(),
+            1,
+            "an entry with nothing known has no row of boxes\n{html}"
+        );
+        assert_eq!(html.matches("tag tag-res").count(), 3, "{html}");
+        assert!(!html.contains("TBA") && !html.contains(">?<"), "{html}");
         assert!(
-            html.contains("TBA"),
-            "empty format must fall back to TBA\n{html}"
+            html.contains(r#"<div class="add-result-status">RELEASING</div>"#),
+            "{html}"
         );
 
-        // The AL row's `data-entry` attribute must round-trip the JSON
+        // The AL card's `data-entry` attribute must round-trip the JSON
         // `addSeries` reads. Askama auto-escapes `"` to `&quot;`, so
         // strip-then-parse to confirm the embedded payload is intact.
         let needle = r#"data-entry=""#;
@@ -2082,5 +2288,416 @@ mod handler_endpoints {
         assert_eq!(results.len(), 2);
         assert!(results.iter().any(|r| r.title.contains("01-12")));
         assert!(results.iter().any(|r| r.title.contains("01-24")));
+    }
+
+    // ─── a search source that fails while an interactive search runs ─
+    //
+    // The built-in Nyaa search is off in these, so nothing leaves the
+    // machine: the only sources are wiremock'd torznab indexers. The
+    // Nyaa half is in `tests/auto_search_e2e.rs`, which owns the
+    // `RYOKAN_NYAA_API_BASE` seam.
+
+    use super::super::interactive::{EpisodeSetQuery, interactive_search_episodes};
+    use crate::services::indexers::Indexer;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const EMPTY_FEED: &str = r#"<?xml version="1.0"?><rss><channel/></rss>"#;
+
+    /// A torznab indexer pointed at `server`. Every test picks its own
+    /// ids: the failure record in `services::indexers` is keyed by the
+    /// id, and under plain `cargo test` all tests share one process.
+    fn torznab_indexer(id: i64, name: &str, server: &MockServer) -> Arc<dyn Indexer> {
+        let row = crate::models::indexers::Indexer {
+            id,
+            name: name.to_string(),
+            kind: crate::models::indexers::KIND_TORZNAB.to_string(),
+            url: format!("{}/api", server.uri()),
+            api_key: "k".to_string(),
+            priority: 25,
+            enabled: true,
+            is_private_tracker: false,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            min_seeders: 0,
+            request_timeout_secs: Some(5),
+            download_client_id: None,
+            rss_enabled: false,
+            rss_last_polled_at: None,
+            rss_last_poll_error: String::new(),
+            rss_last_item_count: 0,
+            categories: String::new(),
+            caps_json: String::new(),
+            caps_refreshed_at: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        crate::services::indexers::torznab::TorznabIndexer::from_row_arc(&row)
+            .expect("indexer builds")
+    }
+
+    async fn answer(server: &MockServer, response: ResponseTemplate) {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    /// A library series with cached metadata (so no AniList traffic),
+    /// the built-in Nyaa search switched off, and `indexers` as the
+    /// only search sources. Returns the state and the series' id.
+    async fn state_with_indexers_only(
+        anilist_id: i64,
+        title: &str,
+        indexers: Vec<Arc<dyn Indexer>>,
+    ) -> (crate::AppState, i64) {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, anilist_id, title).await;
+        crate::models::metadata_cache::upsert(
+            &db,
+            series_id,
+            anilist_id,
+            None,
+            &empty_anime_detail(anilist_id, title),
+        )
+        .await
+        .unwrap();
+        crate::models::config::save_config(
+            &db,
+            &crate::models::config::Config {
+                nyaa_enabled: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let state = build_test_app_state(db, None);
+        *state.indexers.write().await = Arc::new(indexers);
+        (state, series_id)
+    }
+
+    async fn body_text(response: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    /// The per-episode search as the modal sends it.
+    async fn episode_search_html(state: &crate::AppState, series_id: i64, episode: i32) -> String {
+        let response = interactive_search_episode(
+            State(state.clone()),
+            axum_htmx::HxRequest(true),
+            Query(InteractiveOrigin::default()),
+            Path((series_id, episode)),
+        )
+        .await
+        .expect("the modal gets a page fragment");
+        assert_eq!(response.status(), StatusCode::OK);
+        body_text(response).await
+    }
+
+    fn cached(state: &crate::AppState, key: interactive_search_cache::Key) -> bool {
+        interactive_search_cache::get(&state.interactive_search_cache, key).is_some()
+    }
+
+    #[tokio::test]
+    async fn an_indexer_outage_with_nyaa_off_is_reported_and_not_cached() {
+        // 2026-12-11, a scratch instance with Nyaa off and one torznab
+        // indexer whose server was down: every interactive search said
+        // "No results found.", and the empty list sat in the 5-minute
+        // cache, so the same search still found nothing once the
+        // indexer was back.
+        let server = MockServer::start().await;
+        answer(&server, ResponseTemplate::new(503)).await;
+        let (state, series_id) = state_with_indexers_only(
+            91_101,
+            "Outage Show",
+            vec![torznab_indexer(91_001, "Tosho", &server)],
+        )
+        .await;
+
+        // One episode.
+        let html = episode_search_html(&state, series_id, 1).await;
+        assert!(html.contains("Tosho could not be searched."), "{html}");
+        assert!(html.contains("Indexer returned HTTP 503"), "{html}");
+        assert!(html.contains("This is not an empty result"), "{html}");
+        assert!(!html.contains("No results found"), "{html}");
+        assert!(!cached(
+            &state,
+            interactive_search_cache::Key::Episode(series_id, 1)
+        ));
+
+        // An API caller gets the upstream error, led by the indexer.
+        let (status, body) = interactive_search_episode(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Query(InteractiveOrigin::default()),
+            Path((series_id, 1)),
+        )
+        .await
+        .expect_err("an API caller gets an error status");
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            body.starts_with("Tosho: Indexer returned HTTP 503"),
+            "{body}"
+        );
+
+        // The batch list.
+        let response = interactive_search_batches(
+            State(state.clone()),
+            axum_htmx::HxRequest(true),
+            Query(InteractiveOrigin::default()),
+            Path(series_id),
+        )
+        .await
+        .expect("the modal gets a page fragment");
+        let html = body_text(response).await;
+        assert!(html.contains("Tosho could not be searched."), "{html}");
+        assert!(!html.contains("No batch releases found"), "{html}");
+        assert!(!cached(
+            &state,
+            interactive_search_cache::Key::Batch(series_id)
+        ));
+
+        // The Wanted page's episode set.
+        let response = interactive_search_episodes(
+            State(state.clone()),
+            axum_htmx::HxRequest(true),
+            Query(EpisodeSetQuery {
+                episodes: "1,2".to_string(),
+                from: Some("wanted".to_string()),
+            }),
+            Path(series_id),
+        )
+        .await
+        .expect("the modal gets a page fragment");
+        let html = body_text(response).await;
+        assert!(html.contains("Tosho could not be searched."), "{html}");
+        assert!(!html.contains("No single-episode releases found"), "{html}");
+        assert!(!cached(
+            &state,
+            interactive_search_cache::Key::EpisodeSet(series_id, vec![1, 2])
+        ));
+
+        // The indexer is back. The same search asks it again and lists
+        // its release, and that list is cached.
+        answer(
+            &server,
+            ResponseTemplate::new(200).set_body_string(
+                r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<item>
+  <title>[Group] Outage Show - 01 (1080p) [WEB]</title>
+  <guid>g-outage-01</guid>
+  <enclosure url="http://server/dl/outage-01" length="1000000000" type="application/x-bittorrent"/>
+  <torznab:attr name="seeders" value="12"/>
+  <torznab:attr name="leechers" value="0"/>
+  <torznab:attr name="infohash" value="0123456789ABCDEF0123456789ABCDEF01234567"/>
+</item>
+</channel>
+</rss>"#,
+            ),
+        )
+        .await;
+        let html = episode_search_html(&state, series_id, 1).await;
+        assert!(
+            html.contains("[Group] Outage Show - 01 (1080p) [WEB]"),
+            "{html}"
+        );
+        assert!(!html.contains("could not be searched"), "{html}");
+        assert!(cached(
+            &state,
+            interactive_search_cache::Key::Episode(series_id, 1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_indexer_down_beside_one_that_found_nothing_is_reported_and_not_cached() {
+        // The empty list is the healthy indexer's answer only. The
+        // modal names the one that failed and says the rest found
+        // nothing; caching it would hide the failed indexer's releases
+        // for five minutes after it recovers.
+        let down = MockServer::start().await;
+        answer(&down, ResponseTemplate::new(503)).await;
+        let quiet = MockServer::start().await;
+        answer(
+            &quiet,
+            ResponseTemplate::new(200).set_body_string(EMPTY_FEED),
+        )
+        .await;
+        let (state, series_id) = state_with_indexers_only(
+            91_102,
+            "Half Outage Show",
+            vec![
+                torznab_indexer(91_002, "Down Tracker", &down),
+                torznab_indexer(91_003, "Quiet Tracker", &quiet),
+            ],
+        )
+        .await;
+
+        let html = episode_search_html(&state, series_id, 1).await;
+        assert!(
+            html.contains("Down Tracker could not be searched."),
+            "{html}"
+        );
+        assert!(html.contains("Indexer returned HTTP 503"), "{html}");
+        assert!(html.contains("Nothing was found elsewhere."), "{html}");
+        assert!(!html.contains("Quiet Tracker"), "{html}");
+        assert!(!html.contains("This is not an empty result"), "{html}");
+        assert!(!html.contains("No results found"), "{html}");
+        assert!(!cached(
+            &state,
+            interactive_search_cache::Key::Episode(series_id, 1)
+        ));
+
+        let (status, body) = interactive_search_episode(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Query(InteractiveOrigin::default()),
+            Path((series_id, 1)),
+        )
+        .await
+        .expect_err("an API caller gets an error status");
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            body.starts_with("Down Tracker: Indexer returned HTTP 503"),
+            "{body}"
+        );
+        assert!(!body.contains("Quiet Tracker"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_from_every_indexer_is_still_no_results_and_is_cached() {
+        // The other side of the two tests above: every source answered
+        // and none had a release, which is the plain empty state.
+        let quiet = MockServer::start().await;
+        answer(
+            &quiet,
+            ResponseTemplate::new(200).set_body_string(EMPTY_FEED),
+        )
+        .await;
+        let (state, series_id) = state_with_indexers_only(
+            91_103,
+            "Unreleased Show",
+            vec![torznab_indexer(91_004, "Quiet Tracker", &quiet)],
+        )
+        .await;
+
+        let html = episode_search_html(&state, series_id, 1).await;
+        assert!(html.contains("No results found."), "{html}");
+        assert!(!html.contains("could not be searched"), "{html}");
+        assert!(cached(
+            &state,
+            interactive_search_cache::Key::Episode(series_id, 1)
+        ));
+
+        let response = interactive_search_batches(
+            State(state.clone()),
+            axum_htmx::HxRequest(true),
+            Query(InteractiveOrigin::default()),
+            Path(series_id),
+        )
+        .await
+        .expect("the modal gets a page fragment");
+        let html = body_text(response).await;
+        assert!(html.contains("No batch releases found."), "{html}");
+        assert!(cached(
+            &state,
+            interactive_search_cache::Key::Batch(series_id)
+        ));
+    }
+
+    #[tokio::test]
+    async fn several_failed_sources_are_each_named() {
+        let failed = super::super::interactive::test_helpers::sources_failed_response;
+
+        // Different errors: each is led by its source.
+        let both = [
+            ("Nyaa", "Nyaa request failed: HTTP 503 Service Unavailable"),
+            ("Tosho", "indexer request failed: error sending request"),
+        ];
+        let html = body_text(failed(&both, false, true).expect("a page fragment")).await;
+        assert!(
+            html.contains("Nyaa and Tosho could not be searched."),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "Nyaa request failed: HTTP 503 Service Unavailable. \
+                 Tosho: indexer request failed: error sending request. \
+                 This is not an empty result"
+            ),
+            "{html}"
+        );
+        // Nyaa's error names Nyaa itself, so it is not led by the name
+        // a second time.
+        assert!(!html.contains("Nyaa: Nyaa"), "{html}");
+
+        // An indexer's error carries a body excerpt and, for a 429, a
+        // debug-formatted wait. Neither is shown.
+        let noisy = [
+            (
+                "Tosho",
+                "Indexer rate-limited (429); retry_after=Some(30)s; body: <html>slow down</html>",
+            ),
+            (
+                "AniDex",
+                "Indexer returned HTTP 503 Service Unavailable: <html><body>nginx</body></html>",
+            ),
+        ];
+        let html = body_text(failed(&noisy, false, true).expect("a page fragment")).await;
+        assert!(
+            html.contains(
+                "Tosho: Indexer rate-limited (429). \
+                 AniDex: Indexer returned HTTP 503 Service Unavailable. \
+                 This is not an empty result"
+            ),
+            "{html}"
+        );
+        for leaked in ["retry_after", "slow down", "nginx", "body:"] {
+            assert!(!html.contains(leaked), "{leaked} in {html}");
+        }
+        let (status, body) = failed(&both, false, false).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            body,
+            "Nyaa request failed: HTTP 503 Service Unavailable; \
+             Tosho: indexer request failed: error sending request"
+        );
+
+        // One error shared by every source (the indexers behind one
+        // Prowlarr that is down) is given once. Past three names the
+        // heading counts the rest, and an error's trailing colon (an
+        // empty error body) is not shown.
+        let alike = [
+            ("A", "Indexer returned HTTP 502 Bad Gateway: "),
+            ("B", "Indexer returned HTTP 502 Bad Gateway: "),
+            ("C", "Indexer returned HTTP 502 Bad Gateway: "),
+            ("D", "Indexer returned HTTP 502 Bad Gateway: "),
+        ];
+        let html = body_text(failed(&alike, true, true).expect("a page fragment")).await;
+        assert!(
+            html.contains("A, B, and 2 other sources could not be searched."),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "Indexer returned HTTP 502 Bad Gateway. Nothing was found elsewhere. \
+                 Close this and search again in a moment."
+            ),
+            "{html}"
+        );
+        assert_eq!(html.matches("502 Bad Gateway").count(), 1, "{html}");
+
+        let three = [("A", "x"), ("B", "x"), ("C", "x")];
+        let html = body_text(failed(&three, false, true).expect("a page fragment")).await;
+        assert!(
+            html.contains("A, B, and C could not be searched."),
+            "{html}"
+        );
     }
 }

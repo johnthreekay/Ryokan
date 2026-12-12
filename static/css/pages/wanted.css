@@ -1,34 +1,6 @@
-/* /wanted page: Sonarr's Wanted → Missing / Quality cutoff unmet. Rows
-   share the calendar's list recipe (card fill, --radius-lg, cover
-   thumbnail); the tabs are the segmented control from base.css. */
-.wanted-page-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-}
-
-.wanted-actions {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-}
-
-.wanted-toolbar {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    margin-bottom: 20px;
-    padding-bottom: 12px;
-    border-bottom: 1px solid var(--border);
-}
-
-.wanted-select-all-row {
-    flex-shrink: 0;
-}
+/* /wanted: Sonarr's Wanted, as two sub-pages in the sidebar (Missing,
+   Quality Cutoff Unmet). Rows share the calendar's list recipe (card
+   fill, cover thumbnail). */
 
 .wanted-rows {
     list-style: none;
@@ -46,7 +18,7 @@
     padding: 12px 14px;
     background: var(--bg-card);
     border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius);
     transition: border-color 0.15s;
 }
 
@@ -57,7 +29,14 @@
 .wanted-row-select {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     flex-shrink: 0;
+    /* The label is the tap size around its 16px box, and takes the
+       box's room in the row: the rest lies over the row's padding and
+       the gap. */
+    min-width: var(--tap, auto);
+    min-height: var(--tap, auto);
+    margin: calc((16px - max(16px, var(--tap, 0px))) / 2);
 }
 
 .wanted-row-link {
@@ -115,11 +94,16 @@
     color: var(--text-dim);
 }
 
+/* The count, then the two icon buttons close together. */
 .wanted-row-actions {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 4px;
     flex-shrink: 0;
+}
+
+.wanted-row-actions .form-hint {
+    margin-right: 8px;
 }
 
 /* Interactive search modal header: title plus the "Search for"
@@ -131,6 +115,12 @@
     gap: 16px;
     flex-wrap: wrap;
     min-width: 0;
+}
+
+/* The heading wraps to two or three lines on a phone, and the X stays
+   beside the first one. */
+.modal-header:has(> .wanted-isearch-heading) {
+    align-items: flex-start;
 }
 
 .wanted-isearch-pick {

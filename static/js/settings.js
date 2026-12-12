@@ -68,19 +68,15 @@ function openCfEditorModal() {
         if (hiddenId) hiddenId.remove();
         const trashDesc = form.querySelector('.cf-trash-description');
         if (trashDesc) trashDesc.remove();
-        const name = form.querySelector('#cf_name');
-        if (name) name.value = '';
         const score = form.querySelector('#cf_score');
         if (score) score.value = '0';
-        const trashId = form.querySelector('#cf_trash_id');
-        if (trashId) trashId.value = '';
         const json = form.querySelector('#cf_json');
         if (json) json.value = '';
     }
     const title = document.getElementById('cf-editor-modal-title');
-    if (title) title.textContent = 'Add Custom Format';
+    if (title) title.textContent = 'Add custom format';
     const submit = document.getElementById('cf-upsert-submit');
-    if (submit) submit.textContent = 'Create Custom Format';
+    if (submit) submit.textContent = 'Add';
     // Hide the Delete form — nothing to delete when we haven't saved
     // yet. Leaving it visible in Add mode would let the user click
     // Delete with the previously-edited CF's hidden id still in the
@@ -89,56 +85,39 @@ function openCfEditorModal() {
     const deleteForm = document.getElementById('cf-delete-form');
     if (deleteForm) deleteForm.style.display = 'none';
 
-    modal.style.display = 'flex';
-    const nameEl = document.getElementById('cf_name');
-    if (nameEl) nameEl.focus();
+    window.ryokanModal.open(modal);
+    const jsonEl = document.getElementById('cf_json');
+    if (jsonEl) jsonEl.focus();
 }
-function closeCfEditorModal() {
-    const modal = document.getElementById('cf-editor-modal');
-    if (modal) modal.style.display = 'none';
-    // Drop ?edit_id=N from the URL without reloading so Cancel doesn't
-    // leave the user on a URL that'd re-open the modal on refresh.
-    const params = new URLSearchParams(window.location.search);
-    if (params.has('edit_id')) {
-        params.delete('edit_id');
-        const newUrl = window.location.pathname + (params.toString() ? '?' + params.toString() : '');
-        history.replaceState(null, '', newUrl);
-    }
-    // Drop the selected-card highlight. The class was server-rendered
-    // based on ?edit_id=N, so closing without a full reload leaves the
-    // highlight stuck on the originally-edited card until next refresh.
-    document.querySelectorAll('.cf-card-selected').forEach(function(el) {
-        el.classList.remove('cf-card-selected');
-    });
-}
-// CF editor modal open/close lifecycle is now mostly server-driven:
-// the partial template renders `display:flex` when the handler set
-// `custom_format_edit = Some(...)` (i.e. the URL had `?edit_id=N`).
-// The JS-side dance of reading `window.location.search` from an
-// inline IIFE got into trouble under hx-boost — htmx pushes the URL
-// *after* inserted body scripts evaluate, so on a boost-nav the IIFE
-// would see the previous page's URL and leave the modal hidden until
-// the user did a hard refresh. Letting the server own the initial
-// display state sidesteps the timing problem entirely.
+// Opening and closing are the dialog controller's (base.js). The
+// editor's first state is the server's: the partial renders it open
+// when the URL has `?edit_id=N`, because a script reading the URL
+// under hx-boost saw the previous page's (htmx pushes the URL after
+// the swapped body's scripts run).
 //
-// What's left for JS: backdrop click + Escape dismissal. Backdrop
-// listener attaches per visit (modal element is fresh each render);
-// Escape listener is gated so it doesn't accumulate on `document`.
-(function() {
-    const modal = document.getElementById('cf-editor-modal');
-    if (modal) {
-        modal.addEventListener('click', function(ev) {
-            if (ev.target === modal) closeCfEditorModal();
+// What is left here is the tidying when it closes, however it was
+// closed. Bound once on `document`, since the editor's element is new
+// on every render of the section.
+if (!window.__ryokanCfEditorCloseBound) {
+    window.__ryokanCfEditorCloseBound = true;
+    document.addEventListener('ryokan:modal-close', function(ev) {
+        if (!ev.target || ev.target.id !== 'cf-editor-modal') return;
+        // Drop ?edit_id=N from the URL without reloading so Cancel doesn't
+        // leave the user on a URL that'd re-open the modal on refresh.
+        const params = new URLSearchParams(window.location.search);
+        if (params.has('edit_id')) {
+            params.delete('edit_id');
+            const newUrl = window.location.pathname + (params.toString() ? '?' + params.toString() : '');
+            history.replaceState(null, '', newUrl);
+        }
+        // Drop the selected-card highlight. The class was server-rendered
+        // based on ?edit_id=N, so closing without a full reload leaves the
+        // highlight stuck on the originally-edited card until next refresh.
+        document.querySelectorAll('.cf-card-selected').forEach(function(el) {
+            el.classList.remove('cf-card-selected');
         });
-    }
-    if (window.__ryokanCfEditorEscBound) return;
-    window.__ryokanCfEditorEscBound = true;
-    document.addEventListener('keydown', function(ev) {
-        const m = document.getElementById('cf-editor-modal');
-        if (!m) return;
-        if (ev.key === 'Escape' && m.style.display !== 'none') closeCfEditorModal();
     });
-})();
+}
 
 // ── Settings → Download Clients shared add/edit modal ──────────────
 // One modal serves both flows. Per-card click → openDcEditModal(id,
@@ -150,11 +129,10 @@ function closeCfEditorModal() {
 // The form is rendered server-side with the kind-aware shape
 // (visibility, label names, input types) baked in for the row's
 // kind, so when the swap lands it's already correct — no async JS
-// relabel pass on first paint, no structural flash. The JS path in
-// `applyDcKindCopy` still owns the live kind-flip case (user toggles
-// the dropdown after the modal is open). Keep `DC_KIND_COPY` in JS
-// in lockstep with `copy_for_kind` in
-// `src/handlers/settings/download_clients.rs`.
+// relabel pass on first paint, no structural flash. `applyDcKindCopy`
+// handles the live kind-flip case (user toggles the dropdown after
+// the modal is open), from copy the server put on the dropdown's
+// options.
 //
 // After a successful save the form's hx-target="#dc-section" causes
 // the server's section-partial response to replace the entire
@@ -164,58 +142,22 @@ function closeCfEditorModal() {
 // `<button>` containing block content was getting auto-closed by
 // the parser, breaking the inline JS hooks anyway — the click
 // handlers live on `<div role="button">` now).
-function openDownloadClientModal(title) {
-    const modal = document.getElementById('dc-modal');
-    if (!modal) return;
-    if (typeof title === 'string' && title.length > 0) {
-        const titleEl = document.getElementById('dc-modal-title');
-        if (titleEl) titleEl.textContent = title;
-    }
-    modal.style.display = 'flex';
-    // Focus the first text/url input in the body for keyboard
-    // ergonomics. The body may be empty here (we clear it on click
-    // so the previous form doesn't flash through while the fetch
-    // is in flight); the htmx:after:settle listener below picks up
-    // the focus once the form lands. querySelector matches in DOM
-    // order so the Name field wins on both Add and Edit forms.
-    const firstInput = modal.querySelector('input[type="text"], input[type="url"]');
-    if (firstInput) firstInput.focus();
-}
 function focusDcModalFirstInput() {
     const modal = document.getElementById('dc-modal');
     if (!modal || modal.style.display === 'none') return;
     const firstInput = modal.querySelector('input[type="text"], input[type="url"]');
     if (firstInput) firstInput.focus();
 }
-function closeDownloadClientModal() {
-    const modal = document.getElementById('dc-modal');
-    if (modal) modal.style.display = 'none';
-}
-function fetchAndOpenDcModal(url, title) {
-    // Clear the modal body so the previous form's content doesn't
-    // briefly show through while the fetch is in flight. The form
-    // rebuilds in place when the swap lands — kind-aware rendering
-    // is server-side now, so the swap is correct on arrival and no
-    // JS relabel pass is needed on first paint.
-    const body = document.getElementById('dc-modal-body');
-    if (body) body.innerHTML = '';
-    openDownloadClientModal(title);
-    if (window.htmx) {
-        window.htmx.ajax(
-            'GET',
-            url,
-            { target: '#dc-modal-body', swap: 'innerHTML' }
-        );
-    }
-}
 function openDcEditModal(id, name) {
-    fetchAndOpenDcModal(
+    window.ryokanModal.load(
+        'dc-modal',
         '/settings/download-clients/' + encodeURIComponent(id) + '/edit-form',
-        'Editing ' + (name || 'download client')
+        'Edit ' + (name || 'download client')
     );
 }
 function openDcAddModal() {
-    fetchAndOpenDcModal(
+    window.ryokanModal.load(
+        'dc-modal',
         '/api/download-clients/add-form',
         'Add download client'
     );
@@ -293,227 +235,101 @@ window.ryokanWaitForIndexerTest = function (btn) {
         if (btn.textContent === 'Testing…') restore();
     }, 6000);
 };
-// Backdrop-click + Escape dismissal. Re-bound on every section swap
-// because the modal element is replaced when #dc-section re-renders;
-// htmx 4 fires `htmx:after:swap` on the request's source element (or
-// `document` once that element was swapped out), so we listen on body
-// once at module scope, match the swapped region via
-// `ryokanSwapTargetId`, and re-attach the per-modal listeners.
-(function() {
-    function bindDownloadClientModal() {
-        const modal = document.getElementById('dc-modal');
-        if (!modal) return;
-        if (modal.dataset.bound === '1') return;
-        modal.dataset.bound = '1';
-        modal.addEventListener('click', function(ev) {
-            if (ev.target === modal) closeDownloadClientModal();
-        });
-    }
-    bindDownloadClientModal();
-    if (window.__ryokanDcModalGlobalListeners) return;
-    window.__ryokanDcModalGlobalListeners = true;
-    document.body.addEventListener('htmx:after:swap', function(ev) {
-        if (window.ryokanSwapTargetId(ev) === 'dc-section') {
-            bindDownloadClientModal();
-        }
-    });
-    document.addEventListener('keydown', function(ev) {
-        const modal = document.getElementById('dc-modal');
-        if (!modal) return;
-        if (ev.key === 'Escape' && modal.style.display !== 'none') {
-            closeDownloadClientModal();
-        }
-    });
-})();
-
 // ── DC modal: kind-aware credential / hint relabel ────────────────
 //
 // The download_clients table has one schema (name, kind, url, username,
 // password, label, download_path) but five client kinds map onto it
-// differently — most notably SAB, where the `password` column carries
-// the API key and `username` is unused. The form templates carry the
-// raw column names + generic labels by default, then this helper
-// rewrites labels / hints / input types when the kind dropdown
-// changes so the UI accurately describes what each field means for
-// the currently-selected kind.
+// differently, most notably SAB, where the `password` column carries
+// the API key and `username` is unused. So the form's labels, hints,
+// URL placeholder and the secret field's type depend on the kind.
+//
+// The server renders the form for the selected kind, and puts every
+// kind's copy on its `<option>` of the Kind dropdown as `data-`
+// attributes (`partials/settings/download_clients/kind_options.html`,
+// from `copy_for_kind` in the handler). When the user picks another
+// kind, this rewrites the form from the picked option. There is no
+// table of copy in this file: it used to hold a second one, kept in
+// step with the handler's by hand.
 //
 // Wired off `data-dc-*` markers so it works for both add_form_body
-// and edit_form_body without per-form duplication. Re-runs on:
-//   1. modal open (htmx:after:swap into #dc-modal-body) — sets the
-//      initial state for an Edit form whose kind is already
-//      pre-selected.
-//   2. kind dropdown change — handles the user flipping kinds while
-//      composing the form.
-//
-// The DC_KIND_COPY map is the source of truth for per-kind copy.
-// Keep new kinds here in sync with `models::download_clients`'s
-// `protocol_for_kind` so the protocol-mismatch guard at save time
-// doesn't reject inputs the form description encouraged the user
-// to enter.
-// `var` (not `const`) at module scope is deliberate across every per-
-// page JS file: htmx body-swap re-executes the inserted `<script>` tag
-// on every navigation back to a previously-visited page, and a
-// `let`/`const` redeclaration is a parser-stage SyntaxError that
-// rejects the whole file. See `feedback_no_module_scope_dom_under_boost`
-// memory and the matching note at the top of `system.js`.
-var DC_KIND_COPY = {
-    qbittorrent: {
-        url_placeholder: 'http://localhost:8080',
-        url_hint: "Point at qBittorrent's Web UI base. Ryokan handles the API path internally.",
-        username_visible: true,
-        username_hint: "qBit's Web UI username (default is admin).",
-        password_label: 'Password',
-        password_type: 'password',
-        password_hint: "qBit's Web UI password. qBittorrent 4.6.1+ generates a random temporary password on first start. Pre-4.6.1's default password is 'adminadmin'.",
-        label_label: 'Category',
-        label_hint: "qBit category Ryokan tags every torrent with. Determines scoping (Ryokan only sees torrents in this category) AND the post-processing target directory if qBit's category-rule has one set.",
-    },
-    deluge: {
-        url_placeholder: 'http://localhost:8112',
-        url_hint: "Point at Deluge's Web UI base.",
-        username_visible: false,
-        username_hint: '',
-        password_label: 'Password',
-        password_type: 'password',
-        password_hint: "Deluge Web UI password. Deluge has no per-user auth at the API layer; the password is the only credential.",
-        label_label: 'Label',
-        label_hint: "Deluge's Label plugin tag. The plugin must be enabled; Ryokan auto-enables it on first connect when Label shows up in available_plugins but not enabled_plugins.",
-    },
-    transmission: {
-        url_placeholder: 'http://localhost:9091',
-        url_hint: "Point at Transmission's RPC endpoint base.",
-        username_visible: true,
-        username_hint: "Transmission HTTP Basic auth user (matches rpc-username in settings.json).",
-        password_label: 'Password',
-        password_type: 'password',
-        password_hint: "Transmission HTTP Basic auth password (matches rpc-password in settings.json).",
-        label_label: 'Label',
-        label_hint: "Transmission native label (4.x+). On 3.x and earlier Ryokan falls back to a save-path prefix for scoping.",
-    },
-    rtorrent: {
-        url_placeholder: 'http://localhost/RPC2',
-        url_hint: "Point at rtorrent's XML-RPC endpoint (typically /RPC2 under the SCGI / nginx proxy).",
-        username_visible: true,
-        username_hint: "HTTP Basic auth user if the RPC endpoint is fronted by nginx with auth_basic. Leave blank for unauthenticated RPC.",
-        password_label: 'Password',
-        password_type: 'password',
-        password_hint: "HTTP Basic auth password matching the username above.",
-        label_label: 'Label',
-        label_hint: "Sets the custom1 field on every added torrent (the ruTorrent label convention). Ryokan filters list_scoped by this tag.",
-    },
-    sabnzbd: {
-        url_placeholder: 'http://localhost:8080',
-        url_hint: "Point at SABnzbd's Web UI base. Ryokan appends /api. If your SAB has URL_BASE set (e.g. /sabnzbd), include it: http://host:8080/sabnzbd.",
-        username_visible: false,
-        username_hint: '',
-        password_label: 'API Key',
-        // text (not password) so the user can see what they pasted.
-        // API keys aren't really secrets in the way a user-chosen
-        // password is, and verifying the value visually is more
-        // useful here than masking it.
-        password_type: 'text',
-        password_hint: "SABnzbd's API key. Find it in SABnzbd → Config → General → Security → API Key.",
-        label_label: 'Category',
-        label_hint: "SAB category. Determines the post-processing target directory. Ryokan filters list_scoped by category so it only sees jobs it added.",
-    },
-};
-// Map a download-client kind to its protocol family. Mirrors
-// `models::download_clients::protocol_for_kind` on the server side;
-// keep them in sync if a new kind lands.
-function dcProtocolForKind(kind) {
-    if (kind === 'sabnzbd') return 'usenet';
-    return 'torrent';
-}
-function applyDcKindCopy(form, kind) {
-    if (!form) return;
-    const copy = DC_KIND_COPY[kind] || DC_KIND_COPY.qbittorrent;
+// and edit_form_body without per-form duplication.
+function applyDcKindCopy(form, option) {
+    if (!form || !option) return;
+    const copy = option.dataset;
+    const kind = option.value;
 
     // Per-protocol "first client" auto-check on the Default checkbox.
     // The handler stamps `data-first-torrent` / `data-first-usenet`
     // on the checkbox at render time so a kind flip can re-evaluate
-    // without a server round-trip. Only auto-check on KIND CHANGE
-    // (not on every relabel pass) so the user can uncheck the box
-    // and have the uncheck stick across other field edits — without
-    // this guard, every change to URL / username etc. would re-run
-    // the relabel and force-check the box back. The
-    // `dc-prev-kind` data attr tracks "what kind was previously
-    // selected" so we only flip the checkbox the moment the user
-    // changes the dropdown.
+    // without a server round-trip. Only on a KIND CHANGE, so the user
+    // can untick the box and have that stick; `dc-prev-kind` holds
+    // the kind that was selected before.
     const defaultBox = form.querySelector('[data-dc-default-checkbox]');
     if (defaultBox) {
-        const prevKind = form.dataset.dcPrevKind;
-        if (prevKind !== kind) {
-            const protocol = dcProtocolForKind(kind);
-            const flag = protocol === 'usenet' ? defaultBox.dataset.firstUsenet : defaultBox.dataset.firstTorrent;
-            defaultBox.checked = flag === '1';
+        if (form.dataset.dcPrevKind !== kind) {
+            const flag = copy.protocol === 'usenet' ? defaultBox.dataset.firstUsenet : defaultBox.dataset.firstTorrent;
+            // The client being edited may itself be the default for
+            // its protocol. "No default exists yet" is false then
+            // (this one is it), which unticked the box on any change
+            // of kind, and saving handed the default to another
+            // client. It stays the default while the new kind is of
+            // the protocol it was the default for.
+            const keepsOwnDefault = defaultBox.dataset.rowDefault === '1'
+                && defaultBox.dataset.rowProtocol === copy.protocol;
+            defaultBox.checked = keepsOwnDefault || flag === '1';
         }
         form.dataset.dcPrevKind = kind;
     }
 
     const urlInput = form.querySelector('[data-dc-url-input]');
-    if (urlInput) urlInput.placeholder = copy.url_placeholder;
+    if (urlInput) urlInput.placeholder = copy.urlPlaceholder;
     const urlHint = form.querySelector('[data-dc-url-hint]');
-    if (urlHint) urlHint.textContent = copy.url_hint;
+    if (urlHint) urlHint.textContent = copy.urlHint;
 
     const usernameGroup = form.querySelector('[data-dc-username-group]');
-    if (usernameGroup) {
-        usernameGroup.style.display = copy.username_visible ? '' : 'none';
-    }
+    if (usernameGroup) usernameGroup.style.display = copy.usernameVisible === '1' ? '' : 'none';
     const usernameHint = form.querySelector('[data-dc-username-hint]');
-    if (usernameHint) usernameHint.textContent = copy.username_hint;
+    if (usernameHint) usernameHint.textContent = copy.usernameHint;
 
     const passwordLabel = form.querySelector('[data-dc-password-label]');
-    if (passwordLabel) passwordLabel.textContent = copy.password_label;
+    if (passwordLabel) passwordLabel.textContent = copy.passwordLabel;
     const passwordInput = form.querySelector('[data-dc-password-input]');
-    if (passwordInput) passwordInput.type = copy.password_type;
+    if (passwordInput) passwordInput.type = copy.passwordType;
+    // A hint with nothing to say is left empty; the stylesheet gives
+    // an empty one no room.
     const passwordHint = form.querySelector('[data-dc-password-hint]');
-    if (passwordHint) {
-        if (copy.password_hint) {
-            passwordHint.textContent = copy.password_hint;
-            passwordHint.style.display = '';
-        } else {
-            passwordHint.textContent = '';
-            passwordHint.style.display = 'none';
-        }
-    }
+    if (passwordHint) passwordHint.textContent = copy.passwordHint;
 
     const labelLabel = form.querySelector('[data-dc-label-label]');
-    if (labelLabel) labelLabel.textContent = copy.label_label;
+    if (labelLabel) labelLabel.textContent = copy.labelLabel;
     const labelHint = form.querySelector('[data-dc-label-hint]');
-    if (labelHint) labelHint.textContent = copy.label_hint;
+    if (labelHint) labelHint.textContent = copy.labelHint;
 }
 function bindDcKindCopyToForm(form) {
     if (!form || form.dataset.dcKindBound === '1') return;
     form.dataset.dcKindBound = '1';
     const kindSelect = form.querySelector('[data-dc-kind-select]');
     if (!kindSelect) return;
-    // Pre-seed `dc-prev-kind` to the CURRENT kind so the initial
-    // `applyDcKindCopy` pass skips the Default-checkbox toggle. The
-    // server already rendered the right initial state — for Add via
-    // `first_torrent_client` (kind defaults to qBit/torrent), for
-    // Edit via `row.is_default || first-of-protocol`. Without this
-    // pre-seed, the initial pass would clobber Edit's checkbox state
-    // (a user editing a non-default torrent client when another
-    // torrent client IS the default would see the box auto-checked,
-    // which is wrong).
+    // The form arrives rendered for its kind, Default box included, so
+    // there is nothing to rewrite until the kind changes. Remember the
+    // kind it arrived with: the Default box follows a change of kind,
+    // not the first look at the form.
     form.dataset.dcPrevKind = kindSelect.value;
-    applyDcKindCopy(form, kindSelect.value);
     kindSelect.addEventListener('change', function() {
-        applyDcKindCopy(form, kindSelect.value);
+        applyDcKindCopy(form, kindSelect.selectedOptions[0]);
     });
 }
 // One-shot guard — see top of file for rationale.
 if (!window.__ryokanSettingsDcModalListeners) {
     window.__ryokanSettingsDcModalListeners = true;
-    // htmx swaps the modal-body when an Edit/Add modal opens. Run the
-    // relabel pass on every fresh body so the initial state matches the
-    // pre-selected kind (Edit) or the qBittorrent default (Add).
+    // htmx swaps the modal-body when an Edit/Add modal opens. Bind the
+    // kind dropdown of every fresh body.
     document.body.addEventListener('htmx:after:settle', function(ev) {
         if (ev.target && ev.target.id === 'dc-modal-body') {
             const form = ev.target.querySelector('form');
             if (form) bindDcKindCopyToForm(form);
             // Pick up the focus the body-clear-on-open dance left
-            // pending — `openDownloadClientModal` ran before the swap
+            // pending — the dialog opened before the swap
             // landed so its querySelector found nothing, and the
             // user's first keystroke would otherwise go nowhere.
             focusDcModalFirstInput();
@@ -522,9 +338,9 @@ if (!window.__ryokanSettingsDcModalListeners) {
     // Initial load (the section partial pre-renders the Add form body
     // so the modal opens fast on first click — see
     // download_clients/list.html
-    // `{%~ include "...add_form_body.html" %}`). Apply the relabel pass
-    // to that pre-rendered form too so the user sees correct copy if
-    // they happen to change kind before any modal swap fires.
+    // `{%~ include "...add_form_body.html" %}`). Bind that pre-rendered
+    // form too, in case the user changes kind before any modal swap
+    // fires.
     //
     // DOMContentLoaded already fired by the time hx-boost re-runs this
     // file on a nav-back, so the listener attaches but never fires
@@ -552,129 +368,106 @@ if (!window.__ryokanSettingsDcModalListeners) {
 // the server's section-partial response to replace the entire
 // section, including the modal, at display:none — closing +
 // resetting in one shot.
-function openIndexerModal(title) {
-    const modal = document.getElementById('indexer-modal');
-    if (!modal) return;
-    if (typeof title === 'string' && title.length > 0) {
-        const titleEl = document.getElementById('indexer-modal-title');
-        if (titleEl) titleEl.textContent = title;
-    }
-    modal.style.display = 'flex';
-    // Focus the first text/url input in the body for keyboard
-    // ergonomics. The body may be empty here (we clear it on click
-    // so the previous form doesn't flash through while the fetch is
-    // in flight); the htmx:after:settle listener below picks up the
-    // focus once the form lands.
-    const firstInput = modal.querySelector('input[type="text"], input[type="url"]');
-    if (firstInput) firstInput.focus();
-}
 function focusIndexerModalFirstInput() {
     const modal = document.getElementById('indexer-modal');
     if (!modal || modal.style.display === 'none') return;
     const firstInput = modal.querySelector('input[type="text"], input[type="url"]');
     if (firstInput) firstInput.focus();
 }
-function closeIndexerModal() {
-    const modal = document.getElementById('indexer-modal');
-    if (modal) modal.style.display = 'none';
-}
-function fetchAndOpenIndexerModal(url, title) {
-    // Same clear-then-open shape as `fetchAndOpenDcModal` — drops
-    // the previous form's content so a rapid Edit↔Add toggle
-    // doesn't flash the prior row's fields into view, opens the
-    // modal immediately for instant click feedback, lets htmx fill
-    // the body in.
-    const body = document.getElementById('indexer-modal-body');
-    if (body) body.innerHTML = '';
-    openIndexerModal(title);
-    if (window.htmx) {
-        window.htmx.ajax(
-            'GET',
-            url,
-            { target: '#indexer-modal-body', swap: 'innerHTML' }
-        );
-    }
-}
 function openIndexerEditModal(id, name) {
-    fetchAndOpenIndexerModal(
+    window.ryokanModal.load(
+        'indexer-modal',
         '/settings/indexers/' + encodeURIComponent(id) + '/edit-form',
-        'Editing ' + (name || 'indexer')
+        'Edit ' + (name || 'indexer')
     );
 }
 function openNyaaEditModal() {
-    fetchAndOpenIndexerModal('/settings/indexers/nyaa/edit-form', 'Nyaa');
+    window.ryokanModal.load('indexer-modal', '/settings/indexers/nyaa/edit-form', 'Nyaa');
 }
 function openIndexerAddModal(slug, name) {
     const url = slug
         ? '/settings/indexers/add-form?template=' + encodeURIComponent(slug)
         : '/settings/indexers/add-form';
-    fetchAndOpenIndexerModal(url, 'Add ' + (name || 'indexer'));
+    window.ryokanModal.load('indexer-modal', url, 'Add ' + (name || 'indexer'));
 }
-// Backdrop-click + Escape dismissal. Re-bound on every section swap
-// because the modal element is replaced when #indexer-section
-// re-renders.
-(function() {
-    function bindIndexerModal() {
-        const modal = document.getElementById('indexer-modal');
-        if (!modal) return;
-        if (modal.dataset.bound === '1') return;
-        modal.dataset.bound = '1';
-        modal.addEventListener('click', function(ev) {
-            if (ev.target === modal) closeIndexerModal();
-        });
-    }
-    bindIndexerModal();
-    if (window.__ryokanIndexerModalGlobalListeners) return;
-    window.__ryokanIndexerModalGlobalListeners = true;
-    document.body.addEventListener('htmx:after:swap', function(ev) {
-        if (window.ryokanSwapTargetId(ev) === 'indexer-section') {
-            bindIndexerModal();
-        }
-    });
-    document.addEventListener('keydown', function(ev) {
-        const modal = document.getElementById('indexer-modal');
-        if (!modal) return;
-        if (ev.key === 'Escape' && modal.style.display !== 'none') {
-            closeIndexerModal();
-        }
-    });
-})();
-
 // ── Indexer modal: kind-aware hint relabel ────────────────────────
 //
-// Same shape as the DC modal's `applyDcKindCopy` but for the
-// indexer Add/Edit form. The protocol-specific hint under the API
-// Key field calls out the wire format ("torznab spec" vs "newznab
-// spec") and the URL placeholder follows Prowlarr's per-protocol
-// path conventions. Without this, both kinds shared the torznab-
-// only hint copy, which read incorrectly when the user picked
-// newznab.
-var INDEXER_KIND_COPY = {
-    torznab: {
-        url_placeholder: 'https://prowlarr.local/{N}/api',
-        api_key_hint: "Sent in the request URL per torznab spec; appears in Prowlarr / Jackett access logs and any reverse-proxy logs in front of them. Find this key in Prowlarr Settings → General (or Jackett's UI).",
-    },
-    newznab: {
-        url_placeholder: 'https://nzb.indexer.example/api',
-        api_key_hint: "Sent in the request URL per newznab spec; the same key Sonarr/Radarr/Prowlarr use against this indexer. For Prowlarr-fronted indexers, find it in Prowlarr Settings → General; for direct-to-indexer setups, find it on the indexer's site (e.g. NZBGeek → Profile → API Key).",
-    },
-};
-function applyIndexerKindCopy(form, kind) {
-    if (!form) return;
-    const copy = INDEXER_KIND_COPY[kind] || INDEXER_KIND_COPY.torznab;
+// Same idea as the download client form's `applyDcKindCopy`: the hint
+// under the API Key field names the wire format ("torznab spec" or
+// "newznab spec") and the URL placeholder follows the kind. The server
+// renders the form for its kind and puts each kind's copy on its
+// `<option>` (`partials/settings/indexers/kind_options.html`); this
+// rewrites the two when the user picks the other kind.
+function applyIndexerKindCopy(form, option) {
+    if (!form || !option) return;
     const urlInput = form.querySelector('[data-indexer-url-input]');
-    if (urlInput) urlInput.placeholder = copy.url_placeholder;
+    if (urlInput) urlInput.placeholder = option.dataset.urlPlaceholder;
     const apiKeyHint = form.querySelector('[data-indexer-api-key-hint]');
-    if (apiKeyHint) apiKeyHint.textContent = copy.api_key_hint;
+    if (apiKeyHint) apiKeyHint.textContent = option.dataset.apiKeyHint;
+    // What only means something for a torrent (seeders, how long to
+    // seed) is not shown for a usenet indexer. The fields are still
+    // posted; nothing reads them for a newznab row.
+    const usenet = option.value === 'newznab';
+    form.querySelectorAll('[data-indexer-torrent-only]').forEach(function (row) {
+        row.hidden = usenet;
+    });
+}
+// The Download Client dropdown only offers clients of the indexer's
+// protocol: a torznab indexer cannot pin to SABnzbd, nor a newznab one
+// to a torrent client. The upsert handler is the authority; this keeps
+// the user from picking an option that would bounce off an error on
+// save. Each option carries `data-protocol` ("torrent" or "usenet")
+// from the template.
+//
+// This used to be wired once at page load to every indexer form on the
+// page. The forms have been fetched into the dialog on demand since
+// then, so there were none to wire and the filter never ran. It runs
+// from the same place the form's other behavior is bound.
+function applyIndexerProtocolFilter(form) {
+    const kindSel = form.querySelector('select[name="kind"]');
+    const dcSel = form.querySelector('select[name="download_client_id"]');
+    if (!kindSel || !dcSel) return;
+    const wantedProto = kindSel.value === 'newznab' ? 'usenet' : 'torrent';
+    let activeStillValid = false;
+    for (const opt of dcSel.options) {
+        // The blank "(default)" option always stays.
+        if (!opt.value) continue;
+        // No data-protocol means a client kind the server did not
+        // recognize. Leave it visible so the user can still clear it.
+        const proto = opt.dataset.protocol;
+        const ok = !proto || proto === wantedProto;
+        opt.hidden = !ok;
+        opt.disabled = !ok;
+        if (ok && opt.selected) activeStillValid = true;
+    }
+    // A pin to a client of the other protocol falls back to the default,
+    // and is put back when the kind is switched back: a look at the
+    // other kind used to lose the pin for good, with nothing to say so.
+    if (!activeStillValid && dcSel.value) {
+        dcSel.dataset.pinBefore = dcSel.value;
+        dcSel.value = '';
+    } else if (!dcSel.value && dcSel.dataset.pinBefore) {
+        const back = Array.from(dcSel.options).find(function (o) {
+            return o.value === dcSel.dataset.pinBefore && !o.disabled;
+        });
+        if (back) {
+            dcSel.value = back.value;
+            delete dcSel.dataset.pinBefore;
+        }
+    }
 }
 function bindIndexerKindCopyToForm(form) {
     if (!form || form.dataset.indexerKindBound === '1') return;
     form.dataset.indexerKindBound = '1';
     const kindSelect = form.querySelector('[data-indexer-kind-select]');
     if (!kindSelect) return;
-    applyIndexerKindCopy(form, kindSelect.value);
+    // The copy arrives right for the form's kind, so there is nothing
+    // to rewrite until the kind changes. The client list still has to
+    // be filtered now.
+    applyIndexerProtocolFilter(form);
     kindSelect.addEventListener('change', function() {
-        applyIndexerKindCopy(form, kindSelect.value);
+        applyIndexerKindCopy(form, kindSelect.selectedOptions[0]);
+        applyIndexerProtocolFilter(form);
     });
 }
 // ── Indexer modal: category chips ─────────────────────────────────
@@ -728,7 +521,7 @@ if (!window.__ryokanSettingsIndexerModalListener) {
                 bindIndexerCategoryChips(form);
             }
             // Pick up focus the body-clear-on-open dance left
-            // pending — `openIndexerModal` ran before the swap
+            // pending — the dialog opened before the swap
             // landed, so its querySelector found nothing.
             focusIndexerModalFirstInput();
         }
@@ -863,7 +656,7 @@ async function runCfTest() {
         const parsed = data.parsed || {};
         const rows = [];
         rows.push('<p class="form-hint" style="margin-bottom:8px">Parsed: source=<code>' + esc(parsed.source || 'Unknown') + '</code>, resolution=<code>' + esc(parsed.resolution || 'Unknown') + '</code>, group=<code>' + esc(parsed.group || '(none)') + '</code>' + (parsed.is_remux ? ', <code>remux</code>' : '') + (parsed.is_bdmv ? ', <code>BDMV</code>' : '') + '</p>');
-        rows.push('<p><strong>Total score: ' + Number(data.total_score) + '</strong> · <span class="form-hint">' + Number(data.matched.length) + ' matched, ' + Number(data.not_matched.length) + ' not matched</span></p>');
+        rows.push('<p><strong>Total score: ' + Number(data.total_score) + '</strong> <span class="form-hint">' + Number(data.matched.length) + ' matched, ' + Number(data.not_matched.length) + ' not matched</span></p>');
         if (data.matched.length > 0) {
             rows.push('<div class="settings-subheading">Matched</div>');
             rows.push('<ul style="list-style:none;padding:0;margin:0 0 12px 0">');
@@ -896,36 +689,18 @@ function clearCfTest() {
     if (out) { out.innerHTML = ''; out.style.display = 'none'; }
 }
 
-function generateApiKey() {
+// A fresh key for the Sonarr or Radarr shim, written into its field
+// (`inputId`); it is saved with the form.
+function generateApiKey(inputId) {
     const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
     const buf = new Uint8Array(32);
     crypto.getRandomValues(buf);
     let key = '';
     for (let i = 0; i < 32; i++) key += chars[buf[i] % chars.length];
-    document.getElementById('sonarr_api_key').value = key;
-}
-
-function generateRadarrApiKey() {
-    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
-    const buf = new Uint8Array(32);
-    crypto.getRandomValues(buf);
-    let key = '';
-    for (let i = 0; i < 32; i++) key += chars[buf[i] % chars.length];
-    document.getElementById('radarr_api_key').value = key;
-}
-
-// #63 — show/hide the credential fieldset for the selected
-// download client. Both fieldsets stay in the DOM so a user
-// mid-edit doesn't lose form state when they toggle back.
-function toggleClientFieldset(value) {
-    const qbit = document.getElementById('qbit-fieldset');
-    const deluge = document.getElementById('deluge-fieldset');
-    const transmission = document.getElementById('transmission-fieldset');
-    const rtorrent = document.getElementById('rtorrent-fieldset');
-    if (qbit) qbit.style.display = value === 'qbittorrent' ? '' : 'none';
-    if (deluge) deluge.style.display = value === 'deluge' ? '' : 'none';
-    if (transmission) transmission.style.display = value === 'transmission' ? '' : 'none';
-    if (rtorrent) rtorrent.style.display = value === 'rtorrent' ? '' : 'none';
+    const input = document.getElementById(inputId);
+    input.value = key;
+    // The key is in the field and nowhere else until Save.
+    input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 // API-key inputs render as type="password" so the secret isn't visible
@@ -966,10 +741,16 @@ async function copyApiKey(inputId, btn) {
         input.select();
         flash('Select & copy', 2500);
     }
-}
-
-function syncTitleLanguagePreview(lang) {
-    localStorage.setItem('titleLanguage', lang);
+    // A key that was just generated or typed is in the field and not
+    // yet in Ryokan: pasted into Seerr now, it would be refused.
+    if (input.value !== input.defaultValue && window.ryokanToast) {
+        window.ryokanToast({
+            kind: 'warn',
+            title: 'This key is not saved yet',
+            body: 'Press Save before using it. Until then Ryokan still expects the old key.',
+            log: false,
+        });
+    }
 }
 
 // Gather the per-collision radio selections and rename text fields
@@ -1099,58 +880,36 @@ if (typeof window.ryokanRegisterPageInit === 'function') {
     bindConnectionHealthBadges();
 }
 
-// Dirty-state guard on the Settings form. Flips a flag on any input
-// change, prompts the user on nav-away (topbar click, browser back, tab
-// close). Clears the flag on submit so the save itself doesn't trigger
-// the prompt.
+// ─── Release Groups: one dialog to add a group or edit a row ────────────
 //
-// Mounted via `ryokanRegisterPageInit` so the form lookup happens
-// AFTER htmx commits the body swap. Pre-fix the bare IIFE could
-// run at script-load before the form was committed under boost
-// (dynamically-injected scripts ignore `defer`, see relations
-// carousel commit), the early-return at the null check fired,
-// and a user editing settings via boost-nav would see no
-// unsaved-changes prompt on accidental nav-away.
-//
-// `dirty` lives at module scope so the beforeunload window
-// listener (registered once via __ryokanSettingsDirtyGuardInit)
-// reads the latest value across re-mounts.
-var __ryokanSettingsDirty = false;
-var bindSettingsDirtyGuard = function () {
-    const form = document.querySelector('form.settings-form[action="/settings"]');
+// The dialog is in the page (`partials/settings/groups.html`). It is
+// filled when it opens: from the row's pencil that opened it
+// (`data-group-*`), or emptied for the toolbar's Add Group. The save is
+// the same post either way, since saving an existing name updates its
+// row; an edit therefore locks the name, which is the row's key.
+window.__ryokanGroupDialogFill = function (modal) {
+    const form = modal.querySelector('#group-edit-form');
     if (!form) return;
-    if (form.dataset.ryokanDirtyBound === '1') return;
-    form.dataset.ryokanDirtyBound = '1';
-    const markDirty = () => { __ryokanSettingsDirty = true; };
-    form.addEventListener('input', markDirty);
-    form.addEventListener('change', markDirty);
-    form.addEventListener('submit', () => { __ryokanSettingsDirty = false; });
-
-    // Window-scoped beforeunload attaches once per process. Reads
-    // module-scope `__ryokanSettingsDirty` rather than a closure
-    // var so it stays current across boost-nav re-mounts.
-    if (!window.__ryokanSettingsDirtyGuardInit) {
-        window.__ryokanSettingsDirtyGuardInit = true;
-        window.addEventListener('beforeunload', (ev) => {
-            if (!__ryokanSettingsDirty) return;
-            ev.preventDefault();
-            ev.returnValue = '';
-        });
-    }
+    const from = modal.__ryokanOpener;
+    const row = from && from.dataset && from.dataset.groupName !== undefined ? from.dataset : null;
+    const title = modal.querySelector('.modal-header h3');
+    if (title) title.textContent = row ? 'Edit group' : 'Add group';
+    const name = form.elements.group_name;
+    name.value = row ? row.groupName : '';
+    name.readOnly = !!row;
+    form.elements.source.value = row ? row.groupSource : 'web';
+    form.elements.confidence.value = row ? row.groupConfidence : '0.95';
+    form.elements.notes.value = row ? row.groupNotes : '';
+    // The name is the first thing to type for a new group; an edit
+    // starts on what can be changed.
+    const first = row ? form.elements.source : name;
+    setTimeout(function () { try { first.focus({ preventScroll: true }); } catch (_) {} }, 0);
 };
-
-if (typeof window.ryokanRegisterPageInit === 'function') {
-    window.ryokanRegisterPageInit('settings-dirty-guard', {
-        check: function () { return !!document.querySelector('form.settings-form[action="/settings"]'); },
-        mount: bindSettingsDirtyGuard,
-        unmount: function () {
-            // Clear the dirty flag on nav-away — a saved-and-now-stale
-            // form shouldn't carry its dirty state into a future visit.
-            __ryokanSettingsDirty = false;
-        },
+if (!window.__ryokanGroupDialogBound) {
+    window.__ryokanGroupDialogBound = true;
+    document.addEventListener('ryokan:modal-open', function (ev) {
+        if (ev.target && ev.target.id === 'group-edit-modal') window.__ryokanGroupDialogFill(ev.target);
     });
-} else {
-    bindSettingsDirtyGuard();
 }
 
 // ── File naming live preview (issue #124) ────────────────────────
@@ -1256,14 +1015,15 @@ if (!window.__ryokanNamingPreviewSwapListener) {
 //      OAuth authorize page in a new tab via Ryokan's /start endpoint
 //      (which redirects), then shows a paste-modal for the user to
 //      return to once they have a token/code from the broker page.
-//   2. `saveExternalAccountPrefs()` — fires on any checkbox change
-//      in the linked-state panel; POSTs the whole preference set so
-//      the sync task's next tick picks it up without a full form save.
-//   3. `unlinkExternalAccount()` — confirmation + POST /settings/
-//      oauth/unlink + reload.
+//   2. `syncWatchListNow()`: starts a sync and follows it in a
+//      progress toast.
 //
-// The paste-modal is built inline to avoid yet another templates/
-// partials/ file for what's essentially a single-field prompt.
+// The account's import options are fields of the Connections form and
+// are saved with it. They used to post themselves as they were ticked.
+//
+// Unlink needs no script (a button in the template posts it, behind
+// the shared confirm dialog), and the paste dialog is in the template
+// too (`partials/settings/integrations_form.html`).
 
 // Origin of the gh-pages-hosted broker page that AL/MAL redirect to
 // after user approval. The postMessage receiver below validates
@@ -1357,86 +1117,80 @@ function autoSubmitExternalAccount(provider, data) {
         console.warn('[ext-accounts] postMessage missing fields, falling back to manual paste');
         return;
     }
-    const valueInput = document.getElementById('ext-accounts-paste-value');
-    const stateInput = document.getElementById('ext-accounts-paste-state');
-    if (valueInput) valueInput.value = value;
-    if (stateInput) stateInput.value = stateValue;
+    const dialog = extPasteDialog(provider);
+    if (!dialog) return;
+    dialog.querySelector('[data-ext-paste-value]').value = value;
+    dialog.querySelector('[data-ext-paste-state]').value = stateValue;
     // Tiny delay so the user catches the auto-fill visually before
     // the modal closes on success — better feedback than an instant
     // disappear.
-    setTimeout(() => submitExternalAccountPaste(provider), 200);
+    // Kept so that closing the dialog in that moment calls it off (the
+    // close listener below): the link attempt itself is already over
+    // by now, so there is nothing else left to cancel.
+    window.__ryokanExtAutoSubmit = setTimeout(() => {
+        window.__ryokanExtAutoSubmit = null;
+        submitExternalAccountPaste(provider);
+    }, 200);
+}
+
+// The dialog a Link button opens is in the template, one per provider
+// (`partials/settings/integrations_form.html`, built with `ui::modal`),
+// so its wording lives with the rest of the page's and closing it is
+// the dialog controller's. It used to be assembled here as a string.
+function extPasteDialog(provider) {
+    return document.getElementById('ext-accounts-paste-' + provider);
 }
 
 function openExternalAccountPasteModal(provider) {
-    const isAnilist = provider === 'anilist';
-    const providerLabel = isAnilist ? 'AniList' : 'MyAnimeList';
-    const fieldLabel = isAnilist ? 'Access token' : 'Authorization code';
-    const hint = isAnilist
-        ? 'Approve in the AniList tab. The token + state will fill in here automatically once the broker page loads — no copy-paste needed in the common case. If your popup blocker prevented the tab from opening, copy the values from the broker page manually and paste them below.'
-        : 'Approve in the MyAnimeList tab. The code + state will fill in here automatically once the broker page loads — no copy-paste needed in the common case. If your popup blocker prevented the tab from opening, copy the values from the broker page manually and paste them below.';
-
-    let modal = document.getElementById('ext-accounts-paste-modal');
-    if (modal) modal.remove();
-    modal = document.createElement('div');
-    modal.id = 'ext-accounts-paste-modal';
-    modal.className = 'modal-backdrop';
-    modal.style.display = 'flex';
-    modal.innerHTML = `
-        <div class="modal" role="dialog" aria-modal="true" style="max-width:480px">
-            <div class="modal-header">
-                <div style="font-weight:600;font-size:15px">Link ${providerLabel}</div>
-                <button type="button" class="btn-icon" aria-label="Close" onclick="closeExternalAccountPasteModal()">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                </button>
-            </div>
-            <div class="modal-body" style="padding:18px">
-                <p class="form-hint" style="margin-top:0">${hint}</p>
-                <div class="form-group">
-                    <label for="ext-accounts-paste-value">${fieldLabel}</label>
-                    <textarea id="ext-accounts-paste-value" rows="3" style="width:100%;font-family:var(--font-mono);font-size:12px"></textarea>
-                </div>
-                <div class="form-group">
-                    <label for="ext-accounts-paste-state">State</label>
-                    <input id="ext-accounts-paste-state" type="text" style="width:100%;font-family:var(--font-mono);font-size:12px">
-                    <span class="form-hint">CSRF nonce; required. Both fields appear on the callback page.</span>
-                </div>
-                <div id="ext-accounts-paste-error" class="form-hint" style="color:var(--red);display:none"></div>
-                <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-                    <button type="button" class="btn btn-secondary" onclick="closeExternalAccountPasteModal()">Cancel</button>
-                    <button type="button" class="btn btn-primary" id="ext-accounts-paste-submit"
-                        onclick="submitExternalAccountPaste('${provider}')">Link</button>
-                </div>
-            </div>
-        </div>`;
-    document.body.appendChild(modal);
-    setTimeout(() => {
-        const input = document.getElementById('ext-accounts-paste-value');
-        if (input) input.focus();
-    }, 0);
+    const dialog = extPasteDialog(provider);
+    if (!dialog) return;
+    // A fresh attempt: nothing left over from the last one.
+    const valueInput = dialog.querySelector('[data-ext-paste-value]');
+    dialog.querySelector('[data-ext-paste-state]').value = '';
+    valueInput.value = '';
+    dialog.querySelector('[data-ext-paste-error]').hidden = true;
+    const btn = dialog.querySelector('[data-ext-paste-submit]');
+    btn.disabled = false;
+    btn.textContent = 'Link';
+    window.ryokanModal.open(dialog);
+    valueInput.focus();
 }
 
-function closeExternalAccountPasteModal() {
-    const modal = document.getElementById('ext-accounts-paste-modal');
-    if (modal) modal.remove();
+// Closing the dialog (Cancel, the X, Escape, a click outside) gives up
+// the attempt. The dialog stays in the page now, so without this a
+// reply arriving after a cancel would fill it in and link the account
+// behind the user's back.
+if (!window.__ryokanExtPasteCloseBound) {
+    window.__ryokanExtPasteCloseBound = true;
+    document.addEventListener('ryokan:modal-close', function (ev) {
+        if (ev.target && ev.target.id && ev.target.id.indexOf('ext-accounts-paste-') === 0) {
+            clearExtLinkAttempt();
+            if (window.__ryokanExtAutoSubmit) {
+                clearTimeout(window.__ryokanExtAutoSubmit);
+                window.__ryokanExtAutoSubmit = null;
+            }
+        }
+    });
 }
 
 function submitExternalAccountPaste(provider) {
-    const input = document.getElementById('ext-accounts-paste-value');
-    const stateInput = document.getElementById('ext-accounts-paste-state');
-    const err = document.getElementById('ext-accounts-paste-error');
-    const btn = document.getElementById('ext-accounts-paste-submit');
-    const value = (input && input.value || '').trim();
-    const stateValue = (stateInput && stateInput.value || '').trim();
+    const dialog = extPasteDialog(provider);
+    if (!dialog) return;
+    const err = dialog.querySelector('[data-ext-paste-error]');
+    const btn = dialog.querySelector('[data-ext-paste-submit]');
+    const value = dialog.querySelector('[data-ext-paste-value]').value.trim();
+    const stateValue = dialog.querySelector('[data-ext-paste-state]').value.trim();
+    const fail = (message) => {
+        err.textContent = message;
+        err.hidden = false;
+    };
     if (!value || !stateValue) {
-        if (err) {
-            err.textContent = 'Paste both the value and the state from the callback page.';
-            err.style.display = '';
-        }
+        fail('Paste both the value and the state from the callback page.');
         return;
     }
-    if (err) err.style.display = 'none';
-    if (btn) { btn.disabled = true; btn.textContent = 'Linking…'; }
-
+    err.hidden = true;
+    btn.disabled = true;
+    btn.textContent = 'Linking…';
     const body = provider === 'anilist'
         ? { access_token: value, state: stateValue }
         : { code: value, state: stateValue };
@@ -1446,64 +1200,28 @@ function submitExternalAccountPaste(provider) {
         body: JSON.stringify(body),
     })
     .then(async (r) => {
-        // The handler returns plain-text error bodies via axum's
-        // `(StatusCode, String)` shape on every 400/409/502 path.
-        // Reading `r.json()` first would silently drop those — the
-        // user would see the unhelpful "Link failed (400)" fallback
-        // even when the server told them exactly which token / state
-        // / rate-limit issue caused it (e.g. AL 429'ing the Viewer
-        // probe under a per-account quota surfaces here as
-        // "AniList rejected the token: AniList rate-limited ..."
-        // and the user needs that detail to know it's the AL
-        // backend, not their paste). Read text first, parse JSON
-        // only on success responses where the handler returns a
-        // `LinkResponse` envelope.
         const text = await r.text();
         if (!r.ok) {
+            // Server returns plain-text error bodies via `(StatusCode, String)`.
             const trimmed = text && text.trim();
             throw new Error(trimmed && trimmed.length > 0 ? trimmed : `Link failed (${r.status})`);
         }
-        let data = {};
-        try { data = JSON.parse(text); } catch (_) {}
-        return data;
     })
     .then(() => {
-        closeExternalAccountPasteModal();
+        // Reload so the server-rendered card reflects the new link.
+        window.ryokanModal.close(dialog);
         window.location.reload();
     })
     .catch((e) => {
-        if (err) {
-            err.textContent = e && e.message ? e.message : 'Link failed';
-            err.style.display = '';
-        }
-        if (btn) { btn.disabled = false; btn.textContent = 'Link'; }
+        fail(e && e.message ? e.message : 'Link failed');
+        btn.disabled = false;
+        btn.textContent = 'Link';
     });
 }
 
-function unlinkExternalAccount() {
-    if (!window.ryokanConfirm) {
-        // Fallback to native confirm if the shared helper isn't loaded.
-        if (!confirm('Unlink this external account? Imported series stay in your library; user scores and custom-list memberships are cleared.')) {
-            return;
-        }
-        return unlinkExternalAccountConfirmed();
-    }
-    window.ryokanConfirm({
-        title: 'Unlink external account',
-        body: 'Imported series stay in your library. User scores and custom-list memberships are cleared. Re-link to restore them.',
-        yesLabel: 'Unlink',
-        noLabel: 'Cancel',
-    }).then((res) => {
-        if (res && res.ok) unlinkExternalAccountConfirmed();
-    });
-}
-
-function unlinkExternalAccountConfirmed() {
-    fetch('/settings/oauth/unlink', { method: 'POST' })
-        .then((r) => r.json().catch(() => ({})))
-        .then(() => window.location.reload())
-        .catch((e) => console.error('[ext-accounts] unlink failed:', e));
-}
+// Unlink is a button in the template now: it posts through htmx, asks
+// first through the shared confirm dialog (`data-ryokan-confirm-*`),
+// and reloads when the server says it is done.
 
 function syncWatchListNow() {
     if (typeof window.ryokanNewProgressId !== 'function' || typeof window.ryokanProgressToast !== 'function') {
@@ -1518,17 +1236,18 @@ function syncWatchListNow() {
         title: 'Watch-list sync starting…',
         category: 'external_sync',
         onTerminal: (ev) => {
-            // On a successful manual sync, snap the last-sync hint to
-            // "Just now" right away so the user gets immediate
-            // feedback. The 30s `[data-relative-time]` updater takes
-            // care of subsequent ticks. A failed/warned sync leaves
-            // the previous timestamp untouched.
+            // On a successful manual sync, move the last-sync hint to
+            // now right away so the user gets immediate feedback. The
+            // label is a `data-ts` element like every other "time ago"
+            // in the app, so base.js draws it and keeps it ticking. A
+            // failed/warned sync leaves the previous timestamp
+            // untouched.
             if (ev && ev.kind === 'success') {
                 const nowSec = Math.floor(Date.now() / 1000);
-                document.querySelectorAll('[data-relative-time]').forEach((el) => {
-                    el.setAttribute('data-relative-time', String(nowSec));
-                    el.textContent = 'Just now';
+                document.querySelectorAll('[data-ext-last-sync]').forEach((el) => {
+                    el.setAttribute('data-ts', String(nowSec));
                 });
+                if (typeof window.ryokanRefreshTimestamps === 'function') window.ryokanRefreshTimestamps();
                 // A successful sync also clears `last_sync_auth_failed`
                 // server-side. The banner + legend badge are still
                 // server-rendered to whatever the page-load state was,
@@ -1582,387 +1301,174 @@ function syncWatchListNow() {
         });
 }
 
-var _extPrefsSaveTimer = null;
-function saveExternalAccountPrefs() {
-    // Debounce so the user toggling three checkboxes in a row doesn't
-    // fire three POSTs back-to-back.
-    if (_extPrefsSaveTimer) clearTimeout(_extPrefsSaveTimer);
-    _extPrefsSaveTimer = setTimeout(() => {
-        const read = (key) => {
-            const el = document.querySelector(`[data-ext-pref="${key}"]`);
-            return el ? el.checked : false;
-        };
-        fetch('/settings/oauth/preferences', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                import_watching: read('import_watching'),
-                import_planning: read('import_planning'),
-                import_paused: read('import_paused'),
-                import_dropped: read('import_dropped'),
-                import_completed: read('import_completed'),
-                skip_already_watched: read('skip_already_watched'),
-            }),
-        })
-        .then((r) => { if (!r.ok) console.error('[ext-accounts] prefs save failed:', r.status); });
-    }, 250);
-}
-
-// #62 — live updater for `[data-relative-time]` elements.
-// Mirrors the Rust-side `humanize_relative_time` policy so the
-// label that JS produces matches what a fresh page load from the
-// server would produce. Re-runs every 30 seconds; the user
-// browsing Settings sees "last sync 4 minutes ago" tick over to
-// "5 minutes ago" without reloading. Idempotent: if the page has
-// no marker elements it's a no-op + the timer is skipped.
+// ─── Issue #114 — scoped API keys ────────────────────────────────
 //
-// Singleton guard: hx-boost re-runs this script on every nav-back to
-// Settings. Without the guard, each visit starts another `setInterval`
-// + attaches another `DOMContentLoaded` listener (the latter is a
-// harmless no-op on boost-navs — DOMContentLoaded already fired — but
-// the timer accumulation is a real CPU leak). Clear any prior timer
-// so the latest visit wins; the IIFE itself uses an inner early-return
-// guard so its DOMContentLoaded attach + initial tick only fire once.
-if (window.__ryokanSettingsRelativeTimeTimer) {
-    clearInterval(window.__ryokanSettingsRelativeTimeTimer);
-    window.__ryokanSettingsRelativeTimeTimer = null;
-}
+// The Settings → API Keys tab. The list and everything that changes it
+// is the server's: creating a key, switching one on or off and deleting
+// one are htmx posts to `/settings/api-keys/*` that answer with the
+// cards again (`templates/partials/settings/api_keys_cards.html`).
+// This file used to rebuild each card from JSON, a second copy of that
+// template that had to be kept in step by hand.
+//
+// What is left needs a script:
+//   - Show and Copy, which fetch the key and put it in the row or on
+//     the clipboard. The key is never in the page's markup.
+//   - The admin scope, which stands for all the others: ticking it
+//     unticks and dims them.
+//   - Putting the create dialog back to an empty form when it opens.
+//   - The comma-separated `scopes` field the create form sends.
+//   - Putting a switch back when its post fails, and saying so when a
+//     create or a delete could not be sent.
+//
+// Every listener is on `document`, bound once: the cards are swapped
+// in and out, and nothing here holds on to an element.
+
+// The create form's scope boxes as the one `scopes` field the handler
+// takes. Read by the form's `hx-vals`, so it has to be a global.
+window.apiKeyCreateVals = function () {
+    var ticked = document.querySelectorAll('#api-keys-create-form input[name="scope"]:checked');
+    return {
+        scopes: Array.from(ticked).map(function (el) { return el.value; }).join(','),
+    };
+};
+
+// A create whose request got no usable answer: the server could not be
+// reached. (An answer the server did give, a refusal included, comes
+// back as the form's error line: see `ui_create`.) Without this the
+// dialog just sat there.
+window.apiKeyCreateFailed = function () {
+    var error = document.getElementById('api-keys-create-error');
+    if (!error) return;
+    var text = error.querySelector('.api-keys-form-error-text');
+    if (text) text.textContent = 'The server could not be reached, so no key was created. Try again.';
+    error.hidden = false;
+};
+
+// A delete that failed leaves the card where it is, and says so.
+window.apiKeyDeleteFailed = function () {
+    window.ryokanToast({ kind: 'error', title: 'API key not deleted', body: 'The key could not be deleted.' });
+};
+
+// A switch whose post failed goes back to the state the server
+// rendered it in (`defaultChecked`), and says so. Called from the
+// switch's two `hx-on` attributes in api_keys_cards.html.
+window.apiKeyToggleFailed = function (box) {
+    box.checked = box.defaultChecked;
+    window.ryokanToast({ kind: 'error', title: 'API key not changed', body: 'The key could not be updated.' });
+};
+
 (function () {
-    // First-run-only flag for the DOMContentLoaded listener attach +
-    // initial tick. The setInterval is reset every visit (the outer
-    // clearInterval ensures single-timer semantics).
-    const firstRun = !window.__ryokanSettingsRelativeTimeInit;
-    window.__ryokanSettingsRelativeTimeInit = true;
+    var MASK = '••••••••••••••••••••••••••••••••';
 
-    function humanize(unixTs, nowSec) {
-        const delta = Math.max(0, nowSec - unixTs);
-        if (delta < 60) return 'Just now';
-        if (delta < 3600) {
-            const m = Math.floor(delta / 60);
-            return m + ' minute' + (m === 1 ? '' : 's') + ' ago';
-        }
-        if (delta < 86400) {
-            const h = Math.floor(delta / 3600);
-            return h + ' hour' + (h === 1 ? '' : 's') + ' ago';
-        }
-        const d = Math.floor(delta / 86400);
-        return d + ' day' + (d === 1 ? '' : 's') + ' ago';
-    }
-
-    function tick() {
-        const now = Math.floor(Date.now() / 1000);
-        document.querySelectorAll('[data-relative-time]').forEach(function (el) {
-            const ts = parseInt(el.getAttribute('data-relative-time'), 10);
-            if (!Number.isFinite(ts) || ts <= 0) return;
-            el.textContent = humanize(ts, now);
+    // `admin` implicitly grants every other scope. When it is ticked
+    // the other tiles are dimmed and unticked, so the key that gets
+    // saved says what it means.
+    function syncScopeShadowing() {
+        var adminEl = document.querySelector('#api-keys-create-form input[name="scope"][value="admin"]');
+        var adminOn = adminEl ? adminEl.checked : false;
+        document.querySelectorAll('#api-keys-create-form .api-keys-scope-tile').forEach(function (tile) {
+            var input = tile.querySelector('input[name="scope"]');
+            if (!input || input.value === 'admin') return;
+            tile.classList.toggle('api-keys-scope-tile-shadowed', adminOn);
+            if (adminOn && input.checked) input.checked = false;
         });
     }
 
-    // First tick immediately so any clock drift since the
-    // server-render gets corrected on page load. Then every 30s.
-    if (firstRun) {
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', tick);
-        } else {
-            tick();
-        }
-    } else {
-        // Boost-nav re-entry: DOMContentLoaded already fired ages ago
-        // and tick() may not have run since. Run it once so the
-        // freshly-rendered timestamp markers update immediately.
-        tick();
-    }
-    window.__ryokanSettingsRelativeTimeTimer = setInterval(tick, 30 * 1000);
-})();
-
-// Per-indexer Download Client dropdown: filter options by protocol so
-// torznab indexers can't pin to SAB and newznab can't pin to BT
-// clients. Server-side validation in the upsert handler is the
-// authority — this is just UX so the user doesn't pick a doomed
-// option and bounce off an error toast on save. Each option carries
-// `data-protocol` ("torrent" or "usenet") set by the Askama template.
-(function () {
-    function applyProtocolFilter(form) {
-        const kindSel = form.querySelector('select[name="kind"]');
-        const dcSel = form.querySelector('select[name="download_client_id"]');
-        if (!kindSel || !dcSel) return;
-        const wantedProto = kindSel.value === 'newznab' ? 'usenet' : 'torrent';
-        let activeStillValid = false;
-        for (const opt of dcSel.options) {
-            if (!opt.value) {
-                // The "(use default)" sentinel — always allowed.
-                continue;
-            }
-            const proto = opt.dataset.protocol;
-            // Missing data-protocol means an unknown client kind that
-            // `protocol_for_client_kind` rejected. Leave such options
-            // visible — server-side validation will catch them.
-            const ok = !proto || proto === wantedProto;
-            opt.hidden = !ok;
-            opt.disabled = !ok;
-            if (ok && opt.selected) activeStillValid = true;
-        }
-        if (!activeStillValid && dcSel.value) {
-            // Currently-selected option got hidden (user flipped kind
-            // after picking a now-mismatched client). Fall back to
-            // "(use default)" so the form's about-to-be-submitted
-            // state matches what the user can see.
-            dcSel.value = '';
-        }
-    }
-
-    function wireForm(form) {
-        const kindSel = form.querySelector('select[name="kind"]');
-        if (!kindSel) return;
-        applyProtocolFilter(form);
-        kindSel.addEventListener('change', () => applyProtocolFilter(form));
-    }
-
-    function init() {
-        // Both the Add Indexer form and the Edit Indexer form sit
-        // under the indexers tab and share the kind+download_client
-        // shape. `[action$="/settings/indexers/upsert"]` matches both.
-        document
-            .querySelectorAll('form[action$="/settings/indexers/upsert"]')
-            .forEach(wireForm);
-    }
-
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', init);
-    } else {
-        init();
-    }
-})();
-
-// ─── Issue #114 — scoped API keys ────────────────────────────────
-//
-// CRUD against /api/api-keys/* with a one-time-plaintext modal flow.
-// Wrapped in an IIFE so the var-at-module-scope rule (CLAUDE.md
-// per-page JS quirks) applies; the function is reentered every
-// time hx-boost re-runs the script after a body swap.
-//
-// State machine:
-//   1. List view (server-rendered + JS re-rendered after CRUD).
-//   2. Create button → modal opens with name + scope checkbox form.
-//   3. Submit → POST /api/api-keys → response carries plaintext +
-//      view. Modal swaps to "save your key" view with a copy button.
-//   4. "I've saved it" → close modal, refresh list via GET /api/api-keys.
-//
-// Per-row toggle / delete go through their own JSON endpoints; the
-// row markup is mutated in place rather than re-fetching the entire
-// list, which would cost a round-trip per click and feel laggy.
-(function () {
-    function escHtml(s) {
-        return String(s == null ? '' : s)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
-    }
-
-    function renderCard(view) {
-        var scopeChips = view.scopes
-            .map(function (s) { return '<span class="api-key-scope-chip">' + escHtml(s) + '</span>'; })
-            .join('');
-        var statusPillClass = view.enabled
-            ? 'api-key-status-pill-on'
-            : 'api-key-status-pill-off';
-        var statusLabel = view.enabled ? 'Enabled' : 'Disabled';
-        var cardDisabledClass = view.enabled ? '' : ' api-key-card-disabled';
-        return ''
-            + '<article class="api-key-card' + cardDisabledClass + '" data-api-key-id="' + view.id + '">'
-            +   '<div class="api-key-card-header">'
-            +     '<div class="api-key-card-title">'
-            +       '<strong class="api-key-card-name">' + escHtml(view.name) + '</strong>'
-            +     '</div>'
-            +     '<span class="api-key-status-pill ' + statusPillClass + '">' + statusLabel + '</span>'
-            +   '</div>'
-            +   '<div class="api-key-card-scopes">' + scopeChips + '</div>'
-            +   '<dl class="api-key-card-meta">'
-            +     '<div class="api-key-card-meta-row">'
-            +       '<dt>Last used</dt>'
-            +       '<dd class="api-key-last-used">' + escHtml(view.last_used_display) + '</dd>'
-            +     '</div>'
-            +     '<div class="api-key-card-meta-row">'
-            +       '<dt>Created</dt>'
-            +       '<dd class="api-key-created">' + escHtml(view.created_display) + '</dd>'
-            +     '</div>'
-            +   '</dl>'
-            +   '<div class="api-key-reveal-row" data-api-key-id="' + view.id + '">'
-            +     '<input type="text" class="api-key-reveal-input" data-api-key-reveal-input value="••••••••••••••••••••••••••••••••" readonly aria-label="API key (hidden, click Show to reveal)">'
-            +     '<button type="button" class="btn btn-ghost btn-sm api-key-show-btn" data-api-key-id="' + view.id + '" data-api-key-name="' + escHtml(view.name) + '" title="Show key">Show</button>'
-            +     '<button type="button" class="btn btn-ghost btn-sm api-key-copy-btn" data-api-key-id="' + view.id + '" data-api-key-name="' + escHtml(view.name) + '" title="Copy key">Copy</button>'
-            +   '</div>'
-            +   '<div class="api-key-card-footer">'
-            +     '<label class="api-key-switch">'
-            +       '<input type="checkbox" class="api-key-enabled-toggle" data-api-key-id="' + view.id + '"' + (view.enabled ? ' checked' : '') + '>'
-            +       '<span class="api-key-switch-track"><span class="api-key-switch-thumb"></span></span>'
-            +       '<span class="api-key-switch-label">' + statusLabel + '</span>'
-            +     '</label>'
-            +   '</div>'
-            +   '<div class="api-key-card-actions">'
-            +     '<button type="button" class="btn btn-icon-danger api-key-delete-btn" data-api-key-id="' + view.id + '" data-api-key-name="' + escHtml(view.name) + '" title="Delete ' + escHtml(view.name) + '" aria-label="Delete ' + escHtml(view.name) + '">×</button>'
-            +   '</div>'
-            + '</article>';
-    }
-
-    function renderAddTile() {
-        return ''
-            + '<button type="button" class="api-key-card api-key-card-add" id="api-keys-create-btn">'
-            +   '<div class="api-key-card-add-icon">+</div>'
-            +   '<div class="api-key-card-add-label">Create API key</div>'
-            + '</button>';
-    }
-
-    function renderList(views) {
-        var listEl = document.getElementById('api-keys-list');
-        if (!listEl) return;
-        var cards = (views || []).map(renderCard).join('');
-        listEl.innerHTML = '<div class="api-key-card-grid">' + cards + renderAddTile() + '</div>';
-        wireListEvents();
-        wireCreateButton();
-    }
-
-    async function refreshList() {
-        try {
-            var res = await fetch('/api/api-keys', { credentials: 'same-origin' });
-            if (!res.ok) return;
-            var views = await res.json();
-            renderList(views);
-        } catch (_) {
-            // Best-effort refresh; a failure leaves the previous list
-            // visible rather than blanking the tab.
-        }
-    }
-
-    // Apply the admin-shadows-others rule. When admin is checked,
-    // every other scope tile is grayed out + uncheckable + their
-    // checkboxes are cleared (admin is universal-grant, so holding
-    // it makes the others meaningless). When admin is unchecked,
-    // the others re-enable and the user can click them again.
-    function syncScopeShadowing() {
-        var adminEl = document.querySelector(
-            '#api-keys-create-form input[name="scope"][value="admin"]'
-        );
-        var adminOn = adminEl ? adminEl.checked : false;
-        document
-            .querySelectorAll('#api-keys-create-form .api-keys-scope-tile')
-            .forEach(function (tile) {
-                var input = tile.querySelector('input[name="scope"]');
-                if (!input || input.value === 'admin') return;
-                tile.classList.toggle('api-keys-scope-tile-shadowed', adminOn);
-                if (adminOn && input.checked) {
-                    input.checked = false;
-                }
-            });
-    }
-
-    // Helper for setting the error text without clobbering the icon
-    // child element that lives alongside it inside the alert div.
-    function setCreateError(msg) {
-        var errEl = document.getElementById('api-keys-create-error');
-        if (!errEl) return;
-        if (!msg) {
-            errEl.hidden = true;
-            return;
-        }
-        var textEl = errEl.querySelector('.api-keys-form-error-text');
-        if (textEl) {
-            textEl.textContent = msg;
-        }
-        errEl.hidden = false;
-    }
-
-    function openCreateModal() {
-        var modal = document.getElementById('api-keys-create-modal');
-        if (!modal) return;
-        // Reset the form to step 1 every open so a previous create's
-        // plaintext doesn't persist.
-        var formStep = document.getElementById('api-keys-create-form-step');
-        var resultStep = document.getElementById('api-keys-create-result-step');
-        var nameEl = document.getElementById('api-keys-create-name');
-        if (formStep) formStep.hidden = false;
-        if (resultStep) resultStep.hidden = true;
-        setCreateError('');
-        if (nameEl) nameEl.value = '';
-        // Reset every scope checkbox so the user explicitly picks
-        // what their new key needs (no defaulted-to-calendar
-        // surprise that gets shipped as a feature inadvertently).
-        document
-            .querySelectorAll('#api-keys-create-form input[name="scope"]')
-            .forEach(function (el) { el.checked = false; });
-        // Clear any leftover admin-shadowed state from a previous
-        // open where admin was selected. With every checkbox
-        // unchecked above, admin is unchecked too, so this just
-        // strips the shadowed class off the other tiles.
+    // An empty form every time the dialog opens: no name, no scopes, no
+    // error, and no key left over from the last create.
+    function resetCreateDialog() {
+        var form = document.getElementById('api-keys-create-form');
+        if (form) form.reset();
+        var result = document.getElementById('api-keys-create-result-step');
+        if (result) result.replaceChildren();
+        var error = document.getElementById('api-keys-create-error');
+        if (error) error.hidden = true;
         syncScopeShadowing();
-        // Modal uses `style.display` (matches the notif/dc modal-backdrop
-        // pattern) rather than the `hidden` attribute, so a CSS rule on
-        // .modal-backdrop with `display: flex` for the open state isn't
-        // necessary — the inline style does the work.
-        modal.style.display = 'flex';
-        if (nameEl) nameEl.focus();
+        var name = document.getElementById('api-keys-create-name');
+        if (name) name.focus();
     }
 
-    function closeCreateModal() {
-        var modal = document.getElementById('api-keys-create-modal');
-        if (modal) modal.style.display = 'none';
-    }
-
-    async function submitCreateForm(ev) {
-        ev.preventDefault();
-        var nameEl = document.getElementById('api-keys-create-name');
-        var submitBtn = document.getElementById('api-keys-create-submit');
-        if (!nameEl) return;
-
-        var scopes = Array
-            .from(document.querySelectorAll('#api-keys-create-form input[name="scope"]:checked'))
-            .map(function (el) { return el.value; })
-            .join(',');
-        var fd = new URLSearchParams();
-        fd.set('name', nameEl.value);
-        fd.set('scopes', scopes);
-
-        if (submitBtn) {
-            submitBtn.disabled = true;
-            submitBtn.textContent = 'Creating...';
-        }
-        setCreateError('');
+    async function fetchPlaintext(id) {
         try {
-            var res = await fetch('/api/api-keys', {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: fd.toString(),
-            });
+            var res = await fetch('/api/api-keys/' + id + '/reveal', { credentials: 'same-origin' });
             if (!res.ok) {
                 var msg = await res.text();
-                setCreateError(msg || ('Create failed (HTTP ' + res.status + ')'));
-                return;
+                window.ryokanToast({ kind: 'error', title: 'API key', body: msg || 'The key could not be shown.' });
+                return null;
             }
             var data = await res.json();
-            // Step 2: show plaintext.
-            var formStep = document.getElementById('api-keys-create-form-step');
-            var resultStep = document.getElementById('api-keys-create-result-step');
-            var plaintextEl = document.getElementById('api-keys-plaintext');
-            if (formStep) formStep.hidden = true;
-            if (resultStep) resultStep.hidden = false;
-            if (plaintextEl) {
-                plaintextEl.value = data.plaintext;
-                plaintextEl.select();
-            }
-        } catch (e) {
-            setCreateError('Network error: ' + e.message);
-        } finally {
-            if (submitBtn) {
-                submitBtn.disabled = false;
-                submitBtn.textContent = 'Create key';
-            }
+            return data.plaintext || null;
+        } catch (_) {
+            window.ryokanToast({ kind: 'error', title: 'API key', body: 'The server could not be reached.' });
+            return null;
         }
     }
 
-    async function copyPlaintext() {
+    function revealInput(id) {
+        return document.querySelector('.api-key-reveal-row[data-api-key-id="' + id + '"] [data-api-key-reveal-input]');
+    }
+
+    function showInRow(input, plaintext) {
+        input.value = plaintext;
+        input.classList.add('api-key-reveal-input-revealed');
+        input.dataset.revealed = '1';
+        input.select();
+    }
+
+    // Show is a toggle: a second click masks the key again.
+    async function showKey(id, btn) {
+        var input = revealInput(id);
+        if (!input) return;
+        if (input.dataset.revealed === '1') {
+            input.value = MASK;
+            input.classList.remove('api-key-reveal-input-revealed');
+            input.dataset.revealed = '0';
+            btn.textContent = 'Show';
+            return;
+        }
+        btn.disabled = true;
+        btn.textContent = '…';
+        var plaintext = await fetchPlaintext(id);
+        btn.disabled = false;
+        if (!plaintext) {
+            btn.textContent = 'Show';
+            return;
+        }
+        showInRow(input, plaintext);
+        btn.textContent = 'Hide';
+    }
+
+    async function copyKey(id, btn) {
+        btn.disabled = true;
+        btn.textContent = '…';
+        var plaintext = await fetchPlaintext(id);
+        btn.disabled = false;
+        if (!plaintext) {
+            btn.textContent = 'Copy';
+            return;
+        }
+        try {
+            await navigator.clipboard.writeText(plaintext);
+            btn.textContent = 'Copied';
+            setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+        } catch (_) {
+            // No clipboard access (an insecure origin, a denied
+            // permission): show the key selected, to copy by hand.
+            var input = revealInput(id);
+            if (input) {
+                showInRow(input, plaintext);
+                input.setSelectionRange(0, 99999);
+                // The key is showing now, so the row's other button
+                // has to offer to hide it.
+                var show = document.querySelector('.api-key-show-btn[data-api-key-id="' + id + '"]');
+                if (show) show.textContent = 'Hide';
+            }
+            btn.textContent = 'Copy';
+        }
+    }
+
+    // The key in the create dialog, right after it was made.
+    async function copyCreatedKey() {
         var plaintextEl = document.getElementById('api-keys-plaintext');
         var confirmEl = document.getElementById('api-keys-copy-confirm');
         if (!plaintextEl) return;
@@ -1973,264 +1479,34 @@ if (window.__ryokanSettingsRelativeTimeTimer) {
                 setTimeout(function () { confirmEl.hidden = true; }, 2000);
             }
         } catch (_) {
-            // Fallback: select the input so the user can ctrl-C.
             plaintextEl.select();
             plaintextEl.setSelectionRange(0, 99999);
         }
     }
 
-    async function toggleKeyEnabled(id, enabled) {
-        try {
-            var fd = new URLSearchParams();
-            fd.set('enabled', enabled ? 'true' : 'false');
-            var res = await fetch('/api/api-keys/' + id + '/toggle', {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: fd.toString(),
-            });
-            if (!res.ok) return false;
-            var view = await res.json();
-            // Update the card's visual state in three places: the
-            // header status pill (top-right), the switch label
-            // (footer), and the .api-key-card-disabled class on the
-            // article (whole-card opacity hint). The switch checkbox
-            // itself already shows the right state — the user clicked
-            // it, the browser flipped it.
-            var card = document.querySelector('.api-key-card[data-api-key-id="' + id + '"]');
-            if (card) {
-                card.classList.toggle('api-key-card-disabled', !view.enabled);
-                var label = view.enabled ? 'Enabled' : 'Disabled';
-                var switchLabel = card.querySelector('.api-key-switch-label');
-                if (switchLabel) switchLabel.textContent = label;
-                var pill = card.querySelector('.api-key-status-pill');
-                if (pill) {
-                    pill.textContent = label;
-                    pill.classList.toggle('api-key-status-pill-on', view.enabled);
-                    pill.classList.toggle('api-key-status-pill-off', !view.enabled);
-                }
-            }
-            return true;
-        } catch (_) {
-            return false;
-        }
-    }
+    if (window.__ryokanApiKeysBound) return;
+    window.__ryokanApiKeysBound = true;
 
-    async function deleteKey(id, name) {
-        // Use the in-app confirm modal (defined in base.js) instead of
-        // the browser's native `window.confirm` so the prompt looks
-        // consistent with the rest of Ryokan's destructive-action
-        // confirmations (Delete File, Cancel Pending, etc.). The
-        // `danger: true` flag turns the Yes button red.
-        if (!window.ryokanConfirm) {
-            // Fallback for the unlikely case base.js hasn't loaded.
-            if (!window.confirm('Delete API key "' + name + '"?')) return;
-        } else {
-            var res = await window.ryokanConfirm({
-                title: 'Delete API key',
-                body: 'Delete the "' + name + '" API key? Any integration using it will start receiving 401 errors immediately. This cannot be undone.',
-                yesLabel: 'Delete',
-                noLabel: 'Cancel',
-                danger: true,
-            });
-            if (!res || !res.ok) return;
-        }
-        try {
-            var deleteRes = await fetch('/api/api-keys/' + id + '/delete', {
-                method: 'POST',
-                credentials: 'same-origin',
-            });
-            if (!deleteRes.ok) {
-                if (window.ryokanToast) window.ryokanToast('Delete failed', 'error');
-                return;
-            }
-            // Remove the card immediately. Selector targets the card
-            // article (was tr in the legacy table layout). After
-            // removal the "+ Create" tile still sits in the grid so
-            // there's no need to render a separate empty state.
-            var card = document.querySelector('.api-key-card[data-api-key-id="' + id + '"]');
-            if (card) card.remove();
-        } catch (_) {
-            if (window.ryokanToast) window.ryokanToast('Network error', 'error');
-        }
-    }
-
-    async function fetchPlaintext(id) {
-        try {
-            var res = await fetch('/api/api-keys/' + id + '/reveal', {
-                credentials: 'same-origin',
-            });
-            if (!res.ok) {
-                var msg = await res.text();
-                if (window.ryokanToast) window.ryokanToast(msg || 'Reveal failed', 'error');
-                return null;
-            }
-            var data = await res.json();
-            return data.plaintext || null;
-        } catch (_) {
-            if (window.ryokanToast) window.ryokanToast('Network error', 'error');
-            return null;
-        }
-    }
-
-    async function showKey(id, btn) {
-        var card = document.querySelector('.api-key-reveal-row[data-api-key-id="' + id + '"]');
-        if (!card) return;
-        var input = card.querySelector('[data-api-key-reveal-input]');
-        if (!input) return;
-
-        // Toggle: if already revealed, re-mask. Hide → fetch + show.
-        if (input.dataset.revealed === '1') {
-            input.value = '••••••••••••••••••••••••••••••••';
-            input.classList.remove('api-key-reveal-input-revealed');
-            input.dataset.revealed = '0';
-            if (btn) btn.textContent = 'Show';
+    document.addEventListener('click', function (ev) {
+        if (!ev.target || !ev.target.closest) return;
+        var show = ev.target.closest('.api-key-show-btn');
+        if (show) {
+            showKey(parseInt(show.dataset.apiKeyId, 10), show);
             return;
         }
-
-        if (btn) {
-            btn.disabled = true;
-            btn.textContent = '…';
-        }
-        var plaintext = await fetchPlaintext(id);
-        if (btn) btn.disabled = false;
-        if (!plaintext) {
-            if (btn) btn.textContent = 'Show';
+        var copy = ev.target.closest('.api-key-copy-btn');
+        if (copy) {
+            copyKey(parseInt(copy.dataset.apiKeyId, 10), copy);
             return;
         }
-        input.value = plaintext;
-        input.classList.add('api-key-reveal-input-revealed');
-        input.dataset.revealed = '1';
-        input.select();
-        if (btn) btn.textContent = 'Hide';
-    }
-
-    async function copyKey(id, btn) {
-        // Copy without requiring a Show first — fetch on demand and
-        // write to clipboard. Saves a click in the common case where
-        // the user just wants the value pasted into an integration.
-        if (btn) {
-            btn.disabled = true;
-            btn.textContent = '…';
+        if (ev.target.closest('#api-keys-copy-btn')) copyCreatedKey();
+    });
+    document.addEventListener('change', function (ev) {
+        if (ev.target && ev.target.name === 'scope' && ev.target.closest('#api-keys-create-form')) {
+            syncScopeShadowing();
         }
-        var plaintext = await fetchPlaintext(id);
-        if (btn) btn.disabled = false;
-        if (!plaintext) {
-            if (btn) btn.textContent = 'Copy';
-            return;
-        }
-        try {
-            await navigator.clipboard.writeText(plaintext);
-            if (btn) {
-                btn.textContent = 'Copied';
-                setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
-            }
-        } catch (_) {
-            // Clipboard API blocked (older browsers, insecure origin).
-            // Fall back: surface plaintext in the input and select it
-            // so the user can ctrl-C manually.
-            var input = document
-                .querySelector('.api-key-reveal-row[data-api-key-id="' + id + '"] [data-api-key-reveal-input]');
-            if (input) {
-                input.value = plaintext;
-                input.classList.add('api-key-reveal-input-revealed');
-                input.dataset.revealed = '1';
-                input.select();
-                input.setSelectionRange(0, 99999);
-            }
-            if (btn) btn.textContent = 'Copy';
-        }
-    }
-
-    function wireListEvents() {
-        document.querySelectorAll('.api-key-enabled-toggle').forEach(function (el) {
-            if (el.dataset.apiKeysWired === '1') return;
-            el.dataset.apiKeysWired = '1';
-            el.addEventListener('change', function () {
-                var id = parseInt(el.dataset.apiKeyId, 10);
-                if (!id) return;
-                toggleKeyEnabled(id, el.checked).then(function (ok) {
-                    if (!ok) el.checked = !el.checked; // revert
-                });
-            });
-        });
-        document.querySelectorAll('.api-key-delete-btn').forEach(function (el) {
-            if (el.dataset.apiKeysWired === '1') return;
-            el.dataset.apiKeysWired = '1';
-            el.addEventListener('click', function () {
-                var id = parseInt(el.dataset.apiKeyId, 10);
-                var name = el.dataset.apiKeyName || '';
-                if (id) deleteKey(id, name);
-            });
-        });
-        document.querySelectorAll('.api-key-show-btn').forEach(function (el) {
-            if (el.dataset.apiKeysWired === '1') return;
-            el.dataset.apiKeysWired = '1';
-            el.addEventListener('click', function () {
-                var id = parseInt(el.dataset.apiKeyId, 10);
-                if (id) showKey(id, el);
-            });
-        });
-        document.querySelectorAll('.api-key-copy-btn').forEach(function (el) {
-            if (el.dataset.apiKeysWired === '1') return;
-            el.dataset.apiKeysWired = '1';
-            el.addEventListener('click', function () {
-                var id = parseInt(el.dataset.apiKeyId, 10);
-                if (id) copyKey(id, el);
-            });
-        });
-    }
-
-    // Extracted so renderList() can re-bind after replacing the DOM
-    // (the "+ Create API key" tile lives inside the grid that gets
-    // re-rendered, so its onclick listener has to follow). Idempotent
-    // via the dataset.apiKeysCreateWired guard so init() and renderList
-    // can both call it without stacking handlers.
-    function wireCreateButton() {
-        var createBtn = document.getElementById('api-keys-create-btn');
-        if (!createBtn || createBtn.dataset.apiKeysCreateWired === '1') return;
-        createBtn.dataset.apiKeysCreateWired = '1';
-        createBtn.addEventListener('click', openCreateModal);
-    }
-
-    function init() {
-        // Only wire when the api-keys tab is rendered. Selector doubles
-        // as a tab-presence check; a no-op on every other tab.
-        if (!document.getElementById('api-keys-tab')) return;
-        wireListEvents();
-        wireCreateButton();
-
-        var form = document.getElementById('api-keys-create-form');
-        if (form) {
-            form.addEventListener('submit', submitCreateForm);
-            // Delegated change listener — re-runs the shadow rule
-            // on any scope checkbox flip so admin-on/off updates
-            // the other tiles immediately.
-            form.addEventListener('change', function (ev) {
-                if (ev.target && ev.target.name === 'scope') {
-                    syncScopeShadowing();
-                }
-            });
-        }
-
-        var copyBtn = document.getElementById('api-keys-copy-btn');
-        if (copyBtn) copyBtn.addEventListener('click', copyPlaintext);
-
-        var savedBtn = document.getElementById('api-keys-saved-btn');
-        if (savedBtn) savedBtn.addEventListener('click', function () {
-            closeCreateModal();
-            refreshList();
-        });
-
-        // Generic modal-close handler for the overlay + cancel buttons.
-        document.querySelectorAll('[data-modal-close="api-keys-create-modal"]').forEach(function (el) {
-            el.addEventListener('click', closeCreateModal);
-        });
-    }
-
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', init);
-    } else {
-        init();
-    }
+    });
+    document.addEventListener('ryokan:modal-open', function (ev) {
+        if (ev.target && ev.target.id === 'api-keys-create-modal') resetCreateDialog();
+    });
 })();

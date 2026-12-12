@@ -149,6 +149,65 @@ pub async fn cleanup_series_files(
     media_root: Option<&str>,
     recycle_bin_path: &str,
 ) -> Result<SeriesCleanupReport, String> {
+    cleanup_files(
+        state,
+        series_id,
+        folder_name,
+        series_title,
+        media_root,
+        recycle_bin_path,
+        GrabRows::Delete,
+    )
+    .await
+}
+
+/// The same cleanup for a series that stays in the library (the bulk
+/// delete's "Delete files" without "Remove from Ryokan"): its downloads
+/// and its folder go, its grab rows are kept and marked `removed`
+/// (`grabbed_torrents::mark_live_removed_for_series`), so the series
+/// keeps its history and its blocklist. The caller clears the episode
+/// tags afterwards.
+pub async fn cleanup_series_files_keeping_series(
+    state: &AppState,
+    series_id: i64,
+    folder_name: &str,
+    series_title: &str,
+    media_root: Option<&str>,
+    recycle_bin_path: &str,
+) -> Result<SeriesCleanupReport, String> {
+    cleanup_files(
+        state,
+        series_id,
+        folder_name,
+        series_title,
+        media_root,
+        recycle_bin_path,
+        GrabRows::MarkRemoved,
+    )
+    .await
+}
+
+/// What step 2 of the cleanup does with the series' `grabbed_torrents`
+/// rows once their downloads are out of the client.
+#[derive(Clone, Copy)]
+enum GrabRows {
+    /// The series is being removed: drop them, nothing is left to own
+    /// them.
+    Delete,
+    /// The series stays: keep them as history, the live ones marked
+    /// `removed`.
+    MarkRemoved,
+}
+
+async fn cleanup_files(
+    state: &AppState,
+    series_id: i64,
+    folder_name: &str,
+    series_title: &str,
+    media_root: Option<&str>,
+    recycle_bin_path: &str,
+    grab_rows: GrabRows,
+) -> Result<SeriesCleanupReport, String> {
     let mut report = SeriesCleanupReport {
         torrents_removed: 0,
         torrent_failures: Vec::new(),
@@ -213,8 +272,15 @@ pub async fn cleanup_series_files(
         }
     }
 
-    // 2. Drop grabbed_torrents rows so they don't dangle.
-    if let Err(err) = grabbed_torrents::delete_all_for_series(&state.db, series_id).await {
+    // 2. Drop grabbed_torrents rows so they don't dangle, or, for a
+    //    series that stays, mark the live ones removed.
+    let cleared = match grab_rows {
+        GrabRows::Delete => grabbed_torrents::delete_all_for_series(&state.db, series_id).await,
+        GrabRows::MarkRemoved => {
+            grabbed_torrents::mark_live_removed_for_series(&state.db, series_id).await
+        }
+    };
+    if let Err(err) = cleared {
         report
             .torrent_failures
             .push(format!("clear grabbed_torrents: {}", err));

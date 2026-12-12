@@ -18,8 +18,8 @@ use axum_htmx::HxRequest;
 use serde::Deserialize;
 
 use crate::AppState;
+use crate::models::custom_formats as cf_model;
 use crate::models::log::LogCategory;
-use crate::models::{config, custom_formats as cf_model};
 use crate::services::{custom_formats as cf_service, logger};
 
 use super::build_settings_template;
@@ -33,8 +33,17 @@ pub struct CustomFormatUpsertForm {
     /// `None` = create a new row; `Some(n)` = update existing row `n`.
     /// Hidden input on the edit form prefill.
     id: Option<i64>,
-    name: String,
+    /// The editor no longer asks for a name: a format's name is its
+    /// JSON's own `name`, which is the one scoring, export and import
+    /// already went by. A separate field could only disagree with it
+    /// (cards showed one name, score breakdowns the other). A caller
+    /// that still posts one is taken at its word.
+    #[serde(default)]
+    name: Option<String>,
     score: i32,
+    /// As for `name`: read from the JSON's `trash_id` when not posted,
+    /// and an update with neither keeps the stored one.
+    #[serde(default)]
     trash_id: Option<String>,
     json: String,
 }
@@ -42,14 +51,6 @@ pub struct CustomFormatUpsertForm {
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct CustomFormatDeleteForm {
     pub id: i64,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CustomFormatMinScoreForm {
-    /// Blank string = clear the floor (`i32::MIN`). Numeric strings are
-    /// parsed; anything else falls back to the current value so a fat-
-    /// finger save can't silently wipe the user's threshold.
-    minimum_score: String,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -194,18 +195,6 @@ pub async fn settings_custom_formats_upsert(
     HxRequest(is_htmx): HxRequest,
     Form(form): Form<CustomFormatUpsertForm>,
 ) -> Response {
-    let name = form.name.trim();
-    if name.is_empty() {
-        return crate::handlers::responses::htmx_aware_redirect(
-            is_htmx,
-            &cf_redirect(form.id, None, Some("Custom Format name cannot be blank.")),
-        );
-    }
-    let trash_id = form
-        .trash_id
-        .as_ref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
     let json_trimmed = form.json.trim();
 
     if let Err(e) = cf_service::compile_from_json(json_trimmed, form.score, form.id.unwrap_or(0)) {
@@ -214,6 +203,40 @@ pub async fn settings_custom_formats_upsert(
             &cf_redirect(form.id, None, Some(&format!("Parse error: {e}"))),
         );
     }
+
+    // The JSON compiled, so it parses and has a string `name`.
+    let parsed: serde_json::Value = serde_json::from_str(json_trimmed).unwrap_or_default();
+    let json_text = |key: &str| {
+        parsed
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let posted = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let Some(name) = posted(&form.name).or_else(|| json_text("name")) else {
+        return crate::handlers::responses::htmx_aware_redirect(
+            is_htmx,
+            &cf_redirect(form.id, None, Some("Custom Format name cannot be blank.")),
+        );
+    };
+    let name = name.as_str();
+    let mut trash_id = posted(&form.trash_id).or_else(|| json_text("trash_id"));
+    if let (None, Some(id)) = (&trash_id, form.id) {
+        trash_id = cf_model::get_by_id(&state.db, id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.trash_id);
+    }
+    let trash_id = trash_id.as_deref();
 
     let save_result = if let Some(id) = form.id {
         cf_model::update(&state.db, id, name, trash_id, json_trimmed, form.score)
@@ -343,77 +366,6 @@ pub async fn settings_custom_formats_delete(
                 .into_response()
             }
         }
-    }
-}
-
-/// Update the global `custom_format_minimum_score` floor. Blank input
-/// clears the floor (sets it back to `i32::MIN`, the "no floor"
-/// sentinel). Non-numeric input falls through to the existing value so
-/// a typo can't silently wipe the threshold.
-#[utoipa::path(
-    post,
-    path = "/settings/custom-formats/minimum-score",
-    tag = "Settings",
-    summary = "Set the Custom Format minimum-score floor",
-    description = "Update the global minimum-score threshold. Auto-search drops releases whose summed CF score falls below this value; interactive search still shows everything. Blank clears the floor. Redirects back to the Custom Formats settings tab.",
-    request_body(content = CustomFormatMinScoreForm, content_type = "application/x-www-form-urlencoded"),
-    responses(
-        (status = 303, description = "Redirect back to the Custom Formats settings tab"),
-    ),
-)]
-pub async fn settings_custom_formats_minimum_score(
-    State(state): State<AppState>,
-    HxRequest(is_htmx): HxRequest,
-    Form(form): Form<CustomFormatMinScoreForm>,
-) -> Response {
-    // Read-modify-write of the whole config row: under the same lock as
-    // every other settings save, or a concurrent save of another tab
-    // writes back its stale copy over this change.
-    let _guard = super::CONFIG_WRITE_LOCK.lock().await;
-    let existing = config::get_config(&state.db).await.ok().flatten();
-    let Some(mut cfg) = existing else {
-        return crate::handlers::responses::htmx_aware_redirect(
-            is_htmx,
-            &cf_redirect(None, None, Some("Config not initialized.")),
-        );
-    };
-
-    let trimmed = form.minimum_score.trim();
-    let new_floor = if trimmed.is_empty() {
-        i32::MIN
-    } else {
-        match trimmed.parse::<i32>() {
-            Ok(n) => n,
-            Err(_) => {
-                return crate::handlers::responses::htmx_aware_redirect(
-                    is_htmx,
-                    &cf_redirect(
-                        None,
-                        None,
-                        Some("Minimum score must be an integer (leave blank for 'no floor')."),
-                    ),
-                );
-            }
-        }
-    };
-
-    cfg.custom_format_minimum_score = new_floor;
-    match config::save_config(&state.db, &cfg).await {
-        Ok(_) => {
-            let msg = if new_floor == i32::MIN {
-                "Minimum score cleared (no floor).".to_string()
-            } else {
-                format!("Minimum score set to {new_floor}.")
-            };
-            crate::handlers::responses::htmx_aware_redirect(
-                is_htmx,
-                &cf_redirect(None, Some(&msg), None),
-            )
-        }
-        Err(e) => crate::handlers::responses::htmx_aware_redirect(
-            is_htmx,
-            &cf_redirect(None, None, Some(&format!("Save failed: {e}"))),
-        ),
     }
 }
 
@@ -1531,6 +1483,58 @@ pub async fn settings_custom_formats_test(
 mod tests {
     use super::*;
 
+    const FORMAT: &str = r#"{"name":"Dual audio","trash_id":"abc123","specifications":[{"name":"dual","implementation":"ReleaseTitleSpecification","negate":false,"required":true,"fields":[{"name":"value","value":"dual"}]}]}"#;
+
+    async fn save(
+        db: &sqlx::SqlitePool,
+        id: Option<i64>,
+        name: Option<&str>,
+        json: &str,
+    ) -> Vec<cf_model::CustomFormatRow> {
+        let state = crate::test_support::build_test_app_state(db.clone(), None);
+        let form = CustomFormatUpsertForm {
+            id,
+            name: name.map(str::to_string),
+            score: 50,
+            trash_id: None,
+            json: json.to_string(),
+        };
+        settings_custom_formats_upsert(State(state), HxRequest(false), Form(form)).await;
+        cf_model::list_with_scores(db).await.unwrap()
+    }
+
+    /// The editor asks for a score and the format's JSON. Its name and
+    /// TRaSH id are the JSON's own; the fields it had for them could
+    /// only disagree with it.
+    #[tokio::test]
+    async fn a_format_is_named_by_its_json() {
+        let db = crate::test_support::in_memory_pool().await;
+
+        let rows = save(&db, None, None, FORMAT).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Dual audio");
+        assert_eq!(rows[0].trash_id.as_deref(), Some("abc123"));
+        let id = rows[0].id;
+
+        // Renamed in the JSON: the row follows. The JSON no longer
+        // carries the id, and an update keeps the one it has.
+        let renamed = FORMAT
+            .replace("Dual audio", "Dual audio only")
+            .replace(r#""trash_id":"abc123","#, "");
+        let rows = save(&db, Some(id), None, &renamed).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Dual audio only");
+        assert_eq!(rows[0].trash_id.as_deref(), Some("abc123"));
+
+        // A caller that still posts a name is taken at its word.
+        let rows = save(&db, Some(id), Some("Posted"), &renamed).await;
+        assert_eq!(rows[0].name, "Posted");
+
+        // JSON that does not compile saves nothing.
+        let rows = save(&db, None, None, r#"{"specifications":[]}"#).await;
+        assert_eq!(rows.len(), 1);
+    }
+
     #[test]
     fn cf_has_ryokan_spec_returns_false_for_pure_sonarr_cf() {
         let cf = serde_json::json!({
@@ -1910,144 +1914,6 @@ mod tests {
             assert!(
                 entry.get("name").and_then(|v| v.as_str()).is_some(),
                 "default CF entry missing 'name' field: {entry}"
-            );
-        }
-    }
-
-    // ─── settings_custom_formats_minimum_score handler tests ────────
-    //
-    // The CF minimum-score floor is a one-input form on the Custom
-    // Formats tab; saved via `POST /settings/custom-formats/minimum-score`
-    // with a single `minimum_score` field. Three branches matter:
-    // empty (clear → i32::MIN), non-integer (validation reject), and
-    // valid integer (persist). All three return through
-    // `htmx_aware_redirect` so the htmx and non-htmx paths produce
-    // different status codes — verify both shapes.
-    mod minimum_score_handler {
-        use super::*;
-        use crate::test_support::{build_test_app_state, in_memory_pool};
-        use axum::extract::{Form, State};
-        use axum::http::StatusCode;
-        use axum_htmx::HxRequest;
-
-        async fn seed_default_config(db: &sqlx::SqlitePool) {
-            // The handler bails with "Config not initialized" if no row
-            // exists; tests of the validation + save paths need the
-            // baseline config row first.
-            let cfg = config::Config::default();
-            config::save_config(db, &cfg)
-                .await
-                .expect("seed default config");
-        }
-
-        #[tokio::test]
-        async fn minimum_score_empty_input_clears_floor_to_i32_min() {
-            let db = in_memory_pool().await;
-            seed_default_config(&db).await;
-            let state = build_test_app_state(db.clone(), None);
-
-            let resp = settings_custom_formats_minimum_score(
-                State(state),
-                HxRequest(false),
-                Form(CustomFormatMinScoreForm {
-                    minimum_score: String::new(),
-                }),
-            )
-            .await;
-            assert_eq!(
-                resp.status(),
-                StatusCode::SEE_OTHER,
-                "non-htmx path goes through htmx_aware_redirect → 303"
-            );
-
-            let cfg = config::get_config(&db)
-                .await
-                .expect("get_config")
-                .expect("config row");
-            assert_eq!(
-                cfg.custom_format_minimum_score,
-                i32::MIN,
-                "empty input must clear the floor (sentinel = i32::MIN)"
-            );
-        }
-
-        #[tokio::test]
-        async fn minimum_score_invalid_input_does_not_mutate_config() {
-            let db = in_memory_pool().await;
-            seed_default_config(&db).await;
-            let baseline = config::get_config(&db)
-                .await
-                .expect("get_config")
-                .expect("seeded")
-                .custom_format_minimum_score;
-            let state = build_test_app_state(db.clone(), None);
-
-            let resp = settings_custom_formats_minimum_score(
-                State(state),
-                HxRequest(false),
-                Form(CustomFormatMinScoreForm {
-                    minimum_score: "not-a-number".to_string(),
-                }),
-            )
-            .await;
-            // Validation-fail goes through htmx_aware_redirect with a
-            // user-facing &err= message; the redirect is still 303.
-            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-            // Critical: a parse failure must NOT silently overwrite
-            // the existing floor with i32::MIN or 0. Reject + leave
-            // current value intact.
-            let cfg = config::get_config(&db)
-                .await
-                .expect("get_config")
-                .expect("config still present");
-            assert_eq!(
-                cfg.custom_format_minimum_score,
-                baseline,
-                "validation failure must leave config unchanged; was {baseline}, now {after}",
-                after = cfg.custom_format_minimum_score
-            );
-        }
-
-        #[tokio::test]
-        async fn minimum_score_valid_integer_persists_and_htmx_path_uses_hx_redirect() {
-            let db = in_memory_pool().await;
-            seed_default_config(&db).await;
-            let state = build_test_app_state(db.clone(), None);
-
-            let resp = settings_custom_formats_minimum_score(
-                State(state),
-                HxRequest(true),
-                Form(CustomFormatMinScoreForm {
-                    minimum_score: "150".to_string(),
-                }),
-            )
-            .await;
-            // HTMX path through `htmx_aware_redirect` is 200 +
-            // HX-Redirect header (NOT 303 — htmx 2.x follows 303s
-            // via fetch and inline-swaps the destination, which
-            // would nest the destination page inside the prior page).
-            assert_eq!(
-                resp.status(),
-                StatusCode::OK,
-                "htmx path must be 200 + HX-Redirect, not 303"
-            );
-            let hx_redirect = resp
-                .headers()
-                .get("HX-Redirect")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            assert!(
-                hx_redirect.contains("custom_formats"),
-                "HX-Redirect must point back to the CF tab; got: {hx_redirect:?}"
-            );
-
-            let cfg = config::get_config(&db)
-                .await
-                .expect("get_config")
-                .expect("config persisted");
-            assert_eq!(
-                cfg.custom_format_minimum_score, 150,
-                "valid integer must round-trip through save_config"
             );
         }
     }

@@ -262,22 +262,34 @@ mod crud_ci {
     }
 
     #[test]
-    fn monitor_mode_sync_sentinel_matches_template_literal() {
-        // The dropdown in templates/series.html hardcodes
-        // <option value="sync">; the handler's branch keys off
-        // MONITOR_MODE_SYNC_SENTINEL. A rename of the constant
-        // would silently desync the two and the dropdown option
-        // would no-op. Pin the value so the rename forces a
-        // template edit.
+    fn monitor_mode_sync_sentinel_is_what_the_pickers_post() {
+        // The pickers render their rows from
+        // `models::monitoring::picker_choices` and post a row's value;
+        // the handler's branch keys off MONITOR_MODE_SYNC_SENTINEL.
+        // Both come from one constant now. Pin its value, which old
+        // tabs and API callers send, and that the picker list carries
+        // it and every template that posts a mode takes its rows from
+        // that list.
         assert_eq!(super::super::MONITOR_MODE_SYNC_SENTINEL, "sync");
-        // Also confirm the template still emits the literal —
-        // catches the inverse: someone renames the template
-        // option but forgets the const.
-        let template = include_str!("../../../../templates/series.html");
         assert!(
-            template.contains(r#"<option value="sync""#),
-            "templates/series.html must keep the sync sentinel option in sync with MONITOR_MODE_SYNC_SENTINEL"
+            crate::models::monitoring::picker_choices(Some("AniList"))
+                .iter()
+                .any(|c| c.value == super::super::MONITOR_MODE_SYNC_SENTINEL)
         );
+        let series_page = include_str!("../../../../templates/series.html");
+        assert!(
+            series_page.contains(r#""monitor_mode": "{{ c.value }}""#),
+            "templates/series.html must post the picker row's own value"
+        );
+        let dialog_rows =
+            include_str!("../../../../templates/partials/library/monitor_options.html");
+        assert!(dialog_rows.contains(r#"data-mode="{{ c.value }}""#));
+        for page in [
+            include_str!("../../../../templates/add.html"),
+            include_str!("../../../../templates/index.html"),
+        ] {
+            assert!(page.contains(r#"{% include "partials/library/monitor_options.html" %}"#));
+        }
     }
 
     #[tokio::test]
@@ -320,11 +332,144 @@ mod crud_ci {
         assert_eq!(row.monitor_mode, "all");
     }
 
+    // ─── apply_monitor_choice (the pickers' shared write) ────
+
+    #[tokio::test]
+    async fn the_sync_choice_on_a_new_series_starts_unmonitored_and_unpinned() {
+        // Add New with "Sync from AL/MAL": until the list has
+        // answered, the series is in the mode of one that is not on
+        // the list, and not the airing-status default nobody chose.
+        // The row is left unpinned so the sync may write its mode.
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 60, "Fresh").await;
+        sqlx::query("UPDATE series SET episodes = 12, status = 'FINISHED' WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+
+        let outcome = apply_monitor_choice(&state, series_id, "sync", ChoiceOrigin::NewSeries)
+            .await
+            .expect("choice applies");
+        assert!(!outcome.manual_override);
+        assert_eq!(outcome.summary.monitored_count, 0);
+        assert_eq!(outcome.summary.total_count, 12);
+        let row = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+        assert_eq!(row.monitor_mode, "none");
+        assert!(!row.monitor_mode_manual_override);
+    }
+
+    #[tokio::test]
+    async fn the_sync_choice_on_a_tracked_series_keeps_its_mode() {
+        // The same choice from the series menu or the bulk dialog:
+        // the mode in force stays until the list says otherwise.
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 61, "Tracked").await;
+        sqlx::query(
+            "UPDATE series SET monitor_mode = 'missing', monitor_mode_manual_override = 1 WHERE id = ?",
+        )
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+
+        let outcome = apply_monitor_choice(
+            &state,
+            series_id,
+            "sync",
+            ChoiceOrigin::Change { auto_grab: false },
+        )
+        .await
+        .expect("choice applies");
+        assert!(!outcome.manual_override);
+        let row = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+        assert_eq!(row.monitor_mode, "missing");
+        assert!(!row.monitor_mode_manual_override);
+    }
+
+    #[tokio::test]
+    async fn future_seasons_is_pinned_and_monitors_no_episode() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 62, "Season 1").await;
+        sqlx::query("UPDATE series SET episodes = 12, status = 'RELEASING' WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+
+        for origin in [
+            ChoiceOrigin::NewSeries,
+            ChoiceOrigin::Change { auto_grab: false },
+        ] {
+            let outcome = apply_monitor_choice(&state, series_id, "future_seasons", origin)
+                .await
+                .expect("choice applies");
+            assert!(outcome.manual_override);
+            assert_eq!(outcome.summary.mode, monitoring::MonitorMode::FutureSeasons);
+            assert_eq!(outcome.summary.monitored_count, 0, "{origin:?}");
+            assert_eq!(outcome.summary.total_count, 12);
+        }
+        let row = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+        assert_eq!(row.monitor_mode, "future_seasons");
+        assert!(row.monitor_mode_manual_override);
+        // The series page and the API name it.
+        let state = build_test_app_state(db.clone(), None);
+        let form = super::super::SetMonitoringForm {
+            series_id,
+            monitor_mode: "future_seasons".to_string(),
+            auto_grab: None,
+        };
+        let resp = set_monitoring(State(state), axum_htmx::HxRequest(false), axum::Form(form))
+            .await
+            .expect("non-HTMX call returns Ok");
+        let body = response_json(resp).await;
+        assert_eq!(body["monitor_mode"], "future_seasons");
+        assert_eq!(body["monitor_mode_label"], "Future Seasons");
+        assert_eq!(body["monitored_episodes"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_choice_for_a_series_that_is_gone_is_an_error() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db, None);
+        for choice in ["all", "sync", "future_seasons"] {
+            let res = apply_monitor_choice(
+                &state,
+                4242,
+                choice,
+                ChoiceOrigin::Change { auto_grab: false },
+            )
+            .await;
+            assert!(res.is_err(), "{choice}");
+        }
+    }
+
+    // ─── refresh_series ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn refresh_series_answers_404_for_a_series_that_is_not_there() {
+        // The toolbar button posts the page's library id. A page left
+        // open after the series was removed elsewhere must get a clear
+        // answer, and must not reach the metadata providers: with no
+        // row there is nothing to ask them about. (The fetch itself is
+        // `metadata_sync`'s, covered by tests/metadata_sync_e2e.rs.)
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db, None);
+        let err = refresh_series(State(state), Form(RefreshSeriesForm { series_id: 4242 }))
+            .await
+            .expect_err("no such series");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        assert_eq!(err.1, "Series not found");
+    }
+
     // ─── set_episode_monitoring ──────────────────────────────
 
     #[tokio::test]
     async fn set_episode_monitoring_htmx_reports_the_series_totals() {
-        // The Yes / No pill swaps only itself, so the handler tells the
+        // The episode bookmark swaps only itself, so the handler tells the
         // page the series' new count and whether every episode is still
         // monitored through `HX-Trigger`, and the note beside the
         // Monitoring dropdown plus the Monitor-all button follow
@@ -608,7 +753,11 @@ mod crud_ci {
             restrict_to_uploader: "TrustedUser".to_string(),
 
             alternate_titles: String::new(),
+            only_groups: None,
             episode_numbering: None,
+            upgrades: None,
+            allow_upgrades: None,
+            allow_pt_upgrades: None,
         };
         let resp =
             set_search_overrides(State(state), axum_htmx::HxRequest(false), axum::Form(form))
@@ -630,6 +779,122 @@ mod crud_ci {
         assert_eq!(uploader, "TrustedUser");
     }
 
+    /// The Edit dialog's two upgrade boxes are saved with its form. An
+    /// unticked box posts nothing, so the `upgrades` marker is what says
+    /// they were there: with it a missing box is "off", and without it
+    /// (a caller that does not know the boxes) both flags are left alone.
+    #[tokio::test]
+    async fn set_search_overrides_saves_the_upgrade_boxes_with_the_form() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 54, "Show").await;
+        let flags = || async {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT allow_upgrades, allow_pt_upgrades FROM series WHERE id = ?",
+            )
+            .bind(series_id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        };
+        let save = |upgrades: bool, allow: bool, allow_pt: bool| {
+            let on = |ticked: bool| ticked.then(|| "on".to_string());
+            let form = super::super::SetSearchOverridesForm {
+                series_id,
+                custom_query_tokens: String::new(),
+                restrict_to_uploader: String::new(),
+                alternate_titles: String::new(),
+                only_groups: None,
+                episode_numbering: None,
+                upgrades: upgrades.then(|| "1".to_string()),
+                allow_upgrades: on(allow),
+                allow_pt_upgrades: on(allow_pt),
+            };
+            let state = build_test_app_state(db.clone(), None);
+            async move {
+                set_search_overrides(State(state), axum_htmx::HxRequest(true), axum::Form(form))
+                    .await
+                    .expect("the save answers")
+            }
+        };
+        let (before, before_pt) = flags().await;
+
+        // Both ticked.
+        save(true, true, true).await;
+        assert_eq!(flags().await, (1, 1));
+
+        // One unticked: its field is absent, and that is "off".
+        save(true, true, false).await;
+        assert_eq!(flags().await, (1, 0));
+        save(true, false, false).await;
+        assert_eq!(flags().await, (0, 0));
+
+        // No marker: the boxes were not in the form, whatever else was.
+        save(true, !(before == 1), !(before_pt == 1)).await;
+        let set = flags().await;
+        save(false, false, false).await;
+        assert_eq!(flags().await, set, "a post without the marker leaves both");
+        save(false, true, true).await;
+        assert_eq!(flags().await, set, "even one that names the boxes");
+    }
+
+    /// #330: "Only grab from groups" saves trimmed with repeats dropped,
+    /// reaches the row the search and RSS read, survives a post that
+    /// leaves the field out, and clears on blank.
+    #[tokio::test]
+    async fn set_search_overrides_saves_the_group_filter() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 53, "Show").await;
+        let save = |only_groups: Option<&str>| super::super::SetSearchOverridesForm {
+            series_id,
+            custom_query_tokens: String::new(),
+            restrict_to_uploader: String::new(),
+            alternate_titles: String::new(),
+            only_groups: only_groups.map(str::to_string),
+            episode_numbering: None,
+            upgrades: None,
+            allow_upgrades: None,
+            allow_pt_upgrades: None,
+        };
+        let stored = || async {
+            crate::models::series::get_by_id(&db, series_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .only_groups
+        };
+        let state = build_test_app_state(db.clone(), None);
+        let resp = set_search_overrides(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            axum::Form(save(Some(" Judas ,, MTBB, judas "))),
+        )
+        .await
+        .expect("non-HTMX call returns Ok");
+        assert_eq!(response_json(resp).await["only_groups"], "Judas, MTBB");
+        assert_eq!(stored().await, "Judas, MTBB");
+
+        // A post without the field (a tab from before the field existed,
+        // a script setting tokens only) leaves the list alone.
+        let resp = set_search_overrides(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            axum::Form(save(None)),
+        )
+        .await
+        .expect("non-HTMX call returns Ok");
+        assert_eq!(response_json(resp).await["only_groups"], "Judas, MTBB");
+        assert_eq!(stored().await, "Judas, MTBB", "absent is not blank");
+
+        set_search_overrides(
+            State(state),
+            axum_htmx::HxRequest(false),
+            axum::Form(save(Some("  "))),
+        )
+        .await
+        .expect("non-HTMX call returns Ok");
+        assert_eq!(stored().await, "", "blank clears back to the global filter");
+    }
+
     /// #303: the Episode numbering select saves with the other overrides,
     /// an unknown value saves as automatic, and a form without the field
     /// leaves the stored choice alone.
@@ -648,7 +913,11 @@ mod crud_ci {
             custom_query_tokens: String::new(),
             restrict_to_uploader: String::new(),
             alternate_titles: String::new(),
+            only_groups: None,
             episode_numbering: numbering.map(str::to_string),
+            upgrades: None,
+            allow_upgrades: None,
+            allow_pt_upgrades: None,
         };
         let stored = || async {
             sqlx::query_scalar::<_, String>("SELECT episode_numbering FROM series WHERE id = ?")
@@ -737,7 +1006,11 @@ mod crud_ci {
                 restrict_to_uploader: "User".to_string(),
 
                 alternate_titles: String::new(),
+                only_groups: None,
                 episode_numbering: None,
+                upgrades: None,
+                allow_upgrades: None,
+                allow_pt_upgrades: None,
             }),
         )
         .await
@@ -753,7 +1026,11 @@ mod crud_ci {
                 restrict_to_uploader: String::new(),
 
                 alternate_titles: String::new(),
+                only_groups: None,
                 episode_numbering: None,
+                upgrades: None,
+                allow_upgrades: None,
+                allow_pt_upgrades: None,
             }),
         )
         .await
@@ -783,7 +1060,11 @@ mod crud_ci {
                 restrict_to_uploader: String::new(),
 
                 alternate_titles: String::new(),
+                only_groups: None,
                 episode_numbering: None,
+                upgrades: None,
+                allow_upgrades: None,
+                allow_pt_upgrades: None,
             }),
         )
         .await
@@ -938,6 +1219,326 @@ mod crud_ci {
         };
         let result = remove_series(State(state), AxumJson(form)).await;
         assert!(result.is_ok(), "missing id must still return Ok");
+    }
+}
+
+// ─── library_contains ─────────────────────────────────────────
+mod library_contains_route {
+    use super::super::*;
+    use crate::models::api_key;
+    use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::get;
+    use axum::{Router, middleware};
+    use tower::ServiceExt;
+
+    /// A row with both ids, or (`anilist_id` at or below 0) the row the
+    /// Add New page makes from a MyAnimeList result.
+    async fn seed(db: &sqlx::SqlitePool, anilist_id: i64, mal_id: i64, title: &str) -> i64 {
+        let id = seed_series(db, anilist_id, title).await;
+        sqlx::query("UPDATE series SET mal_id = ? WHERE id = ?")
+            .bind(mal_id)
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn ask(
+        state: &AppState,
+        anilist_id: Option<i64>,
+        mal_id: Option<i64>,
+    ) -> Result<LibraryContains, StatusCode> {
+        library_contains(
+            State(state.clone()),
+            Query(LibraryContainsQuery { anilist_id, mal_id }),
+        )
+        .await
+        .map(|Json(answer)| answer)
+        .map_err(|(status, _)| status)
+    }
+
+    #[tokio::test]
+    async fn answers_by_anilist_id_for_a_series_that_is_there_and_one_that_is_not() {
+        let db = in_memory_pool().await;
+        let id = seed(&db, 154587, 52991, "Sousou no Frieren").await;
+        let state = build_test_app_state(db, None);
+
+        let hit = ask(&state, Some(154587), None).await.unwrap();
+        assert!(hit.in_library);
+        assert_eq!(hit.id, Some(id));
+        assert_eq!(hit.anilist_id, Some(154587));
+        assert_eq!(hit.mal_id, Some(52991));
+        assert_eq!(hit.title.as_deref(), Some("Sousou no Frieren"));
+
+        let miss = ask(&state, Some(21), None).await.unwrap();
+        assert!(!miss.in_library);
+        assert_eq!(miss.id, None);
+        assert_eq!(miss.anilist_id, Some(21), "the id that was asked about");
+        assert_eq!(miss.mal_id, None);
+        assert_eq!(miss.title, None);
+    }
+
+    #[tokio::test]
+    async fn answers_by_mal_id_for_an_anilist_series_and_for_a_mal_only_one() {
+        let db = in_memory_pool().await;
+        let frieren = seed(&db, 154587, 52991, "Sousou no Frieren").await;
+        let mal_only = seed(&db, -31886, 31886, "Dropout").await;
+        let state = build_test_app_state(db, None);
+
+        let hit = ask(&state, None, Some(52991)).await.unwrap();
+        assert_eq!(hit.id, Some(frieren));
+        assert_eq!(hit.anilist_id, Some(154587));
+
+        let hit = ask(&state, None, Some(31886)).await.unwrap();
+        assert!(hit.in_library);
+        assert_eq!(hit.id, Some(mal_only));
+        assert_eq!(
+            hit.anilist_id, None,
+            "the stored -mal_id is Ryokan's own, not an AniList id"
+        );
+        assert_eq!(hit.mal_id, Some(31886));
+
+        let miss = ask(&state, None, Some(1)).await.unwrap();
+        assert!(!miss.in_library);
+        assert_eq!(miss.mal_id, Some(1));
+        assert_eq!(miss.anilist_id, None);
+    }
+
+    /// With both ids the answer is the one an add would act on
+    /// (`series::upsert`): the AniList id decides, and the MAL id finds
+    /// only the same series held under MyAnimeList alone. Another
+    /// AniList entry of that MAL id is a different series (#292).
+    #[tokio::test]
+    async fn both_ids_answer_what_an_add_would_find() {
+        let db = in_memory_pool().await;
+        let mal_only = seed(&db, -31886, 31886, "Dropout").await;
+        seed(&db, 170101, 61469, "Steel Ball Run 1st STAGE").await;
+        let state = build_test_app_state(db, None);
+
+        let promoted = ask(&state, Some(21701), Some(31886)).await.unwrap();
+        assert!(promoted.in_library, "an add would promote this row");
+        assert_eq!(promoted.id, Some(mal_only));
+
+        let sibling = ask(&state, Some(170102), Some(61469)).await.unwrap();
+        assert!(
+            !sibling.in_library,
+            "the other part of a split MAL entry is not this series"
+        );
+        assert_eq!(sibling.anilist_id, Some(170102));
+        assert_eq!(sibling.mal_id, Some(61469));
+
+        let own = ask(&state, Some(170101), Some(61469)).await.unwrap();
+        assert!(own.in_library);
+    }
+
+    #[tokio::test]
+    async fn an_id_is_needed_and_has_to_be_above_zero() {
+        let db = in_memory_pool().await;
+        seed(&db, -31886, 31886, "Dropout").await;
+        let state = build_test_app_state(db, None);
+        assert_eq!(
+            ask(&state, None, None).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        for (anilist_id, mal_id) in [
+            (Some(0), None),
+            (None, Some(0)),
+            (Some(154587), Some(-1)),
+            // The stored sentinel is not an id anyone may ask by.
+            (Some(-31886), None),
+        ] {
+            assert_eq!(
+                ask(&state, anilist_id, mal_id).await.unwrap_err(),
+                StatusCode::BAD_REQUEST,
+                "{anilist_id:?} {mal_id:?}"
+            );
+        }
+    }
+
+    /// The request a script sends, through the auth layer the route
+    /// sits behind: no cookie, the key in the query beside the id.
+    /// Both outcomes are a 200 with the answer in the body.
+    #[tokio::test]
+    async fn a_script_asks_with_its_key_beside_the_id() {
+        let db = in_memory_pool().await;
+        seed(&db, 154587, 52991, "Sousou no Frieren").await;
+        let (_, key) = api_key::create(&db, "script", &["library:read".to_string()])
+            .await
+            .unwrap();
+        let state = build_test_app_state(db, None);
+        let app = Router::new()
+            .route("/api/library/contains", get(library_contains))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                crate::handlers::auth::require_auth,
+            ))
+            .with_state(state);
+        let ask = |query: String| {
+            let app = app.clone();
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/library/contains?{query}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+
+        let (status, body) = ask(format!("anilist_id=154587&apikey={key}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["in_library"], true);
+        assert_eq!(json["title"], "Sousou no Frieren");
+        assert_eq!(json["mal_id"], 52991);
+
+        let (status, body) = ask(format!("apikey={key}&mal_id=52991")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["in_library"], true);
+        assert_eq!(json["anilist_id"], 154587);
+
+        let (status, body) = ask(format!("apikey={key}&anilist_id=21")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["in_library"], false);
+        assert_eq!(json["id"], serde_json::Value::Null);
+
+        let (status, _) = ask(format!("apikey={key}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "no id to look for");
+        let (status, _) = ask(format!("anilist_id=frieren&apikey={key}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+// ─── The two bodies of POST /api/library/add ──────────────────
+mod add_body {
+    use super::super::*;
+    use crate::test_support::{build_test_app_state, count_series, in_memory_pool};
+
+    fn form(body: serde_json::Value) -> AddSeriesForm {
+        serde_json::from_value(body).expect("an add body")
+    }
+
+    fn details() -> serde_json::Value {
+        serde_json::json!({
+            "anilist_id": 154587,
+            "mal_id": 52991,
+            "title": "Sousou no Frieren",
+            "title_romaji": "Sousou no Frieren",
+            "title_english": "Frieren: Beyond Journey's End",
+            "title_native": "葬送のフリーレン",
+            "cover_url": "https://example/cover.jpg",
+            "format": "TV",
+            "status": "FINISHED",
+            "episodes": 28,
+            "season_year": 2023,
+        })
+    }
+
+    #[test]
+    fn an_id_alone_is_a_lookup() {
+        for (body, expected) in [
+            (
+                serde_json::json!({ "anilist_id": 154587 }),
+                (Some(154587), None),
+            ),
+            (serde_json::json!({ "mal_id": 52991 }), (None, Some(52991))),
+            (
+                serde_json::json!({ "anilist_id": 154587, "mal_id": 52991, "monitor_mode": "all" }),
+                (Some(154587), Some(52991)),
+            ),
+            // Nothing at all is still "by id"; the lookup refuses it.
+            (serde_json::json!({}), (None, None)),
+        ] {
+            let form = form(body);
+            match form.body() {
+                Ok(AddBody::ById { anilist_id, mal_id }) => {
+                    assert_eq!((anilist_id, mal_id), expected)
+                }
+                _ => panic!("expected a lookup for {expected:?}"),
+            }
+        }
+    }
+
+    /// What the Add New page sends is stored as sent, the id it uses
+    /// for a MyAnimeList result included.
+    #[test]
+    fn the_full_details_are_used_as_sent() {
+        let form = form(details());
+        let Ok(AddBody::Details(core)) = form.body() else {
+            panic!("expected the details");
+        };
+        assert_eq!(core.anilist_id, 154587);
+        assert_eq!(core.mal_id, Some(52991));
+        assert_eq!(core.title, "Sousou no Frieren");
+        assert_eq!(core.format, "TV");
+        assert_eq!(core.episodes, Some(28));
+
+        let mut mal_card = details();
+        mal_card["anilist_id"] = serde_json::json!(-52991);
+        let form = self::form(mal_card);
+        let Ok(AddBody::Details(core)) = form.body() else {
+            panic!("expected the details");
+        };
+        assert_eq!(core.anilist_id, -52991);
+    }
+
+    /// Some of the details is neither body. It used to fail on the
+    /// missing field; taken as sent it would store blanks.
+    #[test]
+    fn some_of_the_details_is_refused() {
+        for missing in [
+            "title",
+            "title_romaji",
+            "title_english",
+            "title_native",
+            "cover_url",
+            "format",
+            "status",
+            "anilist_id",
+        ] {
+            let mut body = details();
+            body.as_object_mut().unwrap().remove(missing);
+            assert!(form(body).body().is_err(), "without {missing}");
+        }
+        let only_a_title = serde_json::json!({ "anilist_id": 154587, "title": "Frieren" });
+        assert!(form(only_a_title).body().is_err());
+    }
+
+    /// The refusals that need no provider, through the handler: nothing
+    /// is written and nothing is fetched.
+    #[tokio::test]
+    async fn a_body_the_handler_cannot_use_is_a_400_and_adds_nothing() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({ "monitor_mode": "all" }),
+            serde_json::json!({ "anilist_id": 0 }),
+            serde_json::json!({ "anilist_id": -52991 }),
+            serde_json::json!({ "mal_id": -1 }),
+            serde_json::json!({ "anilist_id": 154587, "title": "Frieren" }),
+            serde_json::json!({ "anilist_id": 154587, "monitor_mode": "everything" }),
+        ] {
+            let shown = body.to_string();
+            let Err((status, _)) = add_series(State(state.clone()), Json(form(body))).await else {
+                panic!("{shown} was accepted");
+            };
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{shown}");
+        }
+        assert_eq!(count_series(&db).await, 0);
     }
 }
 
@@ -1603,4 +2204,49 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
         );
     }
     eprintln!("D1 integration verified");
+}
+
+/// A monitor choice the add cannot apply is refused before the series
+/// is written: a misspelled mode used to be read as Future Episodes and
+/// pinned, and Sync with no account linked left a new series at `none`
+/// with nothing said.
+#[tokio::test]
+async fn add_refuses_a_monitor_choice_it_cannot_apply_and_writes_nothing() {
+    let db = test_support::in_memory_pool().await;
+    let state = test_support::build_test_app_state(db.clone(), None);
+    for (choice, message) in [
+        ("All", "Unknown monitor mode."),
+        (
+            "sync",
+            "Link an AniList or MyAnimeList account before choosing Sync.",
+        ),
+    ] {
+        let form: AddSeriesForm = serde_json::from_value(serde_json::json!({
+            "anilist_id": 4242,
+            "mal_id": null,
+            "title": "Show",
+            "title_romaji": "Show",
+            "title_english": "Show",
+            "title_native": "",
+            "cover_url": "",
+            "format": "TV",
+            "status": "FINISHED",
+            "episodes": 12,
+            "season_year": 2020,
+            "monitor_mode": choice,
+        }))
+        .unwrap();
+        let (status, text) = add_series(axum::extract::State(state.clone()), axum::Json(form))
+            .await
+            .expect_err("refused");
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{choice}");
+        assert_eq!(text, message);
+        assert!(
+            series::get_by_anilist_id(&db, 4242)
+                .await
+                .unwrap()
+                .is_none(),
+            "{choice}: nothing was added"
+        );
+    }
 }

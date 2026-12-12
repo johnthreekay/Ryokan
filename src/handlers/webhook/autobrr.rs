@@ -172,7 +172,7 @@ async fn check_api_key(
     if expected.is_empty() || crate::services::sanitize::is_placeholder(&expected) {
         return Err(err_json(
             StatusCode::SERVICE_UNAVAILABLE,
-            "autobrr webhook is disabled — generate an API key in Settings → Connections",
+            "autobrr webhook is disabled — generate an API key in Settings → Indexers",
         ));
     }
     let provided = headers
@@ -369,16 +369,52 @@ pub async fn webhook_autobrr(
     };
     let (series, ep_nums) = matched;
 
+    // A settings read that fails is answered with a 503 (autobrr retries)
+    // rather than read as "no group filter", which would grab a group
+    // the user filtered out.
+    let cfg = match config::get_config(&state.db).await {
+        Ok(cfg) => cfg.unwrap_or_default(),
+        Err(e) => {
+            logger::error(
+                &state.db,
+                LogCategory::Grab,
+                "autobrr: could not read settings; push not handled",
+                &e.to_string(),
+            )
+            .await;
+            return err_json(StatusCode::SERVICE_UNAVAILABLE, "could not read settings");
+        }
+    };
+    // #330 — The series' group filter, as RSS applies it: its own "Only
+    // grab from groups", else the strict Preferred Group list, and the
+    // Blocked Group list. Checked before any client is asked or any
+    // .torrent fetched.
+    let group = crate::services::release_title::release_fields(&payload.torrent_name).group;
+    if let Err(refusal) =
+        crate::services::group_filter::GroupFilter::new(&cfg, &series.only_groups).check(&group)
+    {
+        let reason = refusal.reason(&group);
+        logger::info(
+            &state.db,
+            LogCategory::Grab,
+            &format!(
+                "autobrr: skipping {safe_release} for '{}': {}",
+                series.title,
+                sanitize_for_log_capped(&reason, 256)
+            ),
+            &safe_indexer,
+        )
+        .await;
+        return skipped(reason);
+    }
+
     // Hand off to the download client. Multi-client routing: the
     // matched indexer's pin, else the Nyaa client for a built-in Nyaa
     // push, else the default.
     let resolved = if as_builtin_nyaa {
-        let nyaa_pin = config::get_config(&state.db)
+        state
+            .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
             .await
-            .ok()
-            .flatten()
-            .and_then(|c| c.nyaa_download_client_id);
-        state.client_for_nyaa_with_id(nyaa_pin).await
     } else {
         state.client_for_indexer_with_id(indexer_id).await
     };
@@ -464,12 +500,27 @@ pub async fn webhook_autobrr(
     // hands back from `mode=addurl`. Either way, persist the
     // returned value so post-processing's `list_scoped` matching
     // works for both protocols.
+    // The row first, then the client (`AheadGrab`): a process that dies
+    // between the two leaves a grab that is found again.
+    let ahead = grabbed_torrents::AheadGrab::write(
+        &state.db,
+        grabbed_torrents::GrabAhead {
+            hash: &info_hash_lc,
+            torrent_name: &payload.torrent_name,
+            series_id: series.id,
+            is_batch: ep_nums.len() > 1,
+            download_client_id: Some(dispatch_client_id),
+            source_url: &download_url,
+        },
+    )
+    .await;
     let (add_outcome, canonical_id) = match client
         .add_torrent_returning_id(&download_url, &info_hash_lc)
         .await
     {
         Ok(t) => t,
         Err(e) => {
+            ahead.refused().await;
             logger::error(
                 &state.db,
                 LogCategory::Grab,
@@ -492,32 +543,25 @@ pub async fn webhook_autobrr(
     // we just skip the seed-rule + attribution stamp. The user
     // sees the grab via `client.list_scoped()`; the missing
     // grab row gets caught by the next reconcile pass.
-    let grab_id = grabbed_torrents::record_grab(
-        &state.db,
-        &canonical_id,
-        &payload.torrent_name,
-        series.id,
-        &ep_nums,
-        ep_nums.len() > 1,
-    )
-    .await
-    .ok()
-    .flatten();
+    let grab_id = ahead
+        .sent(
+            &canonical_id,
+            &payload.torrent_name,
+            series.id,
+            &ep_nums,
+            ep_nums.len() > 1,
+        )
+        .await
+        .ok()
+        .flatten();
     // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
     if let Some(gid) = grab_id {
         let _ =
             crate::models::grabbed_torrents::set_source_url(&state.db, gid, &download_url).await;
     }
     if let Some(gid) = grab_id {
-        let respected = download_client::apply_indexer_seed_rules(
-            &state.db,
-            &*client,
-            &canonical_id,
-            indexer_id,
-        )
-        .await;
-        let _ =
-            grabbed_torrents::set_indexer_attribution(&state.db, gid, indexer_id, respected).await;
+        download_client::stamp_seed_rules(&state.db, &*client, gid, &canonical_id, indexer_id)
+            .await;
         // Stamp the client this grab landed on so post-processing
         // routes `list_scoped` / `get_files` to the same place. NULL
         // would force fall-through to the current default — wrong

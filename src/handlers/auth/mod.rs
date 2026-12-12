@@ -360,7 +360,7 @@ fn get_session_token(req: &Request<Body>) -> Option<String> {
 }
 
 /// The value of cookie `name` in the request's `Cookie` header.
-fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let header = headers.get(header::COOKIE)?.to_str().ok()?;
     header
         .split(';')
@@ -680,6 +680,20 @@ pub async fn require_auth(
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    // A request that shows a scoped API key on a route that takes one
+    // (`scoped_auth::KEYED_ROUTES`) is the key's to answer: its scope
+    // decides, and a wrong key is a 401 even with a valid session
+    // beside it. Without this branch every keyed request to these
+    // routes got the redirect to `/login`, whatever the key's scopes.
+    //
+    // No same-origin check on this path. That check is for the cookie,
+    // which a browser attaches unasked; a key is sent only by a caller
+    // that holds it, and a script (curl, another service) sends neither
+    // Origin nor Referer, so the check would refuse every one.
+    if let Some(scope) = crate::handlers::scoped_auth::keyed_request_scope(&req) {
+        return crate::handlers::scoped_auth::check_scope(state, req, next, scope).await;
+    }
+
     // If no users exist, redirect to setup. Once a user has been created
     // the atomic flag on `AppState` pins to `true` for the rest of the
     // process lifetime, so the common case is a lock-free load instead of
@@ -1009,7 +1023,7 @@ pub async fn login_page(State(state): State<AppState>) -> impl IntoResponse {
 ///
 /// Rendering a dedicated template (rather than sharing `/help`)
 /// keeps the recovery shell clean: unauthenticated visitors don't
-/// see the authed top-nav or a Logout link they can't use, and the
+/// see the authed navigation or a Logout link they can't use, and the
 /// rest of `/help`'s content (scoring tables, search tips, grab
 /// instructions) stays behind the auth wall where it belongs.
 pub async fn forgot_password_page() -> Html<String> {

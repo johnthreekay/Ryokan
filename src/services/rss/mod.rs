@@ -10,6 +10,7 @@ use crate::{
     AppState,
     models::log::LogCategory,
     models::{config, episode_tags, mal_entry_titles, monitoring, rss, series},
+    services::group_filter::GroupFilter,
     services::source::{self, ClassificationResult, Resolution, Source},
     services::{
         auto_search, identify, logger, media, monitoring as monitoring_service, numbering, quality,
@@ -919,8 +920,6 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .map(|row| (row.id, row.download_client_id))
             .collect();
 
-    let whitelist = quality::parse_group_list(&cfg.preferred_groups);
-    let blacklist = quality::parse_group_list(&cfg.blocked_groups);
     let all_meta = series_metas(&state.db, &tracked).await;
     let mut canonical_history =
         load_canonical_history(&state.db, nyaa_client.as_deref(), &all_meta).await;
@@ -937,6 +936,10 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     // policy, and the Custom Format cutoff / increment, read once per
     // sync. `now_secs` anchors the RSS revision window.
     let policy = source::UpgradePolicy::from_config(&cfg);
+    // The private trackers' ids, for the upgrade gate: RSS replaced a
+    // file from one whatever the series' own box said, which only the
+    // daily upgrade search honored.
+    let private_trackers = crate::services::indexers::private_tracker_ids(&state.indexers).await;
     let now_secs = crate::services::datetime::now_unix();
 
     let mut items_seen = 0;
@@ -1100,47 +1103,19 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
 
         matched += 1;
 
-        if group_matches_blacklist(&item.group, &blacklist) {
+        // #330 — The series' group filter: its own "Only grab from
+        // groups" list, else the strict Preferred Group list, and the
+        // Blocked Group list (a group the series' own list names passes
+        // it). Before the switch this gate treated any non-empty
+        // Preferred Group list as strict; the migration turned the
+        // switch on for installs that had one.
+        if let Err(refusal) = GroupFilter::new(&cfg, &found.series.only_groups).check(&item.group) {
             skipped += 1;
             let reason = format!(
-                "Blocked group: {} | {}",
-                item.group,
+                "{} | {}",
+                refusal.reason(&item.group),
                 build_match_diag(&item, Some(&found), 0)
             );
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &item_key,
-                    title: &item.title,
-                    link: &item.link,
-                    series_id: Some(found.series.id),
-                    series_title: &found.series.title,
-                    group_name: &item.group,
-                    is_batch: item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
-            continue;
-        }
-
-        if !whitelist.is_empty() && !group_matches_whitelist(&item.group, &whitelist) {
-            skipped += 1;
-            let reason = if item.group.trim().is_empty() {
-                format!(
-                    "Release group missing and whitelist is enabled | {}",
-                    build_match_diag(&item, Some(&found), 0)
-                )
-            } else {
-                format!(
-                    "Group not in whitelist: {} | {}",
-                    item.group,
-                    build_match_diag(&item, Some(&found), 0)
-                )
-            };
             let _ = rss::record_decision(
                 &state.db,
                 rss::DecisionRecord {
@@ -1267,6 +1242,8 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         );
         let gate = UpgradeGate {
             series_allows_upgrades: found.series.allow_upgrades,
+            private_tracker_blocked: !found.series.allow_pt_upgrades
+                && matches!(&item.source, RssSource::Indexer { id, .. } if private_trackers.contains(id)),
             policy: &policy,
             cfs: &cfs,
             now_secs,
@@ -1431,7 +1408,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .await;
         }
         let detail = format!(
-            "Processed {} items • matched {} • grabbed {} • skipped {}",
+            "Processed {} items | Matched {} | Grabbed {} | Skipped {}",
             items_seen, matched, grabbed, skipped
         );
         logger::info(&state.db, LogCategory::Rss, "RSS sync finished", &detail).await;
@@ -1566,6 +1543,21 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .await;
             continue;
         }
+        // The row first, then the client (`AheadGrab`): a process that
+        // dies between the two leaves a grab that is found again, not a
+        // download nobody knows about.
+        let ahead = crate::models::grabbed_torrents::AheadGrab::write(
+            &state.db,
+            crate::models::grabbed_torrents::GrabAhead {
+                hash: &info_hash,
+                torrent_name: &cand.item.title,
+                series_id: cand.found.series.id,
+                is_batch: cand.item.is_batch,
+                download_client_id: Some(dispatch_client_id),
+                source_url: &grab_url,
+            },
+        )
+        .await;
         match client.add_torrent_returning_id(&grab_url, &info_hash).await {
             Ok((_outcome, canonical_id)) => {
                 grabbed += 1;
@@ -1608,17 +1600,17 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 // SAB: nzo_id) so post-processing's match-by-hash
                 // works for both.
                 let ep_list: Vec<i32> = cand.found.resolved_eps.iter().copied().collect();
-                let grab_id = crate::models::grabbed_torrents::record_grab(
-                    &state.db,
-                    &canonical_id,
-                    &cand.item.title,
-                    cand.found.series.id,
-                    &ep_list,
-                    cand.item.is_batch,
-                )
-                .await
-                .ok()
-                .flatten();
+                let grab_id = ahead
+                    .sent(
+                        &canonical_id,
+                        &cand.item.title,
+                        cand.found.series.id,
+                        &ep_list,
+                        cand.item.is_batch,
+                    )
+                    .await
+                    .ok()
+                    .flatten();
                 // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
                 if let Some(gid) = grab_id {
                     let _ =
@@ -1630,6 +1622,20 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                         &state.db,
                         gid,
                         Some(dispatch_client_id),
+                    )
+                    .await;
+                    // The source indexer's seed rules, as on every grab
+                    // path. Nyaa and a direct feed have no indexer row.
+                    let source_indexer = match &cand.item.source {
+                        RssSource::Indexer { id, .. } => Some(*id),
+                        RssSource::Nyaa | RssSource::UserFeed { .. } => None,
+                    };
+                    crate::services::download_client::stamp_seed_rules(
+                        &state.db,
+                        &*client,
+                        gid,
+                        &canonical_id,
+                        source_indexer,
                     )
                     .await;
                     // Issue #118 — fire `Grabbed`. RSS path doesn't
@@ -1765,6 +1771,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 }
             }
             Err(err) => {
+                ahead.refused().await;
                 skipped += 1;
                 let reason = format!(
                     "{} | {}",
@@ -1793,7 +1800,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     }
 
     let detail = format!(
-        "Processed {} items • matched {} • grabbed {} • skipped {}",
+        "Processed {} items | Matched {} | Grabbed {} | Skipped {}",
         items_seen, matched, grabbed, skipped
     );
     logger::info(&state.db, LogCategory::Rss, "RSS sync finished", &detail).await;
@@ -2180,6 +2187,11 @@ pub(crate) struct UpgradeGate<'a> {
     /// The series' Upgrades switch. Off, RSS takes only missing
     /// episodes, as the daily upgrade sweep and the series search do.
     pub series_allows_upgrades: bool,
+    /// The item is from an indexer marked as a private tracker and the
+    /// series does not take upgrades from those
+    /// (`series.allow_pt_upgrades`). A missing episode is still taken:
+    /// only replacing a file is an upgrade.
+    pub private_tracker_blocked: bool,
     pub policy: &'a source::UpgradePolicy,
     pub cfs: &'a [crate::services::custom_formats::CompiledCustomFormat],
     /// Unix seconds "now", for the file-age window.
@@ -2414,6 +2426,9 @@ fn episode_is_upgradeable(
     };
     if !gate.series_allows_upgrades {
         return Err(source::UpgradeRejection::SeriesUpgradesOff);
+    }
+    if gate.private_tracker_blocked {
+        return Err(source::UpgradeRejection::PrivateTracker);
     }
     // A multi-episode file (issue #246) is only replaced by a release
     // that covers every episode it holds; the import would otherwise
@@ -3169,18 +3184,6 @@ fn build_match_diag(item: &RssItem, found: Option<&MatchResult>, score: i32) -> 
         resolution_mode,
         parsed.core_title
     )
-}
-
-fn group_matches_whitelist(group: &str, whitelist: &[String]) -> bool {
-    whitelist
-        .iter()
-        .any(|wanted| wanted.eq_ignore_ascii_case(group.trim()))
-}
-
-fn group_matches_blacklist(group: &str, blacklist: &[String]) -> bool {
-    blacklist
-        .iter()
-        .any(|blocked| blocked.eq_ignore_ascii_case(group.trim()))
 }
 
 #[cfg(test)]

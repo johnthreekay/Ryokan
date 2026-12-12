@@ -205,17 +205,7 @@ pub async fn write_series_nfo(
         xml.push_str("  <genre>Animation</genre>\n");
     }
 
-    xml.push_str(&format!(
-        "  <uniqueid type=\"anilist\" default=\"true\">{}</uniqueid>\n",
-        series.anilist_id
-    ));
-
-    if let Some(mal_id) = series.mal_id {
-        xml.push_str(&format!(
-            "  <uniqueid type=\"myanimelist\">{}</uniqueid>\n",
-            mal_id
-        ));
-    }
+    xml.push_str(&unique_ids(series, true));
 
     // <art> block points Jellyfin at the sibling image files we
     // actually wrote (`poster.jpg`, `banner.jpg`). Jellyfin already
@@ -260,6 +250,40 @@ pub async fn write_series_nfo(
     xml.push_str("</tvshow>\n");
 
     tokio::fs::write(path, xml).await
+}
+
+/// The series' provider ids as `<uniqueid>` lines.
+///
+/// A series held under its AniList id names that id as the default one,
+/// with the MAL id beside it when `mal_beside_anilist` (`tvshow.nfo`
+/// carries both, `season.nfo` the default alone). A MAL-sourced series
+/// (`anilist_id = -mal_id`) has no AniList id: its MAL id is the
+/// default, taken from the sentinel when the row holds none. The
+/// sentinel itself used to be written as the AniList id
+/// (`<uniqueid type="anilist" default="true">-31886</uniqueid>`), which
+/// a media server's AniList plugin reads as an entry to look up.
+fn unique_ids(series: &Series, mal_beside_anilist: bool) -> String {
+    let mal_id = series
+        .mal_id
+        .filter(|id| *id > 0)
+        .or_else(|| (series.anilist_id < 0).then_some(-series.anilist_id));
+    let mut xml = String::new();
+    if series.anilist_id > 0 {
+        xml.push_str(&format!(
+            "  <uniqueid type=\"anilist\" default=\"true\">{}</uniqueid>\n",
+            series.anilist_id
+        ));
+        if mal_beside_anilist && let Some(mal_id) = mal_id {
+            xml.push_str(&format!(
+                "  <uniqueid type=\"myanimelist\">{mal_id}</uniqueid>\n"
+            ));
+        }
+    } else if let Some(mal_id) = mal_id {
+        xml.push_str(&format!(
+            "  <uniqueid type=\"myanimelist\" default=\"true\">{mal_id}</uniqueid>\n"
+        ));
+    }
+    xml
 }
 
 /// Write a `Season NN/season.nfo` so Jellyfin treats the season as
@@ -314,10 +338,7 @@ pub async fn write_season_nfo(
         }
     }
 
-    xml.push_str(&format!(
-        "  <uniqueid type=\"anilist\" default=\"true\">{}</uniqueid>\n",
-        series.anilist_id
-    ));
+    xml.push_str(&unique_ids(series, false));
 
     // Season-scoped art: `folder.jpg` next to this season.nfo is the
     // per-season poster that Jellyfin's season-card UI reads. Without
@@ -504,6 +525,7 @@ mod tests {
             custom_query_tokens: String::new(),
             restrict_to_uploader: String::new(),
             alternate_titles: String::new(),
+            only_groups: String::new(),
             cumulative_prior_episodes: 0,
             cumulative_offset_source: String::new(),
             cumulative_offset_season: None,
@@ -782,6 +804,66 @@ mod tests {
         assert!(xml.contains("<seasonnumber>1</seasonnumber>"));
         assert!(xml.contains("<uniqueid type=\"anilist\" default=\"true\">12345</uniqueid>"));
         assert!(!xml.contains("<plot>"));
+    }
+
+    /// `tvshow.nfo` and `season.nfo` as written for `series`.
+    async fn render_both_nfos(series: &Series) -> (String, String) {
+        let show = unique_temp_path("tvshow.nfo");
+        write_series_nfo(&show, series, None, "english", false, false, false)
+            .await
+            .expect("write nfo");
+        let season = unique_temp_path("season.nfo");
+        write_season_nfo(&season, 1, series, None, "english", false)
+            .await
+            .expect("write season nfo");
+        let read = |path: &std::path::Path| {
+            let xml = std::fs::read_to_string(path).expect("read nfo");
+            std::fs::remove_file(path).ok();
+            if let Some(parent) = path.parent() {
+                std::fs::remove_dir(parent).ok();
+            }
+            xml
+        };
+        (read(&show), read(&season))
+    }
+
+    #[tokio::test]
+    async fn a_mal_sourced_series_names_its_mal_id_and_no_anilist_id() {
+        // A series held under MyAnimeList alone has `-mal_id` in its
+        // AniList id column. Both files used to carry that number as
+        // `<uniqueid type="anilist" default="true">-31886</uniqueid>`.
+        // The second row holds no MAL id of its own, so the id comes
+        // from the sentinel.
+        for mal_id in [Some(31886), None] {
+            let series = Series {
+                anilist_id: -31886,
+                mal_id,
+                ..series_stub()
+            };
+            let (show, season) = render_both_nfos(&series).await;
+            for xml in [&show, &season] {
+                assert!(
+                    xml.contains(
+                        "<uniqueid type=\"myanimelist\" default=\"true\">31886</uniqueid>"
+                    ),
+                    "{xml}"
+                );
+                assert!(!xml.contains("type=\"anilist\""), "{xml}");
+                assert!(!xml.contains("-31886"), "{xml}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_anilist_series_keeps_its_ids_as_they_were() {
+        let (show, season) = render_both_nfos(&series_stub()).await;
+        assert!(show.contains("<uniqueid type=\"anilist\" default=\"true\">12345</uniqueid>"));
+        assert!(show.contains("<uniqueid type=\"myanimelist\">67890</uniqueid>"));
+        assert!(season.contains("<uniqueid type=\"anilist\" default=\"true\">12345</uniqueid>"));
+        assert!(
+            !season.contains("myanimelist"),
+            "season.nfo names the default id alone: {season}"
+        );
     }
 
     #[tokio::test]

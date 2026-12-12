@@ -161,9 +161,44 @@ jobs:
           docker logs ryokan-smoke
           exit 1
 
+      # Nothing but a running container covers the entrypoint script or
+      # the image's own HEALTHCHECK (`ryokan --healthcheck`), so the two
+      # start modes it supports are run here.
+      - name: Smoke test the healthcheck, and a non-root read-only start
+        if: matrix.platform == 'linux/amd64'
+        run: |
+          wait_healthy() {
+            for i in {1..60}; do
+              status=$(docker inspect -f '{{.State.Health.Status}}' "$1" 2>/dev/null || echo gone)
+              if [ "$status" = healthy ]; then
+                echo "$1 is healthy"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "$1 never became healthy (last status: $status)"
+            docker inspect -f '{{json .State.Health}}' "$1" || true
+            docker logs "$1" || true
+            return 1
+          }
+          # The container from the step above started as root and
+          # dropped to PUID:PGID.
+          wait_healthy ryokan-smoke
+          # Started as another user, with no capabilities, on a
+          # read-only root filesystem: the entrypoint can change no
+          # ownership and nothing may write outside the data volume
+          # (a new named volume, which takes the image's /data owner).
+          docker run -d --name ryokan-smoke-user \
+            --user 1000:1000 --read-only --cap-drop ALL \
+            -v ryokan-smoke-user:/data \
+            "$SMOKE_IMAGE"
+          wait_healthy ryokan-smoke-user
+
       - name: Tear down smoke-test container
         if: always() && matrix.platform == 'linux/amd64'
-        run: docker rm -f ryokan-smoke || true
+        run: |
+          docker rm -f ryokan-smoke ryokan-smoke-user || true
+          docker volume rm -f ryokan-smoke-user || true
 
       - name: Export digest
         if: env.PUSH_IMAGE == 'true'
