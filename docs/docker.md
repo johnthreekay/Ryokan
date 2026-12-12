@@ -4,12 +4,13 @@ Environment variables, volumes, updating, and a few less common setups. For a st
 
 ## Environment variables
 
-Most installs only set `PUID`, `PGID` and `TZ`.
+Most installs only set `PUID` and `PGID`.
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `PUID` / `PGID` | `1000` / `1000` | The user and group Ryokan runs as. See [PUID and PGID](install.md#puid-and-pgid). |
-| `TZ` | UTC | Timezone for times in the UI and logs, such as `America/Chicago` or `Europe/London`. |
+| `UMASK` | `022` | The permissions kept off the folders and files Ryokan creates. `002` leaves them writable by the group. See [UMASK](#umask). |
+| `TZ` | UTC | Ryokan itself doesn't use it. The calendar follows your browser's timezone, and other times in the interface and the container log are in UTC. A [custom script](system.md#custom-scripts) sees it. |
 | `LISTEN_ADDR` | `0.0.0.0:8978` | Address and port Ryokan listens on. |
 | `RUST_LOG` | `ryokan=info` | What is printed to the container log. `ryokan=debug` prints more. |
 | `RYOKAN_DB_LOG_LEVEL` | `info` | The log level for System → Logs: `trace`, `debug`, `info`, `warn` or `error`, from most to least verbose. |
@@ -72,6 +73,47 @@ To move an existing install:
 3. If your compose file sets `DATABASE_URL`, `RYOKAN_KEY_FILE_PATH`, `RYOKAN_MEDIA_CACHE_DIR` or `RYOKAN_ANIBRIDGE_CACHE_DIR`, remove them. They would keep pointing at the old location.
 4. Set `RYOKAN_DATA_DIR`, change the volume line, and start Ryokan.
 5. If Settings → General → Backup folder points into the old data folder, such as `/data/backups`, clear it.
+
+### UMASK
+
+Ryokan creates the series and season folders in your library, plus the NFO and artwork files beside the episodes. By default only the user Ryokan runs as can write to them. If another app writes to the same library as a different user in the same group, set `UMASK=002`, the value linuxserver.io images use for this:
+
+```yaml
+environment:
+  - UMASK=002
+```
+
+An episode file keeps the permissions it had in the download folder, so those are your download client's to set. Ryokan's data folder stays private to its own user whatever this says.
+
+## Running without root
+
+By default the container starts as root, gives its data folder to `PUID` and `PGID`, and then runs Ryokan as that user. To skip root, start it as the user yourself:
+
+```yaml
+services:
+  ryokan:
+    user: "1000:1000"
+```
+
+Name the group as well as the user. `PUID` and `PGID` are then ignored.
+
+Ryokan can't change who owns a folder in this mode, so the data folder has to be writable by that user already. If it isn't, the container stops with a message that says so.
+
+- On an existing install the data already belongs to `PUID` and `PGID`, so use those two values.
+- A new named volume at `/data` or `/config` works as it is for `1000:1000`.
+- For any other user, mount a folder on the host that the user owns. Docker hands an empty named volume back to `1000:1000` on every start.
+
+## Read-only container
+
+Ryokan only writes to the folders you mount, so the container also runs with a read-only root filesystem:
+
+```yaml
+services:
+  ryokan:
+    read_only: true
+```
+
+Temporary files then go to a `tmp` folder inside the data folder. If you mount a tmpfs at `/tmp`, they go there.
 
 ## Healthcheck
 

@@ -41,6 +41,9 @@ services:
       # distributions.
       - PUID=1000
       - PGID=1000
+      # To never start as root, add `user: "1000:1000"` beside `image:`.
+      # PUID and PGID are then ignored, and the data volume has to be
+      # writable by that user already. `read_only: true` works either way.
 
       # Ryokan's own data folder (database, encryption key, caches,
       # backups). Must match the volume mount above. Defaults to /data.
@@ -56,8 +59,16 @@ services:
       # faster than you want, or `debug` while diagnosing a regression.
       # - RYOKAN_DB_LOG_LEVEL=info
 
-      # Container timezone. Affects log timestamps and the anchoring of
-      # RSS sync / metadata refresh schedules. Defaults to UTC.
+      # Permissions kept off the folders and sidecar files Ryokan creates
+      # in the library. 002 leaves them writable by the group, for a
+      # library another app writes to as a different user. Defaults to
+      # 022 (writable by Ryokan's user only).
+      # - UMASK=002
+
+      # Container timezone. Ryokan itself doesn't read it: the calendar
+      # follows the browser's timezone, and other times in the interface
+      # and the log are in UTC. A custom script (System → Notifications)
+      # does see it.
       # - TZ=America/Los_Angeles
 
       # --- Optional: reverse proxy + HTTPS ---

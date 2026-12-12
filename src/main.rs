@@ -385,6 +385,19 @@ async fn main() {
     // One-shot CLI modes run BEFORE tracing init so their output isn't
     // interleaved with startup log lines. Each mode exits the process
     // on completion; falling through means "boot the server normally."
+    if std::env::args().any(|a| a == "--healthcheck") {
+        // The container's HEALTHCHECK: ask the Ryokan that is already
+        // running for `/login` and say so with the exit code. Nothing
+        // else in the image can make the request since curl left it.
+        let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8978".to_string());
+        match services::healthcheck::run(&addr) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("unhealthy: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if std::env::args().any(|a| a == "--sanitize-db-for-debug") {
         run_sanitize_cli().await;
         std::process::exit(0);

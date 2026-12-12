@@ -81,6 +81,8 @@ Other containers that follow the [linuxserver.io convention](https://docs.linuxs
 !!! note "Ryokan does not change the owner of your media"
     On start, the container takes ownership of its own data folder (`/data`) and nothing else. Your downloads and library folders must already be writable by the user you set here.
 
+To start the container as that user directly, with no root step, see [Running without root](docker.md#running-without-root).
+
 ## First-run setup
 
 The first time you open Ryokan it asks you to create an account.

@@ -76,15 +76,19 @@ RUN ./configure \
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 
 # ca-certificates: outbound HTTPS to AniList / Jikan / Kitsu / Nyaa.
-# curl:            used by the compose healthcheck.
-# gosu:            drops privileges from root to the ryokan user in the entrypoint.
-# passwd:          provides useradd/groupadd/usermod/groupmod for the entrypoint.
+# curl:            for custom scripts (#288), which have no other way to
+#                  reach the network, and for compose files that check
+#                  health with it. The image's own HEALTHCHECK below no
+#                  longer needs it.
+# gosu:            drops privileges from root to PUID:PGID in the entrypoint.
 # tini:            the container's first process; see ENTRYPOINT below.
+# The entrypoint hands gosu the ids as numbers and runs no useradd
+# (which is what lets the root filesystem be read-only), so `passwd` is
+# no longer listed; it is part of the base image either way.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     gosu \
-    passwd \
     tini \
     && rm -rf /var/lib/apt/lists/*
 
@@ -97,7 +101,13 @@ COPY LICENSE /app/LICENSE
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-RUN mkdir -p /data
+# A new named volume takes its owner and mode from the image's folder.
+# Owned by the default PUID:PGID, a fresh `ryokan-data:/data` volume is
+# writable by a container started with `--user 1000:1000`, which can't
+# chown it. /config is the other place the docs keep Ryokan's state
+# (RYOKAN_DATA_DIR=/config). Started as root, the entrypoint sets both
+# owner and mode on whichever is in use anyway.
+RUN mkdir -p /data /config && chown 1000:1000 /data /config && chmod 700 /data /config
 
 # Ryokan's own state (SQLite database, encryption key, artwork and
 # anibridge caches, default backup folder) lives under this one
@@ -113,8 +123,10 @@ RUN mkdir -p /data
 ENV RYOKAN_DATA_DIR=/data
 ENV LISTEN_ADDR=0.0.0.0:8978
 ENV RUST_LOG=ryokan=info
-# Default UID/GID for the ryokan user. Override via -e PUID=... / PGID=...
-# to match the ownership of host-mounted media and download directories.
+# The user and group Ryokan runs as when the container starts as root.
+# Override via -e PUID=... / PGID=... to match the ownership of
+# host-mounted media and download directories. Started with `--user`,
+# the container runs as that user and these are not used.
 ENV PUID=1000
 ENV PGID=1000
 
@@ -125,8 +137,12 @@ EXPOSE 8978
 # `bcrypt::warm_timing_equalizer` spawn_blocking, `rebuild_clients_cache`,
 # optional Jellyfin client init. 10s was tight on a cold-data ARM64
 # first-run; 30s matches the CI smoke-test poll budget.
+# The binary probes itself (`services::healthcheck`): `/login` on
+# LISTEN_ADDR over loopback, healthy on any status below 400, as
+# `curl -f` judged it. A fresh install answers 303 to `/setup`. Unlike
+# `curl http://localhost:8978/login` it follows a changed LISTEN_ADDR.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD curl -fsS http://localhost:8978/login || exit 1
+    CMD ["/app/ryokan", "--healthcheck"]
 
 # tini is PID 1, and Ryokan (the entrypoint script execs into it) is its
 # one child. A custom script (#288) can leave a process behind when it
