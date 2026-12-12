@@ -9,6 +9,20 @@ use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 
+/// The files under `/static`, with no answer of its own for a folder.
+///
+/// `ServeDir` sends a folder asked for without its slash (`/static/css`)
+/// to the address with one, and builds that `Location` from the
+/// request's own address with an `unwrap`. Since `http` 1.6 text
+/// holding a non-ASCII character is not a header value, so
+/// `/static/css?é` with the bytes sent raw (as curl sends them)
+/// panicked the connection's task, on a route that needs no session.
+/// No folder under `static/` has an `index.html`, so that redirect only
+/// ever led to a 404. A folder is now a 404 at once.
+pub fn static_files(dir: impl AsRef<std::path::Path>) -> tower_http::services::ServeDir {
+    tower_http::services::ServeDir::new(dir).append_index_html_on_directories(false)
+}
+
 /// Brotli/gzip compression for every response. The series page and the
 /// stylesheets are highly compressible and ship on every navigation;
 /// a client that doesn't advertise support gets the body unchanged.
@@ -74,15 +88,43 @@ mod tests {
     use axum::body::Body;
     use axum::routing::get;
     use tower::ServiceExt;
-    use tower_http::services::ServeDir;
 
     fn static_app(dir: &std::path::Path) -> Router {
         Router::new().nest_service(
             "/static",
             tower::ServiceBuilder::new()
                 .layer(axum::middleware::from_fn(apply_static_cache_control))
-                .service(ServeDir::new(dir)),
+                .service(static_files(dir)),
         )
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_a_404_whatever_its_query_holds() {
+        // With `ServeDir`'s own redirect for a folder, the third of
+        // these panicked under `http` 1.6 (see `static_files`).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("css")).unwrap();
+        std::fs::write(dir.path().join("css/app.css"), "a{}").unwrap();
+        let app = static_app(dir.path());
+        let status = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        for uri in [
+            "/static/css",
+            "/static/css?x=1",
+            "/static/css?é",
+            "/static/css/",
+        ] {
+            assert_eq!(status(uri).await, StatusCode::NOT_FOUND, "{uri}");
+        }
+        // A file in the folder is served, raw query bytes or not.
+        assert_eq!(status("/static/css/app.css?é").await, StatusCode::OK);
     }
 
     async fn cache_control_for(app: &Router, uri: &str) -> (StatusCode, String) {

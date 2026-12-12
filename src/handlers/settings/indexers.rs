@@ -972,19 +972,11 @@ pub async fn settings_indexers_test_stateless(
     let categories = crate::services::indexers::rss_categories_for_library(&state.db).await;
     match crate::services::indexers::fetch_indexer_rss(&*indexer, &categories).await {
         Ok(items) => {
-            // ASCII-only message body. The HX-Trigger header is the
-            // transport, and HTTP headers carry no charset metadata.
-            // Non-ASCII bytes survive as raw bytes which htmx then
-            // interprets as Latin-1 when JSON-parsing the header
-            // value, producing mojibake (e.g. an em-dash's UTF-8
-            // bytes \xe2\x80\x94 render as `â\u{80}\u{94}` in the
-            // toast). The first-item title CAN carry arbitrary
-            // UTF-8 (groups put kanji in titles all the time) and
-            // will mojibake the same way; trade-off is accepting
-            // some title garbling vs dropping the title entirely
-            // since the user usually wants confirmation that
-            // SOMETHING is being parsed. ASCII-only on the prefix
-            // keeps the most-load-bearing words readable.
+            // The first item's title confirms that something is being
+            // parsed. Groups put kanji in titles all the time, and the
+            // `HX-Trigger` header is the transport, so the payload goes
+            // out escaped to ASCII (`responses::hx_trigger_value`). Sent
+            // as raw UTF-8, the title reached the toast as mojibake.
             let msg = if items.is_empty() {
                 "Connected. 0 items returned (try a real query to confirm grabs work).".to_string()
             } else {
@@ -1011,17 +1003,16 @@ fn indexer_test_trigger(ok: bool, message: &str) -> Response {
     let payload = serde_json::json!({
         "ryokan-indexer-test-result": {
             "ok": ok,
-            "message": message,
+            "message": crate::handlers::responses::trigger_message(message),
         }
     });
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::OK;
+    // The message is a client's or an indexer's own text (an error, a
+    // release title), so it is escaped to ASCII for the header.
     resp.headers_mut().insert(
         "HX-Trigger",
-        payload
-            .to_string()
-            .parse()
-            .unwrap_or_else(|_| "ryokan-indexer-test-result".parse().unwrap()),
+        crate::handlers::responses::hx_trigger_value(&payload),
     );
     resp
 }
@@ -1136,6 +1127,25 @@ fn parse_optional_secs(raw: &Option<String>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_result_naming_a_japanese_title_reaches_the_toast_whole() {
+        // "First:" is the indexer's newest release, which for anime is
+        // often not ASCII. Raw UTF-8 in the header reached the toast as
+        // mojibake, and under `http` 1.6 the header fell back to a bare
+        // event name, so the toast said nothing.
+        let message = "Connected. 3 item(s). First: [SubsPlease] 葬送のフリーレン - 01";
+        let resp = indexer_test_trigger(true, message);
+        let header = resp
+            .headers()
+            .get("HX-Trigger")
+            .unwrap()
+            .to_str()
+            .expect("ASCII only");
+        let payload: serde_json::Value = serde_json::from_str(header).unwrap();
+        assert_eq!(payload["ryokan-indexer-test-result"]["ok"], true);
+        assert_eq!(payload["ryokan-indexer-test-result"]["message"], message);
+    }
 
     #[test]
     fn unsaved_indexers_under_test_do_not_share_a_cooldown() {

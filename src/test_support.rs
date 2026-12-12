@@ -289,7 +289,6 @@ mod e2e {
     use axum::response::Html;
     use axum::routing::post;
     use serde::Deserialize;
-    use tower_http::services::ServeDir;
 
     /// Fixture-page query: which series + episode to render the
     /// monitor button for. Both required so the test harness has to
@@ -973,7 +972,10 @@ window.addEventListener('DOMContentLoaded', function () {
             .merge(public)
             .merge(protected)
             .merge(feed)
-            .nest_service("/static", ServeDir::new(static_dir))
+            .nest_service(
+                "/static",
+                crate::handlers::response_layers::static_files(static_dir),
+            )
             .with_state(state)
     }
 

@@ -8,8 +8,9 @@
 //! leaves the tab but stays on Downloads > Blocklist.
 //!
 //! Both answer HTMX with an empty 200 and an `HX-Trigger` payload
-//! (ASCII-only, never the torrent name, the same rule as episode
-//! delete) so the row swap and the toast come from one response; a
+//! (escaped to ASCII by `responses::hx_trigger_value`, never the
+//! torrent name, as for episode delete) so the row swap and the toast
+//! come from one response; a
 //! failure adds `HX-Reswap: none` so the row stays. Plain POSTs go
 //! through `htmx_aware_redirect`.
 
@@ -29,25 +30,22 @@ use crate::services::{logger, misgrab, notifications};
 
 /// Build the HTMX response for a Restore or Dismiss outcome.
 pub(crate) fn misgrab_trigger(ok: bool, id: i64, action: &str, message: &str) -> Response {
-    let safe_message: String = message
-        .chars()
-        .map(|c| if c.is_ascii() { c } else { '?' })
-        .collect();
     let payload = serde_json::json!({
         "ryokan-misgrab-action": {
             "ok": ok,
             "id": id,
             "action": action,
-            "message": safe_message,
+            "message": crate::handlers::responses::trigger_message(message),
         }
     });
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::OK;
-    let header_value: HeaderValue = payload
-        .to_string()
-        .parse()
-        .expect("ASCII-sanitized JSON must parse as a HeaderValue");
-    resp.headers_mut().insert("HX-Trigger", header_value);
+    // Escaped to ASCII for the header, so the toast gets a title as it
+    // is written (it used to get a `?` for every kana and kanji).
+    resp.headers_mut().insert(
+        "HX-Trigger",
+        crate::handlers::responses::hx_trigger_value(&payload),
+    );
     if !ok {
         resp.headers_mut()
             .insert("HX-Reswap", HeaderValue::from_static("none"));
@@ -762,6 +760,13 @@ mod tests {
         assert!(header.is_ascii());
         assert!(header.contains("\"id\":7"));
         assert!(!header.contains("コワレモノ"));
+        // And the listener still gets the title: the header is the
+        // payload escaped, not cut down.
+        let payload: serde_json::Value = serde_json::from_str(&header).unwrap();
+        assert_eq!(
+            payload["ryokan-misgrab-action"]["message"],
+            "コワレモノ — nope"
+        );
         assert_eq!(resp.headers().get("HX-Reswap").unwrap(), "none");
     }
 

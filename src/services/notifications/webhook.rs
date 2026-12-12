@@ -150,7 +150,10 @@ pub fn validate_headers(headers: &[(String, String)]) -> Result<(), String> {
         if HeaderName::try_from(k.as_str()).is_err() {
             return Err(format!("invalid header name {k:?}"));
         }
-        if HeaderValue::try_from(v).is_err() {
+        // From the bytes, as when it is sent: a value may hold text
+        // outside ASCII, which the string conversions refuse since
+        // `http` 1.6.
+        if HeaderValue::from_bytes(v.as_bytes()).is_err() {
             return Err(format!("invalid header value for {k:?}"));
         }
     }
@@ -366,7 +369,7 @@ fn build_request(
             tracing::warn!("webhook: skipping invalid header name {k:?}");
             continue;
         };
-        let Ok(value) = HeaderValue::try_from(v) else {
+        let Ok(value) = HeaderValue::from_bytes(v.as_bytes()) else {
             tracing::warn!("webhook: skipping invalid header value for {k:?}");
             continue;
         };
@@ -580,8 +583,28 @@ mod tests {
     #[test]
     fn validate_headers_rejects_invalid_value_bytes() {
         // Header values can't contain CR/LF (HTTP request smuggling
-        // primitive). HeaderValue::try_from rejects.
+        // primitive). HeaderValue rejects them.
         assert!(validate_headers(&[("X-A".into(), "line1\r\nline2".into())]).is_err());
+    }
+
+    #[test]
+    fn a_header_value_outside_ascii_is_accepted_and_sent_as_its_bytes() {
+        // `http` 1.6 refuses such text in its string conversions. A
+        // value saved under 1.5 has to keep validating and keep going
+        // out, so both places build it from the bytes.
+        let headers = vec![("X-Source".to_string(), "旅館".to_string())];
+        validate_headers(&headers).unwrap();
+        let event = NotificationEvent::IndexerDown {
+            indexer_name: "idx".into(),
+            reason: "down".into(),
+        };
+        let config = WebhookConfig {
+            url: "https://hooks.example/in".into(),
+            secret: None,
+            headers,
+        };
+        let (_, sent) = build_request(&event, &config).unwrap();
+        assert_eq!(sent["x-source"].as_bytes(), "旅館".as_bytes());
     }
 
     #[test]

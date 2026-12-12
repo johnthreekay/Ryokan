@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use axum::{
     Json,
     extract::{Path, State},
-    http::HeaderValue,
     response::{IntoResponse, Response},
 };
 use axum_htmx::HxRequest;
@@ -659,21 +658,18 @@ pub async fn delete_episode_file(
 /// frontend listener in `static/js/series.js` (`ryokan-episode-deleted`)
 /// reads `event.detail` and runs the row update plus the toast.
 ///
-/// **ASCII-only payload, deliberately**. HTTP headers carry no charset
-/// metadata, so any non-ASCII byte round-trips as Latin-1 and either
-/// produces mojibake in the toast or — worse — makes htmx fail to
-/// parse the header value as JSON, in which case the `CustomEvent`
-/// never fires and the JS listener never runs (file deletes silently
-/// without the row stamp or toast). Same constraint as the indexer /
-/// DC test handlers; recorded in the `feedback_hx_trigger_ascii_only`
-/// memory. We **deliberately do NOT echo torrent names back** — group
-/// tags / show titles regularly contain em-dashes, kanji, or other
-/// non-ASCII; the count is enough for the toast wording. Errors from
-/// upstream services flow through `message`, so the helper sanitizes
-/// it to ASCII as a defensive step.
+/// **The header is ASCII, the message is not cut down to it.** HTTP
+/// headers carry no charset, so a non-ASCII byte reaches htmx as
+/// Latin-1: mojibake in the toast, or a header htmx cannot parse as
+/// JSON, in which case the `CustomEvent` never fires (the file is
+/// deleted with no row stamp and no toast). The payload therefore goes
+/// out through `responses::hx_trigger_value`, which escapes it to ASCII
+/// and gives the listener the text as written. Errors from the recycle
+/// bin name paths, which used to arrive with every kana and kanji
+/// turned into `?`. We still **do not echo torrent names back**: the
+/// count is enough for the toast wording.
 /// `recycle_entry_id` is the 8-hex recycle bin entry when the file was
-/// recycled (#123); the page's toast turns it into a one-click Undo. It
-/// is always ASCII, so it can't break the header-safety argument below.
+/// recycled (#123); the page's toast turns it into a one-click Undo.
 /// `episode_numbers` lists every episode the deleted file held (issue
 /// #246), so the page can stamp each row; it is the requested episode
 /// alone on an error.
@@ -685,36 +681,26 @@ fn episode_delete_trigger(
     message: &str,
     recycle_entry_id: Option<&str>,
 ) -> Response {
-    let safe_message: String = message
-        .chars()
-        .map(|c| if c.is_ascii() { c } else { '?' })
-        .collect();
     let payload = serde_json::json!({
         "ryokan-episode-deleted": {
             "ok": ok,
             "episode_number": episode_number,
             "episode_numbers": episode_numbers,
-            "message": safe_message,
+            "message": crate::handlers::responses::trigger_message(message),
             "recycle_entry_id": recycle_entry_id,
         }
     });
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = status;
-    // The parse can't actually fail: `safe_message` is ASCII-only by
-    // construction (the `c.is_ascii()` filter above), `episode_number`
-    // serializes to an integer literal, `ok` to a bool literal — so
-    // the resulting JSON is guaranteed to be valid HTTP-header bytes.
-    // `.expect()` is honest about that contract; the prior fallback
-    // (degrade to bare event-name) silently produced an `event.detail
-    // = "ryokan-episode-deleted"` *string* on the JS side, and the
-    // listener would land in its error branch with "Unknown error"
-    // copy. Better to crash loudly than to ship a parse-failure path
-    // that's reachable by no real input.
-    let header_value: HeaderValue = payload
-        .to_string()
-        .parse()
-        .expect("ASCII-sanitized JSON must parse as a HeaderValue");
-    resp.headers_mut().insert("HX-Trigger", header_value);
+    // Never a bare event name as a fallback: that gave the listener
+    // `event.detail = "ryokan-episode-deleted"`, a string, and it landed
+    // in its error branch with "Unknown error". The escaped payload is
+    // a header value whatever the message holds (a file name with a
+    // DEL in it used to panic the parse that stood here).
+    resp.headers_mut().insert(
+        "HX-Trigger",
+        crate::handlers::responses::hx_trigger_value(&payload),
+    );
     resp
 }
 

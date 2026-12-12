@@ -888,17 +888,16 @@ fn test_result_response(ok: bool, message: &str) -> Response {
     let payload = serde_json::json!({
         "ryokan-dc-test-result": {
             "ok": ok,
-            "message": message,
+            "message": crate::handlers::responses::trigger_message(message),
         }
     });
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::OK;
+    // The message is a client's or an indexer's own text (an error, a
+    // release title), so it is escaped to ASCII for the header.
     resp.headers_mut().insert(
         "HX-Trigger",
-        payload
-            .to_string()
-            .parse()
-            .unwrap_or_else(|_| "ryokan-dc-test-result".parse().unwrap()),
+        crate::handlers::responses::hx_trigger_value(&payload),
     );
     resp
 }
@@ -1128,6 +1127,42 @@ mod tests {
     use crate::models::download_clients::{DownloadClientForm, get_by_id, get_default, list_all};
     use crate::test_support::{build_test_app_state, in_memory_pool};
     use axum::extract::{Form, State};
+
+    #[test]
+    fn a_test_result_with_text_outside_ascii_reaches_the_toast_whole() {
+        // A client's own words (a version line, an error naming a
+        // path) went into the header as raw UTF-8, which the browser
+        // read as Latin-1, and under `http` 1.6 the header fell back
+        // to a bare event name with no message at all.
+        let message = "Connected: qBittorrent v5.3.0, 保存先 /メディア";
+        let resp = test_result_response(true, message);
+        let header = resp
+            .headers()
+            .get("HX-Trigger")
+            .unwrap()
+            .to_str()
+            .expect("ASCII only");
+        let payload: serde_json::Value = serde_json::from_str(header).unwrap();
+        assert_eq!(payload["ryokan-dc-test-result"]["ok"], true);
+        assert_eq!(payload["ryokan-dc-test-result"]["message"], message);
+    }
+
+    #[test]
+    fn a_whole_error_page_from_a_client_is_cut_for_the_header() {
+        // Deluge, Transmission and rTorrent put a refused answer's
+        // whole body into the error. Behind a proxy a header that large
+        // turned the Test into a 502.
+        let page = format!("HTTP 502: <html>{}</html>", "エラー ".repeat(2_000));
+        let resp = test_result_response(false, &page);
+        let header = resp.headers().get("HX-Trigger").unwrap();
+        assert!(header.len() < 4096, "{}", header.len());
+        let payload: serde_json::Value = serde_json::from_str(header.to_str().unwrap()).unwrap();
+        let shown = payload["ryokan-dc-test-result"]["message"]
+            .as_str()
+            .unwrap();
+        assert!(shown.starts_with("HTTP 502: <html>エラー "));
+        assert!(shown.ends_with('…'));
+    }
 
     fn upsert_form(id: Option<i64>, name: &str) -> DownloadClientUpsertForm {
         DownloadClientUpsertForm {
