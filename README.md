@@ -3,9 +3,11 @@
 [![CI](https://github.com/johnthreekay/Ryokan/actions/workflows/rust.yml/badge.svg)](https://github.com/johnthreekay/Ryokan/actions/workflows/rust.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-A self-hosted anime PVR written in Rust. Searches indexers for releases, scores them by quality, and sends them to your download client from a single web UI. Supports qBittorrent, Deluge, Transmission, rTorrent/ruTorrent, and SABnzbd.
+Ryokan is a self-hosted anime PVR. It can search indexers for releases, scores them by quality, and send them to your download client. 
 
-I built this because Sonarr doesn't always work well for anime. The RSS sync for currently airing shows works just fine, but downloading season batches of shows that've finished airing almost always hangs the interactive search. Sonarr's anime mode searches each episode individually by absolute number, so a finished season means dozens of separate searches per indexer instead of one batch grab.
+Supports qBittorrent, Deluge, Transmission, rTorrent, and SABnzbd.
+
+Sonarr doesn't always work well for anime. The RSS sync for currently airing shows works just fine, but downloading season batches of shows that've finished airing almost always hangs the interactive search. Sonarr's anime mode searches each episode individually by absolute number, so a finished season means dozens of separate searches per indexer instead of one batch grab. That's why I built a drop-in replacement for Sonarr for people who watch anime.
 
 ## Documentation
 
@@ -23,17 +25,11 @@ I built this because Sonarr doesn't always work well for anime. The RSS sync for
 
 ## Status
 
-Actively developed. Expect occasional bugs. See [Releases](https://github.com/johnthreekay/Ryokan/releases) for version-to-version changes.
+Ryokan is a one-person vibecoded project. You can expect some occasional bugs. See [Releases](https://github.com/johnthreekay/Ryokan/releases) for version-to-version changes.
 
 ## Contributing
 
-Bug reports, feature requests, and PRs are welcome. PRs target the `dev` branch and run a verify chain (`cargo fmt`/`clippy -D warnings`/`cargo t`). See [`CLAUDE.md`](CLAUDE.md) for the build prerequisites (a C/C++ toolchain, `cmake`, `cargo-nextest`) and the code conventions. Quick version:
-
-```bash
-git clone https://github.com/johnthreekay/Ryokan.git
-cd Ryokan
-cargo run            # serves on 0.0.0.0:8978, creates data/ryokan.db
-```
+Bug reports, feature requests, and PRs are welcome. PRs target the `dev` branch.
 
 ## Security
 
