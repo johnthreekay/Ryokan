@@ -1,10 +1,11 @@
-/* Ryokan-themed Material overrides — minimal.
+/* The docs site in the app's look.
  *
- * Material's default light + dark palettes own the body: backgrounds,
- * text, code blocks, footer, header bar. This file only overrides
- * the **accent** color (links + interactive states) so it matches
- * Ryokan's signature mauve, adds Murecho on display headings, and
- * self-hosts the same Noto Sans body face the app uses.
+ * The docs theme owns the structure. This file gives it the app's two
+ * themes (dark is Default, light is Light), its three faces, its one
+ * corner, and its recipes for the shell and for what a page is made
+ * of: the top bar and the docked sidebar, tables, code, notes, tabs
+ * and buttons. The values mirror `static/css/` and are kept in step
+ * with it by hand, like the font files beside this one.
  */
 
 /* Murecho — Ryokan's display font. Vendored locally under
@@ -81,8 +82,6 @@
     unicode-range: U+3000-30FF, U+3131-318E, U+31F0-31FF, U+3200-32FF, U+3400-4DBF, U+4E00-9FAF, U+A960-A97F, U+AC00-D7AF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
 }
 
-/* ── Accent token only ────────────────────────────────────────────── */
-
 /* Noto Sans — Ryokan's body font, the same files the app ships under
  * `static/fonts/` (see the comment block in `static/css/base.css` for
  * where each file comes from and how the Japanese subset is built).
@@ -148,99 +147,895 @@
     unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 
-/* ── Noto Sans as the body face, Noto Sans Mono for code ──────────── */
+/* ── The themes ──────────────────────────────────────────────────────
+   The app's own names and values: the dark scheme is its Default theme
+   (the theme block at the top of `static/css/base.css`), the light one
+   its Light theme (`static/css/themes/light.css`). Keep them in step
+   with those two; nothing below this block names a color. */
 
-/* Material appends its own system fallbacks after these tokens; with
-   `font: false` in mkdocs.yml nothing is fetched from Google Fonts. */
-:root {
+body[data-md-color-scheme="slate"] {
+    color-scheme: dark;
+
+    --bg: #0f0f13;
+    --bg-card: #16161d;
+    --bg-elevated: #1e1e28;
+    --border: #2a2a3a;
+    --border-accent: #3a3a4f;
+
+    --text: #d4d4e0;
+    --text-bright: #e8e8f0;
+    --text-dim: #7a7a96;
+
+    --accent: #cba6f7;
+    --accent-hover: #d9bfff;
+
+    --green: #7dd393;
+    --blue: #7daed3;
+    --red: #d37d7d;
+    --orange: #d3b07d;
+    --yellow: #e0c97d;
+    --lavender: #b4a0ff;
+
+    --shadow-color: #000000;
+    --scrim-color: #000000;
+
+    /* The search dialog is a component of the theme's with styles of
+       its own, and takes its colors as bare channels: the scrim, the
+       text, a card and what lies on one, said again in its form. */
+    --color-backdrop: 0 0 0;
+    --color-foreground: 212 212 224;
+    --color-background: 22 22 29;
+    --color-background-subtle: 30 30 40;
+}
+
+body[data-md-color-scheme="default"] {
+    color-scheme: light;
+
+    --bg: #f4f4f7;
+    --bg-card: #ffffff;
+    --bg-elevated: #ececf1;
+    --border: #dcdce5;
+    --border-accent: #c3c3d1;
+
+    --text: #33333f;
+    --text-bright: #15151c;
+    --text-dim: #606076;
+
+    --accent: #7040d6;
+    --accent-hover: #5e30c2;
+
+    --green: #1b703d;
+    --blue: #26669b;
+    --red: #b0312b;
+    --orange: #8d541a;
+    --yellow: #7c5d06;
+    --lavender: #5d4bd0;
+
+    --shadow-color: #4b4b63;
+    --scrim-color: #1b1b26;
+
+    --color-backdrop: 27 27 38;
+    --color-foreground: 51 51 63;
+    --color-background: 255 255 255;
+    --color-background-subtle: 236 236 241;
+}
+
+/* Type and shape, as the app has them: one corner, three faces, and
+   the shell's two measures. */
+body {
+    --radius: 4px;
+    --font-body: 'Noto Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    --font-display: 'Murecho', system-ui, sans-serif;
+    --font-mono: 'Noto Sans Mono', 'JetBrains Mono', 'Fira Code', monospace;
+    --topbar-h: 56px;
+    --sidebar-w: 240px;
+    --drawer-w: min(300px, 86vw);
+    /* The mark of each kind of note, as the app's notices draw them. */
+    --icon-info: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='12' y1='16' x2='12' y2='12'/%3E%3Cline x1='12' y1='8' x2='12.01' y2='8'/%3E%3C/svg%3E");
+    --icon-success: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 11.08V12a10 10 0 1 1-5.93-9.14'/%3E%3Cpolyline points='22 4 12 14.01 9 11.01'/%3E%3C/svg%3E");
+    --icon-warn: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z'/%3E%3Cline x1='12' y1='9' x2='12' y2='13'/%3E%3Cline x1='12' y1='17' x2='12.01' y2='17'/%3E%3C/svg%3E");
+    --icon-error: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='12' y1='8' x2='12' y2='12'/%3E%3Cline x1='12' y1='16' x2='12.01' y2='16'/%3E%3C/svg%3E");
+    /* The brand mark, the Azumaya Genji-mon (static/AGENTS.md). Never
+       mirror it. */
+    --brand-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 23 23'%3E%3Cpath d='M0 0h23v23h-3V3H8v20H5V3H3v20H0zM10 5h3v18h-3zM15 5h3v18h-3z'/%3E%3C/svg%3E");
+}
+
+/* What the docs theme reads, said in the names above. The theme sets
+   these per scheme and per `primary` / `accent` choice, so the selector
+   carries both attributes to come after all of them. */
+body[data-md-color-scheme][data-md-color-primary] {
     --md-text-font: "Noto Sans";
     --md-code-font: "Noto Sans Mono";
+
+    --md-default-bg-color: var(--bg);
+    --md-default-bg-color--light: color-mix(in srgb, var(--bg) 54%, transparent);
+    --md-default-bg-color--lighter: color-mix(in srgb, var(--bg) 26%, transparent);
+    --md-default-bg-color--lightest: color-mix(in srgb, var(--bg) 7%, transparent);
+    --md-default-fg-color: var(--text);
+    --md-default-fg-color--light: var(--text-dim);
+    --md-default-fg-color--lighter: color-mix(in srgb, var(--text-dim) 55%, transparent);
+    --md-default-fg-color--lightest: var(--border);
+
+    --md-primary-fg-color: var(--accent);
+    --md-primary-fg-color--light: var(--accent-hover);
+    --md-primary-fg-color--dark: var(--accent);
+    --md-primary-bg-color: var(--bg);
+    --md-primary-bg-color--light: color-mix(in srgb, var(--bg) 70%, transparent);
+    --md-accent-fg-color: var(--accent);
+    --md-accent-fg-color--transparent: color-mix(in srgb, var(--accent) 10%, transparent);
+    --md-accent-bg-color: var(--bg);
+    --md-accent-bg-color--light: color-mix(in srgb, var(--bg) 70%, transparent);
+
+    --md-typeset-color: var(--text);
+    --md-typeset-a-color: var(--accent);
+    --md-typeset-mark-color: color-mix(in srgb, var(--accent) 25%, transparent);
+    --md-typeset-del-color: color-mix(in srgb, var(--red) 15%, transparent);
+    --md-typeset-ins-color: color-mix(in srgb, var(--green) 15%, transparent);
+    --md-typeset-kbd-color: var(--bg-elevated);
+    --md-typeset-kbd-accent-color: var(--bg-elevated);
+    --md-typeset-kbd-border-color: var(--border);
+    --md-typeset-table-color: var(--border);
+    --md-typeset-table-color--light: color-mix(in srgb, var(--text-bright) 4%, transparent);
+
+    --md-code-fg-color: var(--text);
+    --md-code-bg-color: var(--bg-card);
+    --md-code-bg-color--light: color-mix(in srgb, var(--bg-card) 90%, transparent);
+    --md-code-bg-color--lighter: color-mix(in srgb, var(--bg-card) 54%, transparent);
+    --md-code-hl-color: var(--accent);
+    --md-code-hl-color--light: color-mix(in srgb, var(--accent) 10%, transparent);
+    --md-code-hl-number-color: var(--orange);
+    --md-code-hl-special-color: var(--red);
+    --md-code-hl-function-color: var(--blue);
+    --md-code-hl-constant-color: var(--lavender);
+    --md-code-hl-keyword-color: var(--accent);
+    --md-code-hl-string-color: var(--green);
+    --md-code-hl-name-color: var(--text);
+    --md-code-hl-operator-color: var(--text-dim);
+    --md-code-hl-punctuation-color: var(--text-dim);
+    --md-code-hl-comment-color: var(--text-dim);
+    --md-code-hl-generic-color: var(--text-dim);
+    --md-code-hl-variable-color: var(--yellow);
+
+    --md-admonition-fg-color: var(--text);
+    --md-admonition-bg-color: var(--bg-elevated);
+    --md-warning-fg-color: var(--text);
+    --md-warning-bg-color: var(--bg-elevated);
+    --md-footer-bg-color: var(--bg-card);
+    --md-footer-bg-color--dark: var(--bg-card);
+
+    --md-shadow-z1: 0 2px 6px color-mix(in srgb, var(--shadow-color) 20%, transparent);
+    --md-shadow-z2: 0 6px 20px color-mix(in srgb, var(--shadow-color) 30%, transparent);
+    --md-shadow-z3: 0 12px 36px color-mix(in srgb, var(--shadow-color) 40%, transparent);
 }
 
-[data-md-color-scheme="default"] {
-    --md-accent-fg-color: #8b5fbf;          /* darker mauve for white bg */
-    --md-accent-fg-color--transparent: rgba(139, 95, 191, 0.1);
-    --md-typeset-a-color: #8b5fbf;
+body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-body);
+    -webkit-font-smoothing: antialiased;
 }
 
-[data-md-color-scheme="slate"] {
-    --md-accent-fg-color: #cba6f7;          /* Ryokan's signature mauve */
-    --md-accent-fg-color--transparent: rgba(203, 166, 247, 0.15);
-    --md-typeset-a-color: #cba6f7;
-    --md-typeset-mark-color: rgba(203, 166, 247, 0.25);
+::selection {
+    background: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
-/* ── Murecho on display headings ──────────────────────────────────── */
+:focus-visible {
+    outline-color: var(--accent);
+}
+
+/* ── Type ────────────────────────────────────────────────────────────
+   The app's steps, in whole pixels: 15 for what is read, 13 for
+   secondary and mono text, 11 for a caps label, and Murecho headings
+   at 28, 22, 18 and 16. */
+
+.md-typeset {
+    font-size: 15px;
+    line-height: 1.6;
+    color: var(--text);
+}
 
 .md-typeset h1,
 .md-typeset h2,
 .md-typeset h3,
-.md-header__title {
-    font-family: 'Murecho', system-ui, sans-serif;
+.md-typeset h4 {
+    font-family: var(--font-display);
+    color: var(--text-bright);
+    letter-spacing: 0;
+}
+
+.md-typeset h1 {
+    margin: 0 0 20px;
+    font-size: 28px;
     font-weight: 700;
-    letter-spacing: -0.01em;
-}
-.md-typeset h3 { font-weight: 600; }
-
-/* ── Mauve on interactive states ──────────────────────────────────── */
-
-/* Top-nav: active tab + hover */
-.md-tabs__link:hover,
-.md-tabs__link--active,
-.md-tabs__item--active .md-tabs__link {
-    color: var(--md-accent-fg-color);
-}
-.md-tabs__item--active::after,
-.md-tabs__link--active::after {
-    border-color: var(--md-accent-fg-color);
+    line-height: 1.25;
 }
 
-/* Sidebar nav (left page tree + right "On this page" TOC). Material's
-   default theme wins on specificity for the active-link color, so
-   target both nav variants explicitly and use !important on the
-   color tokens to flatten the cascade. Hover state doesn't need
-   !important because Material's hover doesn't override either. */
-.md-nav--primary .md-nav__link--active,
-.md-nav--primary .md-nav__link--active > code,
-.md-nav--secondary .md-nav__link--active,
-.md-nav--secondary .md-nav__link--active > code,
-.md-sidebar .md-nav__link--active,
-.md-sidebar .md-nav__link--active > code {
-    color: var(--md-accent-fg-color) !important;
-}
-.md-nav--primary .md-nav__link:hover,
-.md-nav--secondary .md-nav__link:hover,
-.md-sidebar .md-nav__link:hover {
-    color: var(--md-accent-fg-color);
+.md-typeset h2 {
+    margin: 40px 0 12px;
+    font-size: 22px;
+    font-weight: 700;
+    line-height: 1.3;
 }
 
-/* The "On this page" header in the right sidebar */
-.md-nav--secondary > .md-nav__title {
-    color: var(--md-accent-fg-color);
+.md-typeset h3 {
+    margin: 28px 0 10px;
+    font-size: 18px;
+    font-weight: 600;
+    line-height: 1.35;
 }
 
-/* Body links */
+.md-typeset h4 {
+    margin: 22px 0 8px;
+    font-size: 16px;
+    font-weight: 600;
+}
+
+.md-typeset h5,
+.md-typeset h6 {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+}
+
+.md-typeset strong {
+    color: var(--text-bright);
+}
+
 .md-typeset a {
-    color: var(--md-accent-fg-color);
+    color: var(--accent);
     text-decoration: none;
 }
+
 .md-typeset a:hover {
+    color: var(--accent-hover);
     text-decoration: underline;
-    text-decoration-color: var(--md-accent-fg-color);
 }
 
-/* Tabbed content (used in quick-start, download-clients).
- *
- * pymdownx.tabbed with `alternate_style: true` (which mkdocs.yml sets)
- * places labels inside a <div class="tabbed-labels"> wrapper, so the
- * naïve `input:checked + label` selector doesn't match. The CSS-only
- * way to target the active label is the nth-child pattern: the Nth
- * checked input lights up the Nth label inside .tabbed-labels.
- * Enumerated up to 9 tabs (covers our 5-client max with headroom).
- *
- * Material applies these same selectors with --md-accent-fg-color, but
- * its slate-scheme overrides win on specificity, so we re-state with
- * !important to force the mauve through. */
+.md-typeset .headerlink {
+    color: var(--text-dim);
+}
+
+.md-typeset .headerlink:hover,
+.md-typeset :target > .headerlink {
+    color: var(--accent);
+    text-decoration: none;
+}
+
+.md-typeset hr {
+    border-bottom: 1px solid var(--border);
+}
+
+.md-typeset blockquote {
+    border-left: 2px solid var(--border-accent);
+    color: var(--text-dim);
+}
+
+/* ── The shell ───────────────────────────────────────────────────────
+   The app's frame: a solid top bar with the brand over the sidebar's
+   width and the search box in the middle, and a sidebar down the left
+   edge with caps headings over its groups. */
+
+.md-header {
+    height: var(--topbar-h);
+    background: var(--bg-card);
+    border-bottom: 1px solid var(--border);
+    box-shadow: none;
+    color: var(--text);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+.md-header__inner {
+    height: calc(var(--topbar-h) - 1px);
+    max-width: none;
+    padding: 0 16px;
+    gap: 4px;
+}
+
+/* The brand mark in place of the theme's book: a mask, so it takes the
+   accent of whichever scheme is on. */
+.md-header__button.md-logo,
+.md-nav__button.md-logo {
+    flex: none;
+    width: 23px;
+    height: 23px;
+    margin: 0 9px 0 8px;
+    padding: 0;
+    background: var(--accent);
+    -webkit-mask: var(--brand-mark) center / contain no-repeat;
+    mask: var(--brand-mark) center / contain no-repeat;
+}
+
+/* The theme's own icon inside it, a book, is taken out. The selector
+   names the tag as the theme's does: a plain `> *` is outranked by it,
+   and the book then showed as pale strokes across the mark's bars. */
+.md-header__button.md-logo :is(img, svg),
+.md-nav .md-nav__title[for="__drawer"] .md-logo :is(img, svg) {
+    display: none;
+}
+
+/* The drawer's copy of the mark, at the size every other one has. */
+.md-nav .md-nav__title[for="__drawer"] .md-logo {
+    width: 23px;
+    height: 23px;
+}
+
+.md-header__title {
+    height: calc(var(--topbar-h) - 1px);
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 18px;
+    font-weight: 600;
+    line-height: calc(var(--topbar-h) - 1px);
+    letter-spacing: 0.05em;
+    color: var(--text-bright);
+}
+
+/* The bar names the site, as the app's does, and not the page: the
+   theme slides the page's title in here once its heading scrolls off. */
+.md-header__topic + .md-header__topic {
+    display: none;
+}
+
+.md-header__title--active .md-header__topic,
+.md-header__topic {
+    z-index: auto;
+    pointer-events: auto;
+    opacity: 1;
+    transform: none;
+}
+
+.md-header__button.md-icon {
+    color: var(--text-dim);
+}
+
+.md-header__button.md-icon:hover {
+    color: var(--text);
+    opacity: 1;
+}
+
+/* The search box: the app's toolbar field. */
+.md-search__button {
+    height: 32px;
+    padding: 0 60px 0 34px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg);
+    color: var(--text-dim);
+    font-family: var(--font-body);
+    font-size: 13px;
+    text-align: left;
+    transition: border-color 0.15s;
+}
+
+.md-search__button:hover,
+.md-search__button:focus-visible {
+    border-color: var(--accent);
+    outline: none;
+}
+
+.md-search__button::before {
+    top: 7px;
+    left: 10px;
+    width: 16px;
+    height: 16px;
+    background-color: var(--text-dim);
+}
+
+.md-search__button::after {
+    top: 6px;
+    right: 7px;
+    padding: 0 5px;
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 18px;
+}
+
+.md-source {
+    color: var(--text-dim);
+    font-size: 12px;
+}
+
+.md-source:hover {
+    color: var(--text);
+    opacity: 1;
+}
+
+/* The repository's name in full: the theme cuts it to a share of a
+   fixed box, which at this size left "johnthreekay/R…". */
+.md-source__repository {
+    max-width: none;
+    overflow: visible;
+}
+
+/* Sidebar entries: a dim row that brightens under the pointer and
+   turns the accent, on a faint block of it, for the open page. The
+   block is drawn 10px shorter than the row, as in the app, by
+   `::before`. The theme fills the whole row of a hovered or open
+   entry as well, which showed as a second, taller block behind the
+   first: the last rule of this group takes the row's own fill off in
+   every state, and is written as heavily as the theme's to do it. */
+.md-nav--primary .md-nav__link {
+    position: relative;
+    isolation: isolate;
+    align-items: center;
+    min-height: 44px;
+    margin: 0;
+    padding: 6px 12px 6px 20px;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--text-dim);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.35;
+    transition: color 0.15s;
+}
+
+.md-nav--primary .md-nav__link::before {
+    content: "";
+    position: absolute;
+    inset: 5px 0;
+    z-index: -1;
+    border-radius: var(--radius);
+    transition: background 0.15s;
+}
+
+.md-nav--primary .md-nav__link:hover {
+    color: var(--text);
+}
+
+.md-nav--primary .md-nav__link:hover::before {
+    background: var(--bg-elevated);
+}
+
+.md-nav--primary .md-nav__link--active,
+.md-nav--primary .md-nav__link--active:hover {
+    background: none;
+    color: var(--accent);
+    font-weight: 500;
+}
+
+.md-nav--primary .md-nav__link--active::before,
+.md-nav--primary .md-nav__link--active:hover::before {
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.md-nav--primary .md-nav__link:focus-visible {
+    outline: none;
+}
+
+.md-nav--primary .md-nav__item .md-nav__link.md-nav__link,
+.md-nav--primary .md-nav__item .md-nav__link.md-nav__link:is(:hover, :focus) {
+    background: none;
+}
+
+.md-nav--primary .md-nav__link:focus-visible::before {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+/* Rows 2px apart, as the app's are. */
+.md-nav--primary .md-nav__list {
+    gap: 2px;
+}
+
+/* A group's heading: small caps, dim, flush with the sidebar's edge. */
+.md-nav--primary .md-nav__item--section {
+    margin: 0 0 18px;
+}
+
+.md-nav--primary .md-nav__item--section > .md-nav__link {
+    min-height: 0;
+    padding: 0 12px 4px;
+    color: var(--text-dim);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    cursor: default;
+}
+
+.md-nav--primary .md-nav__item--section > .md-nav__link::before {
+    content: none;
+}
+
+.md-nav--primary .md-nav__item--section > .md-nav__link .md-nav__icon {
+    display: none;
+}
+
+/* The pages that belong to no group sit under a rule, as Settings and
+   System do in the app. */
+.md-nav--primary > .md-nav__list > .md-nav__item--section + .md-nav__item:not(.md-nav__item--section) {
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+}
+
+/* The theme wraps an entry's words in a span that carries the page
+   text's class; without this they took the page's size and color, and
+   the open section in "On this page" never showed in the accent. */
+.md-nav .md-typeset {
+    color: inherit;
+    font-size: inherit;
+    line-height: inherit;
+}
+
+/* "On this page": the same caps heading, then quiet links, the
+   section being read in the accent. */
+.md-nav--secondary > .md-nav__title {
+    padding: 0 12px 6px;
+    background: none;
+    box-shadow: none;
+    color: var(--text-dim);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+
+.md-nav--secondary .md-nav__link {
+    margin: 0;
+    padding: 4px 12px;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--text-dim);
+    font-size: 13px;
+    line-height: 1.4;
+}
+
+.md-sidebar .md-nav--secondary .md-nav__link.md-nav__link:is(:hover, :focus) {
+    color: var(--text);
+}
+
+.md-sidebar .md-nav--secondary .md-nav__link--active,
+.md-sidebar .md-nav--secondary .md-nav__link--active:hover {
+    background: none;
+    color: var(--accent);
+}
+
+@media screen and (min-width: 76.25em) {
+    /* The brand takes the sidebar's width, so the search box is centered
+       on the page beside it. */
+    .md-header__inner {
+        padding: 0 24px 0 0;
+    }
+
+    .md-header__button.md-logo {
+        margin: 0 9px 0 24px;
+    }
+
+    .md-header__title {
+        flex: none;
+        width: calc(var(--sidebar-w) - 24px - 23px - 9px);
+    }
+
+    .md-search {
+        order: 2;
+        flex: 1 1 200px;
+        max-width: 460px;
+        margin: 0 auto;
+    }
+
+    .md-search__button {
+        width: 100%;
+    }
+
+    .md-header__option {
+        order: 3;
+    }
+
+    .md-header__source {
+        order: 4;
+        flex: none;
+        width: max-content;
+        max-width: none;
+        margin-left: 8px;
+    }
+
+    /* The sidebar, docked: the window's left edge from the bar down. */
+    .md-sidebar--primary {
+        position: fixed;
+        top: var(--topbar-h);
+        bottom: 0;
+        left: 0;
+        z-index: 3;
+        /* `stretch`: the theme's `flex-start` would size a fixed box to
+           its content and leave the sidebar short of the window's foot. */
+        align-self: stretch;
+        width: var(--sidebar-w);
+        height: auto !important;
+        padding: 16px 12px 24px;
+        background: var(--bg-card);
+        border-right: 1px solid var(--border);
+    }
+
+    .md-sidebar--primary .md-sidebar__scrollwrap {
+        height: 100% !important;
+        margin: 0;
+        scrollbar-width: thin;
+        scrollbar-gutter: auto;
+    }
+
+    .md-sidebar--primary .md-sidebar__inner {
+        padding: 0;
+    }
+
+    .md-main,
+    .md-footer {
+        padding-left: var(--sidebar-w);
+    }
+
+    .md-main__inner {
+        max-width: 1120px;
+        margin-top: 24px;
+    }
+
+    .md-sidebar--secondary {
+        top: var(--topbar-h);
+    }
+}
+
+.md-footer {
+    background: none;
+    color: var(--text-dim);
+}
+
+.md-footer-meta {
+    border-top: 1px solid var(--border);
+    background: none;
+}
+
+.md-footer-meta.md-typeset,
+.md-copyright {
+    color: var(--text-dim);
+    font-size: 12px;
+}
+
+/* Back to top: a secondary button, with the app's corner. */
+.md-top {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
+    box-shadow: none;
+    color: var(--text);
+    font-size: 13px;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+.md-top:hover {
+    border-color: var(--accent);
+    background: var(--bg-elevated);
+    color: var(--accent);
+}
+
+/* ── What a page is made of ──────────────────────────────────────── */
+
+/* Code: mono at 13px. A word of it in a sentence sits on the dim tint
+   a plain label has; a block is a card. */
+.md-typeset code {
+    padding: 1px 5px;
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--text-dim) 15%, transparent);
+    color: var(--text-bright);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    word-break: break-word;
+}
+
+.md-typeset pre > code {
+    padding: 12px 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-card);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.6;
+    word-break: normal;
+}
+
+/* A screenshot in a page (docs/images/*.webp): a hairline and the app's
+   corner, so a dark shot has an edge on a dark page. */
+.md-typeset img {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+
+/* Several small shots side by side, each a figure with its name under it
+   (the four themes). One column on a phone. */
+.md-typeset .shot-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+    margin: 1em 0;
+}
+
+.md-typeset .shot-grid figure {
+    margin: 0;
+}
+
+/* Markdown puts a line break between the image and its caption. */
+.md-typeset .shot-grid figure br {
+    display: none;
+}
+
+.md-typeset .shot-grid figure img {
+    display: block;
+}
+
+.md-typeset .shot-grid figcaption {
+    max-width: none;
+    margin: 4px 0 0;
+    color: var(--text-dim);
+    font-size: 13px;
+    font-style: normal;
+    text-align: left;
+}
+
+@media (max-width: 640px) {
+    .md-typeset .shot-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* A code block's file name (```yaml title="docker-compose.yml"): a strip in
+   the code face, joined to the top of the block. */
+.md-typeset .highlight span.filename {
+    padding: 6px 16px;
+    border: 1px solid var(--border);
+    border-bottom: 0;
+    border-radius: var(--radius) var(--radius) 0 0;
+    background: var(--bg-elevated);
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 400;
+}
+
+.md-typeset .highlight span.filename + pre > code {
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+}
+
+.md-typeset h1 code,
+.md-typeset h2 code,
+.md-typeset h3 code,
+.md-typeset h4 code {
+    font-size: 0.85em;
+}
+
+.md-typeset kbd {
+    padding: 0 6px;
+    border: 0;
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--text-dim) 15%, transparent);
+    box-shadow: none;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 20px;
+}
+
+/* Tables: the app's, a caps heading row a step lighter than the card
+   and hairlines between the rows. */
+.md-typeset table:not([class]) {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-card);
+    box-shadow: none;
+    font-size: 14px;
+}
+
+.md-typeset table:not([class]) th {
+    padding: 9px 14px;
+    background: var(--bg-elevated);
+    color: var(--text-dim);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+
+.md-typeset table:not([class]) td {
+    padding: 10px 14px;
+    border-top: 1px solid var(--border);
+}
+
+.md-typeset table:not([class]) tbody tr:hover {
+    background: color-mix(in srgb, var(--text-bright) 4%, transparent);
+    box-shadow: none;
+}
+
+/* Notes: the app's notice. A plain box a step lighter than a card, the
+   words in the page's own color, and only the mark at the left in the
+   color of its kind. The theme colors each kind's box and mark with
+   two classes and a tag, hence the doubled `.md-typeset`. */
+.md-typeset.md-typeset :is(.admonition, details) {
+    margin: 20px 0;
+    padding: 0 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
+    box-shadow: none;
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+.md-typeset.md-typeset :is(.admonition-title, summary) {
+    margin: 0 -16px;
+    padding: 12px 16px 12px 44px;
+    border: 0;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--text-bright);
+    font-weight: 600;
+}
+
+.md-typeset.md-typeset :is(.admonition-title, summary)::before {
+    top: 13px;
+    left: 14px;
+    width: 18px;
+    height: 18px;
+    background-color: var(--note-color, var(--text-dim));
+    -webkit-mask-image: var(--note-icon, var(--icon-info));
+    mask-image: var(--note-icon, var(--icon-info));
+}
+
+.md-typeset.md-typeset :is(.admonition, details):is(.tip, .hint, .important, .success, .check, .done) {
+    --note-color: var(--green);
+    --note-icon: var(--icon-success);
+}
+
+.md-typeset.md-typeset :is(.admonition, details):is(.question, .help, .faq) {
+    --note-color: var(--blue);
+}
+
+.md-typeset.md-typeset :is(.admonition, details):is(.warning, .caution, .attention) {
+    --note-color: var(--yellow);
+    --note-icon: var(--icon-warn);
+}
+
+.md-typeset.md-typeset :is(.admonition, details):is(.failure, .fail, .missing, .danger, .error, .bug) {
+    --note-color: var(--red);
+    --note-icon: var(--icon-error);
+}
+
+.md-typeset.md-typeset :is(.admonition-title, summary)::after {
+    color: var(--text-dim);
+}
+
+.md-typeset.md-typeset :is(.admonition, details) > :last-child {
+    margin-bottom: 14px;
+}
+
+.md-typeset.md-typeset :is(.admonition, details) > :is(.admonition-title, summary):last-child {
+    margin-bottom: 0;
+}
+
+/* Tabs in a page: quiet labels, the open one in the accent over a
+   2px line, on the hairline every tab shares. */
+.md-typeset .tabbed-labels {
+    box-shadow: inset 0 -1px var(--border);
+}
+
+.md-typeset .tabbed-labels > label {
+    padding: 10px 16px 9px;
+    color: var(--text-dim);
+    font-size: 13px;
+    font-weight: 500;
+}
+
+.md-typeset .tabbed-labels > label:hover {
+    color: var(--text);
+}
+
 .md-typeset .tabbed-set > input:nth-child(1):checked ~ .tabbed-labels > :nth-child(1),
 .md-typeset .tabbed-set > input:nth-child(2):checked ~ .tabbed-labels > :nth-child(2),
 .md-typeset .tabbed-set > input:nth-child(3):checked ~ .tabbed-labels > :nth-child(3),
@@ -250,24 +1045,222 @@
 .md-typeset .tabbed-set > input:nth-child(7):checked ~ .tabbed-labels > :nth-child(7),
 .md-typeset .tabbed-set > input:nth-child(8):checked ~ .tabbed-labels > :nth-child(8),
 .md-typeset .tabbed-set > input:nth-child(9):checked ~ .tabbed-labels > :nth-child(9) {
-    color: var(--md-accent-fg-color) !important;
-    border-color: var(--md-accent-fg-color) !important;
-}
-.md-typeset .tabbed-labels > label:hover {
-    color: var(--md-accent-fg-color);
+    color: var(--accent) !important;
+    border-color: var(--accent) !important;
 }
 
-/* Search box focus ring */
-.md-search__input:focus,
-[data-md-toggle="search"]:checked ~ .md-header .md-search__form {
-    box-shadow: 0 0 0 1px rgba(203, 166, 247, 0.4);
+/* Buttons: the app's secondary and primary. */
+.md-typeset .md-button {
+    padding: 10px 20px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 19px;
 }
 
-/* ── Wider page ───────────────────────────────────────────────────── */
+.md-typeset .md-button:hover,
+.md-typeset .md-button:focus-visible {
+    border-color: var(--accent);
+    background: var(--bg-elevated);
+    color: var(--accent);
+    text-decoration: none;
+}
 
-/* Material caps the page at 61rem, which leaves the text column about
-   31rem once both sidebars take their share. The sidebars keep their
-   width, so everything added here goes to the text. */
-.md-grid {
-    max-width: 67rem;
+.md-typeset .md-button--primary,
+.md-typeset .md-button--primary:hover,
+.md-typeset .md-button--primary:focus-visible {
+    border-color: transparent;
+    background: var(--accent);
+    color: var(--bg);
+}
+
+.md-typeset .md-button--primary:hover,
+.md-typeset .md-button--primary:focus-visible {
+    background: var(--accent-hover);
+}
+
+/* ── Sections ────────────────────────────────────────────────────────
+   A page's parts, told apart the way the app tells its own apart. A
+   second-level heading starts a part of the page and is ruled off from
+   the one before it. A third-level heading and what belongs to it sit
+   on a card, its heading the card's title at the app's 16px: the
+   script `javascripts/sections.js` puts each such group in a
+   `.doc-card`, since Markdown has no element around one. */
+
+.md-typeset h2 {
+    margin-top: 48px;
+    padding-top: 32px;
+    border-top: 1px solid var(--border);
+}
+
+/* No rule straight under the page's title. */
+.md-typeset h1 + h2 {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+}
+
+.md-typeset .doc-card {
+    margin: 16px 0;
+    padding: 0 20px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-card);
+}
+
+.md-typeset .doc-card > h3 {
+    margin: 16px 0 10px;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 1.4;
+}
+
+.md-typeset .doc-card > :last-child {
+    margin-bottom: 18px;
+}
+
+/* On a card, what was itself a card is set into it instead, on the
+   page's own color, as a field is in the app. */
+.md-typeset .doc-card pre > code,
+.md-typeset .doc-card table:not([class]) {
+    background: var(--bg);
+}
+
+@media screen and (max-width: 44.984em) {
+    .md-typeset .doc-card {
+        padding: 0 14px;
+    }
+}
+
+/* ── Room for the text ───────────────────────────────────────────── */
+
+.md-content__inner {
+    margin: 0 24px 32px;
+    padding-top: 8px;
+}
+
+/* Below the width the sidebar docks at, it is a drawer, and the bar
+   keeps the mark beside the menu button as the app's does. */
+@media screen and (max-width: 76.234em) {
+    .md-header__button[for="__drawer"] {
+        order: -1;
+    }
+
+    .md-header__button.md-logo {
+        display: block;
+        margin: 0 9px 0 6px;
+    }
+
+    /* The drawer is the app's: flush with the window's left edge and as
+       tall as it, solid, with the sidebar's line down its right side.
+       The theme's is a rounded, see-through panel that floats 8px in
+       from every edge. */
+    [dir="ltr"] .md-sidebar--primary {
+        left: calc(-1 * var(--drawer-w));
+    }
+
+    .md-sidebar--primary {
+        top: 0;
+        width: var(--drawer-w);
+        height: 100%;
+        padding: 0;
+        border-right: 1px solid var(--border);
+        border-radius: 0;
+        background: var(--bg-card);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    [data-md-toggle="drawer"]:checked ~ .md-container .md-sidebar--primary {
+        box-shadow: none;
+        transform: translateX(var(--drawer-w));
+    }
+
+    .md-nav--primary {
+        margin: 0;
+        padding: 10px 12px 24px;
+    }
+
+    /* What dims the page behind it: the app's scrim, with no blur. */
+    .md-overlay {
+        background-color: color-mix(in srgb, var(--scrim-color) 55%, transparent);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    /* Its head: the mark and the wordmark, as in the top bar. */
+    .md-nav .md-nav__title[for="__drawer"] {
+        gap: 0;
+        min-height: 36px;
+        margin-bottom: 10px;
+        padding: 0 2px 0 12px;
+        border-bottom: 0;
+        color: var(--text-bright);
+        font-family: var(--font-display);
+        font-size: 18px;
+        font-weight: 600;
+        letter-spacing: 0.05em;
+        line-height: 1;
+    }
+
+    .md-nav .md-nav__title[for="__drawer"] .md-logo {
+        margin: 0 9px 0 0;
+    }
+
+    /* The repository link, which the top bar has no room for here. */
+    .md-nav__source {
+        margin: 0 0 16px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        transition: border-color 0.15s;
+    }
+
+    .md-nav__source:hover,
+    .md-nav__source:focus {
+        border-color: var(--accent);
+        background: none;
+    }
+
+    /* A group's entries start where they do in the docked sidebar: the
+       theme sets a list inside a list 12px further in here. */
+    [dir="ltr"] .md-nav--primary .md-nav__item--section > .md-nav > .md-nav__list {
+        margin-left: 0;
+    }
+
+    /* Every group stays open, as in the app's drawer and the docked
+       sidebar. The theme folds all but the open page's away behind
+       their headings. */
+    .md-nav--primary .md-nav__item--section > .md-nav__toggle ~ .md-nav {
+        grid-template-rows: minmax(0, 1fr);
+        visibility: visible;
+        opacity: 1;
+        transition: none;
+    }
+}
+
+/* A phone: the app's 16px margin. A block of code keeps its edge and
+   its corner; the theme runs one out to the screen's sides. */
+@media screen and (max-width: 44.984em) {
+    .md-content__inner {
+        margin: 0 16px 24px;
+    }
+
+    .md-content__inner > :is(pre, .highlight) {
+        margin-right: 0;
+        margin-left: 0;
+    }
+
+    .md-content__inner > pre code,
+    .md-content__inner > .highlight code,
+    .md-content__inner > .highlight > .filename {
+        border-radius: var(--radius);
+    }
+
+    .md-content__inner > .tabbed-set .tabbed-labels {
+        max-width: 100%;
+        margin: 0;
+    }
 }

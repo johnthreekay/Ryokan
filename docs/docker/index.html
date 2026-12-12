@@ -1,4 +1,6 @@
 
+
+
 <!doctype html>
 <html lang="en" class="no-js">
   <head>
@@ -14,6 +16,7 @@
       
       
       
+      
         <link rel="prev" href="../install/">
       
       
@@ -23,8 +26,8 @@
         
       
       
-      <link rel="icon" href="../assets/images/favicon.png">
-      <meta name="generator" content="zensical-0.1.2">
+      <link rel="icon" href="../images/favicon.svg">
+      <meta name="generator" content="zensical-0.1.6">
     
     
       
@@ -35,12 +38,13 @@
       
         
       
-      <link rel="stylesheet" href="../assets/stylesheets/modern/main.ebb7f775.min.css">
+      <link rel="stylesheet" href="../assets/stylesheets/modern/main.66234c7e.min.css">
       
         
           
         
         <link rel="stylesheet" href="../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
       
       
 
@@ -57,7 +61,7 @@
     
       <link rel="stylesheet" href="../stylesheets/picker.css">
     
-    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
     
       
 
@@ -91,7 +95,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href="./.." title="Ryokan" class="md-header__button md-logo" aria-label="Ryokan" data-md-component="logo">
       
@@ -188,115 +194,6 @@
       
         
           
-            
-<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
-  <div class="md-grid">
-    <ul class="md-tabs__list">
-      
-        
-  
-  
-  
-  
-    
-      
-    
-    
-    
-      <li class="md-tabs__item">
-        <a href="./.." class="md-tabs__link">
-          
-  
-  Getting started
-
-        </a>
-      </li>
-    
-  
-
-      
-        
-  
-  
-  
-    
-  
-  
-    
-      
-    
-    
-    
-      <li class="md-tabs__item md-tabs__item--active">
-        <a href="../install/" class="md-tabs__link">
-          
-  
-  Installation
-
-        </a>
-      </li>
-    
-  
-
-      
-        
-  
-  
-  
-  
-    
-      
-    
-    
-    
-      <li class="md-tabs__item">
-        <a href="../configuration/" class="md-tabs__link">
-          
-  
-  Guides
-
-        </a>
-      </li>
-    
-  
-
-      
-        
-  
-  
-  
-  
-    <li class="md-tabs__item">
-      <a href="../troubleshooting/" class="md-tabs__link">
-        
-  
-  Troubleshooting
-
-      </a>
-    </li>
-  
-
-      
-        
-  
-  
-  
-  
-    <li class="md-tabs__item">
-      <a href="../faq/" class="md-tabs__link">
-        
-  
-  FAQ
-
-      </a>
-    </li>
-  
-
-      
-    </ul>
-  </div>
-</nav>
-          
         
       
       <main class="md-main" data-md-component="main">
@@ -310,10 +207,8 @@
                     
 
 
-  
 
-
-<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
     <a href="./.." title="Ryokan" class="md-nav__button md-logo" aria-label="Ryokan" data-md-component="logo">
       
@@ -349,19 +244,19 @@
     
     
       
-      
+        
         
       
     
     
-    <li class="md-nav__item md-nav__item--nested">
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
       
         
         
         <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1" >
         
           
-          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="">
             
   
   
@@ -465,9 +360,6 @@
     
       
         
-        
-      
-      
         
       
     
@@ -644,8 +536,41 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#umask" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        UMASK
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#running-without-root" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Running without root
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#read-only-container" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Read-only container
+      </span>
+    </span>
+  </a>
   
 </li>
       
@@ -676,6 +601,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Branch and pull request images
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#stopping" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Stopping
       </span>
     </span>
   </a>
@@ -798,19 +734,19 @@
     
     
       
-      
+        
         
       
     
     
-    <li class="md-nav__item md-nav__item--nested">
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
       
         
         
         <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
         
           
-          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
             
   
   
@@ -934,6 +870,33 @@
     
   
   Calendar
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../themes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Themes
 
     
   </span>
@@ -1199,8 +1162,41 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#umask" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        UMASK
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#running-without-root" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Running without root
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#read-only-container" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Read-only container
+      </span>
+    </span>
+  </a>
   
 </li>
       
@@ -1231,6 +1227,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Branch and pull request images
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#stopping" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Stopping
       </span>
     </span>
   </a>
@@ -1321,7 +1328,7 @@
 <h1 id="docker-reference">Docker reference<a class="headerlink" href="#docker-reference" title="Anchor link">&para;</a></h1>
 <p>Environment variables, volumes, updating, and a few less common setups. For a step-by-step install, see <a href="../install/">Docker installation</a>.</p>
 <h2 id="environment-variables">Environment variables<a class="headerlink" href="#environment-variables" title="Anchor link">&para;</a></h2>
-<p>Most installs only set <code>PUID</code>, <code>PGID</code> and <code>TZ</code>.</p>
+<p>Most installs only set <code>PUID</code> and <code>PGID</code>.</p>
 <table>
 <thead>
 <tr>
@@ -1337,9 +1344,14 @@
 <td>The user and group Ryokan runs as. See <a href="../install/#puid-and-pgid">PUID and PGID</a>.</td>
 </tr>
 <tr>
+<td><code>UMASK</code></td>
+<td><code>022</code></td>
+<td>The permissions kept off the folders and files Ryokan creates. <code>002</code> leaves them writable by the group. See <a href="#umask">UMASK</a>.</td>
+</tr>
+<tr>
 <td><code>TZ</code></td>
 <td>UTC</td>
-<td>Timezone for times in the UI and logs, such as <code>America/Chicago</code> or <code>Europe/London</code>.</td>
+<td>Ryokan itself doesn't use it. The calendar follows your browser's timezone, and other times in the interface and the container log are in UTC. A <a href="../system/#custom-scripts">custom script</a> sees it.</td>
 </tr>
 <tr>
 <td><code>LISTEN_ADDR</code></td>
@@ -1354,7 +1366,7 @@
 <tr>
 <td><code>RYOKAN_DB_LOG_LEVEL</code></td>
 <td><code>info</code></td>
-<td>The log level for System → Logs: <code>trace</code>, <code>debug</code>, <code>info</code>, <code>warn</code> or <code>error</code>. Trace is the most verbose while error is the least verbose.</td>
+<td>The log level for System → Logs: <code>trace</code>, <code>debug</code>, <code>info</code>, <code>warn</code> or <code>error</code>, from most to least verbose.</td>
 </tr>
 <tr>
 <td><code>RYOKAN_DATA_DIR</code></td>
@@ -1379,12 +1391,17 @@
 <tr>
 <td><code>RYOKAN_HOST_CHECK</code></td>
 <td>off</td>
-<td>Set to <code>1</code> to turn on the <a href="#host-check">host check</a>. Ryokan's pages will then only answer to an IP address, <code>localhost</code>, or a name listed in <code>RYOKAN_ALLOWED_HOSTS</code>.</td>
+<td>Set to <code>1</code> to turn on the <a href="#host-check">host check</a>.</td>
 </tr>
 <tr>
 <td><code>RYOKAN_ALLOWED_HOSTS</code></td>
 <td>unset</td>
 <td>The names you open Ryokan by, for the host check, separated by spaces or commas: <code>nas ryokan.lan *.example.com</code>. Leave out <code>http://</code> and the port. Setting this turns the host check on, even without <code>RYOKAN_HOST_CHECK</code>.</td>
+</tr>
+<tr>
+<td><code>RYOKAN_CUSTOM_SCRIPTS</code></td>
+<td>on</td>
+<td>Set to <code>0</code> to turn off <a href="../system/#custom-scripts">custom scripts</a>. Saved ones are kept but not run, and none can be added.</td>
 </tr>
 <tr>
 <td><code>RYOKAN_RESET_AUTH</code></td>
@@ -1394,7 +1411,7 @@
 <tr>
 <td><code>RYOKAN_ENCRYPTION_KEY</code></td>
 <td>unset</td>
-<td>A base64-encoded 32-byte key used to encrypt linked account tokens. When unset, Ryokan generates one and stores it in the data folder. Changing the key will force you to link your accounts again.</td>
+<td>A base64-encoded 32-byte key used to encrypt linked account tokens. When unset, Ryokan generates one and stores it in the data folder. Changing the key means linking your accounts again.</td>
 </tr>
 </tbody>
 </table>
@@ -1435,85 +1452,125 @@
 <p>This is the layout the <a href="../quick-start/">Quick start</a> generates.</p>
 <p><strong><code>/config</code></strong> holds the database, the encryption key, caches and backups. If you lose it you lose your library, history and linked accounts. <code>RYOKAN_DATA_DIR</code> tells Ryokan to keep its files there. Without it, Ryokan uses <code>/data</code>.</p>
 <p><strong><code>/srv/media</code></strong> is one folder that holds both your downloads and your library, for example <code>/srv/media/downloads</code> and <code>/srv/media/anime</code>. Ryokan starts without it but cannot import anything. Mount the same folder at the same path in your download client, so both see a finished file at the same place.</p>
-<p>One folder for both matters because a hardlink only works inside a single mount. With hardlinks, an imported episode takes no extra space and the torrent keeps seeding.</p>
+<p>A hardlink only works inside a single mount. With hardlinks, an imported episode takes no extra space and the torrent keeps seeding.</p>
 <h3 id="separate-downloads-and-library-folders">Separate downloads and library folders<a class="headerlink" href="#separate-downloads-and-library-folders" title="Anchor link">&para;</a></h3>
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nt">volumes</span><span class="p">:</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ryokan-data:/data</span>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/srv/downloads:/downloads</span>
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/srv/media/anime:/media/anime</span>
 </span></code></pre></div>
-<p>This works, but Ryokan cannot hardlink between two mounts, even when both folders are on the same disk. It copies each file instead, so an episode takes its space twice for as long as the download stays in the client. If that's what you want, set the file operation mode to Copy or Move under Settings → General.</p>
+<p>Ryokan cannot hardlink between two mounts, even on the same disk. It copies each file instead, so an episode takes twice the space while the download stays in the client. If that's what you want, set the file operation mode to Copy or Move under Settings → General.</p>
 <h3 id="moving-ryokans-data-folder">Moving Ryokan's data folder<a class="headerlink" href="#moving-ryokans-data-folder" title="Anchor link">&para;</a></h3>
-<p>An install that keeps Ryokan's files in <code>/data</code> can move them, to free <code>/data</code> for a shared media folder or to match the layout above. The container takes ownership of the folder <code>RYOKAN_DATA_DIR</code> names and leaves every other mount alone.</p>
+<p>An install that keeps Ryokan's files in <code>/data</code> can move them, to free <code>/data</code> for a shared media folder or to match the layout above. The container takes ownership of the folder <code>RYOKAN_DATA_DIR</code> names and no other mount.</p>
 <p>To move an existing install:</p>
 <ol>
 <li>Stop Ryokan.</li>
-<li>Copy everything from the old data volume to the new one, including the hidden <code>.ryokan-key</code> file. Without it you have to link your AniList and MyAnimeList accounts again.</li>
+<li>Copy everything from the old data volume to the new one, including the hidden <code>.ryokan-key</code> file. Without it you have to link your AniList and MAL accounts again.</li>
 <li>If your compose file sets <code>DATABASE_URL</code>, <code>RYOKAN_KEY_FILE_PATH</code>, <code>RYOKAN_MEDIA_CACHE_DIR</code> or <code>RYOKAN_ANIBRIDGE_CACHE_DIR</code>, remove them. They would keep pointing at the old location.</li>
 <li>Set <code>RYOKAN_DATA_DIR</code>, change the volume line, and start Ryokan.</li>
 <li>If Settings → General → Backup folder points into the old data folder, such as <code>/data/backups</code>, clear it.</li>
 </ol>
+<h3 id="umask">UMASK<a class="headerlink" href="#umask" title="Anchor link">&para;</a></h3>
+<p>Ryokan creates the series and season folders in your library, plus the NFO and artwork files beside the episodes. By default only the user Ryokan runs as can write to them. If another app writes to the same library as a different user in the same group, set <code>UMASK=002</code>, the value linuxserver.io images use for this:</p>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nt">environment</span><span class="p">:</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">UMASK=002</span>
+</span></code></pre></div>
+<p>An episode file keeps the permissions it had in the download folder, so those are your download client's to set. Ryokan's data folder stays private to its own user whatever this says.</p>
+<h2 id="running-without-root">Running without root<a class="headerlink" href="#running-without-root" title="Anchor link">&para;</a></h2>
+<p>By default the container starts as root, gives its data folder to <code>PUID</code> and <code>PGID</code>, and then runs Ryokan as that user. To skip root, start it as the user yourself:</p>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nt">services</span><span class="p">:</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="w">  </span><span class="nt">ryokan</span><span class="p">:</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">    </span><span class="nt">user</span><span class="p">:</span><span class="w"> </span><span class="s">"1000:1000"</span>
+</span></code></pre></div>
+<p>Name the group as well as the user. <code>PUID</code> and <code>PGID</code> are then ignored.</p>
+<p>Ryokan can't change who owns a folder in this mode, so the data folder has to be writable by that user already. If it isn't, the container stops with a message that says so.</p>
+<ul>
+<li>On an existing install the data already belongs to <code>PUID</code> and <code>PGID</code>, so use those two values.</li>
+<li>A new named volume at <code>/data</code> or <code>/config</code> works as it is for <code>1000:1000</code>.</li>
+<li>For any other user, mount a folder on the host that the user owns. Docker hands an empty named volume back to <code>1000:1000</code> on every start.</li>
+</ul>
+<h2 id="read-only-container">Read-only container<a class="headerlink" href="#read-only-container" title="Anchor link">&para;</a></h2>
+<p>Ryokan only writes to the folders you mount, so the container also runs with a read-only root filesystem:</p>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nt">services</span><span class="p">:</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span><span class="nt">ryokan</span><span class="p">:</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">    </span><span class="nt">read_only</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span></code></pre></div>
+<p>Temporary files then go to a <code>tmp</code> folder inside the data folder. If you mount a tmpfs at <code>/tmp</code>, they go there.</p>
 <h2 id="healthcheck">Healthcheck<a class="headerlink" href="#healthcheck" title="Anchor link">&para;</a></h2>
 <p>The image checks itself by requesting <code>/login</code> every 30 seconds, and <code>docker ps</code> shows the result as healthy or unhealthy.</p>
 <h2 id="updating">Updating<a class="headerlink" href="#updating" title="Anchor link">&para;</a></h2>
-<div class="language-sh highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>docker<span class="w"> </span>compose<span class="w"> </span>pull
-</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>docker<span class="w"> </span>compose<span class="w"> </span>up<span class="w"> </span>-d
+<div class="language-sh highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>docker<span class="w"> </span>compose<span class="w"> </span>pull
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>docker<span class="w"> </span>compose<span class="w"> </span>up<span class="w"> </span>-d
 </span></code></pre></div>
-<div class="admonition danger">
+<div class="admonition warning">
 <p class="admonition-title">Do not run <code>docker compose down -v</code></p>
 <p><code>-v</code> deletes named volumes, which means your database, encryption key and library. It cannot be undone. <code>docker compose down</code> without <code>-v</code> is safe.</p>
 </div>
 <h2 id="branch-and-pull-request-images">Branch and pull request images<a class="headerlink" href="#branch-and-pull-request-images" title="Anchor link">&para;</a></h2>
 <p>Every branch pushed to the repository is published as an image tagged with the branch name, with <code>/</code> replaced by <code>-</code>. For the example branch <code>feat/hello-bro</code>:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>docker<span class="w"> </span>pull<span class="w"> </span>ghcr.io/johnthreekay/ryokan:feat-hello-bro
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>docker<span class="w"> </span>pull<span class="w"> </span>ghcr.io/johnthreekay/ryokan:feat-hello-bro
 </span></code></pre></div>
 <p>Pull requests from forks cannot publish images. Their build is attached to the pull request's <strong>Publish Docker image</strong> run under Actions, as <code>ryokan-pr-&lt;number&gt;-linux-amd64</code> or <code>-linux-arm64</code>, and is kept for 14 days. Download it and load it:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>docker<span class="w"> </span>load<span class="w"> </span>-i<span class="w"> </span>ryokan-pr-123-linux-amd64.tar
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>docker<span class="w"> </span>run<span class="w"> </span>-p<span class="w"> </span><span class="m">8978</span>:8978<span class="w"> </span>-v<span class="w"> </span>./data:/data<span class="w"> </span>ghcr.io/johnthreekay/ryokan:pr-123
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>docker<span class="w"> </span>load<span class="w"> </span>-i<span class="w"> </span>ryokan-pr-123-linux-amd64.tar
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>docker<span class="w"> </span>run<span class="w"> </span>-p<span class="w"> </span><span class="m">8978</span>:8978<span class="w"> </span>-v<span class="w"> </span>./data:/data<span class="w"> </span>ghcr.io/johnthreekay/ryokan:pr-123
 </span></code></pre></div>
+<h2 id="stopping">Stopping<a class="headerlink" href="#stopping" title="Anchor link">&para;</a></h2>
+<p><code>docker stop</code>, <code>docker compose down</code>, a restart and an update all ask Ryokan to stop, and it stops in order:</p>
+<ul>
+<li>It finishes the requests it is answering, for up to 5 seconds.</li>
+<li>It finishes the download it is importing and starts no other, so no pack is left half imported.</li>
+<li>It stops a custom script that is running.</li>
+</ul>
+<p>Docker waits 10 seconds by default and then ends the container whatever it is doing. That is plenty for hardlink imports. If you import by copy or move and your files are large, give it longer in your compose file:</p>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nt">services</span><span class="p">:</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="w">  </span><span class="nt">ryokan</span><span class="p">:</span>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="w">    </span><span class="nt">stop_grace_period</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2m</span>
+</span></code></pre></div>
+<p>A download whose import did not start, or was cut off, is picked up again on the next start.</p>
 <h2 id="reset-auth">Reset auth<a class="headerlink" href="#reset-auth" title="Anchor link">&para;</a></h2>
 <p>If you forget your password, you can delete the account and create a new one. Your library, settings and linked accounts are kept.</p>
 <ol>
 <li>Add <code>RYOKAN_RESET_AUTH=1</code> to the environment section of your compose file.</li>
 <li>
 <p>Create an empty file named <code>.reset-auth</code> next to <code>ryokan.db</code>:</p>
-<div class="language-sh highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>docker<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>ryokan<span class="w"> </span>touch<span class="w"> </span>/data/.reset-auth
+<div class="language-sh highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>docker<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>ryokan<span class="w"> </span>touch<span class="w"> </span>/data/.reset-auth
 </span></code></pre></div>
 <p>Use your <code>RYOKAN_DATA_DIR</code> in place of <code>/data</code> if you changed it.</p>
 </li>
 <li>
 <p>Start Ryokan again from the folder that holds your compose file:</p>
-<div class="language-sh highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>docker<span class="w"> </span>compose<span class="w"> </span>up<span class="w"> </span>-d
+<div class="language-sh highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>docker<span class="w"> </span>compose<span class="w"> </span>up<span class="w"> </span>-d
 </span></code></pre></div>
-<p>This recreates the container with the new variable. You can optionally use <code>--force-recreate</code> to be absolutely certain the container is recreated.</p>
+<p>This recreates the container with the new variable. Add <code>--force-recreate</code> to be certain.</p>
 </li>
 <li>
 <p>Open Ryokan. It asks you to create a new account.</p>
 </li>
 <li>Remove <code>RYOKAN_RESET_AUTH</code> from the compose file and run <code>docker compose up -d</code> once more.</li>
 </ol>
-<p>Both the variable and the file are required, so that a variable left in the compose file cannot delete your account on every restart.</p>
+<p>Both the variable and the file are required.</p>
+<p>Not running in Docker? See <a href="../from-source/#reset-auth">Reset auth</a> on the Build from source page.</p>
 <h2 id="host-check">Host check<a class="headerlink" href="#host-check" title="Anchor link">&para;</a></h2>
-<p>The host check makes the web UI answer only when it is opened by an IP address, by <code>localhost</code>, or by a name you have listed. It is off by default.</p>
-<p>It protects against DNS rebinding, where a web page on another site points its own name at your Ryokan's address and then acts as if it were Ryokan's own page.</p>
+<p>The host check makes the web UI answer only when it is opened by an IP address, by <code>localhost</code>, or by a name you have listed.</p>
+<p>It protects against DNS rebinding, where a page on another site points its own name at your Ryokan's address and then acts as Ryokan's own page.</p>
 <h3 id="turning-it-on">Turning it on<a class="headerlink" href="#turning-it-on" title="Anchor link">&para;</a></h3>
 <ol>
-<li>Work out every name you open Ryokan by. Look at the address bar on each device you use: <code>http://nas:8978</code> means <code>nas</code>, and <code>https://ryokan.example.com</code> means <code>ryokan.example.com</code>. IP addresses and <code>localhost</code> always work and do not need listing.</li>
+<li>Work out every name you open Ryokan by, from the address bar on each device: <code>http://nas:8978</code> means <code>nas</code>, and <code>https://ryokan.example.com</code> means <code>ryokan.example.com</code>. IP addresses and <code>localhost</code> always work and do not need listing.</li>
 <li>
 <p>Add the names to the environment section of your compose file:</p>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="nt">environment</span><span class="p">:</span>
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">RYOKAN_HOST_CHECK=1</span>
-</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">RYOKAN_ALLOWED_HOSTS=nas ryokan.lan ryokan.example.com</span>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="nt">environment</span><span class="p">:</span>
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">RYOKAN_HOST_CHECK=1</span>
+</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">RYOKAN_ALLOWED_HOSTS=nas ryokan.lan ryokan.example.com</span>
 </span></code></pre></div>
 <p>Separate the names with spaces or commas. Leave out <code>http://</code> and the port. <code>*.example.com</code> covers every name under <code>example.com</code>.</p>
 </li>
 <li>
 <p>Apply the change from the folder that holds your compose file:</p>
-<div class="language-sh highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>docker<span class="w"> </span>compose<span class="w"> </span>up<span class="w"> </span>-d
+<div class="language-sh highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>docker<span class="w"> </span>compose<span class="w"> </span>up<span class="w"> </span>-d
 </span></code></pre></div>
 </li>
 <li>
-<p>Open Ryokan by each of the names. A name you forgot gets a "421" error page instead of Ryokan. If that happens, open Ryokan by its IP address, which always works, add the name to the list, and run <code>docker compose up -d</code> again.</p>
+<p>Open Ryokan by each of the names. A name you forgot gets a "421" error page. If that happens, open Ryokan by its IP address, add the name to the list, and run <code>docker compose up -d</code> again.</p>
 </li>
 </ol>
 <p>If you only ever open Ryokan by IP address or <code>localhost</code>, set <code>RYOKAN_HOST_CHECK=1</code> on its own and leave <code>RYOKAN_ALLOWED_HOSTS</code> out.</p>
@@ -1527,9 +1584,9 @@
 <h2 id="running-behind-a-reverse-proxy">Running behind a reverse proxy<a class="headerlink" href="#running-behind-a-reverse-proxy" title="Anchor link">&para;</a></h2>
 <p>Set <code>RYOKAN_TRUSTED_PROXY=1</code>. Ryokan then reads the visitor's address from <code>X-Forwarded-For</code>, which the login rate limit needs, and marks the login cookie <code>Secure</code> when the proxy reports HTTPS.</p>
 <p>Only set it behind a proxy that overwrites <code>X-Forwarded-For</code> itself. If the proxy passes along whatever the visitor sent, anyone can fake their address and get around the login rate limit.</p>
-<p>The <a href="../quick-start/#2-choose-your-stack">Quick start</a> can add a proxy to your stack. Caddy works once you put your domain in. Traefik needs three labels added to Ryokan's service, and nginx needs a config you write yourself. The generated file has a starting point for each.</p>
+<p>The <a href="../quick-start/#2-choose-your-stack">Quick start</a> can add a proxy to your stack. Caddy works once you put your domain in. Traefik needs three labels on Ryokan's service, and nginx needs a config you write yourself. The generated file has a starting point for each.</p>
 <hr />
-<p><em>Last updated: 2026-11-18.</em></p>
+<p><em>Page last edited: 2026-12-11.</em></p>
 
 
 
@@ -1591,12 +1648,17 @@
       
         
         
-      <script id="__config" type="application/json">{"annotate":null,"base":"..","features":["navigation.tabs","navigation.sections","navigation.top","navigation.tracking","search.suggest","search.highlight","content.code.copy","content.code.annotate"],"redirect":null,"search":"../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":null}</script>
+      <script id="__config" type="application/json">{"annotate":null,"base":"..","features":["navigation.sections","navigation.top","navigation.tracking","search.suggest","search.highlight","content.code.copy","content.code.annotate"],"redirect":null,"search":"../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":null}</script>
     
     
-      <script src="../assets/javascripts/bundle.3cb411a8.min.js"></script>
+      <script src="../assets/javascripts/bundle.6e080b7b.min.js"></script>
+      
+      
+        <script src="../javascripts/sections.js"></script>
       
         <script src="../javascripts/picker.js"></script>
+      
+        <script src="../javascripts/search-look.js"></script>
       
     
   </body>

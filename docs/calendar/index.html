@@ -1,4 +1,6 @@
 
+
+
 <!doctype html>
 <html lang="en" class="no-js">
   <head>
@@ -14,17 +16,18 @@
       
       
       
+      
         <link rel="prev" href="../scoring/">
       
       
-        <link rel="next" href="../wanted/">
+        <link rel="next" href="../themes/">
       
       
         
       
       
-      <link rel="icon" href="../assets/images/favicon.png">
-      <meta name="generator" content="zensical-0.1.2">
+      <link rel="icon" href="../images/favicon.svg">
+      <meta name="generator" content="zensical-0.1.6">
     
     
       
@@ -35,12 +38,13 @@
       
         
       
-      <link rel="stylesheet" href="../assets/stylesheets/modern/main.ebb7f775.min.css">
+      <link rel="stylesheet" href="../assets/stylesheets/modern/main.66234c7e.min.css">
       
         
           
         
         <link rel="stylesheet" href="../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
       
       
 
@@ -57,7 +61,7 @@
     
       <link rel="stylesheet" href="../stylesheets/picker.css">
     
-    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
     
       
 
@@ -91,7 +95,9 @@
     
       
 
-<header class="md-header" data-md-component="header">
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
     <a href="./.." title="Ryokan" class="md-header__button md-logo" aria-label="Ryokan" data-md-component="logo">
       
@@ -188,115 +194,6 @@
       
         
           
-            
-<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
-  <div class="md-grid">
-    <ul class="md-tabs__list">
-      
-        
-  
-  
-  
-  
-    
-      
-    
-    
-    
-      <li class="md-tabs__item">
-        <a href="./.." class="md-tabs__link">
-          
-  
-  Getting started
-
-        </a>
-      </li>
-    
-  
-
-      
-        
-  
-  
-  
-  
-    
-      
-    
-    
-    
-      <li class="md-tabs__item">
-        <a href="../install/" class="md-tabs__link">
-          
-  
-  Installation
-
-        </a>
-      </li>
-    
-  
-
-      
-        
-  
-  
-  
-    
-  
-  
-    
-      
-    
-    
-    
-      <li class="md-tabs__item md-tabs__item--active">
-        <a href="../configuration/" class="md-tabs__link">
-          
-  
-  Guides
-
-        </a>
-      </li>
-    
-  
-
-      
-        
-  
-  
-  
-  
-    <li class="md-tabs__item">
-      <a href="../troubleshooting/" class="md-tabs__link">
-        
-  
-  Troubleshooting
-
-      </a>
-    </li>
-  
-
-      
-        
-  
-  
-  
-  
-    <li class="md-tabs__item">
-      <a href="../faq/" class="md-tabs__link">
-        
-  
-  FAQ
-
-      </a>
-    </li>
-  
-
-      
-    </ul>
-  </div>
-</nav>
-          
         
       
       <main class="md-main" data-md-component="main">
@@ -310,10 +207,8 @@
                     
 
 
-  
 
-
-<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
     <a href="./.." title="Ryokan" class="md-nav__button md-logo" aria-label="Ryokan" data-md-component="logo">
       
@@ -349,19 +244,19 @@
     
     
       
-      
+        
         
       
     
     
-    <li class="md-nav__item md-nav__item--nested">
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
       
         
         
         <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1" >
         
           
-          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="">
             
   
   
@@ -462,19 +357,19 @@
     
     
       
-      
+        
         
       
     
     
-    <li class="md-nav__item md-nav__item--nested">
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
       
         
         
         <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
         
           
-          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
             
   
   
@@ -605,9 +500,6 @@
     
       
         
-        
-      
-      
         
       
     
@@ -805,10 +697,32 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#moving-around" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Moving around
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-each-episode-shows" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
         What each episode shows
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-colors" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        The colors
       </span>
     </span>
   </a>
@@ -835,6 +749,45 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Subscribing from your calendar app">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#options" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Options
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-an-event-shows" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        What an event shows
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#changing-how-many-days-the-feed-covers" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Changing how many days the feed covers
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -849,10 +802,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#series-added-from-myanimelist" class="md-nav__link">
+  <a href="#series-added-from-mal" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        Series added from MyAnimeList
+        Series added from MAL
       </span>
     </span>
   </a>
@@ -863,6 +816,33 @@
   
 </nav>
       
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../themes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Themes
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -1088,10 +1068,32 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#moving-around" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Moving around
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-each-episode-shows" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
         What each episode shows
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-colors" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        The colors
       </span>
     </span>
   </a>
@@ -1118,6 +1120,45 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Subscribing from your calendar app">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#options" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Options
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-an-event-shows" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        What an event shows
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#changing-how-many-days-the-feed-covers" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Changing how many days the feed covers
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1132,10 +1173,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#series-added-from-myanimelist" class="md-nav__link">
+  <a href="#series-added-from-mal" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        Series added from MyAnimeList
+        Series added from MAL
       </span>
     </span>
   </a>
@@ -1165,48 +1206,118 @@
 <h1 id="calendar">Calendar<a class="headerlink" href="#calendar" title="Anchor link">&para;</a></h1>
 <p>The Calendar page shows when episodes air for the shows in your library. You can also subscribe to it from Apple Calendar, Google Calendar or Thunderbird.</p>
 <h2 id="views">Views<a class="headerlink" href="#views" title="Anchor link">&para;</a></h2>
+<p>The <strong>View</strong> button at the top right switches between two views:</p>
 <ul>
-<li><strong>This week</strong>: a list, grouped by day, with today highlighted.</li>
-<li><strong>Next week</strong>: the same for the seven days after.</li>
-<li><strong>This month</strong>: a month grid.</li>
+<li><strong>Week</strong>: seven days, Sunday to Saturday, with each episode as a poster under its day.</li>
+<li><strong>Month</strong>: the whole month as a grid.</li>
 </ul>
+<p>Pick the current view again to switch between a grid and a list. On a phone or a narrow window, the days are always a list.</p>
+<h2 id="moving-around">Moving around<a class="headerlink" href="#moving-around" title="Anchor link">&para;</a></h2>
+<ul>
+<li>The arrows at the top left go back or forward one week or one month.</li>
+<li><strong>Today</strong> returns to the current week or month.</li>
+</ul>
+<p>The page's address changes as you move, so you can bookmark a week or a month.</p>
+<p>Past months show what aired, up to a year back. Future months show what AniList has scheduled, which is usually about three months ahead.</p>
 <h2 id="what-each-episode-shows">What each episode shows<a class="headerlink" href="#what-each-episode-shows" title="Anchor link">&para;</a></h2>
 <ul>
-<li>The series cover and title.</li>
+<li>A colored bar for its state. See <a href="#the-colors">the colors</a>.</li>
+<li>The series title.</li>
 <li>The episode number. Each season is its own series in Ryokan, so the first episode of <em>Re:Zero 4th Season</em> is E01, not S04E01.</li>
-<li>A <strong>Premiere</strong> badge in the list, or a <strong>★</strong> in the grid, on the first episode of a series.</li>
-<li>Whether the series is <strong>Monitored</strong>.</li>
+<li>The time it airs, in your own time zone.</li>
+<li>A <strong>Premiere</strong> label on the first episode of a series.</li>
+<li>The series cover, where there is room for it.</li>
 </ul>
 <p>Click an episode to open its series page.</p>
+<h2 id="the-colors">The colors<a class="headerlink" href="#the-colors" title="Anchor link">&para;</a></h2>
+<p>The <strong>i</strong> button under the calendar shows a key to the colors. Hover over an episode to read its state in words.</p>
+<p><img alt="The Calendar in month view, with a colored bar beside each episode and the color key open at the bottom" src="../images/calendar.webp" /></p>
+<table>
+<thead>
+<tr>
+<th>Color</th>
+<th>State</th>
+<th>What it means</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Green</td>
+<td>Downloaded</td>
+<td>The episode is in your library, or its download has finished.</td>
+</tr>
+<tr>
+<td>Purple</td>
+<td>Downloading</td>
+<td>Ryokan has grabbed it and the download hasn't finished.</td>
+</tr>
+<tr>
+<td>Red</td>
+<td>Missing</td>
+<td>It has aired, it's monitored, and you don't have it.</td>
+</tr>
+<tr>
+<td>Orange</td>
+<td>On air</td>
+<td>It is airing right now.</td>
+</tr>
+<tr>
+<td>Blue</td>
+<td>Unaired</td>
+<td>It's monitored and hasn't aired yet.</td>
+</tr>
+<tr>
+<td>Gray</td>
+<td>Not monitored</td>
+<td>You don't have it and Ryokan isn't looking for it. The title is dimmed too.</td>
+</tr>
+</tbody>
+</table>
+<p>An episode you already have is green whether or not it is monitored.</p>
 <h2 id="filtering">Filtering<a class="headerlink" href="#filtering" title="Anchor link">&para;</a></h2>
 <ul>
-<li><strong>Search</strong> matches romaji, English and native titles, so "attack on titan" finds <em>Shingeki no Kyojin</em>.</li>
-<li><strong>Monitored only</strong> hides series that are not monitored.</li>
+<li>The <strong>Filter by series</strong> box matches romaji, English and native titles, so "attack on titan" finds <em>Shingeki no Kyojin</em>.</li>
+<li><strong>Monitored only</strong> hides series that aren't monitored.</li>
 </ul>
 <h2 id="subscribing-from-your-calendar-app">Subscribing from your calendar app<a class="headerlink" href="#subscribing-from-your-calendar-app" title="Anchor link">&para;</a></h2>
 <ol>
-<li>Create an API key with the <code>calendar</code> scope under <strong>Settings → API Keys</strong>, if you do not have one.</li>
-<li>On the Calendar page, click <strong>iCal Link</strong>, choose the key, and copy the URL.</li>
-<li>Add the URL to your calendar app:<ul>
+<li>Create an API key with the <code>calendar</code> scope under <strong>Settings → API Keys</strong>, if you don't have one.</li>
+<li>On the Calendar page, click <strong>iCal Link</strong>.</li>
+<li>Tick the options you want. The address under them changes as you tick.</li>
+<li>Click <strong>Subscribe</strong> to open the feed in this device's calendar app. Or click <strong>Copy</strong> and add the address yourself:<ul>
 <li><strong>Apple Calendar</strong>: File → New Calendar Subscription</li>
 <li><strong>Google Calendar</strong>: Other calendars → + → From URL</li>
 <li><strong>Thunderbird</strong>: New Calendar → On the Network → iCalendar (ICS)</li>
 </ul>
 </li>
 </ol>
-<p>The URL contains the key, so treat it like a password.</p>
-<p>The feed covers the next 30 days. To change that, add options to the end of the URL:</p>
+<p>The address contains the key, so treat it like a password. If you have more than one calendar key, the dialog lets you pick which one to use.</p>
+<h3 id="options">Options<a class="headerlink" href="#options" title="Anchor link">&para;</a></h3>
 <ul>
-<li><code>&amp;days=N</code> sets the number of days, up to 90.</li>
-<li><code>&amp;monitored=true</code> leaves out series that are not monitored.</li>
+<li><strong>Include unmonitored series</strong>: adds the series Ryokan isn't monitoring.</li>
+<li><strong>Premieres only</strong>: keeps the first episode of each series and leaves out the rest.</li>
+<li><strong>Show as all-day events</strong>: each episode fills the whole day it airs on, with no time.</li>
 </ul>
+<h3 id="what-an-event-shows">What an event shows<a class="headerlink" href="#what-an-event-shows" title="Anchor link">&para;</a></h3>
+<ul>
+<li>Its name reads <em>Series - 05 - Episode title</em>. If the title isn't known, it's left out.</li>
+<li>It's marked as confirmed once the episode is downloaded, and as tentative until then. Most calendar apps draw tentative events lighter.</li>
+<li>Its description shows the episode's state: Downloaded, Missing, Unaired and so on.</li>
+</ul>
+<h3 id="changing-how-many-days-the-feed-covers">Changing how many days the feed covers<a class="headerlink" href="#changing-how-many-days-the-feed-covers" title="Anchor link">&para;</a></h3>
+<p>The feed covers the last 7 days and the next 30. To change that, add these to the end of the address:</p>
+<ul>
+<li><code>&amp;pastDays=N</code> sets how many days back, up to 365.</li>
+<li><code>&amp;futureDays=N</code> sets how many days ahead, up to 90.</li>
+</ul>
+<p>A feed address from an older version of Ryokan keeps working, and still has every series in it.</p>
 <h2 id="how-current-the-times-are">How current the times are<a class="headerlink" href="#how-current-the-times-are" title="Anchor link">&para;</a></h2>
 <p>Air times come from AniList. Ryokan fetches them when you add a series and refreshes them every 12 hours.</p>
 <p>To refresh now, go to <strong>System → Scheduled Tasks</strong> and click <strong>Run now</strong> on <strong>Episode air-date refresh</strong>.</p>
-<h2 id="series-added-from-myanimelist">Series added from MyAnimeList<a class="headerlink" href="#series-added-from-myanimelist" title="Anchor link">&para;</a></h2>
-<p>A series that AniList has no entry for, which Ryokan added from MyAnimeList instead, does not appear on the calendar. This mostly affects old or obscure titles.</p>
+<h2 id="series-added-from-mal">Series added from MAL<a class="headerlink" href="#series-added-from-mal" title="Anchor link">&para;</a></h2>
+<p>A series that AniList has no entry for, which Ryokan added from MAL instead, doesn't appear on the calendar. This mostly affects old or obscure titles.</p>
 <hr />
-<p><em>Last updated: 2026-10-04.</em></p>
+<p><em>Page last edited: 2026-12-11.</em></p>
 
 
 
@@ -1268,12 +1379,17 @@
       
         
         
-      <script id="__config" type="application/json">{"annotate":null,"base":"..","features":["navigation.tabs","navigation.sections","navigation.top","navigation.tracking","search.suggest","search.highlight","content.code.copy","content.code.annotate"],"redirect":null,"search":"../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":null}</script>
+      <script id="__config" type="application/json">{"annotate":null,"base":"..","features":["navigation.sections","navigation.top","navigation.tracking","search.suggest","search.highlight","content.code.copy","content.code.annotate"],"redirect":null,"search":"../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":null}</script>
     
     
-      <script src="../assets/javascripts/bundle.3cb411a8.min.js"></script>
+      <script src="../assets/javascripts/bundle.6e080b7b.min.js"></script>
+      
+      
+        <script src="../javascripts/sections.js"></script>
       
         <script src="../javascripts/picker.js"></script>
+      
+        <script src="../javascripts/search-look.js"></script>
       
     
   </body>
