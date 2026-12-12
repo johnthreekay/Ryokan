@@ -52,11 +52,15 @@ pub fn probe(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
         .map_err(|e| format!("{addr}: {e}"))?;
     // The Host is the address itself: an IP literal always passes the
     // host check (`handlers::host_check`), whatever names are allowed.
-    write!(
-        stream,
+    // Built first and sent in one write: `write!` straight to the socket
+    // sends each piece of the format on its own, and a server that
+    // answers and closes after the first piece resets the rest.
+    let request = format!(
         "GET /login HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: Ryokan/0.1 healthcheck\r\nConnection: close\r\n\r\n"
-    )
-    .map_err(|e| format!("{addr} took no request: {e}"))?;
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("{addr} took no request: {e}"))?;
     let mut line = String::new();
     BufReader::new(stream.take(256))
         .read_line(&mut line)
@@ -102,8 +106,18 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut request = [0u8; 512];
-                let _ = stream.read(&mut request);
+                // Read the whole request before answering. Closing with
+                // part of it unread resets the connection, and the probe
+                // then fails on its own write or read (the test failed
+                // that way under load).
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                        _ => break,
+                    }
+                }
                 match answer {
                     Some(answer) => {
                         let _ = stream.write_all(answer.as_bytes());

@@ -468,7 +468,7 @@ mod tests {
         );
         // Pinned to the snapshot: a refresh bumps this deliberately, a
         // truncated copy fails here.
-        assert_eq!(file.rules.len(), 543);
+        assert_eq!(file.rules.len(), 554);
         assert!(file.rules.iter().any(|r| r.self_rule));
         assert!(
             file.rules
