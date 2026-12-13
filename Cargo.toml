@@ -352,6 +352,10 @@ tar = "0.4"
 flate2 = "1"
 nix = { version = "0.32", features = ["fs", "hostname", "signal"] }
 
+# Brotli for whole text bodies (`handlers::response_layers::TextCompressLayer`),
+# with the encoder sized to the body. Already built for tower-http's codecs.
+brotli = "9"
+
 [dev-dependencies]
 # Used only by the env-gated live_smoke tests for the DownloadClient
 # impls — each smoke creates a synthetic multi-file .torrent in a

@@ -2333,6 +2333,7 @@ dependencies = [
  "axum-htmx",
  "base64 0.23.1",
  "bcrypt",
+ "brotli",
  "chacha20poly1305",
  "fancy-regex",
  "flate2",
