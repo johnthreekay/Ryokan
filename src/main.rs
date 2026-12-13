@@ -524,8 +524,9 @@ async fn async_main() {
     // happens to be running. `synchronous=NORMAL` is safe under WAL (durable
     // across application crashes; the usual caveat is only crash-safe across
     // OS power loss, which matches what Sonarr/Radarr ship). The pragmas
-    // below size the page cache and enable mmap'd reads so hot tables stay
-    // in memory on subsequent lookups.
+    // below give each connection an 8 MB page cache and no mmap (each
+    // connection's mapping counted the file in RSS once more); the six
+    // connections stay open, so no request pays to reopen one.
     // Issue #126: a restore staged from System → Backup is applied
     // here, before the pool opens, by swapping the staged files into
     // place. The previous database stays beside the restored one as
@@ -593,12 +594,15 @@ async fn async_main() {
     .journal_mode(SqliteJournalMode::Wal)
     .synchronous(SqliteSynchronous::Normal)
     .busy_timeout(Duration::from_secs(5))
-    .pragma("cache_size", "-65536") // ~64MB page cache (negative = KB)
+    .pragma("cache_size", "-8192") // ~8MB page cache per connection (negative = KB)
     .pragma("temp_store", "MEMORY")
-    .pragma("mmap_size", "268435456"); // 256MB memory-mapped region
+    .pragma("mmap_size", "0"); // no memory-mapped reads (SQLite's default)
 
     let db = SqlitePoolOptions::new()
-        .max_connections(16)
+        .max_connections(6)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .test_before_acquire(false)
         .connect_with(connect_opts)
         .await
         .expect("Failed to connect to database");
