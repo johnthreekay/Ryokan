@@ -2149,6 +2149,148 @@ async fn a_refresh_builds_the_series_episode_list_once() {
 }
 
 #[tokio::test]
+async fn a_relative_that_arms_the_jikan_cooldown_leaves_the_series_its_titles() {
+    // The walk asks Tenrai for each relative it caches; this one's list
+    // answers 429 until the cooldown is armed (about 5 s of retries).
+    // The series' own list, asked after the walk, came back empty, and
+    // a series added a moment ago kept untitled rows until the next
+    // refresh. It is asked before the walk, once.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+
+    const ROOT: i64 = 7_915_000;
+    const MAL: i64 = 7_915_001;
+    const REL: i64 = 7_915_002;
+    const REL_MAL: i64 = 7_915_003;
+    let mut nodes = std::collections::HashMap::new();
+    nodes.insert(ROOT, airing_tv_node(ROOT, MAL, &[REL]));
+    nodes.insert(REL, airing_tv_node(REL, REL_MAL, &[ROOT]));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(AskedResponder {
+            nodes,
+            asked: Default::default(),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/anime/{REL_MAL}/episodes")))
+        .respond_with(ResponseTemplate::new(429).set_body_string("rate limit"))
+        .with_priority(1)
+        .expect(1..)
+        .mount(&mock)
+        .await;
+    mount_short_episode_list(&mock, MAL, 1).await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series_tv(&db, ROOT).await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let result = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    ryokan::services::jikan::reset_state_for_tests().await;
+    result.expect("refresh succeeds");
+    let own = local_metadata::get_episode_map_for_series(&db, series_id)
+        .await
+        .unwrap();
+    let entry = local_metadata::get_episode_map_for_provider(&db, ROOT)
+        .await
+        .unwrap();
+    assert_eq!(own.get(&1).map(|e| e.title.as_str()), Some("Pilot Episode"));
+    assert_eq!(
+        entry.get(&1).map(|e| e.title.as_str()),
+        Some("Pilot Episode")
+    );
+    anilist::reset_state_for_tests();
+}
+
+#[tokio::test]
+async fn a_split_the_walk_reveals_renumbers_the_series_list() {
+    // #303: three AniList parts of one MAL entry, one episode each. The
+    // third part's own relations name only the second, so its list is
+    // built at a split of 1 before the walk; the walk caches the second
+    // part's relations, which add the first part's episode. The list is
+    // renumbered from the MAL list in hand: the third part's episode 1
+    // is MAL's episode 3, and Tenrai is asked once.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+
+    const MAL: i64 = 7_916_000;
+    let (first, second, third) = (7_916_001, 7_916_002, 7_916_003);
+    let part = |id: i64, edges: &[(i64, &str)]| {
+        let ids: Vec<i64> = edges.iter().map(|(rid, _)| *rid).collect();
+        let mut node = tree_node(id, &ids);
+        node["idMal"] = json!(MAL);
+        node["format"] = json!("TV");
+        let rendered = node["relations"]["edges"].as_array_mut().unwrap();
+        for (edge, (_, kind)) in rendered.iter_mut().zip(edges) {
+            edge["relationType"] = json!(kind);
+            edge["node"]["idMal"] = json!(MAL);
+            edge["node"]["format"] = json!("TV");
+        }
+        node
+    };
+    let mut nodes = std::collections::HashMap::new();
+    nodes.insert(first, part(first, &[(second, "SEQUEL")]));
+    nodes.insert(
+        second,
+        part(second, &[(first, "PREQUEL"), (third, "SEQUEL")]),
+    );
+    nodes.insert(third, part(third, &[(second, "PREQUEL")]));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(AskedResponder {
+            nodes,
+            asked: Default::default(),
+        })
+        .mount(&mock)
+        .await;
+    mount_short_episode_list(&mock, MAL, 1).await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series_tv(&db, third).await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let result = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    result.expect("refresh succeeds");
+    let own = local_metadata::get_episode_map_for_series(&db, series_id)
+        .await
+        .unwrap();
+    let entry = local_metadata::get_episode_map_for_provider(&db, third)
+        .await
+        .unwrap();
+    assert_eq!(own.get(&1).map(|e| e.title.as_str()), Some("Resolution"));
+    assert_eq!(entry.get(&1).map(|e| e.title.as_str()), Some("Resolution"));
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
+
+#[tokio::test]
 async fn a_sweep_caches_an_entry_two_series_share_once() {
     // Two library series name the same airing entry, whose episode list
     // Tenrai answers short (so each build asks again). Even in a manual

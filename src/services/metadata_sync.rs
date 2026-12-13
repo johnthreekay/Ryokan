@@ -312,30 +312,50 @@ async fn build_episode_cache(
     detail: &anilist::AnimeDetail,
     force_kitsu_fallback: bool,
 ) -> Vec<local_metadata::CachedEpisodeMetadata> {
+    let mal_eps = fetch_mal_episodes(db, detail).await;
+    let split = mal_entry_split(db, cache_id, detail.id_mal).await;
+    merge_episode_cache(db, detail, force_kitsu_fallback, mal_eps, split).await
+}
+
+/// The MAL entry's episode list (Jikan's episode cache, else Tenrai),
+/// in the MAL entry's numbering. Not asked for a one-episode movie,
+/// special, OVA or ONA.
+async fn fetch_mal_episodes(
+    db: &SqlitePool,
+    detail: &anilist::AnimeDetail,
+) -> HashMap<i32, jikan::EpisodeInfo> {
+    let episodic_format = !matches!(detail.format.as_str(), "MOVIE" | "SPECIAL" | "OVA" | "ONA");
+    if episodic_format || detail.effective_episode_count() > 1 {
+        jikan::fetch_episode_titles_for_detail(db, detail).await
+    } else {
+        HashMap::new()
+    }
+}
+
+/// The rest of [`build_episode_cache`], from the MAL list `mal_eps`
+/// ([`fetch_mal_episodes`]) and the entry's [`mal_entry_split`]: the
+/// Kitsu backfill and one row per episode.
+async fn merge_episode_cache(
+    db: &SqlitePool,
+    detail: &anilist::AnimeDetail,
+    force_kitsu_fallback: bool,
+    mal_eps: HashMap<i32, jikan::EpisodeInfo>,
+    split: i32,
+) -> Vec<local_metadata::CachedEpisodeMetadata> {
     // Use the effective count so airing series (episodes=null on AniList)
     // still get an episode cache built from `nextAiringEpisode - 1`. Without
     // this, shows like One Piece end up with zero rows in
     // `series_episode_metadata`, which in turn leaves `episode_monitor_state`
     // empty and breaks the monitoring UI.
     let ep_count = detail.effective_episode_count();
-    let episodic_format = !matches!(detail.format.as_str(), "MOVIE" | "SPECIAL" | "OVA" | "ONA");
-    let should_fetch_jikan = episodic_format || ep_count > 1;
 
     // #303 — Jikan and Kitsu list the MAL entry's episodes. When AniList
     // split that entry and this is a later part, AniList episode `e` is
     // the MAL entry's `e + split` (Steel Ball Run 2nd - 3rd STAGE's
     // episode 1 is MAL 61469's episode 2; read 1:1 it wore 1st STAGE's
     // title and air date).
-    let split = mal_entry_split(db, cache_id, detail.id_mal).await;
-    let mut jikan_eps = if should_fetch_jikan {
-        shift_mal_episodes(
-            jikan::fetch_episode_titles_for_detail(db, detail).await,
-            split,
-            |e: &mut jikan::EpisodeInfo| &mut e.title,
-        )
-    } else {
-        HashMap::new()
-    };
+    let mut jikan_eps =
+        shift_mal_episodes(mal_eps, split, |e: &mut jikan::EpisodeInfo| &mut e.title);
 
     let should_try_kitsu = ep_count > 1
         && (force_kitsu_fallback
@@ -634,7 +654,8 @@ async fn cache_provider_detail(
 
 /// `cache_provider_detail` less the episode list: the entry's detail
 /// and its relations. The refresh writes a series' own entry this way
-/// and its episode list once, after the relation walk.
+/// and its episode list once, with the series' own, before the
+/// relation walk.
 async fn cache_provider_entry(
     db: &SqlitePool,
     cache_provider_id: i64,
@@ -1274,11 +1295,28 @@ async fn refresh_series_metadata_inner(
             .await
             .map_err(|e| e.to_string())?;
 
-        // Its episode list is built once, after the walk, with the
-        // series' own (below).
         if stored_anilist_id != 0 {
             cache_provider_entry(db, stored_anilist_id, &detail).await?;
         }
+        // One build for the entry's list and the series' own, before
+        // the walk. The walk asks Tenrai for each relative it caches,
+        // and a 429 there arms the Jikan cooldown: a list asked after
+        // it came back empty for a series added a moment ago, whose
+        // titles then waited for the next refresh. Written now, the
+        // rows are what the series page reads while the walk runs.
+        let mal_eps = fetch_mal_episodes(db, &detail).await;
+        let split = mal_entry_split(db, stored_anilist_id, detail.id_mal).await;
+        let merged =
+            merge_episode_cache(db, &detail, force_kitsu_fallback, mal_eps.clone(), split).await;
+        write_own_episode_lists(
+            db,
+            tracked.id,
+            stored_anilist_id,
+            &detail,
+            &merged,
+            sweep_cached,
+        )
+        .await?;
         hydrate_relation_tree(
             db,
             stored_anilist_id,
@@ -1381,6 +1419,26 @@ async fn refresh_series_metadata_inner(
         )
         .await;
 
+        // #303 — The walk and the offset step can move the split the
+        // list was built at: a third part of a split MAL entry counts
+        // its first part only once the walk has cached the second
+        // part's relations. Renumbered from the MAL list in hand, with
+        // no request.
+        let split_now = mal_entry_split(db, stored_anilist_id, detail.id_mal).await;
+        if split_now != split {
+            let merged =
+                merge_episode_cache(db, &detail, force_kitsu_fallback, mal_eps, split_now).await;
+            write_own_episode_lists(
+                db,
+                tracked.id,
+                stored_anilist_id,
+                &detail,
+                &merged,
+                sweep_cached,
+            )
+            .await?;
+        }
+
         if !authoritative_detail {
             logger::info(
                 db,
@@ -1407,27 +1465,38 @@ async fn refresh_series_metadata_inner(
             ),
         )
         .await;
+        let merged =
+            build_episode_cache(db, stored_anilist_id, &detail, force_kitsu_fallback).await;
+        local_metadata::replace_episode_metadata(db, tracked.id, &merged)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
-    // One build for both lists: it used to run for the entry before the
-    // walk, again when the walk reached the root, and here. A series
-    // added a moment ago has no list until this runs, so its page asks
-    // Tenrai itself until then; that answer goes into Jikan's episode
-    // cache, which this build then reads.
-    let merged = build_episode_cache(db, stored_anilist_id, &detail, force_kitsu_fallback).await;
-    if (trustworthy_write || allow_degraded_cache_rebuild) && stored_anilist_id != 0 {
-        local_metadata::replace_episode_metadata_for_provider(db, stored_anilist_id, &merged)
+    Ok(detail)
+}
+
+/// Writes a series' episode list, and the same list under its entry
+/// (`stored_anilist_id`) unless that id is 0. The entry counts as
+/// cached this sweep when `detail` is its own.
+async fn write_own_episode_lists(
+    db: &SqlitePool,
+    series_id: i64,
+    stored_anilist_id: i64,
+    detail: &anilist::AnimeDetail,
+    merged: &[local_metadata::CachedEpisodeMetadata],
+    sweep_cached: &mut HashSet<i64>,
+) -> Result<(), String> {
+    if stored_anilist_id != 0 {
+        local_metadata::replace_episode_metadata_for_provider(db, stored_anilist_id, merged)
             .await
             .map_err(|e| e.to_string())?;
         if detail.id == stored_anilist_id {
             sweep_cached.insert(stored_anilist_id);
         }
     }
-    local_metadata::replace_episode_metadata(db, tracked.id, &merged)
+    local_metadata::replace_episode_metadata(db, series_id, merged)
         .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(detail)
+        .map_err(|e| e.to_string())
 }
 
 pub async fn refresh_series_metadata(
