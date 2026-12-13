@@ -1040,6 +1040,9 @@ pub async fn mark_episode_failed(
             vec![target],
             false,
             Some(series_id),
+            // One episode, and the person waits on the answer: it goes
+            // out during a Nyaa cooldown, like the episode's Auto search.
+            crate::services::nyaa::Asked::by_person(),
         )
         .await
     });

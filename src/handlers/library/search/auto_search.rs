@@ -26,7 +26,7 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, monitoring, series};
-use crate::services::{anilist, auto_search, logger, media, progress};
+use crate::services::{anilist, auto_search, logger, media, nyaa, progress};
 
 use super::super::reconcile::{maybe_hydrate_cumulative_offset, resolve_series_context_by};
 
@@ -144,12 +144,16 @@ pub(super) async fn auto_expand_library_from_pack(
     .await
 }
 
+/// `asked`: whether a person waits on the search, which sends it to
+/// Nyaa during a cooldown already running when a target's search
+/// begins (`nyaa::Asked`; a person's `since` is set there).
 pub async fn run_auto_search_targets(
     state: &AppState,
     request_id: i64,
     targets: Vec<auto_search::SearchTarget>,
     allow_batch: bool,
     series_id: Option<i64>,
+    asked: nyaa::Asked,
 ) -> Result<auto_search::AutoSearchReport, (axum::http::StatusCode, String)> {
     run_auto_search_targets_with_upgrades(
         state,
@@ -159,6 +163,7 @@ pub async fn run_auto_search_targets(
         allow_batch,
         series_id,
         UpgradeContext::default(),
+        asked,
     )
     .await
 }
@@ -315,6 +320,7 @@ async fn emit_auto_search_terminal(
 
 /// `by_anilist` says `request_id` is an AniList id (`?by=anilist`, see
 /// [`AutoSearchQuery::by`]); otherwise it is read internal-first.
+#[allow(clippy::too_many_arguments)]
 async fn run_auto_search_targets_with_upgrades(
     state: &AppState,
     request_id: i64,
@@ -323,6 +329,7 @@ async fn run_auto_search_targets_with_upgrades(
     allow_batch: bool,
     series_id: Option<i64>,
     upgrades: UpgradeContext,
+    asked: nyaa::Asked,
 ) -> Result<auto_search::AutoSearchReport, (axum::http::StatusCode, String)> {
     // Up-front configuration check — fail fast if NO client is
     // configured at all. The per-release dispatch below resolves the
@@ -518,6 +525,15 @@ async fn run_auto_search_targets_with_upgrades(
         )
         .await;
         let search_started = std::time::Instant::now();
+        // A person's search begins here: it passes only a Nyaa cooldown
+        // already running now, and the failure read below covers
+        // whatever throttle refuses it after that.
+        let asked = match asked {
+            nyaa::Asked::ByPerson { .. } => nyaa::Asked::ByPerson {
+                since: search_started,
+            },
+            nyaa::Asked::Automatically => nyaa::Asked::Automatically,
+        };
         let (best_pick, fuzzy_only) = auto_search::find_best_for_target_with_diag(
             &state.db,
             &detail,
@@ -528,6 +544,7 @@ async fn run_auto_search_targets_with_upgrades(
             &cfs,
             &state.indexers,
             Some(&memo),
+            asked,
         )
         .await;
         match best_pick {
@@ -1025,7 +1042,8 @@ async fn run_auto_search_targets_with_upgrades(
                 // release": say which, here and in the log. The
                 // collectors drop failed queries, and an outage or a
                 // rate limit used to read exactly like an empty Nyaa.
-                let nyaa_failure = crate::services::nyaa::search_failure_since(search_started);
+                let nyaa_failure =
+                    crate::services::nyaa::search_failure_since_for(search_started, asked);
                 if let Some(error) = &nyaa_failure
                     && logger::first_in_window(
                         "auto-search-nyaa-failed",
@@ -1292,6 +1310,8 @@ pub async fn auto_search_series(
             true,
             series_id_for_grab,
             upgrades,
+            // Series-wide: it waits out a Nyaa cooldown.
+            nyaa::Asked::Automatically,
         )
         .await;
         emit_auto_search_terminal(&result).await;
@@ -1391,6 +1411,9 @@ pub async fn auto_search_episode(
             false,
             series_id_for_grab,
             UpgradeContext::default(),
+            // One episode's button: a person waits on it, so it goes
+            // out during a Nyaa cooldown.
+            nyaa::Asked::by_person(),
         )
         .await;
         emit_auto_search_terminal(&result).await;

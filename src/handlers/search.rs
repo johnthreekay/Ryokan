@@ -795,7 +795,15 @@ pub async fn search_page(
     )
     .await;
 
-    let outcome = match nyaa::search_ordered(&opts, req.page, req.sort.order(req.ascending)).await {
+    // A person waits on this page: it goes out during a Nyaa cooldown.
+    let outcome = match nyaa::search_ordered(
+        &opts,
+        req.page,
+        req.sort.order(req.ascending),
+        nyaa::Asked::by_person(),
+    )
+    .await
+    {
         Ok(mut response) => {
             logger::debug(
                 &state.db,
@@ -888,7 +896,7 @@ pub async fn search_page_api(
     .await;
 
     // Nyaa's failure, not Ryokan's: 502, like the other upstream errors.
-    let mut response = nyaa::search(&opts, params.p)
+    let mut response = nyaa::search(&opts, params.p, nyaa::Asked::by_person())
         .await
         .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
 

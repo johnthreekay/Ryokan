@@ -82,6 +82,16 @@ If one is right, open the series page, click **Edit** in the toolbar, add that n
 
 When the toast says releases "came from a group the group filter leaves out", their groups aren't on your list. Check **Only grab from groups** on the series page (click **Edit** in the toolbar), or **Preferred groups** and **Only grab from preferred groups** under Settings → Quality & Releases. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
 
+### Nyaa is limiting Ryokan
+
+When Nyaa says Ryokan is sending too many requests, or that it's too busy, Ryokan's automatic searches, and the larger searches you start yourself, leave Nyaa alone for a while. That's as long as Nyaa asks for, or a minute when it doesn't say, and longer each time it happens again, up to 15 minutes. While they wait, **Search monitored episodes** says Nyaa is cooling down and when searches resume. The others find nothing until then.
+
+Searches across a whole series or page wait, even when you start them: the daily upgrade search, searching when you add a series, requests from Seerr, **Search monitored episodes**, the magnifier on a season's header (**Grab the best batch**), and **Search all** and **Auto search** on the Wanted page.
+
+Searches for one episode, or for a list you pick from, still go through: the Search page, **Interactive search**, **Auto search** on a single episode, and the search for a replacement after **Mark failed**. If Nyaa turns one of them away too, the larger searches wait a bit longer.
+
+You don't need to do anything. Automatic searches pick up again on their own. If it keeps happening, check whether something else on your network searches Nyaa a lot, such as a second Ryokan or another app pointed at Nyaa.
+
 ### An adult title finds nothing
 
 Nyaa keeps adult releases on sukebei, which Ryokan's built-in search doesn't cover. Add an indexer that carries them, such as sukebei through Prowlarr or Jackett.

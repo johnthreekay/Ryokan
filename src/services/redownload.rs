@@ -191,9 +191,16 @@ pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &s
                     Ok(Some(cached)) => auto_search::SearchTarget::for_episode(&cached.detail, ep),
                     _ => auto_search::SearchTarget::Episode(ep),
                 };
-                run_auto_search_targets(&state, series_id, vec![target], false, Some(series_id))
-                    .await
-                    .map(|r| r.grabbed.len())
+                run_auto_search_targets(
+                    &state,
+                    series_id,
+                    vec![target],
+                    false,
+                    Some(series_id),
+                    crate::services::nyaa::Asked::Automatically,
+                )
+                .await
+                .map(|r| r.grabbed.len())
             }
             None => auto_search_series(
                 axum::extract::State(state.clone()),

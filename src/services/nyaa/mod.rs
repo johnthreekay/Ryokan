@@ -346,8 +346,17 @@ impl ListingOrder {
 /// (`Err(_) => continue`), so a caller left with nothing asks
 /// [`search_failure_since`] whether that was "no release" or "Nyaa did
 /// not answer". Never cleared: a reader compares the time.
-static LAST_SEARCH_FAILURE: LazyLock<std::sync::Mutex<Option<(std::time::Instant, String)>>> =
-    LazyLock::new(|| std::sync::Mutex::new(None));
+static LAST_SEARCH_FAILURE: LazyLock<std::sync::Mutex<LastFailures>> =
+    LazyLock::new(Default::default);
+
+#[derive(Default)]
+struct LastFailures {
+    /// Any search's, a refusal by the [`COOLDOWN`] included.
+    any: Option<(std::time::Instant, String)>,
+    /// A search Nyaa was sent: what a person's search reads
+    /// ([`search_failure_since_for`]).
+    sent: Option<(std::time::Instant, String)>,
+}
 
 /// The error of a Nyaa search that failed at or after `since`, when
 /// there was one. Process-wide, so a search another request started in
@@ -355,18 +364,38 @@ static LAST_SEARCH_FAILURE: LazyLock<std::sync::Mutex<Option<(std::time::Instant
 /// empty result, and with Nyaa failing next door "could not be
 /// searched" is the truer account of an empty list.
 pub fn search_failure_since(since: std::time::Instant) -> Option<String> {
-    LAST_SEARCH_FAILURE
-        .lock()
-        .unwrap()
+    search_failure_since_for(since, Asked::Automatically)
+}
+
+/// [`search_failure_since`] for a search `asked` as given. A person's
+/// search goes out during a cooldown, so the automatic searches the
+/// cooldown refused beside it did not fail it: it reads only searches
+/// Nyaa was sent. Its own queries refused by a throttle that came back
+/// while it ran still count, through that throttle.
+pub fn search_failure_since_for(since: std::time::Instant, asked: Asked) -> Option<String> {
+    let last = LAST_SEARCH_FAILURE.lock().unwrap();
+    let record = match asked {
+        Asked::Automatically => &last.any,
+        Asked::ByPerson { .. } => &last.sent,
+    };
+    record
         .as_ref()
         .filter(|(at, _)| *at >= since)
         .map(|(_, error)| error.clone())
 }
 
-/// A Nyaa that answered 429 or 503: searches are not sent to it until
-/// `until`. One value, replaced by the next throttle and cleared by the
-/// next 2xx from the same address. Against a fake Nyaa answering 429,
-/// one upgrade sweep sent 10,492 searches in 34 s before this existed.
+/// A Nyaa that answered 429 or 503: automatic searches are not sent to
+/// it until `until` ([`Asked`]). One value, replaced by the next
+/// throttle and cleared by the first 2xx from the same address once it
+/// has run out. Against a fake Nyaa answering 429, one upgrade sweep
+/// sent 10,492 searches in 34 s before this existed.
+/// Test seam: end any running cooldown, so a test that throttled a pooled
+/// wiremock address does not leave the next test that draws it refused.
+#[cfg(any(test, feature = "test-support"))]
+pub fn end_cooldown_for_tests() {
+    *COOLDOWN.lock().unwrap() = None;
+}
+
 static COOLDOWN: LazyLock<std::sync::Mutex<Option<Cooldown>>> =
     LazyLock::new(|| std::sync::Mutex::new(None));
 
@@ -374,6 +403,8 @@ struct Cooldown {
     /// The Nyaa address that throttled ([`nyaa_base`]): a wiremock
     /// Nyaa in one test does not cool down another test's.
     base: String,
+    /// When the throttle that started it came back.
+    started: std::time::Instant,
     until: std::time::Instant,
     /// Throttles in a row (no 2xx between them), for the doubling.
     streak: u32,
@@ -392,30 +423,63 @@ fn cooldown_length(streak: u32, retry_after: Option<Duration>) -> Duration {
         .clamp(Duration::from_secs(1), COOLDOWN_MAX)
 }
 
-/// Start (or keep) the cooldown on `base` after a throttle at `now`. A
-/// throttle that lands while one already runs was sent before it began
-/// (two searches run at once), so it neither restarts nor doubles it.
-fn note_throttle(base: &str, status: u16, retry_after: Option<Duration>, now: std::time::Instant) {
+/// Start (or extend) the cooldown on `base` after a throttle of a
+/// search asked for at `asked_at`.
+fn note_throttle(
+    base: &str,
+    status: u16,
+    retry_after: Option<Duration>,
+    asked_at: std::time::Instant,
+) {
     let mut cooldown = COOLDOWN.lock().unwrap();
-    let streak = match cooldown.as_ref() {
-        Some(c) if c.base == base && now < c.until => return,
-        Some(c) if c.base == base => c.streak.saturating_add(1),
-        _ => 1,
+    // Read with the lock held: a search that passed the check before
+    // this throttle took the lock was asked for before it began.
+    let now = std::time::Instant::now();
+    throttle(&mut cooldown, base, status, retry_after, asked_at, now);
+}
+
+/// [`note_throttle`] at `now`. A search asked for before the running
+/// cooldown began (two searches at once) is the throttle it already
+/// counts, so it neither restarts nor doubles it. One asked for during
+/// it (a person's, [`Asked::ByPerson`]) is a new throttle: the streak
+/// doubles, and the cooldown never ends sooner than it would have.
+fn throttle(
+    cooldown: &mut Option<Cooldown>,
+    base: &str,
+    status: u16,
+    retry_after: Option<Duration>,
+    asked_at: std::time::Instant,
+    now: std::time::Instant,
+) {
+    let (streak, at_least) = match cooldown.as_ref() {
+        Some(c) if c.base == base && now < c.until && asked_at < c.started => return,
+        Some(c) if c.base == base => (c.streak.saturating_add(1), Some(c.until)),
+        _ => (1, None),
     };
+    let until = now + cooldown_length(streak, retry_after);
     *cooldown = Some(Cooldown {
         base: base.to_string(),
-        until: now + cooldown_length(streak, retry_after),
+        started: now,
+        until: at_least.map_or(until, |earlier| until.max(earlier)),
         streak,
         status,
     });
 }
 
-/// The error a search refused by a running cooldown on `base` returns.
-fn cooldown_error(base: &str, now: std::time::Instant) -> Option<String> {
+/// The error a search `asked` as given gets from a running cooldown on
+/// `base`, when the cooldown refuses it. A person's search is refused
+/// only by a throttle that came back while it ran (a cooldown started
+/// at or after its `since`), so it counts as one throttle at most.
+fn cooldown_error(base: &str, now: std::time::Instant, asked: Asked) -> Option<String> {
     let cooldown = COOLDOWN.lock().unwrap();
-    let c = cooldown
-        .as_ref()
-        .filter(|c| c.base == base && now < c.until)?;
+    let c = cooldown.as_ref().filter(|c| {
+        c.base == base
+            && now < c.until
+            && match asked {
+                Asked::Automatically => true,
+                Asked::ByPerson { since } => c.started >= since,
+            }
+    })?;
     Some(format!(
         "Nyaa cooling down after HTTP {}, searches resume in {} s",
         c.status,
@@ -423,10 +487,42 @@ fn cooldown_error(base: &str, now: std::time::Instant) -> Option<String> {
     ))
 }
 
-/// The error every search gets while a throttle holds Nyaa back, or
-/// `None`. The upgrade sweep reads it before each target.
+/// The error every automatic search gets while a throttle holds Nyaa
+/// back, or `None`. The upgrade sweep reads it before each target.
 pub fn cooling_down() -> Option<String> {
-    cooldown_error(&nyaa_base(), std::time::Instant::now())
+    cooldown_error(
+        &nyaa_base(),
+        std::time::Instant::now(),
+        Asked::Automatically,
+    )
+}
+
+/// Who a search is for, which decides whether it waits out the
+/// [`COOLDOWN`]. Either one's own 429 or 503 starts or extends it, so
+/// the automatic searches back off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// A search a person started and waits on, begun at `since`
+    /// ([`Asked::by_person`]): the Search page, the interactive
+    /// searches (an episode's, a batch's, the Wanted page's episode
+    /// set), one episode's auto-search button and Mark failed's
+    /// replacement search. Sent while a cooldown that was running when
+    /// it began holds; refused once a throttle comes back while it runs.
+    ByPerson { since: std::time::Instant },
+    /// Every other search: the upgrade sweep, auto-grab on add, the
+    /// shims' queued searches, Wanted's Search all, series-wide and
+    /// batch searches, the re-search after a failed download. Refused
+    /// while Nyaa cools down, with the cooldown's error.
+    Automatically,
+}
+
+impl Asked {
+    /// A person's search beginning now.
+    pub fn by_person() -> Asked {
+        Asked::ByPerson {
+            since: std::time::Instant::now(),
+        }
+    }
 }
 
 /// The form of a results page a search reads.
@@ -442,21 +538,27 @@ enum PageForm {
 }
 
 /// Search Nyaa by scraping the HTML results page: the newest results,
-/// best score first.
-pub async fn search(opts: &SearchOptions, page: i32) -> Result<SearchResponse, String> {
-    search_ordered(opts, page, ListingOrder::BEST_SCORE).await
+/// best score first. The Search page and the interactive searches read
+/// it: Nyaa's edge may serve the RSS form up to 5 minutes old.
+pub async fn search(
+    opts: &SearchOptions,
+    page: i32,
+    asked: Asked,
+) -> Result<SearchResponse, String> {
+    search_ordered(opts, page, ListingOrder::BEST_SCORE, asked).await
 }
 
 /// [`search`]'s first page, read from Nyaa's RSS form of the same
-/// search. The automatic and interactive searches use it: they read
-/// page 1 only and never the total.
-pub async fn search_rss(opts: &SearchOptions) -> Result<SearchResponse, String> {
+/// search. The automatic searches use it: they read page 1 only and
+/// never the total.
+pub async fn search_rss(opts: &SearchOptions, asked: Asked) -> Result<SearchResponse, String> {
     search_at(
         &nyaa_base(),
         opts,
         1,
         ListingOrder::BEST_SCORE,
         PageForm::Rss,
+        asked,
     )
     .await
 }
@@ -466,8 +568,9 @@ pub async fn search_ordered(
     opts: &SearchOptions,
     page: i32,
     order: ListingOrder,
+    asked: Asked,
 ) -> Result<SearchResponse, String> {
-    search_at(&nyaa_base(), opts, page, order, PageForm::Html).await
+    search_at(&nyaa_base(), opts, page, order, PageForm::Html, asked).await
 }
 
 async fn search_at(
@@ -476,12 +579,37 @@ async fn search_at(
     page: i32,
     order: ListingOrder,
     form: PageForm,
+    asked: Asked,
 ) -> Result<SearchResponse, String> {
-    let outcome = search_inner(base, opts, page, order, form).await;
-    if let Err(error) = &outcome {
-        *LAST_SEARCH_FAILURE.lock().unwrap() = Some((std::time::Instant::now(), error.clone()));
+    search_inner(base, opts, page, order, form, asked)
+        .await
+        .map_err(|failure| {
+            let at = std::time::Instant::now();
+            let mut last = LAST_SEARCH_FAILURE.lock().unwrap();
+            let error = match failure {
+                Failure::Refused(error) => error,
+                Failure::Sent(error) => {
+                    last.sent = Some((at, error.clone()));
+                    error
+                }
+            };
+            last.any = Some((at, error.clone()));
+            error
+        })
+}
+
+/// Why [`search_inner`] has no page.
+enum Failure {
+    /// The [`COOLDOWN`] held the search back: Nyaa was not sent it.
+    Refused(String),
+    /// Sent, and Nyaa did not answer with a page.
+    Sent(String),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Failure::Sent(error)
     }
-    outcome
 }
 
 /// The search a query amounts to at Nyaa: sanitized as [`search`] sends
@@ -554,7 +682,8 @@ async fn search_inner(
     page: i32,
     order: ListingOrder,
     form: PageForm,
-) -> Result<SearchResponse, String> {
+    asked: Asked,
+) -> Result<SearchResponse, Failure> {
     let url = match form {
         PageForm::Html => search_url(base, opts, page, order),
         PageForm::Rss => rss_search_url(base, opts, order),
@@ -564,10 +693,12 @@ async fn search_inner(
         .acquire()
         .await
         .expect("nyaa semaphore should never be closed");
-    // Asked with the permit held, so a search queued behind the one
-    // that was throttled is refused too.
-    if let Some(error) = cooldown_error(base, std::time::Instant::now()) {
-        return Err(error);
+    // Checked with the permit held, so an automatic search queued behind
+    // the one that was throttled is refused too. A person's goes out
+    // unless the throttle came back while it ran.
+    let asked_at = std::time::Instant::now();
+    if let Some(error) = cooldown_error(base, asked_at, asked) {
+        return Err(Failure::Refused(error));
     }
     let resp = HTTP_CLIENT
         .get(&url)
@@ -587,20 +718,21 @@ async fn search_inner(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        note_throttle(
-            base,
-            status.as_u16(),
-            retry_after,
-            std::time::Instant::now(),
-        );
+        note_throttle(base, status.as_u16(), retry_after, asked_at);
     }
     if !status.is_success() {
-        return Err(format!("Nyaa request failed: HTTP {status}"));
+        return Err(Failure::Sent(format!("Nyaa request failed: HTTP {status}")));
     }
-    // Nyaa answers again: the next throttle starts from 60 s.
+    // Nyaa answers again after the cooldown: the next throttle starts
+    // from 60 s. An answer while it runs (a person's search, or one sent
+    // before it began) leaves it to run, Retry-After and streak kept.
     {
         let mut cooldown = COOLDOWN.lock().unwrap();
-        if cooldown.as_ref().is_some_and(|c| c.base == base) {
+        let now = std::time::Instant::now();
+        if cooldown
+            .as_ref()
+            .is_some_and(|c| c.base == base && now >= c.until)
+        {
             *cooldown = None;
         }
     }
@@ -884,6 +1016,15 @@ mod cooldown_tests {
     /// take turns with it.
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// A turn with the cooldown, starting with none. wiremock pools its
+    /// servers, so under plain `cargo test` a test could get the address
+    /// the one before it throttled, and its streak.
+    async fn turn() -> tokio::sync::MutexGuard<'static, ()> {
+        let turn = SERIAL.lock().await;
+        *COOLDOWN.lock().unwrap() = None;
+        turn
+    }
+
     const EMPTY_PAGE: &str =
         r#"<html><body><table class="torrent-list"><tbody></tbody></table></body></html>"#;
 
@@ -895,7 +1036,19 @@ mod cooldown_tests {
     }
 
     async fn search_once(base: &str) -> Result<SearchResponse, String> {
-        search_at(base, &opts(), 1, ListingOrder::BEST_SCORE, PageForm::Html).await
+        search_as(base, Asked::Automatically).await
+    }
+
+    async fn search_as(base: &str, asked: Asked) -> Result<SearchResponse, String> {
+        search_at(
+            base,
+            &opts(),
+            1,
+            ListingOrder::BEST_SCORE,
+            PageForm::Html,
+            asked,
+        )
+        .await
     }
 
     /// The clock seam: the cooldown on `base` runs out now, as if its
@@ -920,7 +1073,7 @@ mod cooldown_tests {
 
     #[tokio::test]
     async fn a_throttled_nyaa_is_not_asked_again_while_it_cools_down() {
-        let _serial = SERIAL.lock().await;
+        let _turn = turn().await;
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/"))
@@ -936,30 +1089,156 @@ mod cooldown_tests {
         let started = std::time::Instant::now();
         for form in [PageForm::Html, PageForm::Rss, PageForm::Html] {
             // The RSS form of a search waits out the same cooldown.
-            let err = search_at(&base, &opts(), 1, ListingOrder::BEST_SCORE, form)
-                .await
-                .unwrap_err();
+            let err = search_at(
+                &base,
+                &opts(),
+                1,
+                ListingOrder::BEST_SCORE,
+                form,
+                Asked::Automatically,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 err.starts_with("Nyaa cooling down after HTTP 429, searches resume in "),
                 "{err}"
             );
         }
-        // On record like any failure: the interactive and auto-search
-        // reports still say Nyaa could not be searched.
+        // On record like any failure: the auto-search reports still say
+        // Nyaa could not be searched.
         assert!(
             search_failure_since(started).is_some_and(|e| e.starts_with("Nyaa cooling down")),
             "{:?}",
             search_failure_since(started)
         );
         // Another Nyaa address is not cooled down by this one.
-        assert!(cooldown_error("http://127.0.0.1:9", std::time::Instant::now()).is_none());
+        assert!(
+            cooldown_error(
+                "http://127.0.0.1:9",
+                std::time::Instant::now(),
+                Asked::Automatically
+            )
+            .is_none()
+        );
         run_out(&base);
         server.verify().await;
     }
 
+    /// The owner's rule: a search a person waits on goes out while Nyaa
+    /// cools down, and an automatic one waits. A person's search counts
+    /// as one new throttle at most: once a throttle comes back while it
+    /// runs, the rest of its queries are refused too. Its answer leaves
+    /// the cooldown running.
+    #[tokio::test]
+    async fn a_persons_search_goes_out_during_a_cooldown_and_an_automatic_one_waits() {
+        let _turn = turn().await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(EMPTY_PAGE))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base = server.uri();
+
+        search_once(&base).await.unwrap_err();
+        let first = left(&base).expect("a 429 starts a cooldown");
+
+        // Sent, and throttled again: a new throttle, so the wait doubles.
+        let person = Asked::by_person();
+        let err = search_as(&base, person).await.unwrap_err();
+        assert!(err.starts_with("Nyaa request failed: HTTP 429"), "{err}");
+        let second = left(&base).expect("still cooling down");
+        assert!(
+            second > first + Duration::from_secs(30),
+            "{first:?}, then {second:?}"
+        );
+
+        // The same search's next query is not sent: its throttle came
+        // back while it ran, and it is not counted again.
+        let err = search_as(&base, person).await.unwrap_err();
+        assert!(err.starts_with("Nyaa cooling down after HTTP 429"), "{err}");
+        assert!(left(&base).is_some_and(|now| now <= second));
+        // That search still reads its own failure, not the refusal.
+        let Asked::ByPerson { since } = person else {
+            unreachable!()
+        };
+        assert!(
+            search_failure_since_for(since, person)
+                .is_some_and(|e| e.starts_with("Nyaa request failed: HTTP 429")),
+        );
+
+        // Not sent, and on record for the automatic searches only.
+        let refused_at = std::time::Instant::now();
+        let err = search_as(&base, Asked::Automatically).await.unwrap_err();
+        assert!(err.starts_with("Nyaa cooling down after HTTP 429"), "{err}");
+        assert!(search_failure_since(refused_at).is_some());
+        assert_eq!(
+            search_failure_since_for(refused_at, Asked::by_person()),
+            None
+        );
+
+        // Answered: a person's search sent now gets its page, and the
+        // cooldown runs on for the automatic searches.
+        search_as(&base, Asked::by_person())
+            .await
+            .expect("Nyaa answers a person's search");
+        assert!(left(&base).is_some_and(|now| now > first));
+        // A pooled wiremock address goes to the next test: leave no
+        // cooldown on it.
+        run_out(&base);
+        server.verify().await;
+    }
+
+    /// A throttle on a search asked for before the running cooldown
+    /// began is the throttle it already counts.
+    #[test]
+    fn a_throttle_on_a_search_sent_before_the_cooldown_does_not_count_again() {
+        let t0 = std::time::Instant::now();
+        let second = Duration::from_secs(1);
+        let mut cooldown = None;
+        throttle(&mut cooldown, "nyaa", 429, None, t0, t0 + second);
+        throttle(&mut cooldown, "nyaa", 503, None, t0, t0 + 2 * second);
+        let c = cooldown.expect("a cooldown");
+        assert_eq!(c.streak, 1);
+        assert_eq!(c.status, 429);
+        assert_eq!(c.started, t0 + second);
+        assert_eq!(c.until, t0 + second + COOLDOWN_FIRST);
+    }
+
+    /// A person's throttle during a cooldown never shortens it, even
+    /// when Nyaa's Retry-After asks for less than what is left.
+    #[test]
+    fn a_short_retry_after_does_not_shorten_a_running_cooldown() {
+        let t0 = std::time::Instant::now();
+        let second = Duration::from_secs(1);
+        let mut cooldown = None;
+        throttle(&mut cooldown, "nyaa", 429, None, t0, t0);
+        throttle(
+            &mut cooldown,
+            "nyaa",
+            429,
+            Some(5 * second),
+            t0 + 3 * second,
+            t0 + 4 * second,
+        );
+        let c = cooldown.expect("a cooldown");
+        assert_eq!(c.streak, 2);
+        assert!(
+            c.until - (t0 + 4 * second) > 50 * second,
+            "{:?}",
+            c.until - t0
+        );
+    }
+
     #[tokio::test]
     async fn throttles_in_a_row_double_the_wait_and_an_answer_resets_it() {
-        let _serial = SERIAL.lock().await;
+        let _turn = turn().await;
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(503))
@@ -1015,7 +1294,7 @@ mod cooldown_tests {
 
     #[tokio::test]
     async fn retry_after_sets_the_wait() {
-        let _serial = SERIAL.lock().await;
+        let _turn = turn().await;
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "5"))

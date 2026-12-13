@@ -475,6 +475,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 &cfs,
                 &state.indexers,
                 Some(&memo),
+                crate::services::nyaa::Asked::Automatically,
             )
             .await;
 

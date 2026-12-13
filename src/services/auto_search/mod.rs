@@ -411,6 +411,7 @@ async fn find_all_for_target_with_probes(
         numbering: series_ctx.numbering,
         categories: &categories,
         indexers: indexer_slice,
+        asked: nyaa::Asked::by_person(),
     };
 
     // Interactive search: allow batch results so user can see & pick them,
@@ -615,6 +616,9 @@ async fn find_all_for_target_with_probes(
 
 /// `memo`: the series' [`SearchMemo`] when the caller searches several
 /// targets of one series (the upgrade sweep, the auto-search handler).
+/// `asked`: whether a person waits on the search (one episode's
+/// auto-search button, Mark failed's replacement search), which sends it
+/// to Nyaa during a cooldown that was running when it began.
 #[allow(clippy::too_many_arguments)]
 pub async fn find_best_for_target(
     db: &SqlitePool,
@@ -626,6 +630,7 @@ pub async fn find_best_for_target(
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
     memo: Option<&SearchMemo>,
+    asked: nyaa::Asked,
 ) -> Option<SearchResult> {
     find_best_for_target_with_diag(
         db,
@@ -637,6 +642,7 @@ pub async fn find_best_for_target(
         cfs,
         indexers_cache,
         memo,
+        asked,
     )
     .await
     .0
@@ -655,6 +661,7 @@ pub async fn find_best_for_target_with_diag(
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
     memo: Option<&SearchMemo>,
+    asked: nyaa::Asked,
 ) -> (Option<SearchResult>, GateDiagnostics) {
     let (scored, fuzzy_only) = collect_scored_for_target(
         db,
@@ -666,6 +673,7 @@ pub async fn find_best_for_target_with_diag(
         cfs,
         indexers_cache,
         memo,
+        asked,
     )
     .await;
     (scored.into_iter().next(), fuzzy_only)
@@ -876,6 +884,9 @@ pub async fn find_best_batch_for_target_with_diag(
 /// SeaDex pick, as before); the interactive list also takes fuzzy title
 /// matches and unnumbered packs (`ParsedTitle::is_unnumbered_pack_for`),
 /// whose files the user sees in the picker before anything is grabbed.
+/// The interactive list is a person's search (`nyaa::Asked::by_person`)
+/// and reads Nyaa's HTML page; the automatic grab reads the RSS form and
+/// waits out a Nyaa cooldown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchList {
     AutoGrab,
@@ -1014,6 +1025,11 @@ pub async fn collect_scored_batches_for_target_with_diag(
                 .alternate_titles
                 .iter()
                 .any(|t| native_script_query(t)),
+        asked: match list {
+            BatchList::AutoGrab => nyaa::Asked::Automatically,
+            BatchList::Interactive => nyaa::Asked::by_person(),
+        },
+        nyaa_rss: list == BatchList::AutoGrab,
     };
 
     // Standard query sweep — picks up any batches that happen to surface
@@ -1248,6 +1264,7 @@ async fn collect_scored_for_target(
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
     memo: Option<&SearchMemo>,
+    asked: nyaa::Asked,
 ) -> (Vec<SearchResult>, GateDiagnostics) {
     let require_verbatim = true;
     let (aliases, canonical_aliases, variant_aliases) = collect_aliases_with_variants(detail);
@@ -1366,6 +1383,8 @@ async fn collect_scored_for_target(
                 .alternate_titles
                 .iter()
                 .any(|t| native_script_query(t)),
+        asked,
+        nyaa_rss: true,
     };
 
     // Phase 1: standard queries (primary aliases + episode variants).
@@ -1780,6 +1799,16 @@ struct AutoQueryCtx<'a> {
     /// is in such a script (the user asked for that name); false for the
     /// interactive batch list, which sends every query.
     skip_native_script: bool,
+    /// Whether a person waits on the Nyaa searches (the interactive
+    /// batch list, one episode's auto-search button, Mark failed's
+    /// replacement search), which go out during a Nyaa cooldown that
+    /// was running when they began, or not.
+    asked: nyaa::Asked,
+    /// Read Nyaa's RSS form of page 1 (about half the bytes) instead of
+    /// the HTML page. True on the automatic paths; the interactive batch
+    /// list reads the HTML page, the newest listing (Nyaa's edge may
+    /// serve the RSS form up to 5 minutes old).
+    nyaa_rss: bool,
 }
 
 /// Same idea, but for the interactive-search helper which has a
@@ -1828,6 +1857,10 @@ struct InteractiveQueryCtx<'a> {
     prefer_revisions: bool,
     /// #30 / #303 — see `AutoQueryCtx::numbering`.
     numbering: Numbering,
+    /// A person's search (`nyaa::Asked::by_person`), begun when the
+    /// entry point built this context: its Nyaa searches go out during
+    /// a cooldown that was already running then.
+    asked: nyaa::Asked,
 }
 
 /// The raw answers of one series' BD probe, shared by every target of
@@ -1866,7 +1899,12 @@ struct NyaaMemoKey {
 }
 
 impl SearchMemo {
-    async fn nyaa_search(&self, opts: &SearchOptions) -> Result<Vec<SearchResult>, String> {
+    /// The kept answer for `opts`, or `search`'s, kept when it worked.
+    async fn nyaa_search(
+        &self,
+        opts: &SearchOptions,
+        search: impl std::future::Future<Output = Result<Vec<SearchResult>, String>>,
+    ) -> Result<Vec<SearchResult>, String> {
         let key = NyaaMemoKey {
             category: opts.category.clone(),
             filter: opts.filter.clone(),
@@ -1880,7 +1918,7 @@ impl SearchMemo {
         if let Some(results) = self.nyaa.lock().unwrap().get(&key) {
             return Ok(results.clone());
         }
-        let results = nyaa::search_rss(opts).await?.results;
+        let results = search.await?;
         self.nyaa.lock().unwrap().insert(key, results.clone());
         Ok(results)
     }
@@ -2041,9 +2079,17 @@ async fn run_queries(
 
     let nyaa_half = stream::iter(opts_list)
         .map(|opts| async move {
+            let search = async {
+                let page = if ctx.nyaa_rss {
+                    nyaa::search_rss(&opts, ctx.asked).await
+                } else {
+                    nyaa::search(&opts, 1, ctx.asked).await
+                };
+                page.map(|r| r.results)
+            };
             match ctx.memo {
-                Some(memo) => memo.nyaa_search(&opts).await,
-                None => nyaa::search_rss(&opts).await.map(|r| r.results),
+                Some(memo) => memo.nyaa_search(&opts, search).await,
+                None => search.await,
             }
         })
         .buffer_unordered(nyaa::NYAA_BUFFER)
@@ -2247,8 +2293,10 @@ async fn run_queries_interactive(
         })
         .collect();
 
+    // A person waits on these: the HTML page, Nyaa's newest listing,
+    // sent even while Nyaa cools down.
     let nyaa_half = stream::iter(opts_list)
-        .map(|opts| async move { nyaa::search_rss(&opts).await })
+        .map(|opts| async move { nyaa::search(&opts, 1, ctx.asked).await })
         .buffer_unordered(nyaa::NYAA_BUFFER)
         .collect::<Vec<_>>();
 
@@ -3202,6 +3250,7 @@ mod tests {
             numbering: Numbering::relative(),
             categories: &categories,
             indexers: &[],
+            asked: nyaa::Asked::by_person(),
         };
 
         let mut seen: HashSet<String> = HashSet::new();
@@ -3285,6 +3334,7 @@ mod tests {
             numbering: Numbering::relative(),
             categories: &categories,
             indexers: &[],
+            asked: nyaa::Asked::by_person(),
         };
 
         let mut seen: HashSet<String> = HashSet::new();
@@ -4590,6 +4640,7 @@ mod tests {
             categories: &categories,
             indexers: &[],
             indexer_categories: &[],
+            asked: nyaa::Asked::by_person(),
         };
         let mut seen: HashSet<String> = HashSet::new();
         let mut candidates: Vec<SearchResult> = Vec::new();
