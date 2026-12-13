@@ -1420,6 +1420,54 @@ async fn migrate_indexes_series_mal_id_without_uniqueness() {
     assert!(!index_exists(&db, "idx_series_mal_id").await);
 }
 
+/// The franchise loader's two queries (`identify::load::fingerprint` and
+/// `relation_rows`, copied here) run per search target, RSS sync and
+/// misgrab verdict. Every step that touches a provider cache must go
+/// through an index: a bare table scan of `provider_metadata_cache` reads
+/// every multi-KB `detail_json` overflow chain.
+#[tokio::test]
+async fn identify_franchise_queries_do_not_scan_provider_caches() {
+    let db = fresh_migrated_pool().await;
+    let fingerprint = "SELECT \
+           (SELECT COUNT(*) FROM provider_relations_cache) AS rel_count, \
+           (SELECT COALESCE(MAX(cached_at), '') FROM provider_relations_cache) AS rel_at, \
+           (SELECT COUNT(*) FROM provider_metadata_cache) AS meta_count, \
+           (SELECT COALESCE(MAX(cached_at), '') FROM provider_metadata_cache) AS meta_at";
+    let relation_rows = "SELECT provider_id, related_provider_id, related_mal_id, relation_type, \
+             title_romaji, title_english, title_native, format, episodes, season_year \
+             FROM provider_relations_cache \
+             WHERE media_type IN ('ANIME', '') \
+               AND (provider_id IN (?,?) OR related_provider_id IN (?,?))";
+    for (name, sql) in [
+        ("fingerprint", fingerprint),
+        ("relation_rows", relation_rows),
+    ] {
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(explain));
+        if name == "relation_rows" {
+            for id in [1_i64, 2, 1, 2] {
+                query = query.bind(id);
+            }
+        }
+        let plan: Vec<String> = query
+            .fetch_all(&db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        for step in &plan {
+            if step.contains("provider_metadata_cache") || step.contains("provider_relations_cache")
+            {
+                assert!(
+                    step.contains(" USING "),
+                    "{name} reads a provider cache without an index: {step:?} in {plan:?}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn episode_grab_history_gains_match_provenance_columns() {
     let db = fresh_migrated_pool().await;

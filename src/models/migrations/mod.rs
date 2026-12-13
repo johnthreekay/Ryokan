@@ -504,6 +504,14 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
+    // `identify::load::fingerprint` reads COUNT(*) and MAX(cached_at) of
+    // both provider caches on every franchise load. `cached_at` sits after
+    // the multi-KB `detail_json`, so without an index MAX walks every
+    // overflow chain.
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_provider_metadata_cache_cached_at ON provider_metadata_cache (cached_at)")
+        .execute(db)
+        .await?;
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS provider_relations_cache (
@@ -527,6 +535,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(db)
     .await?;
+
+    // The fingerprint's MAX(cached_at), and the franchise walk's
+    // `related_provider_id IN (...)` (incoming edges), seek instead of scan.
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_provider_relations_cache_cached_at ON provider_relations_cache (cached_at)")
+        .execute(db)
+        .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_provider_relations_cache_related ON provider_relations_cache (related_provider_id)")
+        .execute(db)
+        .await?;
 
     sqlx::query(
         r#"
