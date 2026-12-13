@@ -11,8 +11,19 @@
 // 100 ms on One Piece. The markup the page's script writes has to be
 // the markup series.html renders, or the first refresh after a load
 // rewrites the rows that differ.
+//
+// The table carries `hx-ignore`, and a listener in base.html's head
+// keeps htmx's processing walk out of it (One Piece: 15 ms of a load),
+// on a full load and on a boosted one.
 
-import { test, expect, assertHtmxHandledInPlace, assertDomContains } from './harness.js';
+import {
+  test,
+  expect,
+  assertHtmxHandledInPlace,
+  assertDomContains,
+  clickSidebarLink,
+  waitForPath,
+} from './harness.js';
 
 // The page's own script errors (a real page, not a fixture: nothing
 // installs `__ryokanFixtureErrors` on it).
@@ -169,5 +180,72 @@ test('forced_refresh_writes_only_what_changed', async ({ app, page }) => {
   await page.reload();
   await page.waitForLoadState('networkidle');
   expect(await page.evaluate(() => document.querySelector('.episode-table tbody').innerHTML)).toBe(live);
+  expect(errors, 'the page threw').toEqual([]);
+});
+
+test('episode_table_is_left_out_of_htmx_processing', async ({ app, page }) => {
+  const errors = collectErrors(page);
+  const seriesId = await app.seed('episode_series', { anilist_id: 7103, title: 'Pruned Rows', episodes: 3 });
+  // Every element htmx's processing walk starts from: the context of
+  // its `hx-on` XPath, which visits each element under it.
+  await page.addInitScript(() => {
+    window.__htmxWalked = [];
+    const evaluate = XPathExpression.prototype.evaluate;
+    XPathExpression.prototype.evaluate = function (node, ...rest) {
+      window.__htmxWalked.push(node);
+      return evaluate.call(this, node, ...rest);
+    };
+  });
+
+  // What htmx sets up around the table is still set up: the top bar's
+  // search box, and the bookmark, which posts through `htmx.ajax`.
+  async function check(how) {
+    await expect(page.locator('.episode-table'), `${how}: the table is marked`).toHaveAttribute('hx-ignore', '');
+    await page.waitForFunction(() => !!(document.getElementById('topbar-search-input')._htmx || {}).initialized);
+    expect(
+      await page.evaluate(() => {
+        const table = document.querySelector('.episode-table');
+        return window.__htmxWalked.filter((n) => n.contains(table)).length;
+      }),
+      `${how}: no processing walk took in the table`,
+    ).toBe(0);
+
+    await page.fill('#topbar-search-input', 'Pruned');
+    await expect(
+      page.locator(`#topbar-search-results a[href="/series/${seriesId}"]`),
+      `${how}: the search box fetched its matches`,
+    ).toHaveCount(1);
+    await page.fill('#topbar-search-input', '');
+    await expect(page.locator('#topbar-search-results')).toBeEmpty();
+
+    const bookmark = page.locator('.episode-table tbody tr:nth-child(1) .ep-mon-btn');
+    const pressed = await bookmark.getAttribute('aria-pressed');
+    await bookmark.click();
+    await expect(bookmark, `${how}: the bookmark flipped`).toHaveAttribute(
+      'aria-pressed',
+      pressed === 'true' ? 'false' : 'true',
+    );
+  }
+
+  await page.goto(`/series/${seriesId}`);
+  await check('full load');
+
+  // Boosted links on the page still go by boost: the document, and this
+  // marker on its window, stay.
+  await page.evaluate(() => {
+    window.__sameDocument = true;
+  });
+  await clickSidebarLink(page, '/', '/');
+  expect(await page.evaluate(() => window.__sameDocument), 'the sidebar link went by boost').toBe(true);
+  await page.locator(`a.series-card[href="/series/${seriesId}"]`).click();
+  await waitForPath(page, `/series/${seriesId}`);
+  expect(await page.evaluate(() => window.__sameDocument), 'the library card went by boost').toBe(true);
+  await check('boosted load');
+
+  await clickSidebarLink(page, '/', '/');
+  expect(
+    await page.evaluate(() => window.__sameDocument),
+    'a link on the boosted series page went by boost',
+  ).toBe(true);
   expect(errors, 'the page threw').toEqual([]);
 });

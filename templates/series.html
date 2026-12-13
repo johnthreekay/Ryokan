@@ -344,7 +344,11 @@
             <p>No episode information available.</p>
         </div>
         {% else %}
-        <table class="episode-table">
+        {# `hx-ignore`: htmx's processing walk leaves out the table's
+           20,000 elements on One Piece (base.html's head listener). No
+           element in it may carry hx-* attributes: a row acts through
+           a delegated listener and `htmx.ajax`. #}
+        <table class="episode-table" hx-ignore>
             <thead>
                 <tr>
                     <th class="ep-col-monitor"><span class="visually-hidden">Monitored</span></th>
