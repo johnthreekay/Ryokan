@@ -4,8 +4,11 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex, RwLock};
 
+/// The zstd copy of the JSON: 1.7 MB against 9.4 MB, and it changes
+/// almost daily. `v3` is the schema `parse_bytes` reads (and saves the
+/// `latest` redirect).
 const MAPPINGS_URL_DEFAULT: &str =
-    "https://github.com/anibridge/anibridge-mappings/releases/latest/download/mappings.min.json";
+    "https://github.com/anibridge/anibridge-mappings/releases/download/v3/mappings.json.zst";
 
 /// Anibridge mappings download URL, with a `RYOKAN_ANIBRIDGE_MAPPINGS_URL`
 /// override the same shape as `RYOKAN_ANILIST_API_BASE` /
@@ -1039,6 +1042,41 @@ enum Download {
     Fresh(Box<MappingCache>),
 }
 
+const MAPPINGS_BODY_CAP: usize = 64 << 20;
+
+/// A zstd frame's first four bytes (`0xFD2FB528`, little-endian).
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+/// The JSON in a download: a zstd body decoded (`mappings.json.zst`),
+/// anything else as it came, so a URL override serving the plain JSON
+/// keeps working. Decoding stops with an error once the JSON passes
+/// `cap`; frames are read one after another, as `zstd -d` does.
+fn decode_mappings_body(body: Vec<u8>, cap: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if !body.starts_with(&ZSTD_MAGIC) {
+        return Ok(body);
+    }
+    let fail = |e: &dyn std::fmt::Display| format!("Failed to decode mappings (zstd): {e}");
+    let mut input = body.as_slice();
+    let mut json = Vec::new();
+    while !input.is_empty() {
+        let decoder = ruzstd::decoding::StreamingDecoder::new(&mut input).map_err(|e| fail(&e))?;
+        // The frame's stated size, when it has one, saves the regrowth.
+        json.reserve((decoder.decoder.content_size() as usize).min(cap - json.len()));
+        decoder
+            .take((cap + 1 - json.len()) as u64)
+            .read_to_end(&mut json)
+            .map_err(|e| fail(&e))?;
+        if json.len() > cap {
+            return Err(format!(
+                "Failed to decode mappings (zstd): over the {} MB cap",
+                cap >> 20
+            ));
+        }
+    }
+    Ok(json)
+}
+
 /// `tables_loaded`: the caller has tables in memory, so a 304 needs no
 /// parse of the disk copy (the boot refresh used to parse the same file
 /// a second time, doubling the startup peak).
@@ -1168,8 +1206,8 @@ async fn download_parse_and_persist(tables_loaded: bool) -> Result<Download, Str
             .map(str::to_string),
     };
 
-    // The mappings file is ~9 MB.
-    const MAPPINGS_BODY_CAP: usize = 64 << 20;
+    // The mappings file is ~9 MB, ~1.7 MB as zstd. The cap holds for
+    // the download and for the JSON decoded out of it.
     let bytes = crate::services::http_body::read_capped(resp, MAPPINGS_BODY_CAP)
         .await
         .map_err(|e| format!("Failed to read mappings response: {e}"))?;
@@ -1177,11 +1215,12 @@ async fn download_parse_and_persist(tables_loaded: bool) -> Result<Download, Str
     tracing::info!("Parsing anibridge mappings ({} bytes)...", bytes.len());
 
     let (bytes, parsed) = tokio::task::spawn_blocking(move || {
+        let bytes = decode_mappings_body(bytes, MAPPINGS_BODY_CAP)?;
         let parsed = parse_bytes(&bytes);
-        (bytes, parsed)
+        Ok::<_, String>((bytes, parsed))
     })
     .await
-    .map_err(|e| format!("Mappings parse join failed: {e}"))?;
+    .map_err(|e| format!("Mappings parse join failed: {e}"))??;
     let cache = parsed?;
 
     // Persist to disk so the next startup can skip the download.
@@ -2694,6 +2733,128 @@ mod tests {
             "the 304's validator is kept"
         );
         clear_cache_for_tests().await;
+    }
+
+    // ─── mappings.json.zst ──────────────────────────────────────────
+
+    fn zstd(json: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(json, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    /// A zstd frame of `blocks` RLE blocks, each 128 KiB of spaces in
+    /// four bytes, so a test can decode past the cap without sending it.
+    fn rle_zstd_frame(blocks: usize) -> Vec<u8> {
+        let mut frame = ZSTD_MAGIC.to_vec();
+        // No content size, checksum or dictionary; a 128 KiB window.
+        frame.extend_from_slice(&[0x00, 7 << 3]);
+        for i in 0..blocks {
+            // Last-block flag, type 1 (RLE), 128 KiB.
+            let header = u32::from(i + 1 == blocks) | (1 << 1) | ((128 << 10) << 3);
+            frame.extend_from_slice(&header.to_le_bytes()[..3]);
+            frame.push(b' ');
+        }
+        frame
+    }
+
+    #[tokio::test]
+    async fn a_zstd_download_is_decoded_and_its_json_kept_on_disk() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let json = serde_json::to_vec(&serde_json::json!({
+            "anilist:1234": {"mal:5678": {}, "tvdb_show:42:s1": {}, "tmdb_show:77:s1": {}},
+            "anilist:1235": {"mal:5679": {}, "tvdb_show:42:s2": {}, "tmdb_show:77:s2": {}},
+            "anilist:1236": {"mal:5680": {}, "tvdb_show:42:s3": {}, "tmdb_show:77:s3": {}},
+        }))
+        .unwrap();
+        let body = zstd(&json);
+        assert!(body.starts_with(&ZSTD_MAGIC) && body.len() < json.len());
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/mappings.min.json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"zst\"")
+                    .insert_header("Content-Type", "application/octet-stream")
+                    .set_body_bytes(body),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (_guard, _tmp) = anibridge_e2e_env(&server.uri()).await;
+        let _cache = TEST_CACHE_LOCK.lock().await;
+        clear_cache_for_tests().await;
+
+        assert!(reload().await, "a zstd body loads");
+        assert_eq!(lookup_anilist_by_mal(5679).await, Some(1235));
+        assert_eq!(lookup_by_tvdb(42, Some(3)).await.len(), 1);
+        assert_eq!(lookup_tmdb_seasons(77).await.len(), 3);
+        assert_eq!(
+            read_disk_cache_unconditional().as_deref(),
+            Some(&json[..]),
+            "the disk copy is the JSON, as before"
+        );
+        assert_eq!(
+            read_disk_cache_meta().unwrap().etag.as_deref(),
+            Some("\"zst\"")
+        );
+        clear_cache_for_tests().await;
+    }
+
+    #[tokio::test]
+    async fn a_zstd_body_past_the_cap_is_refused_and_the_tables_stay() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // 513 blocks of 128 KiB: 2 KB sent, 128 KiB past the cap decoded.
+        let body = rle_zstd_frame(MAPPINGS_BODY_CAP / (128 << 10) + 1);
+        assert!(body.len() < 4096);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/mappings.min.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&server)
+            .await;
+        let (_guard, _tmp) = anibridge_e2e_env(&server.uri()).await;
+        let _cache = TEST_CACHE_LOCK.lock().await;
+        seed_mal_to_anilist_for_tests(&[(5678, 1234)]).await;
+        let good = br#"{"anilist:1234":{"mal:5678":{}}}"#;
+        write_disk_cache(good).unwrap();
+
+        let err = download_parse_and_persist(true)
+            .await
+            .expect_err("past the cap");
+        assert!(err.contains("cap"), "{err}");
+        assert!(!reload().await, "the reload fails");
+        assert_eq!(lookup_anilist_by_mal(5678).await, Some(1234), "tables kept");
+        assert_eq!(
+            read_disk_cache_unconditional().as_deref(),
+            Some(&good[..]),
+            "the disk copy is untouched"
+        );
+        clear_cache_for_tests().await;
+    }
+
+    #[test]
+    fn zstd_decoding_stops_just_past_the_cap_and_reads_every_frame() {
+        let json = br#"{"anilist:1234":{"mal:5678":{}},"anilist:1235":{"mal:5679":{}}}"#;
+        let one = zstd(json);
+        assert_eq!(decode_mappings_body(one.clone(), json.len()).unwrap(), json);
+        let err = decode_mappings_body(one.clone(), json.len() - 1).unwrap_err();
+        assert!(err.contains("cap"), "{err}");
+
+        let two = [one.clone(), one].concat();
+        assert_eq!(
+            decode_mappings_body(two.clone(), 2 * json.len()).unwrap(),
+            [&json[..], &json[..]].concat()
+        );
+        assert!(decode_mappings_body(two, 2 * json.len() - 1).is_err());
+
+        // Not zstd: passed through as it came.
+        assert_eq!(decode_mappings_body(json.to_vec(), 1).unwrap(), json);
+        // A truncated frame is an error, not a short file.
+        let cut = zstd(json);
+        assert!(decode_mappings_body(cut[..cut.len() - 3].to_vec(), 1 << 20).is_err());
     }
 }
 

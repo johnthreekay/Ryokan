@@ -356,6 +356,12 @@ nix = { version = "0.32", features = ["fs", "hostname", "signal"] }
 # with the encoder sized to the body. Already built for tower-http's codecs.
 brotli = "9"
 
+# The anibridge mappings come as `mappings.json.zst` (1.7 MB, against
+# 9.4 MB for the plain JSON). Pure-Rust decoder; without the default
+# `hash` feature it adds no other crate (frame checksums go unchecked,
+# and the JSON parse is the check).
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+
 [dev-dependencies]
 # Used only by the env-gated live_smoke tests for the DownloadClient
 # impls — each smoke creates a synthetic multi-file .torrent in a
