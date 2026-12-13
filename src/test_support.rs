@@ -299,10 +299,12 @@ mod e2e {
         pub episode_number: i32,
     }
 
-    /// Fixture template — full HTML page with the htmx script tag
-    /// and the monitor-button partial rendered for the requested
-    /// series/episode. Reads the live `monitored` state from the DB
-    /// so the test asserts on real state, not a hardcoded literal.
+    /// Fixture template — full HTML page with the htmx script tag, a
+    /// one-row episode table holding a monitor bookmark for the
+    /// requested series/episode, and the scripts whose click listener
+    /// posts it (series_helpers.js for `SD`, series_episode_actions.js).
+    /// Reads the live `monitored` state from the DB so the test asserts
+    /// on real state, not a hardcoded literal.
     #[derive(Template)]
     #[template(
         source = r#"<!doctype html>
@@ -314,14 +316,15 @@ mod e2e {
 <script src="/static/vendor/htmx-4.0.2.min.js" defer></script>
 </head>
 <body>
-<button class="ep-mon-btn {% if monitored %}ep-mon-yes{% else %}ep-mon-no{% endif %}"
-    type="button"
-    hx-post="/api/library/episode-monitoring"
-    hx-vals='{"series_id": {{ series_id }}, "episode_number": {{ episode_number }}, "monitored": {% if monitored %}false{% else %}true{% endif %}}'
-    hx-target="this"
-    hx-swap="outerHTML"
+<div id="series-data" hidden data-db-id="{{ series_id }}"></div>
+<table class="episode-table"><tbody><tr>
+<td class="ep-col-monitor"><button class="ep-mon-btn {% if monitored %}ep-mon-yes{% else %}ep-mon-no{% endif %}"
     aria-pressed="{% if monitored %}true{% else %}false{% endif %}"
-    aria-label="Monitor episode {{ episode_number }}">bookmark</button>
+    aria-label="Monitor episode {{ episode_number }}">bookmark</button></td>
+<td class="ep-col-num">{{ episode_number }}</td>
+</tr></tbody></table>
+<script src="/static/js/series_helpers.js" defer></script>
+<script src="/static/js/series_episode_actions.js" defer></script>
 </body>
 </html>
 "#,
@@ -709,6 +712,17 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/api/library/episode-monitoring",
                 post(crate::handlers::library::crud::set_episode_monitoring),
             )
+            // The series page and the episode list its refresh reads
+            // (`tests/browser/series-rows.spec.js`, over
+            // `episode_series`).
+            .route(
+                "/series/{anilist_id}",
+                get(crate::handlers::library::pages::series_detail),
+            )
+            .route(
+                "/api/series/{anilist_id}/episodes",
+                get(crate::handlers::library::episodes::series_episodes_json),
+            )
             // ─── Phase 1.5 grab-bag (issue #129) ───────────────────
             .route(
                 "/downloads",
@@ -979,6 +993,69 @@ window.addEventListener('DOMContentLoaded', function () {
             .with_state(state)
     }
 
+    /// A library series of `episodes` episodes for
+    /// `tests/browser/series-rows.spec.js`, with what its page reads
+    /// cached so that it asks no provider: the AniList detail (still
+    /// airing) and each episode's title and air date, in the past. The
+    /// last episode has neither, so its row reads Unaired and its title
+    /// button "Episode N".
+    pub async fn episode_series(
+        db: &SqlitePool,
+        anilist_id: i64,
+        title: &str,
+        episodes: i32,
+    ) -> i64 {
+        use crate::models::local_metadata::{CachedEpisodeMetadata, replace_episode_metadata};
+        let series_id = seed_series(db, anilist_id, title).await;
+        let detail = crate::services::anilist::AnimeDetail {
+            is_adult: false,
+            id: anilist_id,
+            id_mal: None,
+            title_romaji: title.to_string(),
+            title_english: title.to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            banner_url: String::new(),
+            format: "TV".to_string(),
+            status: "RELEASING".to_string(),
+            status_display: "Releasing".to_string(),
+            episodes: Some(episodes),
+            duration: Some(24),
+            season: String::new(),
+            season_year: Some(2020),
+            end_year: None,
+            description: String::new(),
+            genres: Vec::new(),
+            average_score: None,
+            average_score_display: None,
+            score_is_ten_point: false,
+            score_class: String::new(),
+            next_airing_episode: None,
+            next_airing_at: None,
+            synonyms: Vec::new(),
+            streaming_episodes: Vec::new(),
+            relations: Vec::new(),
+        };
+        crate::models::metadata_cache::upsert(db, series_id, anilist_id, None, &detail)
+            .await
+            .expect("cache the series detail");
+        let rows: Vec<CachedEpisodeMetadata> = (1..episodes)
+            .map(|n| CachedEpisodeMetadata {
+                episode_number: n,
+                title: format!("Chapter {n}"),
+                title_romaji: String::new(),
+                title_english: format!("Chapter {n}"),
+                title_native: String::new(),
+                aired: "2020-01-01".to_string(),
+                source: "jikan".to_string(),
+            })
+            .collect();
+        replace_episode_metadata(db, series_id, &rows)
+            .await
+            .expect("cache the episode titles");
+        series_id
+    }
+
     /// A finished Library Import preview for
     /// `tests/browser/import-review.spec.js`, as a scan would leave
     /// it: three series read from a folder that is not there (the
@@ -1078,6 +1155,8 @@ window.addEventListener('DOMContentLoaded', function () {
 
 #[cfg(feature = "browser-e2e")]
 pub use e2e::build as e2e_browser_app;
+#[cfg(feature = "browser-e2e")]
+pub use e2e::episode_series as e2e_episode_series;
 #[cfg(feature = "browser-e2e")]
 pub use e2e::import_review_session as e2e_import_review_session;
 

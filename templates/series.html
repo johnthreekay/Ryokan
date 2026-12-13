@@ -393,10 +393,8 @@
                 <tr class="{% if ep.downloaded %}ep-row-have{% else if ep.quality_state == "grabbed" %}ep-row-queued{% else if ep.unaired %}ep-row-unaired{% else %}ep-row-missing{% endif %}" data-unaired="{{ ep.unaired }}">
                     {#- -#}
                     <td class="ep-col-monitor">
-                        {%- if is_tracked -%}
-                        {%- if let Some(id) = db_id -%}
+                        {%- if is_tracked && db_id.is_some() -%}
                         {%- include "partials/series/episode_monitor_button.html" -%}
-                        {%- endif -%}
                         {%- endif -%}
                     </td>
                     {#- -#}
@@ -419,17 +417,12 @@
                     {#- -#}
                     <td class="ep-col-title">
                         {%- if !ep.title.is_empty() -%}
-                        <button class="ep-title-btn" type="button"
-                            onclick="showEpisodeDetail({{ ep.number }}, this)"
-                            data-filename="{{ ep.filename }}"
-                            data-size="{{ ep.size_display }}"
-                            data-on-disk="{{ ep.on_disk }}">
-                            {#- -#}
-                            <span class="ep-title-name">
-                                {%- let picked = crate::services::library_link::pick_title(title_language.as_str(), ep.title_english.as_str(), ep.title_romaji.as_str(), ep.title_native.as_str()) -%}
-                                {%- if !picked.is_empty() %}{{ picked }}{% else %}{{ ep.title }}{% endif -%}
-                            </span>
-                            {#- -#}
+                        {#- The title is the button's own text (no span of its
+                           own): the dialog reads the file name, the size and
+                           whether the file is there from the row's cells. -#}
+                        <button class="ep-title-btn" onclick="showEpisodeDetail({{ ep.number }}, this)">
+                            {%- let picked = crate::services::library_link::pick_title(title_language.as_str(), ep.title_english.as_str(), ep.title_romaji.as_str(), ep.title_native.as_str()) -%}
+                            {%- if !picked.is_empty() %}{{ picked }}{% else %}{{ ep.title }}{% endif -%}
                         </button>
                         {%- else -%}
                         {#- Fallback branch: any row without a title goes
@@ -454,11 +447,7 @@
                            `source="series"` placeholders). Always
                            rendering as a button avoids that whole class
                            of dead-click bug. -#}
-                        <button class="ep-title-btn" type="button"
-                            onclick="showEpisodeDetail({{ ep.number }}, this)"
-                            data-filename="{{ ep.filename }}"
-                            data-size="{{ ep.size_display }}"
-                            data-on-disk="{{ ep.on_disk }}">
+                        <button class="ep-title-btn ep-title-none" onclick="showEpisodeDetail({{ ep.number }}, this)">
                             {#- -#}
                             <span class="ep-missing-text">Episode {{ ep.number }}</span>
                             {#- -#}
@@ -467,14 +456,21 @@
                     </td>
                     {#- File name and Size are off until turned on in Table
                        options; `syncEpisodeDataset` (series.js) keeps
-                       both current as imports land. -#}
-                    <td class="ep-col-file" title="{{ ep.filename }}"><span class="ep-file-name">{{ ep.filename }}</span></td>
+                       both current as imports land. A row with no file
+                       has an empty cell. -#}
+                    <td class="ep-col-file"
+                        {%- if !ep.filename.is_empty() %} title="{{ ep.filename }}"><span class="ep-file-name">{{ ep.filename }}</span>{% else %}>{% endif -%}
+                    </td>
                     {#- -#}
                     <td class="ep-col-aired">{{ ep.aired }}</td>
                     {#- -#}
                     <td class="ep-col-size">{{ ep.size_display }}</td>
                     {#- -#}
-                    <td class="ep-col-quality"
+                    {#- A cell with no tag says Missing or Unaired in its own
+                       text, styled by the cell's class (`ep-q-missing`,
+                       `ep-q-unaired`); series.js writes the same. -#}
+                    <td class="ep-col-quality
+                        {%- if ep.quality_state != "grabbed" && ep.quality_state != "completed" && ep.quality.is_empty() && !ep.on_disk %}{% if ep.unaired %} ep-q-unaired{% else %} ep-q-missing{% endif %}{% endif %}"
                         {%- if ep.quality_state == "grabbed" %} data-original-html="<span class='tag tag-quality-grabbed'>{{ ep.quality }}</span>"{% endif -%}
                     >
                         {%- if ep.quality_state == "grabbed" -%}
@@ -490,9 +486,9 @@
                         {%- else if ep.on_disk -%}
                         <span class="tag tag-quality">UNKNOWN</span>
                         {%- else if ep.unaired -%}
-                        <span class="ep-unaired-label">Unaired</span>
+                        Unaired
                         {%- else -%}
-                        <span class="ep-missing-label">Missing</span>
+                        Missing
                         {%- endif -%}
                         {%- if ep.needs_review && !ep.manual_override %} <span class="tag tag-needs-review" title="Low-confidence tag">⚠ review</span>{% endif -%}
                     </td>
@@ -507,12 +503,15 @@
                            status icon's, are masks drawn by
                            pages/series.css, so a row holds no SVG: on a
                            1,000-episode series inline icons were half the
-                           page's elements. -#}
-                        <button class="icon-btn btn-episode-search" type="button" onclick="autoSearchEpisode({{ ep.number }}, this)" title="Auto search episode {{ ep.number }}" aria-label="Auto search episode {{ ep.number }}"></button>
+                           page's elements. The buttons in a row have no
+                           `type` (the table is in no form) and no
+                           `aria-label` that would repeat the title, which
+                           names a button with no content. -#}
+                        <button class="icon-btn btn-episode-search" onclick="autoSearchEpisode({{ ep.number }}, this)" title="Auto search episode {{ ep.number }}"></button>
                         {{- " " -}}
-                        <button class="icon-btn btn-episode-isearch" type="button" onclick="openInteractiveSearch({{ ep.number }}, this)" title="Interactive search episode {{ ep.number }}" aria-label="Interactive search episode {{ ep.number }}"></button>
+                        <button class="icon-btn btn-episode-isearch" onclick="openInteractiveSearch({{ ep.number }}, this)" title="Interactive search episode {{ ep.number }}"></button>
                         {{- " " -}}
-                        <button class="icon-btn btn-episode-override{% if ep.manual_override %} is-manual-override{% endif %}" type="button" onclick="openManualOverride({{ ep.number }}, '{{ ep.class_source }}', '{{ ep.class_resolution }}', {{ ep.class_is_remux }}, {{ ep.class_is_bdmv }}, '{{ ep.class_web_kind }}')" title="{% if ep.manual_override %}Edit pinned tag{% else %}Override tag{% endif %}" aria-label="{% if ep.manual_override %}Edit pinned source/resolution tag for episode {{ ep.number }}{% else %}Override source/resolution tag for episode {{ ep.number }}{% endif %}"></button>
+                        <button class="icon-btn btn-episode-override{% if ep.manual_override %} is-manual-override{% endif %}" onclick="openManualOverride({{ ep.number }}, '{{ ep.class_source }}', '{{ ep.class_resolution }}', {{ ep.class_is_remux }}, {{ ep.class_is_bdmv }}, '{{ ep.class_web_kind }}')" title="{% if ep.manual_override %}Edit pinned tag{% else %}Override tag{% endif %}" aria-label="{% if ep.manual_override %}Edit pinned source/resolution tag for episode {{ ep.number }}{% else %}Override source/resolution tag for episode {{ ep.number }}{% endif %}"></button>
                         {%- else -%}
                         <span class="ep-action-placeholder">—</span>
                         {%- endif -%}

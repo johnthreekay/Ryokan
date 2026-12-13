@@ -96,7 +96,8 @@ class App {
 
   /**
    * Seed a row through the model function the app itself uses.
-   * Kinds: series {anilist_id, title}, episode_monitored {series_id,
+   * Kinds: series {anilist_id, title}, episode_series {anilist_id, title,
+   * episodes} (a series whose page renders offline), episode_monitored {series_id,
    * episode, monitored}, indexer {name, api_key?}, download_client {name,
    * is_default}, custom_format {name}, group {name}, external_account
    * (a linked AniList account), config_default, config_distinct,

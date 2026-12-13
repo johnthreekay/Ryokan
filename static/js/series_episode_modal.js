@@ -12,9 +12,15 @@
 var _currentEpNum = null;
 
 function showEpisodeDetail(epNum, btn) {
-    const filename = btn.dataset.filename || '';
-    const size = btn.dataset.size || '';
-    const onDisk = btn.dataset.onDisk === 'true';
+    // The file's name, its size and whether it is there, read off the
+    // row's own cells (the File name column's tooltip, the Size column,
+    // the row's class), which `patchEpisodeRows` keeps current.
+    const row = btn.closest('tr');
+    const fileCell = row && row.querySelector('td.ep-col-file');
+    const sizeCell = row && row.querySelector('td.ep-col-size');
+    const filename = (fileCell && fileCell.getAttribute('title')) || '';
+    const size = sizeCell ? sizeCell.textContent.trim() : '';
+    const onDisk = !!row && row.classList.contains('ep-row-have');
     const modal = document.getElementById('ep-detail-modal');
     const titleEl = document.getElementById('ep-detail-title');
     const body = document.getElementById('ep-detail-body');
@@ -35,7 +41,7 @@ function showEpisodeDetail(epNum, btn) {
     // so updateEpisodeRow / patchEpisodeRows can re-run them after
     // they mutate the row class — without that, a download finishing
     // mid-modal-open would leave the Delete File button hidden (it
-    // was set from the stale modal-open dataset.onDisk), and a
+    // was set from the row's state when the modal opened), and a
     // Mark-Failed → re-grab cycle would leave Cancel Pending hidden
     // for the same reason.
 

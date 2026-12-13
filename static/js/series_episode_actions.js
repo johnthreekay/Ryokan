@@ -25,21 +25,48 @@ function monitorBookmarkSvg(filled) {
         : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="${MONITOR_BOOKMARK_PATH}"/></svg>`;
 }
 
-// One episode's monitor bookmark: icon, state, tooltip, and the payload
-// its next click sends (the partial bakes the *opposite* state into
-// `hx-vals`, so an in-place update that left it alone made the next
-// click a no-op). Same markup as
-// templates/partials/series/episode_monitor_button.html.
+// One episode's monitor bookmark: icon, state and tooltip. Same markup
+// as templates/partials/series/episode_monitor_button.html. What its
+// next click sends follows from the class (the listener below), so
+// nothing else needs keeping in step. A value already there is not
+// written again: a whole-series change touches only the rows it moves.
 function setEpisodePill(btn, monitored) {
-    btn.className = 'ep-mon-btn ' + (monitored ? 'ep-mon-yes' : 'ep-mon-no');
-    btn.setAttribute('aria-pressed', monitored ? 'true' : 'false');
-    btn.title = monitored ? 'Monitored. Click to stop monitoring.' : 'Not monitored. Click to monitor.';
-    const row = btn.closest('tr');
-    const numCell = row && row.querySelector('.ep-col-num');
-    const epNum = numCell ? parseInt(numCell.textContent.trim(), 10) : NaN;
-    if (typeof SD !== 'undefined' && SD.dbId && !isNaN(epNum)) {
-        btn.setAttribute('hx-vals', JSON.stringify({ series_id: parseInt(SD.dbId, 10), episode_number: epNum, monitored: !monitored }));
-    }
+    const cls = 'ep-mon-btn ' + (monitored ? 'ep-mon-yes' : 'ep-mon-no');
+    const pressed = monitored ? 'true' : 'false';
+    const title = monitored ? 'Monitored. Click to stop monitoring.' : 'Not monitored. Click to monitor.';
+    if (btn.className !== cls) btn.className = cls;
+    if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
+    if (btn.title !== title) btn.title = title;
+}
+
+// A click on a bookmark posts the opposite of what it shows and swaps
+// in the handler's answer (the same partial, in its new state). One
+// listener for the page instead of hx-* attributes on every row's
+// button: htmx set up each of One Piece's 1,180 bookmarks on its own.
+// Through `htmx.ajax`, so the answer's `HX-Trigger` (the count and the
+// Monitor-all button) and htmx's error toasts work as they did. Bound
+// once per document: hx-boost runs this script again on every visit to
+// a series page.
+if (!window.__ryokanMonitorClick) {
+    window.__ryokanMonitorClick = true;
+    document.addEventListener('click', function (ev) {
+        const btn = ev.target instanceof Element ? ev.target.closest('.ep-mon-btn') : null;
+        if (!btn || btn.disabled || !window.htmx) return;
+        const numCell = btn.closest('tr') && btn.closest('tr').querySelector('.ep-col-num');
+        const epNum = numCell ? parseInt(numCell.textContent, 10) : NaN;
+        const seriesId = typeof SD !== 'undefined' ? parseInt(SD.dbId, 10) : NaN;
+        if (isNaN(epNum) || isNaN(seriesId)) return;
+        htmx.ajax('POST', '/api/library/episode-monitoring', {
+            source: btn,
+            target: btn,
+            swap: 'outerHTML',
+            values: {
+                series_id: seriesId,
+                episode_number: epNum,
+                monitored: !btn.classList.contains('ep-mon-yes'),
+            },
+        });
+    });
 }
 
 // Which mode the Episode monitoring menu shows as chosen. The menu
@@ -191,9 +218,10 @@ if (!window.__ryokanMonitoringListener) {
 }
 
 // HTMX migration (issue #129) — toggleEpisodeMonitor() removed; the
-// per-episode monitor button now uses `hx-post` directly. The handler
-// at `/api/library/episode-monitoring` returns the swapped button HTML
-// for HX-Request, JSON otherwise (preserving the API contract).
+// per-episode monitor button posts through the click listener above.
+// The handler at `/api/library/episode-monitoring` returns the swapped
+// button HTML for HX-Request, JSON otherwise (preserving the API
+// contract).
 
 // Restore a footer button (Delete File / Cancel Pending) to its
 // ready-to-click shape on every modal open. The fetch success path

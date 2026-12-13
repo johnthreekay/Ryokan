@@ -691,14 +691,14 @@ fn series_template_title_cell_is_always_clickable() {
     // (the JS at series.js:145 covers the missing bits).
     let template = include_str!("../../../../templates/series.html");
     // Pin: the title-less span lives inside the click handler row of
-    // the title-cell button. `data-on-disk="{{ ep.on_disk }}">` is
-    // the LAST attribute on the open tag, so the very next line (after
-    // the comment that trims the whitespace between them) being our
-    // span proves the span is wrapped by a button.
-    let inside_button = "data-on-disk=\"{{ ep.on_disk }}\">\n                            {#- -#}\n                            <span class=\"ep-missing-text\">Episode {{ ep.number }}</span>";
+    // the title-cell button. The open tag ends on its `onclick`, so the
+    // very next line (after the comment that trims the whitespace
+    // between them) being our span proves the span is wrapped by a
+    // button.
+    let inside_button = "<button class=\"ep-title-btn ep-title-none\" onclick=\"showEpisodeDetail({{ ep.number }}, this)\">\n                            {#- -#}\n                            <span class=\"ep-missing-text\">Episode {{ ep.number }}</span>";
     assert!(
         template.contains(inside_button),
-        "series.html must keep the title-less row's `<span class=\"ep-missing-text\">Episode N</span>` immediately inside an `ep-title-btn` button (after the `data-on-disk=...` attribute) so the row is clickable for grab history"
+        "series.html must keep the title-less row's `<span class=\"ep-missing-text\">Episode N</span>` immediately inside an `ep-title-btn` button so the row is clickable for grab history"
     );
     // Pin: there's no second `<span class="ep-missing-text">Episode {{ ep.number }}</span>`
     // outside the button — we expect exactly one occurrence in the
@@ -1158,7 +1158,7 @@ async fn episode_rows_and_cards_carry_one_title_in_the_saved_language() {
         )
         .await
         .0;
-        let rows = texts_after(&page, "<span class=\"ep-title-name\">", "</span>");
+        let rows = texts_after(&page, ", this)\">", "</button>");
         // Newest episode first, as the table lists them.
         assert_eq!(rows, vec!["Stored 2", want_ep], "{lang}: episode rows");
 
@@ -1299,7 +1299,7 @@ async fn episode_rows_hold_no_whitespace_between_tags() {
         "one space between a row's two labels"
     );
     assert_eq!(gaps.len(), 7, "no other space between tags");
-    assert!(rows.contains("<span class=\"ep-title-name\">First Title</span>"));
+    assert!(rows.contains("onclick=\"showEpisodeDetail(1, this)\">First Title</button>"));
     assert!(rows.contains("<span class=\"ep-missing-text\">Episode 3</span>"));
     assert!(rows.contains(
         "data-original-html=\"<span class='tag tag-quality-grabbed'>WEB 1080p</span>\"><div class=\"dl-progress-wrap\">"
@@ -1308,6 +1308,87 @@ async fn episode_rows_hold_no_whitespace_between_tags() {
         page.contains("aria-expanded=\"false\">More</button>"),
         "the More button of a long synopsis is drawn shown"
     );
+}
+
+/// An episode row carries no attribute a script or the browser can do
+/// without: the bookmark has no hx-* attributes (one listener in
+/// series_episode_actions.js posts its clicks; htmx set up each of One
+/// Piece's 1,180 bookmarks on its own), no button has `type` (the table
+/// is in no form) or an `aria-label` that repeats its title, and the
+/// title button keeps no copy of the file's name, size or presence
+/// (the dialog reads the row's cells). The title is the button's own
+/// text, a cell with no tag says Missing or Unaired in its own text,
+/// and a row with no file has an empty File name cell.
+#[tokio::test]
+async fn episode_rows_carry_no_redundant_attributes_or_elements() {
+    let db = crate::test_support::in_memory_pool().await;
+    let anilist_id: i64 = 4545;
+    let series_id = crate::test_support::seed_series(&db, anilist_id, "Light Rows").await;
+    let mut detail = empty_anime_detail(anilist_id, "Light Rows", Some(3));
+    detail.status = "RELEASING".to_string();
+    crate::models::metadata_cache::upsert(&db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    // Episodes 1 and 2 aired and have titles; episode 3 has neither, so
+    // on a series still airing it reads Unaired.
+    let episode = |n: i32| crate::models::local_metadata::CachedEpisodeMetadata {
+        episode_number: n,
+        title: format!("Title {n}"),
+        title_romaji: String::new(),
+        title_english: format!("Title {n}"),
+        title_native: String::new(),
+        aired: "2020-01-01".to_string(),
+        source: "jikan".to_string(),
+    };
+    crate::models::local_metadata::replace_episode_metadata(
+        &db,
+        series_id,
+        &[episode(1), episode(2)],
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO config (id) VALUES (1)")
+        .execute(&db)
+        .await
+        .unwrap();
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+
+    let page = series_detail(
+        State(state),
+        Path(series_id),
+        Query(super::super::SeriesIdKind::default()),
+    )
+    .await
+    .0;
+    let start = page.find("<tbody").expect("the episode table");
+    let rows = &page[start..start + page[start..].find("</tbody>").expect("closed")];
+    assert_eq!(
+        rows.matches("class=\"ep-mon-btn").count(),
+        3,
+        "the bookmark"
+    );
+    for gone in [
+        "hx-",
+        "type=\"button\"",
+        "data-filename",
+        "data-size",
+        "data-on-disk",
+        "aria-label=\"Auto search",
+        "aria-label=\"Interactive search",
+        "ep-title-name",
+        "ep-missing-label",
+        "ep-unaired-label",
+        "ep-file-name",
+        "title=\"\"",
+    ] {
+        assert!(!rows.contains(gone), "{gone} in the rows: {rows}");
+    }
+    assert!(rows.contains("aria-label=\"Monitor episode 2\" title=\""));
+    assert!(rows.contains("onclick=\"showEpisodeDetail(2, this)\">Title 2</button>"));
+    assert!(rows.contains("<td class=\"ep-col-file\"></td>"));
+    assert!(rows.contains("<td class=\"ep-col-quality ep-q-missing\">Missing</td>"));
+    assert!(rows.contains("<td class=\"ep-col-quality ep-q-unaired\">Unaired</td>"));
+    assert!(rows.contains("<span class=\"ep-missing-text\">Episode 3</span>"));
 }
 
 fn disk_file(name: &str, first: i32, last: i32, season: Option<i32>) -> media::EpisodeFile {

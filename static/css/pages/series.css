@@ -756,25 +756,32 @@ html:not([data-ep-hide]) .ep-col-size {
 
 .ep-row-have .ep-col-num { color: var(--text); }
 
-.ep-title-name {
-    color: var(--text-bright);
-    font-size: 13px;
-    font-weight: 500;
-    display: block;
-}
-
 .ep-missing-text {
     color: var(--text-dim);
 }
 
-.ep-missing-label {
+/* A quality cell with no tag says Missing or Unaired in its own text
+   (series.html, series.js), in a small type. The empty box before the
+   text holds the table's own type (13px, 12px on a phone, as
+   `.episode-table`), so the line, and the text on it, sit where they
+   did when the label was a span inside the cell. */
+.episode-table td.ep-q-missing,
+.episode-table td.ep-q-unaired {
     font-size: 11px;
+}
+
+.episode-table td.ep-q-missing::before,
+.episode-table td.ep-q-unaired::before {
+    content: "";
+    font-size: 13px;
+}
+
+.episode-table td.ep-q-missing {
     color: var(--red);
     opacity: 0.6;
 }
 
-.ep-unaired-label {
-    font-size: 11px;
+.episode-table td.ep-q-unaired {
     color: var(--text-dim);
     opacity: 0.8;
 }
@@ -793,6 +800,8 @@ html:not([data-ep-hide]) .ep-col-size {
     /* `.season-header` in front: the base rule comes later in the file. */
     .season-header .season-header-actions { gap: 0; padding-right: 0; flex-shrink: 0; }
     .episode-table { font-size: 12px; }
+    .episode-table td.ep-q-missing::before,
+    .episode-table td.ep-q-unaired::before { font-size: 12px; }
     .episode-table thead { display: none; }
     .episode-table tbody,
     .episode-table { display: block; width: 100%; }
@@ -1253,6 +1262,7 @@ html:not([data-ep-hide]) .ep-col-size {
     cursor: default;
 }
 
+/* The episode's title is the button's own text. */
 .ep-title-btn {
     background: none;
     border: none;
@@ -1262,16 +1272,22 @@ html:not([data-ep-hide]) .ep-col-size {
     display: block;
     width: 100%;
     min-height: var(--tap, auto);
-}
-
-.ep-title-btn .ep-title-name {
     color: var(--text-bright);
+    font-size: 13px;
+    font-weight: 500;
     text-decoration: none;
     transition: color 0.15s;
 }
 
-.ep-title-btn:hover .ep-title-name {
+.ep-title-btn:hover {
     color: var(--accent);
+}
+
+/* A row with no title says "Episode N" (`.ep-missing-text`) in the
+   button's own type, as the browser draws a button. */
+.ep-title-btn.ep-title-none {
+    font-size: revert;
+    font-weight: revert;
 }
 
 .ep-search-spinner {

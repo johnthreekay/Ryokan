@@ -548,9 +548,11 @@ mod crud_ci {
 
     /// HTMX migration (issue #129) — when the request carries
     /// `HX-Request: true`, the handler returns the rendered button
-    /// HTML instead of the JSON envelope. The button's class +
-    /// hx-vals reflect the NEW state so the next click toggles
-    /// in the opposite direction.
+    /// HTML instead of the JSON envelope. The button's class reflects
+    /// the NEW state, and the page's click listener sends the opposite
+    /// of it, so the next click toggles in the opposite direction. The
+    /// button carries no hx-* attributes: htmx set up each of One
+    /// Piece's 1,180 bookmarks on its own.
     #[tokio::test]
     async fn set_episode_monitoring_returns_button_html_for_htmx_request() {
         let db = in_memory_pool().await;
@@ -578,10 +580,10 @@ mod crud_ci {
             !html.contains("ep-mon-no"),
             "monitored=true response must NOT render the no-state class; got: {html}"
         );
-        // hx-vals carries the OPPOSITE state for the next click.
+        assert!(html.contains(r#"aria-pressed="true""#), "got: {html}");
         assert!(
-            html.contains(r#""monitored": false"#),
-            "next-click should toggle to monitored=false; got: {html}"
+            !html.contains("hx-"),
+            "the listener sends the click; the button carries no hx-* attribute: {html}"
         );
     }
 
