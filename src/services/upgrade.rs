@@ -291,6 +291,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         // whatever numbering its list was recorded in (an unmarked
         // second-half pack reads as absolute and covers other targets).
         let mut grabbed_this_pass: HashSet<String> = HashSet::new();
+        // The BD probe's answers, shared by this series' targets and
+        // dropped when its loop ends.
+        let memo = auto_search::SearchMemo::default();
 
         for target in targets {
             // Skip targets a previously-grabbed batch already covers.
@@ -311,6 +314,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 true,
                 &cfs,
                 &state.indexers,
+                Some(&memo),
             )
             .await;
 

@@ -1224,6 +1224,7 @@ async fn nyaa_and_the_indexers_are_searched_at_the_same_time() {
         false,
         &cfs,
         &state.indexers,
+        None,
     )
     .await;
     let gap = first_gap(&nyaa_arrivals, &torznab_arrivals);
@@ -3151,6 +3152,7 @@ async fn auto_search_takes_only_a_group_the_series_filter_allows() {
         false,
         &cfs,
         &state.indexers,
+        None,
     )
     .await;
     let best = best.expect("the allowed group's release is picked");
@@ -3188,6 +3190,7 @@ async fn auto_search_reports_releases_the_group_filter_refused() {
         false,
         &cfs,
         &state.indexers,
+        None,
     )
     .await;
     assert!(best.is_none(), "got {best:?}");
@@ -3305,6 +3308,7 @@ async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
         false,
         &cfs,
         &state.indexers,
+        None,
     )
     .await;
     assert_eq!(
@@ -3541,5 +3545,283 @@ async fn a_series_search_takes_no_upgrade_from_a_private_tracker_unless_the_seri
             .unwrap();
     assert_eq!(row, (Some(indexer_id), true));
 
+    unset_nyaa_base();
+}
+
+// ─── The series' BD probe memo, and native-script queries ──────────
+
+/// The `(c, q)` of every search `server` received, in arrival order.
+async fn received_searches(server: &MockServer) -> Vec<(String, String)> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| {
+            let param = |name: &str| {
+                r.url
+                    .query_pairs()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.into_owned())
+            };
+            Some((param("c").unwrap_or_default(), param("q")?))
+        })
+        .collect()
+}
+
+/// How many times each BD-probe query (`quality::bd_probe_queries`) was
+/// sent.
+fn bd_probe_counts(searches: &[(String, String)]) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for (_, q) in searches {
+        if [" bluray", " BD", " BDRip", " remux"]
+            .iter()
+            .any(|suffix| q.ends_with(suffix))
+        {
+            *counts.entry(q.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// Episodes 3 and 4 of a finished series with BD preferred, as the
+/// upgrade sweep searches them (one memo for the series, or none).
+async fn search_episodes_3_and_4(
+    state: &AppState,
+    detail: &AnimeDetail,
+    memo: Option<&ryokan::services::auto_search::SearchMemo>,
+) {
+    let cfg = Config {
+        finished_series_quality: "prefer_bd".into(),
+        ..default_config()
+    };
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    for ep in [3, 4] {
+        ryokan::services::auto_search::find_best_for_target(
+            &state.db,
+            detail,
+            &cfg,
+            &SearchTarget::Episode(ep),
+            true,
+            true,
+            &cfs,
+            &state.indexers,
+            memo,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn one_memo_sends_each_bd_probe_query_once_for_the_series() {
+    // The BD probe never names the episode, so every target of a series
+    // sent the same probe queries: twice here, 13 times for a 13-episode
+    // upgrade sweep. A memo the targets share sends each once, to Nyaa
+    // and to the indexers.
+    use std::sync::Arc;
+    let _gate = ENV_LOCK.lock().await;
+    let nyaa = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&nyaa)
+        .await;
+    set_nyaa_base(&nyaa.uri());
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel></channel></rss>"#,
+        ))
+        .mount(&torznab)
+        .await;
+    let state = build_state().await;
+    let row = ryokan::models::indexers::Indexer {
+        id: 9401,
+        name: "memo-indexer".to_string(),
+        kind: ryokan::models::indexers::KIND_TORZNAB.to_string(),
+        url: format!("{}/api", torznab.uri()),
+        api_key: "k".to_string(),
+        priority: 25,
+        enabled: true,
+        is_private_tracker: false,
+        seed_ratio: None,
+        seed_time_minutes: None,
+        min_seeders: 0,
+        request_timeout_secs: Some(5),
+        download_client_id: None,
+        rss_enabled: false,
+        rss_last_polled_at: None,
+        rss_last_poll_error: String::new(),
+        rss_last_item_count: 0,
+        categories: String::new(),
+        caps_json: String::new(),
+        caps_refreshed_at: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let indexer = ryokan::services::indexers::torznab::TorznabIndexer::from_row_arc(&row)
+        .expect("indexer must build");
+    *state.indexers.write().await = Arc::new(vec![indexer]);
+    let detail = detail_for(3401, "Memo Show");
+    let probes = [
+        "Memo Show BD",
+        "Memo Show BDRip",
+        "Memo Show bluray",
+        "Memo Show remux",
+    ];
+
+    // No memo: each target sends the probe again.
+    search_episodes_3_and_4(&state, &detail, None).await;
+    let nyaa_before = received_searches(&nyaa).await;
+    let torznab_before = received_searches(&torznab).await;
+    for counts in [
+        bd_probe_counts(&nyaa_before),
+        bd_probe_counts(&torznab_before),
+    ] {
+        assert_eq!(
+            counts,
+            probes.iter().map(|q| (q.to_string(), 2)).collect(),
+            "without a memo"
+        );
+    }
+
+    // One memo for the series: once each.
+    let memo = ryokan::services::auto_search::SearchMemo::default();
+    search_episodes_3_and_4(&state, &detail, Some(&memo)).await;
+    let nyaa_after = received_searches(&nyaa).await;
+    let torznab_after = received_searches(&torznab).await;
+    for counts in [
+        bd_probe_counts(&nyaa_after[nyaa_before.len()..]),
+        bd_probe_counts(&torznab_after[torznab_before.len()..]),
+    ] {
+        assert_eq!(
+            counts,
+            probes.iter().map(|q| (q.to_string(), 1)).collect(),
+            "with one memo"
+        );
+    }
+    // The episode queries are the target's own and still go out per target.
+    let episode_queries = |searches: &[(String, String)]| {
+        searches
+            .iter()
+            .filter(|(_, q)| q.ends_with(" 03") || q.ends_with(" 04"))
+            .count()
+    };
+    assert_eq!(
+        episode_queries(&nyaa_after[nyaa_before.len()..]),
+        episode_queries(&nyaa_before)
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_failed_probe_search_is_asked_again_by_the_next_target() {
+    // Only answers are kept: a failed search is asked again, and the
+    // failure is still on record for "Nyaa could not be searched".
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("q", "Fail Show bluray"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    let detail = detail_for(3403, "Fail Show");
+    let started = std::time::Instant::now();
+
+    let memo = ryokan::services::auto_search::SearchMemo::default();
+    search_episodes_3_and_4(&state, &detail, Some(&memo)).await;
+    let counts = bd_probe_counts(&received_searches(&server).await);
+    assert_eq!(counts["Fail Show bluray"], 2, "asked again: {counts:?}");
+    assert_eq!(
+        counts["Fail Show BD"], 1,
+        "a good answer is kept: {counts:?}"
+    );
+    assert!(ryokan::services::nyaa::search_failure_since(started).is_some());
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_native_title_is_not_searched_in_the_english_category_but_still_matches() {
+    // Nyaa's English-translated category almost never names a release by
+    // the native title alone, so the automatic paths do not search it
+    // there. The title stays an alias: a release named by it still wins.
+    let _gate = ENV_LOCK.lock().await;
+    let title = "[Group] 進撃の巨人 - 05 (1080p).mkv";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(nyaa_results_page(&nyaa_row(
+                "f340f340f340f340f340f340f340f340f340f340",
+                340,
+                title,
+                "1.0 GiB",
+                50,
+            ))),
+        )
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    let mut detail = detail_for(3402, "Shingeki no Kyojin");
+    detail.title_english = "Attack on Titan".into();
+    detail.title_native = "進撃の巨人".into();
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    let search = |cfg: Config| {
+        let (state, detail, cfs) = (&state, &detail, &cfs);
+        async move {
+            ryokan::services::auto_search::find_best_for_target(
+                &state.db,
+                detail,
+                &cfg,
+                &SearchTarget::Episode(5),
+                false,
+                false,
+                cfs,
+                &state.indexers,
+                None,
+            )
+            .await
+        }
+    };
+
+    let best = search(default_config()).await;
+    assert_eq!(best.map(|b| b.title).as_deref(), Some(title));
+    let english = received_searches(&server).await;
+    assert!(
+        english
+            .iter()
+            .any(|(c, q)| c == "1_2" && q.contains("Titan")),
+        "{english:?}"
+    );
+    assert!(
+        english.iter().all(|(_, q)| !q.contains("進撃")),
+        "no native-title query in the English category: {english:?}"
+    );
+
+    // Anime - All (non-English allowed) is still asked for it.
+    let best = search(Config {
+        allow_non_english: true,
+        ..default_config()
+    })
+    .await;
+    assert_eq!(best.map(|b| b.title).as_deref(), Some(title));
+    let all = received_searches(&server).await;
+    assert!(
+        all[english.len()..]
+            .iter()
+            .any(|(c, q)| c == "1_0" && q.contains("進撃")),
+        "{all:?}"
+    );
     unset_nyaa_base();
 }

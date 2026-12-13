@@ -448,6 +448,8 @@ async fn run_auto_search_targets_with_upgrades(
     // before an episode that is missing outright.
     let mut covered_by_pack: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut pack_covered_skips = 0usize;
+    // The BD probe's answers, shared by this request's targets (one series).
+    let memo = auto_search::SearchMemo::default();
     for (idx, target) in targets.into_iter().enumerate() {
         // Issue #102 — auto-search of a "monitor all" series queues a
         // per-episode loop. If the user removes the series mid-loop
@@ -525,6 +527,7 @@ async fn run_auto_search_targets_with_upgrades(
             is_upgrade,
             &cfs,
             &state.indexers,
+            Some(&memo),
         )
         .await;
         match best_pick {

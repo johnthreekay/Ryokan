@@ -613,6 +613,8 @@ async fn find_all_for_target_with_probes(
     scored
 }
 
+/// `memo`: the series' [`SearchMemo`] when the caller searches several
+/// targets of one series (the upgrade sweep, the auto-search handler).
 #[allow(clippy::too_many_arguments)]
 pub async fn find_best_for_target(
     db: &SqlitePool,
@@ -623,6 +625,7 @@ pub async fn find_best_for_target(
     batch_episode_match: bool,
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
+    memo: Option<&SearchMemo>,
 ) -> Option<SearchResult> {
     find_best_for_target_with_diag(
         db,
@@ -633,6 +636,7 @@ pub async fn find_best_for_target(
         batch_episode_match,
         cfs,
         indexers_cache,
+        memo,
     )
     .await
     .0
@@ -650,6 +654,7 @@ pub async fn find_best_for_target_with_diag(
     batch_episode_match: bool,
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
+    memo: Option<&SearchMemo>,
 ) -> (Option<SearchResult>, GateDiagnostics) {
     let (scored, fuzzy_only) = collect_scored_for_target(
         db,
@@ -660,6 +665,7 @@ pub async fn find_best_for_target_with_diag(
         batch_episode_match,
         cfs,
         indexers_cache,
+        memo,
     )
     .await;
     (scored.into_iter().next(), fuzzy_only)
@@ -1002,6 +1008,12 @@ pub async fn collect_scored_batches_for_target_with_diag(
         reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
         indexers,
+        memo: None,
+        skip_native_script: require_verbatim
+            && !series_ctx
+                .alternate_titles
+                .iter()
+                .any(|t| native_script_query(t)),
     };
 
     // Standard query sweep — picks up any batches that happen to surface
@@ -1235,6 +1247,7 @@ async fn collect_scored_for_target(
     batch_episode_match: bool,
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
+    memo: Option<&SearchMemo>,
 ) -> (Vec<SearchResult>, GateDiagnostics) {
     let require_verbatim = true;
     let (aliases, canonical_aliases, variant_aliases) = collect_aliases_with_variants(detail);
@@ -1347,6 +1360,12 @@ async fn collect_scored_for_target(
         reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
         indexers,
+        memo: None,
+        skip_native_script: require_verbatim
+            && !series_ctx
+                .alternate_titles
+                .iter()
+                .any(|t| native_script_query(t)),
     };
 
     // Phase 1: standard queries (primary aliases + episode variants).
@@ -1439,10 +1458,14 @@ async fn collect_scored_for_target(
                 quality::bd_probe_queries(&aliases),
                 &series_ctx.custom_tokens,
             );
+            // The probe names no episode, so every target of the series
+            // sends the same queries: the caller's memo answers them after
+            // the first.
             run_queries(
                 &bd_queries,
                 AutoQueryCtx {
                     phase: MatchPhase::BdProbe,
+                    memo,
                     ..ctx
                 },
                 &mut seen,
@@ -1750,6 +1773,13 @@ struct AutoQueryCtx<'a> {
     /// (the v1.4 default; what every install sees until the user
     /// adds a row in Settings → Indexers).
     indexers: &'a [std::sync::Arc<dyn crate::services::indexers::Indexer>],
+    /// The series' [`SearchMemo`], set on the BD probe pass only.
+    memo: Option<&'a SearchMemo>,
+    /// Send no `native_script_query` to Nyaa's English-translated
+    /// category. True on the automatic paths unless an alternate title
+    /// is in such a script (the user asked for that name); false for the
+    /// interactive batch list, which sends every query.
+    skip_native_script: bool,
 }
 
 /// Same idea, but for the interactive-search helper which has a
@@ -1798,6 +1828,143 @@ struct InteractiveQueryCtx<'a> {
     prefer_revisions: bool,
     /// #30 / #303 — see `AutoQueryCtx::numbering`.
     numbering: Numbering,
+}
+
+/// The raw answers of one series' BD probe, shared by every target of
+/// that series so each probe query is sent once. The probe's queries
+/// (`quality::bd_probe_queries`) never name the episode, and a 13-episode
+/// series sent the same ones 13 times; the other passes name the target
+/// and are not memoized. The upgrade sweep makes one per series and the
+/// auto-search handler one per request (one series). It holds answers
+/// only: gating, scoring and `seen` stay per target. Only successful
+/// answers are kept, so a failed search is asked again and still reaches
+/// `nyaa::search_failure_since`. Bound: one series' distinct probe
+/// queries, freed with the memo when that series is done.
+#[derive(Default)]
+pub struct SearchMemo {
+    nyaa: std::sync::Mutex<HashMap<NyaaMemoKey, Vec<SearchResult>>>,
+    /// Per (query, categories, indexer id): a failed indexer is asked
+    /// again while the others answer from here.
+    indexers: std::sync::Mutex<HashMap<IndexerMemoKey, Vec<crate::services::indexers::Release>>>,
+}
+
+type IndexerMemoKey = (String, Vec<i32>, i64);
+
+/// What a Nyaa answer depends on: the search Nyaa is sent (category,
+/// filter, user, `nyaa::query_key`) and the options its rows are scored
+/// with.
+#[derive(PartialEq, Eq, Hash)]
+struct NyaaMemoKey {
+    category: String,
+    filter: String,
+    user: String,
+    query: String,
+    preferred_groups: Vec<String>,
+    preferred_resolution: String,
+    prefer_subs: bool,
+    prefer_revisions: bool,
+}
+
+impl SearchMemo {
+    async fn nyaa_search(&self, opts: &SearchOptions) -> Result<Vec<SearchResult>, String> {
+        let key = NyaaMemoKey {
+            category: opts.category.clone(),
+            filter: opts.filter.clone(),
+            user: opts.user.clone(),
+            query: nyaa::query_key(&opts.query),
+            preferred_groups: opts.preferred_groups.clone(),
+            preferred_resolution: opts.preferred_resolution.clone(),
+            prefer_subs: opts.prefer_subs,
+            prefer_revisions: opts.prefer_revisions,
+        };
+        if let Some(results) = self.nyaa.lock().unwrap().get(&key) {
+            return Ok(results.clone());
+        }
+        let results = nyaa::search(opts, 1).await?.results;
+        self.nyaa.lock().unwrap().insert(key, results.clone());
+        Ok(results)
+    }
+
+    /// `indexers::fan_out_search`, asking only the indexers with no
+    /// answer kept for the query. The outcomes keep the indexers' order.
+    async fn fan_out_search(
+        &self,
+        all: &[std::sync::Arc<dyn crate::services::indexers::Indexer>],
+        query: &crate::services::indexers::SearchQuery,
+    ) -> Vec<crate::services::indexers::IndexerSearchOutcome> {
+        use crate::services::indexers::{IndexerSearchOutcome, fan_out_search};
+        let key = |id: i64| (query.q.clone(), query.categories.clone(), id);
+        let mut outcomes: Vec<Option<IndexerSearchOutcome>> = {
+            let memo = self.indexers.lock().unwrap();
+            all.iter()
+                .map(|idx| {
+                    memo.get(&key(idx.id()))
+                        .map(|releases| IndexerSearchOutcome {
+                            indexer_id: idx.id(),
+                            indexer_name: idx.name().to_string(),
+                            result: Ok(releases.clone()),
+                        })
+                })
+                .collect()
+        };
+        let ask: Vec<_> = all
+            .iter()
+            .zip(&outcomes)
+            .filter(|(_, kept)| kept.is_none())
+            .map(|(idx, _)| idx.clone())
+            .collect();
+        if !ask.is_empty() {
+            let mut fresh = fan_out_search(&ask, query).await.into_iter();
+            let mut memo = self.indexers.lock().unwrap();
+            for slot in outcomes.iter_mut().filter(|o| o.is_none()) {
+                let outcome = fresh.next();
+                if let Some(o) = &outcome
+                    && let Ok(releases) = &o.result
+                {
+                    memo.insert(key(o.indexer_id), releases.clone());
+                }
+                *slot = outcome;
+            }
+        }
+        outcomes.into_iter().flatten().collect()
+    }
+}
+
+/// Whether a query names a title in a script of its own: a kana, kanji
+/// or hangul letter, or letters under half Latin (ASCII, Latin-1, Latin
+/// Extended). Nyaa's English-translated category almost never holds a
+/// release named that way without its romaji or English title too (14
+/// of the 22,868 AnimeTosho corpus titles hold a series' CJK native
+/// title with an English-sub marker and neither of those, mostly
+/// Chinese donghua), so the automatic paths send no such query there.
+/// A Greek letter in a romaji title (`Kidou Senshi Ζ Gundam`) does not
+/// count, and a query with no letters (`86 05`) is not one.
+fn native_script_query(query: &str) -> bool {
+    /// Kana, kanji and hangul.
+    const EAST_ASIAN: [std::ops::RangeInclusive<char>; 11] = [
+        '\u{1100}'..='\u{11FF}',   // Hangul Jamo
+        '\u{3005}'..='\u{3007}',   // 々 〆 〇
+        '\u{3040}'..='\u{30FF}',   // Hiragana, Katakana
+        '\u{3130}'..='\u{318F}',   // Hangul Compatibility Jamo
+        '\u{31F0}'..='\u{31FF}',   // Katakana Phonetic Extensions
+        '\u{3400}'..='\u{4DBF}',   // CJK Extension A
+        '\u{4E00}'..='\u{9FFF}',   // CJK Unified Ideographs
+        '\u{AC00}'..='\u{D7AF}',   // Hangul Syllables
+        '\u{F900}'..='\u{FAFF}',   // CJK Compatibility Ideographs
+        '\u{FF66}'..='\u{FF9F}',   // Halfwidth Katakana
+        '\u{20000}'..='\u{3134F}', // CJK Extensions B and later
+    ];
+    let (mut letters, mut latin) = (0usize, 0usize);
+    for c in query.chars().filter(|c| c.is_alphabetic()) {
+        if EAST_ASIAN.iter().any(|range| range.contains(&c)) {
+            return true;
+        }
+        letters += 1;
+        if c <= '\u{024F}' || ('\u{1E00}'..='\u{1EFF}').contains(&c) {
+            latin += 1;
+        }
+    }
+    latin * 2 < letters
 }
 
 /// The queries sent to Nyaa: one of each set that asks Nyaa the same
@@ -1853,21 +2020,32 @@ async fn run_queries(
         .categories
         .iter()
         .flat_map(|category| {
-            nyaa_queries.iter().map(move |query| SearchOptions {
-                query: (*query).clone(),
-                category: category.clone(),
-                filter: "0".to_string(),
-                user: ctx.restrict_user.to_string(),
-                preferred_groups: ctx.preferred_groups.to_vec(),
-                preferred_resolution: ctx.preferred_resolution.to_string(),
-                prefer_subs: true,
-                prefer_revisions: ctx.prefer_revisions,
-            })
+            // The English-translated category gets no native-script query
+            // (`native_script_query`); other categories and the indexers do.
+            let english_only = ctx.skip_native_script && category == "1_2";
+            nyaa_queries
+                .iter()
+                .filter(move |query| !(english_only && native_script_query(query)))
+                .map(move |query| SearchOptions {
+                    query: (*query).clone(),
+                    category: category.clone(),
+                    filter: "0".to_string(),
+                    user: ctx.restrict_user.to_string(),
+                    preferred_groups: ctx.preferred_groups.to_vec(),
+                    preferred_resolution: ctx.preferred_resolution.to_string(),
+                    prefer_subs: true,
+                    prefer_revisions: ctx.prefer_revisions,
+                })
         })
         .collect();
 
     let nyaa_half = stream::iter(opts_list)
-        .map(|opts| async move { nyaa::search(&opts, 1).await })
+        .map(|opts| async move {
+            match ctx.memo {
+                Some(memo) => memo.nyaa_search(&opts).await,
+                None => nyaa::search(&opts, 1).await.map(|r| r.results),
+            }
+        })
         .buffer_unordered(nyaa::NYAA_BUFFER)
         .collect::<Vec<_>>();
 
@@ -1900,10 +2078,13 @@ async fn run_queries(
                     limit: None,
                     offset: None,
                 };
-                (
-                    query,
-                    crate::services::indexers::fan_out_search(ctx.indexers, &search_query).await,
-                )
+                let outcomes = match ctx.memo {
+                    Some(memo) => memo.fan_out_search(ctx.indexers, &search_query).await,
+                    None => {
+                        crate::services::indexers::fan_out_search(ctx.indexers, &search_query).await
+                    }
+                };
+                (query, outcomes)
             })
             .buffer_unordered(nyaa::NYAA_BUFFER)
             .collect()
@@ -1951,7 +2132,7 @@ async fn run_queries(
     let mut rejected_here: HashSet<String> = HashSet::new();
     for resp in responses {
         let results = match resp {
-            Ok(v) => v.results,
+            Ok(v) => v,
             Err(_) => continue,
         };
         for mut result in results {
@@ -3509,6 +3690,34 @@ mod tests {
             assert!(!sent.contains(&&format!("Frieren - {ep:02}")), "{sent:?}");
             // A quoted phrase is a different search and stays.
             assert!(sent.contains(&&format!("\"Frieren\" {ep:02}")), "{sent:?}");
+        }
+    }
+
+    /// Native titles (Solo Leveling's has an English subtitle in it, and
+    /// is more Latin than not by letters) and mostly non-Latin synonyms
+    /// are native-script queries; a romaji or English title with a Greek
+    /// letter or a macron, or one with no letters, is not.
+    #[test]
+    fn native_script_queries_are_told_from_romaji_and_english_ones() {
+        for query in [
+            "進撃の巨人 05",
+            "Re:ゼロから始める異世界生活 4th season bluray",
+            "俺だけレベルアップな件 Season 2 -Arise from the Shadow- 01",
+            "\"나 혼자만 레벨업\" 01",
+            "สตีล บอล รัน 12",
+            "Моб Психо 100 III",
+        ] {
+            assert!(native_script_query(query), "{query}");
+        }
+        for query in [
+            "Kidou Senshi Ζ Gundam 05",
+            "Saiki Kusuo no Ψ-nan 2 bluray",
+            "Steins;Gate 0: 23β -Divide by Zero- 01",
+            "Hōseki no Kuni - 05",
+            "SPY×FAMILY 05",
+            "86 05",
+        ] {
+            assert!(!native_script_query(query), "{query}");
         }
     }
 
