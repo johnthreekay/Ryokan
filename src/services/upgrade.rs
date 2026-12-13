@@ -15,6 +15,33 @@ pub struct UpgradeSummary {
     pub episodes_checked: usize,
     pub upgrades_grabbed: usize,
     pub detail: String,
+    /// The task run's status: `"warn"` when the pass stopped early
+    /// because the rest of it could grab nothing, `"ok"` otherwise.
+    pub status: &'static str,
+}
+
+/// Whether a failed add means the client could not be reached or would
+/// not let Ryokan in, as opposed to a client that answered and refused
+/// this release. Read off the five clients' error text: reqwest's
+/// transport error (refused, DNS, timeout) behind every client's
+/// prefix, a refused login, and a gateway answering for a client that
+/// is down.
+fn client_unreachable(err: &str) -> bool {
+    const SIGNS: &[&str] = &[
+        "error sending request",
+        "qbit login failed",
+        "qbit auth failed",
+        "Deluge auth failed",
+        "Transmission auth failed",
+        "rtorrent auth failed",
+        "SAB rejected addurl: API key",
+        "HTTP 401",
+        "HTTP 403",
+        "HTTP 502",
+        "HTTP 503",
+        "HTTP 504",
+    ];
+    SIGNS.iter().any(|sign| err.contains(sign))
 }
 
 /// The upgrade decision for one on-disk episode against a found
@@ -107,6 +134,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             episodes_checked: 0,
             upgrades_grabbed: 0,
             detail: "No quality cutoff configured; skipping upgrade search".to_string(),
+            status: "ok",
         });
     }
 
@@ -127,6 +155,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             episodes_checked: 0,
             upgrades_grabbed: 0,
             detail: "Download client not configured; skipping upgrade search".to_string(),
+            status: "ok",
         });
     }
 
@@ -150,6 +179,26 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     // the rule then never fires. The series and Wanted searches and RSS
     // ask the same list (`indexers::private_tracker_ids`).
     let pt_indexer_ids = crate::services::indexers::private_tracker_ids(&state.indexers).await;
+
+    // The clients a grab can go to: Nyaa's (no indexer row) and each
+    // indexer's. A client whose add failed because it could not be
+    // reached is not asked again this pass, and once that is all of
+    // them, nothing the rest of the pass finds can be grabbed.
+    let indexer_ids: Vec<i64> = state.indexers.read().await.iter().map(|i| i.id()).collect();
+    let mut routes: HashSet<i64> = HashSet::new();
+    if cfg.nyaa_enabled
+        && let Some((_, id)) = state.client_for_indexer_with_id(None).await
+    {
+        routes.insert(id);
+    }
+    for indexer_id in &indexer_ids {
+        if let Some((_, id)) = state.client_for_indexer_with_id(Some(*indexer_id)).await {
+            routes.insert(id);
+        }
+    }
+    let mut unreachable_clients: HashSet<i64> = HashSet::new();
+    // Why the pass ended early: its log category, message and detail.
+    let mut stopped: Option<(LogCategory, &str, String)> = None;
 
     logger::info(
         &state.db,
@@ -177,7 +226,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         }
     }
 
-    for row in &tracked {
+    'series: for row in &tracked {
         // Skip series with no folder (not set up yet).
         if row.folder_name.is_empty() {
             continue;
@@ -287,10 +336,12 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         // grabbed_torrents row by hash, but episode_tags::record_grab
         // is unconditional INSERT, so each iteration pollutes history.
         let mut covered_by_batch: HashSet<i32> = HashSet::new();
-        // A release grabbed earlier in this pass is never grabbed again,
+        // A release tried earlier in this pass is never tried again,
         // whatever numbering its list was recorded in (an unmarked
-        // second-half pack reads as absolute and covers other targets).
-        let mut grabbed_this_pass: HashSet<String> = HashSet::new();
+        // second-half pack reads as absolute and covers other targets),
+        // and whether or not its add succeeded: a failed one is found
+        // again by the next target and fails the same way.
+        let mut tried_this_pass: HashSet<String> = HashSet::new();
         // The BD probe's answers, shared by this series' targets and
         // dropped when its loop ends.
         let memo = auto_search::SearchMemo::default();
@@ -301,6 +352,21 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 && covered_by_batch.contains(ep_num)
             {
                 continue;
+            }
+
+            // A throttled Nyaa refuses every search until its cooldown
+            // ends, and with no indexer to search instead the rest of
+            // the pass would find nothing.
+            if cfg.nyaa_enabled
+                && indexer_ids.is_empty()
+                && let Some(why) = crate::services::nyaa::cooling_down()
+            {
+                stopped = Some((
+                    LogCategory::Nyaa,
+                    "Upgrade search stopped: Nyaa could not be searched",
+                    why,
+                ));
+                break 'series;
             }
 
             let label = auto_search::target_label(&target);
@@ -326,7 +392,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             } else {
                 result.info_hash.to_lowercase()
             };
-            if grabbed_this_pass.contains(&release_key) {
+            if tried_this_pass.contains(&release_key) {
                 continue;
             }
 
@@ -438,6 +504,26 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 continue;
             }
 
+            // Record for post-processing and quality tags, series-relative.
+            let grab_for = match &target {
+                auto_search::SearchTarget::Episode(n) => GrabFor::Episode(*n),
+                auto_search::SearchTarget::Single => GrabFor::Single,
+            };
+            let ep_nums = grab_episode_list(
+                &result.title,
+                &GrabSeries::from_row(row).with_episode_count(detail.episodes),
+                grab_for,
+                result.is_batch,
+            );
+            tried_this_pass.insert(release_key);
+            if result.is_batch {
+                // Mark every episode this batch covers as tried so the
+                // rest of this series's loop doesn't re-find / re-try
+                // the same pack. Both sides are series-relative episode
+                // numbers.
+                covered_by_batch.extend(&ep_nums);
+            }
+
             // Resolve the right client per-result so a PT indexer
             // pinned to the seedbox (and a public indexer landing on
             // local qBit) both work in the same sweep. Skip the
@@ -457,6 +543,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         continue;
                     }
                 };
+            if unreachable_clients.contains(&dispatch_client_id) {
+                continue;
+            }
 
             // The row first, then the client (`AheadGrab`).
             let ahead = crate::models::grabbed_torrents::AheadGrab::write(
@@ -494,25 +583,6 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     )
                     .await;
 
-                    // Record for post-processing and quality tags, series-relative.
-                    let grab_for = match &target {
-                        auto_search::SearchTarget::Episode(n) => GrabFor::Episode(*n),
-                        auto_search::SearchTarget::Single => GrabFor::Single,
-                    };
-                    let ep_nums = grab_episode_list(
-                        &result.title,
-                        &GrabSeries::from_row(row).with_episode_count(detail.episodes),
-                        grab_for,
-                        result.is_batch,
-                    );
-                    grabbed_this_pass.insert(release_key.clone());
-                    if result.is_batch {
-                        // Mark every episode this batch will cover as
-                        // satisfied so the rest of this series's loop
-                        // doesn't re-find / re-grab the same pack. Both
-                        // sides are series-relative episode numbers.
-                        covered_by_batch.extend(&ep_nums);
-                    }
                     let grab_id = ahead
                         .sent(
                             &canonical_id,
@@ -591,6 +661,17 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         &err,
                     )
                     .await;
+                    if client_unreachable(&err) {
+                        unreachable_clients.insert(dispatch_client_id);
+                        if routes.is_subset(&unreachable_clients) {
+                            stopped = Some((
+                                LogCategory::DownloadClient,
+                                "Upgrade search stopped: the download client could not be reached",
+                                err,
+                            ));
+                            break 'series;
+                        }
+                    }
                 }
             }
 
@@ -602,10 +683,16 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 
-    let detail = format!(
+    let mut detail = format!(
         "Checked {} series, {} episodes, grabbed {} upgrades",
         total_series_checked, total_episodes_checked, total_upgrades_grabbed
     );
+    let mut status = "ok";
+    if let Some((category, message, why)) = &stopped {
+        logger::warn(&state.db, *category, message, why).await;
+        detail = format!("{message}. {detail}");
+        status = "warn";
+    }
     logger::info(
         &state.db,
         LogCategory::AutoSearch,
@@ -619,6 +706,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         episodes_checked: total_episodes_checked,
         upgrades_grabbed: total_upgrades_grabbed,
         detail,
+        status,
     })
 }
 
@@ -985,5 +1073,308 @@ mod tests {
         // Empty series list — exits in the "Checked 0 series" path.
         let summary = run_once(&state).await.unwrap();
         assert!(summary.detail.starts_with("Checked"));
+    }
+    // ─── a failed add, and a client that cannot be reached ─────────
+    //
+    // Nyaa is a wiremock (the `RYOKAN_NYAA_API_BASE` seam, set under
+    // the serializer); the client is a stub whose every add fails.
+
+    /// A client whose every add fails with `error`, counting the adds.
+    struct FailingClient {
+        error: &'static str,
+        adds: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DownloadClient for FailingClient {
+        async fn test(&self) -> Result<String, String> {
+            Err(self.error.into())
+        }
+        async fn add_torrent(&self, _u: &str, _h: &str) -> Result<AddOutcome, String> {
+            self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(self.error.into())
+        }
+        async fn add_torrent_with_file_filter(
+            &self,
+            _u: &str,
+            _h: &str,
+            _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        ) -> Result<SelectiveOutcome, String> {
+            Err(self.error.into())
+        }
+        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+            Ok(vec![])
+        }
+        async fn get_files(&self, _h: &str) -> Result<Vec<DownloadFile>, String> {
+            Ok(vec![])
+        }
+        async fn pause(&self, _h: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn resume(&self, _h: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
+            Ok(())
+        }
+        async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn sonarr_impl_name(&self) -> &'static str {
+            "QBittorrent"
+        }
+    }
+
+    /// One Nyaa results row: a BD pack of episodes 1-3 of `title`.
+    fn pack_row(title: &str, view_id: u64) -> String {
+        let hash = format!("{view_id:040x}");
+        format!(
+            r#"<tr><td><a href="/c/1_2"></a></td>
+<td><a href="/view/{view_id}">[Group] {title} - 01-03 [BD 1080p]</a></td>
+<td><a href="/download/{view_id}.torrent"></a><a href="magnet:?xt=urn:btih:{hash}&amp;dn=x"></a></td>
+<td>6.0 GiB</td><td>2024-04-01 12:00</td><td>40</td><td>0</td><td>100</td></tr>"#
+        )
+    }
+
+    /// A library series of three episodes on disk as WEB 720p (under
+    /// the BluRay 1080p cutoff, so each is an upgrade target), its
+    /// metadata cached.
+    async fn seed_web_series(
+        db: &sqlx::SqlitePool,
+        media_root: &std::path::Path,
+        id: i64,
+        title: &str,
+    ) {
+        let series_id = seed_series(db, id, title).await;
+        let folder = media_root.join(title);
+        std::fs::create_dir_all(&folder).unwrap();
+        for ep in 1..=3 {
+            std::fs::write(
+                folder.join(format!("{title} - {ep:02} (720p) [WEB].mkv")),
+                b"x",
+            )
+            .unwrap();
+        }
+        let detail = crate::services::anilist::AnimeDetail {
+            is_adult: false,
+            id,
+            id_mal: None,
+            title_romaji: title.into(),
+            title_english: title.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            banner_url: String::new(),
+            format: "TV".into(),
+            status: "FINISHED".into(),
+            status_display: "Finished".into(),
+            episodes: Some(3),
+            duration: Some(24),
+            season: String::new(),
+            season_year: Some(2024),
+            end_year: Some(2024),
+            description: String::new(),
+            genres: vec![],
+            average_score: None,
+            average_score_display: None,
+            score_is_ten_point: false,
+            score_class: String::new(),
+            next_airing_episode: None,
+            next_airing_at: None,
+            synonyms: vec![],
+            streaming_episodes: vec![],
+            relations: vec![],
+        };
+        crate::models::metadata_cache::upsert(db, series_id, id, None, &detail)
+            .await
+            .unwrap();
+    }
+
+    /// The pass over `titles` against a Nyaa listing each one's pack,
+    /// with every add failing with `error`: the summary, the client,
+    /// the queries Nyaa was sent, and the logs.
+    async fn run_against_failing_client(
+        titles: &[&str],
+        error: &'static str,
+    ) -> (
+        UpgradeSummary,
+        Arc<FailingClient>,
+        Vec<String>,
+        sqlx::SqlitePool,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let rows: String = titles
+            .iter()
+            .enumerate()
+            .map(|(i, t)| pack_row(t, 7100 + i as u64))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<html><body><table class="torrent-list"><tbody>{rows}</tbody></table></body></html>"#
+            )))
+            .mount(&server)
+            .await;
+        unsafe {
+            std::env::set_var("RYOKAN_NYAA_API_BASE", server.uri());
+        }
+
+        let media_root = tempfile::tempdir().unwrap();
+        let db = in_memory_pool().await;
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: media_root.path().to_string_lossy().into_owned(),
+                ..config::Config::default()
+            },
+        )
+        .await
+        .unwrap();
+        for (i, title) in titles.iter().enumerate() {
+            seed_web_series(&db, media_root.path(), 7200 + i as i64, title).await;
+        }
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(FailingClient {
+            error,
+            adds: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut clients: HashMap<i64, Arc<dyn DownloadClient>> = HashMap::new();
+        clients.insert(1, client.clone());
+        *state.download_clients.write().await = Arc::new(crate::DownloadClientPool {
+            clients,
+            default_torrent_id: Some(1),
+            default_usenet_id: None,
+        });
+
+        let summary = run_once(&state).await.unwrap();
+        unsafe {
+            std::env::remove_var("RYOKAN_NYAA_API_BASE");
+        }
+        let queries: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/")
+            .filter_map(|r| {
+                r.url
+                    .query_pairs()
+                    .find(|(k, _)| k == "q")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .collect();
+        (summary, client, queries, db)
+    }
+
+    /// Whether a Nyaa query asks for episode 2 or 3 by number.
+    fn names_a_later_episode(query: &str) -> bool {
+        query
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| matches!(w.trim_start_matches(['E', 'e']), "02" | "03" | "2" | "3"))
+    }
+
+    #[tokio::test]
+    async fn a_pack_whose_add_failed_still_covers_its_episodes() {
+        // The client answered and refused the torrent. Before, the add
+        // counted only when it succeeded: episodes 2 and 3 searched
+        // again, found the same pack and failed again (three searches,
+        // three adds; 178 failed grabs over two scratch sweeps).
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let (summary, client, queries, _db) = run_against_failing_client(
+            &["Retry Show"],
+            "qbit add rejected url=magnet:?xt=urn:btih:x: qBit returned 'Fails.'",
+        )
+        .await;
+        assert_eq!(
+            client.adds.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one add attempt"
+        );
+        assert!(!queries.is_empty());
+        assert!(
+            !queries.iter().any(|q| names_a_later_episode(q)),
+            "one target searched, not three: {queries:?}"
+        );
+        assert_eq!(summary.status, "ok", "{}", summary.detail);
+        assert_eq!(summary.episodes_checked, 3);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_client_ends_the_pass_at_its_first_add() {
+        // Nyaa's client cannot be reached and there is no indexer: no
+        // grab the rest of the pass finds can go anywhere.
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let titles = ["Reach Show", "Other Tale"];
+        let (summary, client, queries, db) = run_against_failing_client(
+            &titles,
+            "qbit login failed: error sending request for url (http://127.0.0.1:9/api/v2/auth/login)",
+        )
+        .await;
+        assert_eq!(client.adds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(summary.status, "warn");
+        assert!(
+            summary.detail.starts_with(
+                "Upgrade search stopped: the download client could not be reached. Checked 1 series"
+            ),
+            "{}",
+            summary.detail
+        );
+        // One target of one series was searched; the other series never.
+        let searched: Vec<&str> = titles
+            .iter()
+            .copied()
+            .filter(|t| queries.iter().any(|q| q.contains(t)))
+            .collect();
+        assert_eq!(searched.len(), 1, "{queries:?}");
+        assert!(
+            queries.iter().all(|q| !names_a_later_episode(q)),
+            "{queries:?}"
+        );
+        let warns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT level, message FROM logs WHERE message LIKE 'Upgrade search stopped%'",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            warns,
+            [(
+                "warn".to_string(),
+                "Upgrade search stopped: the download client could not be reached".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn unreachable_means_no_answer_or_no_login_not_a_refused_torrent() {
+        for err in [
+            "qbit login failed: error sending request for url (http://127.0.0.1:9/api/v2/auth/login)",
+            "qbit login failed: HTTP 403 Forbidden (qBittorrent blocks an address after repeated failed logins)",
+            "qbit auth failed: invalid credentials",
+            "Deluge request failed: error sending request for url (http://deluge:8112/json)",
+            "Deluge auth failed: invalid password",
+            "Transmission request failed: error sending request for url (http://t:9091/transmission/rpc)",
+            "Transmission auth failed: check username/password",
+            "rtorrent request failed: error sending request",
+            "rtorrent auth failed: check username/password",
+            "rtorrent HTTP 502 Bad Gateway: <html>",
+            "SAB request failed: error sending request",
+            "SAB add returned HTTP 403 Forbidden: API Key Incorrect",
+            "SAB rejected addurl: API key missing or invalid. Use the full API Key",
+        ] {
+            assert!(client_unreachable(err), "{err}");
+        }
+        for err in [
+            "qbit add rejected url=magnet:?xt=urn:btih:x: qBit returned 'Fails.'",
+            "qbit add failed (HTTP 415 Unsupported Media Type): bad torrent",
+            "Torrent already in session",
+            "invalid or corrupt torrent file",
+            "SAB rejected addurl: no error provided",
+            "Deluge HTTP 500 Internal Server Error: boom",
+        ] {
+            assert!(!client_unreachable(err), "{err}");
+        }
     }
 }

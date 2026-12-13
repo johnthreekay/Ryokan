@@ -155,8 +155,8 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
     Mock::given(method("GET"))
         .and(path("/"))
         .respond_with(
-            ResponseTemplate::new(503)
-                .set_body_string("<html><body>Service Unavailable</body></html>"),
+            ResponseTemplate::new(500)
+                .set_body_string("<html><body>Internal Server Error</body></html>"),
         )
         .mount(&server)
         .await;
@@ -171,7 +171,7 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
         .await
         .expect_err("an error page is an error");
     assert!(
-        err.starts_with("Nyaa request failed: HTTP 503"),
+        err.starts_with("Nyaa request failed: HTTP 500"),
         "the error keeps its prefix and names the status: {err}"
     );
 
@@ -195,7 +195,7 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
     assert!(results.is_empty());
     let noted = ryokan::services::nyaa::search_failure_since(started)
         .expect("the failed queries are on record");
-    assert!(noted.contains("HTTP 503"), "{noted}");
+    assert!(noted.contains("HTTP 500"), "{noted}");
 
     // Nyaa answers again (with nothing): an empty list is now just an
     // empty list.
@@ -371,7 +371,7 @@ async fn an_interactive_search_during_a_nyaa_outage_is_reported_and_not_cached()
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(503))
+        .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -401,7 +401,7 @@ async fn an_interactive_search_during_a_nyaa_outage_is_reported_and_not_cached()
     assert!(html.contains("Nyaa could not be searched."), "{html}");
     assert!(
         html.contains(
-            "Nyaa request failed: HTTP 503 Service Unavailable. \
+            "Nyaa request failed: HTTP 500 Internal Server Error. \
              This is not an empty result: close this and search again in a moment."
         ),
         "{html}"
@@ -422,7 +422,7 @@ async fn an_interactive_search_during_a_nyaa_outage_is_reported_and_not_cached()
     .await
     .expect_err("an API caller gets an error status");
     assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
-    assert_eq!(body, "Nyaa request failed: HTTP 503 Service Unavailable");
+    assert_eq!(body, "Nyaa request failed: HTTP 500 Internal Server Error");
 
     // Nyaa answers again, with nothing: the plain empty state, cached.
     server.reset().await;
@@ -3724,7 +3724,7 @@ async fn a_failed_probe_search_is_asked_again_by_the_next_target() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(query_param("q", "Fail Show bluray"))
-        .respond_with(ResponseTemplate::new(503))
+        .respond_with(ResponseTemplate::new(500))
         .with_priority(1)
         .mount(&server)
         .await;

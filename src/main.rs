@@ -2673,7 +2673,7 @@ async fn async_main() {
                                     let _ = models::scheduled_tasks::mark_finished(
                                         &upgrade_state.db,
                                         "upgrade_search",
-                                        "ok",
+                                        summary.status,
                                         &summary.detail,
                                     )
                                     .await;

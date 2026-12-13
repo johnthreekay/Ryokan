@@ -352,6 +352,72 @@ pub fn search_failure_since(since: std::time::Instant) -> Option<String> {
         .map(|(_, error)| error.clone())
 }
 
+/// A Nyaa that answered 429 or 503: searches are not sent to it until
+/// `until`. One value, replaced by the next throttle and cleared by the
+/// next 2xx from the same address. Against a fake Nyaa answering 429,
+/// one upgrade sweep sent 10,492 searches in 34 s before this existed.
+static COOLDOWN: LazyLock<std::sync::Mutex<Option<Cooldown>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
+
+struct Cooldown {
+    /// The Nyaa address that throttled ([`nyaa_base`]): a wiremock
+    /// Nyaa in one test does not cool down another test's.
+    base: String,
+    until: std::time::Instant,
+    /// Throttles in a row (no 2xx between them), for the doubling.
+    streak: u32,
+    status: u16,
+}
+
+const COOLDOWN_FIRST: Duration = Duration::from_secs(60);
+const COOLDOWN_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// How long the `streak`th throttle in a row keeps Nyaa unasked: its
+/// `Retry-After` when it gave one, otherwise 60 s doubled for each
+/// throttle before it in the row, never more than 15 minutes.
+fn cooldown_length(streak: u32, retry_after: Option<Duration>) -> Duration {
+    retry_after
+        .unwrap_or_else(|| COOLDOWN_FIRST.saturating_mul(1 << streak.saturating_sub(1).min(10)))
+        .clamp(Duration::from_secs(1), COOLDOWN_MAX)
+}
+
+/// Start (or keep) the cooldown on `base` after a throttle at `now`. A
+/// throttle that lands while one already runs was sent before it began
+/// (two searches run at once), so it neither restarts nor doubles it.
+fn note_throttle(base: &str, status: u16, retry_after: Option<Duration>, now: std::time::Instant) {
+    let mut cooldown = COOLDOWN.lock().unwrap();
+    let streak = match cooldown.as_ref() {
+        Some(c) if c.base == base && now < c.until => return,
+        Some(c) if c.base == base => c.streak.saturating_add(1),
+        _ => 1,
+    };
+    *cooldown = Some(Cooldown {
+        base: base.to_string(),
+        until: now + cooldown_length(streak, retry_after),
+        streak,
+        status,
+    });
+}
+
+/// The error a search refused by a running cooldown on `base` returns.
+fn cooldown_error(base: &str, now: std::time::Instant) -> Option<String> {
+    let cooldown = COOLDOWN.lock().unwrap();
+    let c = cooldown
+        .as_ref()
+        .filter(|c| c.base == base && now < c.until)?;
+    Some(format!(
+        "Nyaa cooling down after HTTP {}, searches resume in {} s",
+        c.status,
+        (c.until - now).as_secs().max(1)
+    ))
+}
+
+/// The error every search gets while a throttle holds Nyaa back, or
+/// `None`. The upgrade sweep reads it before each target.
+pub fn cooling_down() -> Option<String> {
+    cooldown_error(&nyaa_base(), std::time::Instant::now())
+}
+
 /// Search Nyaa by scraping the HTML results page: the newest results,
 /// best score first.
 pub async fn search(opts: &SearchOptions, page: i32) -> Result<SearchResponse, String> {
@@ -364,7 +430,16 @@ pub async fn search_ordered(
     page: i32,
     order: ListingOrder,
 ) -> Result<SearchResponse, String> {
-    let outcome = search_inner(opts, page, order).await;
+    search_at(&nyaa_base(), opts, page, order).await
+}
+
+async fn search_at(
+    base: &str,
+    opts: &SearchOptions,
+    page: i32,
+    order: ListingOrder,
+) -> Result<SearchResponse, String> {
+    let outcome = search_inner(base, opts, page, order).await;
     if let Err(error) = &outcome {
         *LAST_SEARCH_FAILURE.lock().unwrap() = Some((std::time::Instant::now(), error.clone()));
     }
@@ -416,16 +491,22 @@ fn search_url(base: &str, opts: &SearchOptions, page: i32, order: ListingOrder) 
 }
 
 async fn search_inner(
+    base: &str,
     opts: &SearchOptions,
     page: i32,
     order: ListingOrder,
 ) -> Result<SearchResponse, String> {
-    let url = search_url(&nyaa_base(), opts, page, order);
+    let url = search_url(base, opts, page, order);
 
     let _permit = NYAA_CONCURRENCY
         .acquire()
         .await
         .expect("nyaa semaphore should never be closed");
+    // Asked with the permit held, so a search queued behind the one
+    // that was throttled is refused too.
+    if let Some(error) = cooldown_error(base, std::time::Instant::now()) {
+        return Err(error);
+    }
     let resp = HTTP_CLIENT
         .get(&url)
         .send()
@@ -435,8 +516,31 @@ async fn search_inner(
     // Parsed like a results page it read as "nothing found", which is
     // what every caller then told the user.
     let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+    {
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        note_throttle(
+            base,
+            status.as_u16(),
+            retry_after,
+            std::time::Instant::now(),
+        );
+    }
     if !status.is_success() {
         return Err(format!("Nyaa request failed: HTTP {status}"));
+    }
+    // Nyaa answers again: the next throttle starts from 60 s.
+    {
+        let mut cooldown = COOLDOWN.lock().unwrap();
+        if cooldown.as_ref().is_some_and(|c| c.base == base) {
+            *cooldown = None;
+        }
     }
     let body = crate::services::http_body::read_capped(resp, SEARCH_BODY_CAP).await?;
     let html = String::from_utf8_lossy(&body);
@@ -679,5 +783,174 @@ mod order_tests {
             ),
             "https://nyaa.si/user/Subs%20Please?f=0&c=1_0&q=frieren&p=1&s=seeders&o=desc"
         );
+    }
+}
+
+#[cfg(test)]
+mod cooldown_tests {
+    //! A Nyaa that answers 429 or 503 is left alone for a while.
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// The cooldown is one value for the whole process: these tests
+    /// take turns with it.
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    const EMPTY_PAGE: &str =
+        r#"<html><body><table class="torrent-list"><tbody></tbody></table></body></html>"#;
+
+    fn opts() -> SearchOptions {
+        SearchOptions {
+            query: "frieren".into(),
+            ..SearchOptions::default()
+        }
+    }
+
+    async fn search_once(base: &str) -> Result<SearchResponse, String> {
+        search_at(base, &opts(), 1, ListingOrder::BEST_SCORE).await
+    }
+
+    /// The clock seam: the cooldown on `base` runs out now, as if its
+    /// time had passed.
+    fn run_out(base: &str) {
+        if let Some(c) = COOLDOWN.lock().unwrap().as_mut()
+            && c.base == base
+        {
+            c.until = std::time::Instant::now();
+        }
+    }
+
+    /// What is left of the cooldown on `base`.
+    fn left(base: &str) -> Option<Duration> {
+        COOLDOWN
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| c.base == base)
+            .and_then(|c| c.until.checked_duration_since(std::time::Instant::now()))
+    }
+
+    #[tokio::test]
+    async fn a_throttled_nyaa_is_not_asked_again_while_it_cools_down() {
+        let _serial = SERIAL.lock().await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base = server.uri();
+
+        let err = search_once(&base).await.unwrap_err();
+        assert!(err.contains("HTTP 429"), "{err}");
+
+        let started = std::time::Instant::now();
+        for _ in 0..3 {
+            let err = search_once(&base).await.unwrap_err();
+            assert!(
+                err.starts_with("Nyaa cooling down after HTTP 429, searches resume in "),
+                "{err}"
+            );
+        }
+        // On record like any failure: the interactive and auto-search
+        // reports still say Nyaa could not be searched.
+        assert!(
+            search_failure_since(started).is_some_and(|e| e.starts_with("Nyaa cooling down")),
+            "{:?}",
+            search_failure_since(started)
+        );
+        // Another Nyaa address is not cooled down by this one.
+        assert!(cooldown_error("http://127.0.0.1:9", std::time::Instant::now()).is_none());
+        run_out(&base);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn throttles_in_a_row_double_the_wait_and_an_answer_resets_it() {
+        let _serial = SERIAL.lock().await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(EMPTY_PAGE))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base = server.uri();
+        let minute = Duration::from_secs(60);
+
+        search_once(&base).await.unwrap_err();
+        let first = left(&base).expect("a 503 starts a cooldown");
+        assert!(
+            first > minute - Duration::from_secs(5) && first <= minute,
+            "{first:?}"
+        );
+
+        run_out(&base);
+        search_once(&base).await.unwrap_err();
+        let second = left(&base).expect("the second throttle in a row");
+        assert!(second > 2 * minute - Duration::from_secs(5), "{second:?}");
+
+        run_out(&base);
+        search_once(&base).await.expect("Nyaa answers again");
+        assert!(left(&base).is_none());
+        assert!(
+            COOLDOWN
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|c| c.base != base),
+            "a 2xx clears the cooldown"
+        );
+
+        // The next throttle starts from a minute again, not four.
+        search_once(&base).await.unwrap_err();
+        let fresh = left(&base).expect("a 429 starts a cooldown");
+        assert!(fresh <= minute, "{fresh:?}");
+        run_out(&base);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn retry_after_sets_the_wait() {
+        let _serial = SERIAL.lock().await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "5"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base = server.uri();
+        search_once(&base).await.unwrap_err();
+        let wait = left(&base).expect("a 429 starts a cooldown");
+        assert!(wait <= Duration::from_secs(5), "{wait:?}");
+        run_out(&base);
+    }
+
+    #[test]
+    fn the_wait_doubles_up_to_fifteen_minutes() {
+        let secs = |streak, retry_after: Option<u64>| {
+            cooldown_length(streak, retry_after.map(Duration::from_secs)).as_secs()
+        };
+        assert_eq!(secs(1, None), 60);
+        assert_eq!(secs(2, None), 120);
+        assert_eq!(secs(4, None), 480);
+        assert_eq!(secs(5, None), 900);
+        assert_eq!(secs(u32::MAX, None), 900);
+        assert_eq!(secs(1, Some(30)), 30);
+        assert_eq!(secs(1, Some(86_400)), 900);
+        assert_eq!(secs(1, Some(0)), 1);
     }
 }
