@@ -418,6 +418,13 @@
     font-size: 13px;
 }
 
+/* Not drawn while a full load is parsing the page (`ep-parsing`, which
+   base.html's opening script sets and takes off): the half-parsed
+   table was painted several times on a long series. */
+html.ep-parsing .episode-table {
+    display: none;
+}
+
 .episode-table thead th {
     text-align: left;
     padding: 8px 12px;

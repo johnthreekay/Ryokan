@@ -692,9 +692,10 @@ fn series_template_title_cell_is_always_clickable() {
     let template = include_str!("../../../../templates/series.html");
     // Pin: the title-less span lives inside the click handler row of
     // the title-cell button. `data-on-disk="{{ ep.on_disk }}">` is
-    // the LAST attribute on the open tag, so the very next line
-    // being our span proves the span is wrapped by a button.
-    let inside_button = "data-on-disk=\"{{ ep.on_disk }}\">\n                            <span class=\"ep-missing-text\">Episode {{ ep.number }}</span>";
+    // the LAST attribute on the open tag, so the very next line (after
+    // the comment that trims the whitespace between them) being our
+    // span proves the span is wrapped by a button.
+    let inside_button = "data-on-disk=\"{{ ep.on_disk }}\">\n                            {#- -#}\n                            <span class=\"ep-missing-text\">Episode {{ ep.number }}</span>";
     assert!(
         template.contains(inside_button),
         "series.html must keep the title-less row's `<span class=\"ep-missing-text\">Episode N</span>` immediately inside an `ep-title-btn` button (after the `data-on-disk=...` attribute) so the row is clickable for grab history"
@@ -1213,6 +1214,99 @@ async fn episode_rows_hold_no_svg() {
     assert!(
         !rows.contains("style=\"margin-right") && !rows.contains("style=\"text-align"),
         "the row's spacing is in pages/series.css"
+    );
+}
+
+/// The episode rows carry no whitespace between their tags: the
+/// template's indentation, repeated over One Piece's 1,180 rows, was a
+/// third of the page and some 25,000 text nodes. The space that shows,
+/// between the three action buttons and before a review label, stays.
+/// A synopsis surely longer than its four lines draws its More button
+/// shown.
+#[tokio::test]
+async fn episode_rows_hold_no_whitespace_between_tags() {
+    let db = crate::test_support::in_memory_pool().await;
+    let anilist_id: i64 = 4444;
+    let series_id = crate::test_support::seed_series(&db, anilist_id, "Lean Title").await;
+    let mut detail = empty_anime_detail(anilist_id, "Lean Title", Some(3));
+    detail.description = format!("<p>{}</p>", "A long synopsis. ".repeat(50));
+    crate::models::metadata_cache::upsert(&db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    let episode = |n: i32, title: &str| crate::models::local_metadata::CachedEpisodeMetadata {
+        episode_number: n,
+        title: title.to_string(),
+        title_romaji: String::new(),
+        title_english: title.to_string(),
+        title_native: String::new(),
+        aired: String::new(),
+        source: "jikan".to_string(),
+    };
+    // Episode 3 has no title, so its row takes the fallback branch;
+    // episode 2 is downloading (the progress bar) and episode 1's grab
+    // failed with a tag to review (two labels, a space between them).
+    crate::models::local_metadata::replace_episode_metadata(
+        &db,
+        series_id,
+        &[episode(1, "First Title"), episode(2, "Second Title")],
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state, needs_review) \
+         VALUES (?, 1, 'BD 1080p', 'failed', 1), (?, 2, 'WEB 1080p', 'grabbed', 0)",
+    )
+    .bind(series_id)
+    .bind(series_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO config (id) VALUES (1)")
+        .execute(&db)
+        .await
+        .unwrap();
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+
+    let page = series_detail(
+        State(state),
+        Path(series_id),
+        Query(super::super::SeriesIdKind::default()),
+    )
+    .await
+    .0;
+    let start = page.find("<tbody").expect("the episode table");
+    let rows = &page[start..start + page[start..].find("</tbody>").expect("closed")];
+    assert_eq!(rows.matches("<tr ").count(), 3, "one row an episode");
+    assert_eq!(
+        rows.matches("class=\"ep-mon-btn").count(),
+        3,
+        "the bookmark"
+    );
+
+    let gaps = regex_lite::Regex::new(r">\s+<").unwrap();
+    let gaps: Vec<&str> = gaps.find_iter(rows).map(|m| m.as_str()).collect();
+    assert!(
+        gaps.iter().all(|gap| *gap == "> <"),
+        "whitespace between tags: {gaps:?}"
+    );
+    assert_eq!(
+        rows.matches("</button> <button class=\"icon-btn").count(),
+        6,
+        "one space between each row's three action buttons"
+    );
+    assert!(
+        rows.contains("BD 1080p ✗</span> <span class=\"tag tag-needs-review\""),
+        "one space between a row's two labels"
+    );
+    assert_eq!(gaps.len(), 7, "no other space between tags");
+    assert!(rows.contains("<span class=\"ep-title-name\">First Title</span>"));
+    assert!(rows.contains("<span class=\"ep-missing-text\">Episode 3</span>"));
+    assert!(rows.contains(
+        "data-original-html=\"<span class='tag tag-quality-grabbed'>WEB 1080p</span>\"><div class=\"dl-progress-wrap\">"
+    ));
+    assert!(
+        page.contains("aria-expanded=\"false\">More</button>"),
+        "the More button of a long synopsis is drawn shown"
     );
 }
 

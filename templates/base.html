@@ -39,6 +39,15 @@
        inline script leave a gap in which the page would otherwise
        paint white. #}
     {% include "partials/shell/theme_first_paint.html" %}
+    {# The faces every page draws (body text, the brand's name), asked
+       for with the stylesheets and not after them. Fonts are cached an
+       hour (their URLs, in the CSS, carry no version), so a visit after
+       that waited on their revalidation and then laid the page out
+       again. A page adds its own in `head_preload`. The href is the
+       CSS `url()` exactly, or the browser fetches the font twice. #}
+    <link rel="preload" href="/static/fonts/noto-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/static/fonts/murecho-latin-600.woff2" as="font" type="font/woff2" crossorigin>
+    {% block head_preload %}{% endblock %}
     <link rel="stylesheet" href="/static/css/base.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/topbar.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/forms.css?v={{ crate::asset_version() }}">
@@ -154,6 +163,39 @@
     (function() {
         const lang = "{{ title_language }}";
         if (lang) document.documentElement.setAttribute('data-title-language', lang);
+    })();
+
+    {# The series page's episodes table is not drawn while a full load
+       is still parsing the page: Chrome painted the half-parsed table
+       four or five times on One Piece's 1,180 rows. `ryokanShowEpisodes`
+       shows it, called right under the table (and at DOMContentLoaded,
+       for a page with none). When no frame has been drawn yet it waits
+       for one, so the first paint is the page above the table and not
+       held back by the whole table's layout (it came at 300 ms instead
+       of 100 in about one load in four). It never waits on a load that
+       restores a scroll position (reload, back, a fragment), since the
+       browser restores it only until the load event. A boosted
+       navigation finds the document complete and never sets the class,
+       and with scripts off it is never set at all. An Askama comment,
+       so every page does not carry it. #}
+    (function () {
+        var root = document.documentElement;
+        var parsing = document.readyState === 'loading';
+        var drawn = !parsing;
+        function show() { root.classList.remove('ep-parsing'); }
+        window.ryokanShowEpisodes = function () {
+            var nav = performance.getEntriesByType('navigation')[0];
+            if (drawn || document.hidden || location.hash || !nav || nav.type !== 'navigate') show();
+            else requestAnimationFrame(function () { setTimeout(show); });
+        };
+        if (!parsing) return;
+        root.classList.add('ep-parsing');
+        {# A frame drawn once the shell is parsed has painted its text. #}
+        requestAnimationFrame(function drew() {
+            if (document.querySelector('main')) drawn = true;
+            else requestAnimationFrame(drew);
+        });
+        document.addEventListener('DOMContentLoaded', window.ryokanShowEpisodes, { once: true });
     })();
 
     // The series page's episodes table: which columns it shows and in

@@ -6,7 +6,7 @@
    `ep-mon-yes` / `ep-mon-no` class, so the button is empty.
    `setEpisodePill` in series_episode_actions.js redraws the same
    markup when a whole-series change moves many rows at once: keep the
-   two in step. #}
+   two in step. -#}
 <button class="ep-mon-btn {% if ep.monitored %}ep-mon-yes{% else %}ep-mon-no{% endif %}" type="button"
     hx-post="/api/library/episode-monitoring"
     hx-vals='{"series_id": {{ id }}, "episode_number": {{ ep.number }}, "monitored": {% if ep.monitored %}false{% else %}true{% endif %}}'
