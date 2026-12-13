@@ -43,7 +43,7 @@ Each row ends with two buttons:
 - **Auto search** (the magnifier) grabs the best release for every episode listed in the row.
 - **Interactive search** (the list with a magnifier) shows you the releases so you can pick one.
 
-To search every series on the page, press **Search all** in the toolbar. If you tick some rows first, the button becomes **Search selected** and only searches those. A toast shows the progress and how many releases were grabbed.
+To search every series on the page, press **Search all** in the toolbar. If you tick some rows first, the button becomes **Search selected** and only searches those. A toast shows the progress and how many releases were grabbed. If the download client can't be reached, the search stops and the toast says so.
 
 ### Interactive search
 
