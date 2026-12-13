@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use crate::services::download_client::DownloadFile;
 use crate::services::post_processing::{
-    ready_wanted_video_indices, requires_episode_map_preflight, span_from_grab_episodes,
-    validate_batch_episode_map, validate_batch_episode_map_with_anchors,
+    planned_sources, ready_wanted_video_indices, requires_episode_map_preflight,
+    span_from_grab_episodes, validate_batch_episode_map, validate_batch_episode_map_with_anchors,
 };
 use crate::services::release_title::SeriesAnchors;
 
@@ -725,4 +725,78 @@ fn a_split_parts_own_route_reads_tags_like_its_coverage() {
     assert_eq!(slot(0), Some(5));
     assert_eq!(slot(1), Some(6));
     assert_eq!(slot(2), Some(8));
+}
+
+/// A pack's videos are probed before the loop lands them, but only the
+/// ones the loop will import: a superseded version, a special, an
+/// unparsed extra and a file the grab does not claim are not.
+#[test]
+fn only_planned_claimed_files_are_probed_ahead() {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    let names = [
+        "Show - 01.mkv",
+        "Show - 02.mkv",
+        "Show - 02v2.mkv",
+        "Show - OVA 01.mkv",
+        "Show - NCOP.mkv",
+        "Show - 03.mkv",
+    ];
+    let files: Vec<DownloadFile> = names
+        .iter()
+        .map(|n| DownloadFile {
+            name: format!("Pack/{n}"),
+            size: 1,
+            progress: 1.0,
+            wanted: true,
+        })
+        .collect();
+    let video_files: Vec<(usize, &DownloadFile)> = files.iter().enumerate().collect();
+    let plan_input: Vec<(usize, i64, Option<i32>, i32, String)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i, 42, None, 0, n.to_string()))
+        .collect();
+    let plan = validate_batch_episode_map(&plan_input, &HashSet::from([42])).unwrap();
+    let mut grab = crate::models::grabbed_torrents::GrabbedTorrent {
+        id: 1,
+        hash: "abc".to_string(),
+        torrent_name: "Show - 01-02".to_string(),
+        series_id: 42,
+        episode_numbers: vec![1, 2],
+        state: "pending".to_string(),
+        grabbed_at: String::new(),
+        is_batch: false,
+        download_client_id: None,
+        verification: None,
+        misgrab_action: None,
+        source_url: String::new(),
+        indexer_id: None,
+        respect_seed_rules: false,
+    };
+    let base = Path::new("/downloads");
+    let picked = |grab: &crate::models::grabbed_torrents::GrabbedTorrent,
+                  routes: &HashMap<usize, (i64, i32)>| {
+        planned_sources(base, &video_files, &plan, grab, routes)
+    };
+    let at = |idx: usize| {
+        (
+            idx,
+            PathBuf::from(format!("/downloads/Pack/{}", names[idx])),
+        )
+    };
+
+    // Episodes 1 and 2 claimed: `- 01` and the v2 of `- 02`; `- 03` is a
+    // stranger to this grab.
+    assert_eq!(picked(&grab, &HashMap::new()), vec![at(0), at(2)]);
+    // A routed file is claimed whatever the list says.
+    assert_eq!(
+        picked(&grab, &HashMap::from([(5, (43, 0))])),
+        vec![at(0), at(2), at(5)]
+    );
+    // A batch claims every planned file, and still never the special,
+    // the superseded `- 02` or the unparsed NCOP.
+    grab.is_batch = true;
+    assert_eq!(picked(&grab, &HashMap::new()), vec![at(0), at(2), at(5)]);
 }

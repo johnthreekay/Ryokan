@@ -510,3 +510,166 @@ async fn get_anime_titles_reads_the_detail_cache_first() {
     }
     jikan::reset_state_for_tests().await;
 }
+
+// ── episode cache: a finished entry's short list is its list ──────
+
+/// A detail with MAL id `mal_id`, AniList's count `episodes` and
+/// `status`, as `fetch_episode_titles_for_detail` reads it.
+fn detail_with(mal_id: i64, episodes: i32, status: &str) -> ryokan::services::anilist::AnimeDetail {
+    ryokan::services::anilist::AnimeDetail {
+        is_adult: false,
+        id: 849,
+        id_mal: Some(mal_id),
+        title_romaji: "Suzumiya Haruhi no Yuuutsu (2009)".into(),
+        title_english: String::new(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        banner_url: String::new(),
+        format: "TV".into(),
+        status: status.into(),
+        status_display: String::new(),
+        episodes: Some(episodes),
+        duration: Some(24),
+        season: String::new(),
+        season_year: Some(2009),
+        end_year: Some(2009),
+        description: String::new(),
+        genres: vec![],
+        average_score: None,
+        average_score_display: None,
+        score_is_ten_point: false,
+        score_class: String::new(),
+        next_airing_episode: None,
+        next_airing_at: None,
+        synonyms: vec![],
+        streaming_episodes: vec![],
+        relations: vec![],
+    }
+}
+
+/// `count` cached episode rows for `mal_id`, written now.
+async fn seed_episode_cache(db: &sqlx::SqlitePool, mal_id: i64, count: i32) {
+    for n in 1..=count {
+        sqlx::query(
+            "INSERT INTO episode_cache (mal_id, episode_number, title, aired) VALUES (?, ?, ?, '')",
+        )
+        .bind(mal_id)
+        .bind(n)
+        .bind(format!("Cached {n}"))
+        .execute(db)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_finished_entry_with_a_short_cached_list_sends_no_request() {
+    // MAL lists 14 episodes of Haruhi 2009 where AniList counts 28. The
+    // count check failed on every visit, so each metadata sweep fetched
+    // the list again and walked the sequel chain, for the same 14.
+    let _gate = ENV_LOCK.lock().await;
+    jikan::reset_state_for_tests().await;
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [] })))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    seed_episode_cache(&db, 4382, 14).await;
+
+    for status in ["FINISHED", "CANCELLED"] {
+        let eps = jikan::fetch_episode_titles_for_detail(&db, &detail_with(4382, 28, status)).await;
+        assert_eq!(eps.len(), 14, "{status}");
+        assert_eq!(eps.get(&14).map(|e| e.title.as_str()), Some("Cached 14"));
+    }
+    mock.verify().await;
+
+    unsafe {
+        std::env::remove_var("JIKAN_API_BASE");
+    }
+    jikan::reset_state_for_tests().await;
+}
+
+#[tokio::test]
+async fn an_airing_entry_with_a_short_cached_list_still_fetches() {
+    // The count check stays for airing entries: their list grows.
+    let _gate = ENV_LOCK.lock().await;
+    jikan::reset_state_for_tests().await;
+    let mock = MockServer::start().await;
+    let page: Vec<serde_json::Value> = (1..=28)
+        .map(|n| json!({ "mal_id": n, "title": format!("Fresh {n}"), "aired": null }))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/anime/4383/episodes"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": page })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    seed_episode_cache(&db, 4383, 14).await;
+
+    let eps =
+        jikan::fetch_episode_titles_for_detail(&db, &detail_with(4383, 28, "RELEASING")).await;
+    assert_eq!(eps.len(), 28);
+    assert_eq!(eps.get(&28).map(|e| e.title.as_str()), Some("Fresh 28"));
+    assert_eq!(episode_cache_rows(&db, 4383).await.len(), 28);
+
+    unsafe {
+        std::env::remove_var("JIKAN_API_BASE");
+    }
+    jikan::reset_state_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_list_cut_short_by_a_failed_page_is_served_but_not_cached() {
+    // A finished entry's cached list is no longer checked against its
+    // count, so a list missing its later pages must not be stored.
+    let _gate = ENV_LOCK.lock().await;
+    jikan::reset_state_for_tests().await;
+    let mock = MockServer::start().await;
+    let page: Vec<serde_json::Value> = (1..=100)
+        .map(|n| json!({ "mal_id": n, "title": format!("Ep {n}"), "aired": null }))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/anime/4384/episodes"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": page })))
+        .expect(2)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/anime/4384/episodes"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+
+    let detail = detail_with(4384, 150, "FINISHED");
+    assert_eq!(
+        jikan::fetch_episode_titles_for_detail(&db, &detail)
+            .await
+            .len(),
+        100
+    );
+    assert!(episode_cache_rows(&db, 4384).await.is_empty());
+    assert_eq!(jikan::fetch_episode_titles(&db, 4384).await.len(), 100);
+    assert!(episode_cache_rows(&db, 4384).await.is_empty());
+    mock.verify().await;
+
+    unsafe {
+        std::env::remove_var("JIKAN_API_BASE");
+    }
+    jikan::reset_state_for_tests().await;
+}

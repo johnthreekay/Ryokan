@@ -593,6 +593,54 @@ async fn get_episode_table(
     Ok(out)
 }
 
+/// `get_episode_table` as one row: the list built by SQLite as a JSON
+/// array, with each localized title that equals `title` sent as `null`.
+/// For One Piece that is one value instead of 1,180 rows of seven
+/// columns, each copied on the worker thread and looked up by name.
+async fn get_episode_table_compact(
+    db: &SqlitePool,
+    table: &str,
+    key_col: &str,
+    owner_id: i64,
+) -> Result<HashMap<i32, CachedEpisodeMetadata>, sqlx::Error> {
+    type CompactRow = (
+        i32,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    );
+    // No ORDER BY: the rows go into a map, and a sorted subquery made
+    // SQLite copy every column of every row first.
+    let sql = format!(
+        "SELECT json_group_array(json_array(episode_number, title, NULLIF(title_romaji, title), \
+         NULLIF(title_english, title), NULLIF(title_native, title), aired, source)) \
+         FROM {table} WHERE {key_col} = ?"
+    );
+    let json: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(owner_id)
+        .fetch_one(db)
+        .await?;
+    let rows: Vec<CompactRow> =
+        serde_json::from_str(&json).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for (episode_number, title, romaji, english, native, aired, source) in rows {
+        let ep = CachedEpisodeMetadata {
+            episode_number,
+            title_romaji: romaji.unwrap_or_else(|| title.clone()),
+            title_english: english.unwrap_or_else(|| title.clone()),
+            title_native: native.unwrap_or_else(|| title.clone()),
+            title,
+            aired,
+            source,
+        };
+        out.insert(episode_number, ep);
+    }
+    Ok(out)
+}
+
 pub async fn replace_episode_metadata(
     db: &SqlitePool,
     series_id: i64,
@@ -635,6 +683,23 @@ pub async fn get_episode_map_for_provider(
     provider_id: i64,
 ) -> Result<HashMap<i32, CachedEpisodeMetadata>, sqlx::Error> {
     get_episode_table(db, "provider_episode_metadata", "provider_id", provider_id).await
+}
+
+/// `get_episode_map_for_series` read as one statement, for the series
+/// page's episode list. Same map, same values.
+pub async fn get_episode_map_compact_for_series(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<HashMap<i32, CachedEpisodeMetadata>, sqlx::Error> {
+    get_episode_table_compact(db, "series_episode_metadata", "series_id", series_id).await
+}
+
+/// `get_episode_map_for_provider` read as one statement.
+pub async fn get_episode_map_compact_for_provider(
+    db: &SqlitePool,
+    provider_id: i64,
+) -> Result<HashMap<i32, CachedEpisodeMetadata>, sqlx::Error> {
+    get_episode_table_compact(db, "provider_episode_metadata", "provider_id", provider_id).await
 }
 
 /// Per-series count of episodes that have aired, judged by the cached
@@ -1083,6 +1148,132 @@ mod tests {
         }
         assert_eq!(scheduled_aired_bound(&db, 3).await.expect("bound"), Some(0));
         assert_eq!(scheduled_aired_bound(&db, 4).await.expect("bound"), None);
+    }
+
+    fn cached_ep(
+        n: i32,
+        title: &str,
+        romaji: &str,
+        english: &str,
+        native: &str,
+        aired: &str,
+        source: &str,
+    ) -> CachedEpisodeMetadata {
+        CachedEpisodeMetadata {
+            episode_number: n,
+            title: title.to_string(),
+            title_romaji: romaji.to_string(),
+            title_english: english.to_string(),
+            title_native: native.to_string(),
+            aired: aired.to_string(),
+            source: source.to_string(),
+        }
+    }
+
+    type EpisodeFields = (String, String, String, String, String, String);
+
+    fn fields(map: &HashMap<i32, CachedEpisodeMetadata>) -> Vec<(i32, EpisodeFields)> {
+        let mut out: Vec<(i32, EpisodeFields)> = map
+            .iter()
+            .map(|(k, e)| {
+                assert_eq!(*k, e.episode_number);
+                (
+                    *k,
+                    (
+                        e.title.clone(),
+                        e.title_romaji.clone(),
+                        e.title_english.clone(),
+                        e.title_native.clone(),
+                        e.aired.clone(),
+                        e.source.clone(),
+                    ),
+                )
+            })
+            .collect();
+        out.sort_by_key(|(k, _)| *k);
+        out
+    }
+
+    /// The series page's one-statement read gives the map the row
+    /// reader gives: a localized title equal to `title` travels as
+    /// `null` and comes back as `title`, one that differs (or is empty
+    /// while `title` is not) stays itself.
+    #[tokio::test]
+    async fn the_compact_episode_read_matches_the_row_read() {
+        let db = test_pool().await;
+        let sid = crate::test_support::seed_series(&db, 21, "One Piece").await;
+        let episodes = vec![
+            // All four the same: three nulls on the wire.
+            cached_ep(1, "Same", "Same", "Same", "Same", "1999-10-20", "jikan"),
+            // All distinct.
+            cached_ep(
+                2,
+                "Title",
+                "Romaji",
+                "English",
+                "ネイティブ",
+                "1999-11-17",
+                "kitsu",
+            ),
+            // Some equal, some empty.
+            cached_ep(3, "Title", "Title", "", "Native", "", "jikan"),
+            // Empty title: empty strings stay empty.
+            cached_ep(4, "", "", "Only English", "", "-", ""),
+            // The negative-cache sentinel row.
+            cached_ep(0, "", "", "", "", "", "jikan"),
+        ];
+        replace_episode_metadata(&db, sid, &episodes)
+            .await
+            .expect("write");
+        let rows = get_episode_map_for_series(&db, sid).await.expect("rows");
+        let compact = get_episode_map_compact_for_series(&db, sid)
+            .await
+            .expect("compact");
+        assert_eq!(rows.len(), 5);
+        assert_eq!(fields(&compact), fields(&rows));
+        assert_eq!(compact[&2].title_native, "ネイティブ");
+        assert_eq!(compact[&3].title_romaji, "Title");
+        assert_eq!(compact[&3].title_english, "");
+
+        replace_episode_metadata_for_provider(&db, 8888, &episodes)
+            .await
+            .expect("write provider");
+        let rows = get_episode_map_for_provider(&db, 8888).await.expect("rows");
+        let compact = get_episode_map_compact_for_provider(&db, 8888)
+            .await
+            .expect("compact");
+        assert_eq!(fields(&compact), fields(&rows));
+
+        // No rows: an empty map, as the row reader gives.
+        assert!(
+            get_episode_map_compact_for_series(&db, sid + 1)
+                .await
+                .expect("empty")
+                .is_empty()
+        );
+    }
+
+    /// Text SQLite has to escape for JSON comes back byte for byte.
+    #[tokio::test]
+    async fn the_compact_episode_read_keeps_text_that_json_escapes() {
+        let db = test_pool().await;
+        let sid = crate::test_support::seed_series(&db, 22, "Escapes").await;
+        let odd = "Say \"Hi\" \\ back\\slash\nnew line\ttab\u{1}\u{1f} 海賊王 🏴‍☠️ \u{2028}";
+        let episodes = vec![
+            cached_ep(1, odd, odd, "plain", odd, "2001-01-01", "jikan"),
+            cached_ep(2, "plain", odd, odd, "\"", "x\"y", "\\"),
+            cached_ep(3, "[1,2]", "{\"a\":1}", "null", "", "true", "0"),
+        ];
+        replace_episode_metadata(&db, sid, &episodes)
+            .await
+            .expect("write");
+        let rows = get_episode_map_for_series(&db, sid).await.expect("rows");
+        let compact = get_episode_map_compact_for_series(&db, sid)
+            .await
+            .expect("compact");
+        assert_eq!(fields(&compact), fields(&rows));
+        assert_eq!(compact[&1].title, odd);
+        assert_eq!(compact[&3].title_english, "null");
     }
 
     /// The bound the library card and the Wanted page count against. An

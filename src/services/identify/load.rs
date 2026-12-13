@@ -29,7 +29,8 @@ use super::graph::{
 pub const MAX_CHAIN: usize = 40;
 
 /// Loaded franchises by root and inputs, with the cache fingerprint they
-/// were built from. Bounded: cleared when it grows past `CACHE_CAP`.
+/// were built from. Holds only the newest fingerprint's entries (no other
+/// can be returned) and is cleared when it grows past `CACHE_CAP`.
 type LoadCache = HashMap<CacheKey, (Fingerprint, Arc<Franchise>)>;
 static CACHE: LazyLock<Mutex<LoadCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 const CACHE_CAP: usize = 512;
@@ -159,10 +160,9 @@ async fn load_with_print(
         ),
     };
     if let Some(print) = print
-        && let Some((cached_print, franchise)) = CACHE.lock().unwrap().get(&key)
-        && cached_print == print
+        && let Some(franchise) = cached(&CACHE.lock().unwrap(), &key, print)
     {
-        return franchise.clone();
+        return franchise;
     }
     let graph = load_graph(db, detail, offset).await;
     // Nothing cached beyond the target (a series added before its first
@@ -175,13 +175,27 @@ async fn load_with_print(
             .unwrap_or_else(|| Franchise::from_detail(detail, alternates))
     });
     if let Some(print) = print {
-        let mut cache = CACHE.lock().unwrap();
-        if cache.len() >= CACHE_CAP {
-            cache.clear();
-        }
-        cache.insert(key, (print.clone(), franchise.clone()));
+        store(&mut CACHE.lock().unwrap(), key, print, franchise.clone());
     }
     franchise
+}
+
+/// The franchise cached for `key`, when it was built from `print`.
+fn cached(cache: &LoadCache, key: &CacheKey, print: &Fingerprint) -> Option<Arc<Franchise>> {
+    cache
+        .get(key)
+        .filter(|(cached_print, _)| cached_print == print)
+        .map(|(_, franchise)| franchise.clone())
+}
+
+/// Cache a franchise built from `print`, first dropping the entries built
+/// from any other fingerprint: [`cached`] can never return them again.
+fn store(cache: &mut LoadCache, key: CacheKey, print: &Fingerprint, franchise: Arc<Franchise>) {
+    cache.retain(|_, (p, _)| p == print);
+    if cache.len() >= CACHE_CAP {
+        cache.clear();
+    }
+    cache.insert(key, (print.clone(), franchise));
 }
 
 /// The franchise's entries, other than its target, that are library
@@ -837,13 +851,44 @@ mod tests {
             "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p)",
         );
         assert!(verdict.is_veto(), "{verdict:?}");
-        // The cached franchise is reused until the caches change.
-        let again = load_franchise(&db, &s1, 0, &[]).await;
-        assert!(Arc::ptr_eq(&franchise, &again));
+        // A change to the caches rebuilds. (A hit under the same
+        // fingerprint is `a_new_fingerprint_drops_the_entries_of_the_old_one`'s
+        // to check: `CACHE` is process-wide, so under plain `cargo test`
+        // another test's store could drop this entry in between.)
         let s4 = detail(3, "Jujutsu Kaisen 4th Season", "TV", 12, &[], &[]);
         cache(&db, &s4).await;
         let after = load_franchise(&db, &s1, 0, &[]).await;
         assert!(!Arc::ptr_eq(&franchise, &after));
+    }
+
+    #[test]
+    fn a_new_fingerprint_drops_the_entries_of_the_old_one() {
+        let key = |root: i64| CacheKey {
+            root,
+            offset: 0,
+            alternates: Vec::new(),
+            detail: (format!("Show {root}"), String::new(), 0, Some(12)),
+        };
+        let franchise = |root: i64| {
+            Arc::new(Franchise::from_detail(
+                &detail(root, &format!("Show {root}"), "TV", 12, &[], &[]),
+                &[],
+            ))
+        };
+        let a: Fingerprint = (1, "a".into(), 1, "a".into());
+        let b: Fingerprint = (2, "b".into(), 2, "b".into());
+        let mut cache = LoadCache::new();
+        store(&mut cache, key(1), &a, franchise(1));
+        store(&mut cache, key(2), &a, franchise(2));
+        assert_eq!(cache.len(), 2);
+        assert!(cached(&cache, &key(1), &a).is_some());
+        let built = franchise(3);
+        store(&mut cache, key(3), &b, built.clone());
+        assert_eq!(cache.len(), 1, "only the new fingerprint's entry is left");
+        assert!(cached(&cache, &key(1), &a).is_none());
+        let hit = cached(&cache, &key(3), &b).expect("a hit under the same fingerprint");
+        assert!(Arc::ptr_eq(&hit, &built));
+        assert!(cached(&cache, &key(3), &a).is_none());
     }
 
     #[tokio::test]

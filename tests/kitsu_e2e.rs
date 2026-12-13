@@ -382,3 +382,167 @@ async fn detail_by_mal_id_carries_the_mal_id() {
         std::env::remove_var("RYOKAN_KITSU_API_BASE");
     }
 }
+
+async fn kitsu_cache_rows(db: &sqlx::SqlitePool, kitsu_id: i64) -> Vec<(i32, String, String)> {
+    sqlx::query_as(
+        "SELECT episode_number, title, aired FROM kitsu_episode_cache WHERE kitsu_id = ? ORDER BY 1",
+    )
+    .bind(kitsu_id)
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+/// A mapping for `mal_id` to `kitsu_id`, asked once (it is remembered).
+async fn mount_mapping(mock: &MockServer, mal_id: &str, kitsu_id: &str) {
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .and(query_param("filter[externalId]", mal_id))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mapping_response(kitsu_id, "Probe")))
+        .expect(1)
+        .mount(mock)
+        .await;
+}
+
+#[tokio::test]
+async fn kitsus_own_airdate_key_gives_the_air_date() {
+    // Kitsu's episode attribute is `airdate`, all lowercase. Read as
+    // `airDate` only, every Kitsu episode was stored unaired ('-').
+    let _gate = ENV_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    mount_mapping(&mock, "31892", "11521").await;
+    Mock::given(method("GET"))
+        .and(path("/anime/11521/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                { "id": "1", "type": "episodes", "attributes": {
+                    "canonicalTitle": "First", "number": 1, "relativeNumber": 1,
+                    "airdate": "1998-10-23" } },
+                { "id": "2", "type": "episodes", "attributes": {
+                    "canonicalTitle": "Second", "number": 2, "relativeNumber": 2,
+                    "airdate": null } }
+            ],
+            "links": {}
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+
+    let eps = kitsu::fetch_episode_titles_fallback(&db, Some(31892)).await;
+    assert_eq!(eps.get(&1).map(|e| e.aired.as_str()), Some("1998-10-23"));
+    assert_eq!(eps.get(&2).map(|e| e.aired.as_str()), Some("-"));
+    assert_eq!(
+        kitsu_cache_rows(&db, 11521).await,
+        vec![
+            (1, "First".to_string(), "1998-10-23".to_string()),
+            (2, "Second".to_string(), "-".to_string()),
+        ]
+    );
+
+    unsafe {
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_episode_page_is_not_cached_and_is_asked_again() {
+    // The first page failing used to store the 7-day empty sentinel,
+    // which the manual rebuild cannot clear. Now nothing is written and
+    // the next call asks again.
+    let _gate = ENV_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    mount_mapping(&mock, "31893", "11522").await;
+    // Both page routes fail on the first call.
+    Mock::given(method("GET"))
+        .and(path("/anime/11522/episodes"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/episodes"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/anime/11522/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(episodes_response("Back")))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+
+    assert!(
+        kitsu::fetch_episode_titles_fallback(&db, Some(31893))
+            .await
+            .is_empty()
+    );
+    assert!(kitsu_cache_rows(&db, 11522).await.is_empty());
+
+    let eps = kitsu::fetch_episode_titles_fallback(&db, Some(31893)).await;
+    assert_eq!(eps.get(&1).map(|e| e.title.as_str()), Some("Back One"));
+    assert_eq!(kitsu_cache_rows(&db, 11522).await.len(), 2);
+    // Now cached: the `expect(1)` above fails the test on a third request.
+    assert_eq!(
+        kitsu::fetch_episode_titles_fallback(&db, Some(31893))
+            .await
+            .len(),
+        2
+    );
+
+    unsafe {
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+}
+
+#[tokio::test]
+async fn a_later_page_failing_serves_what_was_read_and_caches_nothing() {
+    // A partial list is not the list: served for this call, not stored.
+    let _gate = ENV_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    mount_mapping(&mock, "31894", "11523").await;
+    let full_page: Vec<serde_json::Value> = (1..=20)
+        .map(|n| {
+            json!({ "id": n.to_string(), "type": "episodes", "attributes": {
+                "canonicalTitle": format!("Ep {n}"), "number": n, "relativeNumber": n } })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/anime/11523/episodes"))
+        .and(query_param("page[offset]", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": full_page,
+            "links": { "next": "next page" }
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/anime/11523/episodes"))
+        .and(query_param("page[offset]", "20"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+
+    let eps = kitsu::fetch_episode_titles_fallback(&db, Some(31894)).await;
+    assert_eq!(eps.len(), 20);
+    assert!(kitsu_cache_rows(&db, 11523).await.is_empty());
+
+    unsafe {
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+}

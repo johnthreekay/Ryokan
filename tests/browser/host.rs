@@ -35,7 +35,8 @@ use ryokan::services::download_client::{
 use ryokan::services::manual_import::session::{self as import_session, ImportSessionStore};
 use ryokan::services::source::Source;
 use ryokan::test_support::{
-    build_test_app_state, e2e_browser_app, e2e_import_review_session, in_memory_pool, seed_series,
+    build_test_app_state, e2e_browser_app, e2e_episode_series, e2e_import_review_session,
+    in_memory_pool, seed_series,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -245,6 +246,13 @@ enum Seed {
         anilist_id: i64,
         title: String,
     },
+    /// A series whose page renders with no provider asked
+    /// (`test_support::e2e_episode_series`).
+    EpisodeSeries {
+        anilist_id: i64,
+        title: String,
+        episodes: i32,
+    },
     EpisodeMonitored {
         series_id: i64,
         episode: i32,
@@ -310,6 +318,11 @@ async fn seed(
     }
     let row_id: Option<i64> = match seed {
         Seed::Series { anilist_id, title } => Some(seed_series(db, anilist_id, &title).await),
+        Seed::EpisodeSeries {
+            anilist_id,
+            title,
+            episodes,
+        } => Some(e2e_episode_series(db, anilist_id, &title, episodes).await),
         Seed::EpisodeMonitored {
             series_id,
             episode,

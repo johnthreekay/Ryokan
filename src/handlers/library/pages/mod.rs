@@ -24,9 +24,7 @@ use crate::services::{
     anilist, artwork, jikan, kitsu, logger, media, monitoring as monitoring_service,
 };
 
-use super::reconcile::{
-    force_kitsu_fallback_enabled, populate_series_cover_urls, resolve_series_context_by,
-};
+use super::reconcile::{populate_series_cover_urls, resolve_series_context_with};
 use super::{Episode, ErrorTemplate, IndexTemplate, RelationCard, RelationGroup, SeriesTemplate};
 
 #[derive(Default, serde::Deserialize)]
@@ -589,15 +587,14 @@ pub async fn series_detail(
     Path(request_id): Path<i64>,
     Query(kind): Query<super::SeriesIdKind>,
 ) -> Html<String> {
-    // Fetch config alongside the metadata resolve so both the error
-    // and success paths can reuse it. resolve_series_context typically
-    // dominates (network round trip to AniList on cold cache), so the
-    // cfg fetch overlaps with it for free.
-    let (resolve_res, cfg_res) = tokio::join!(
-        resolve_series_context_by(&state.db, request_id, kind.by_anilist()),
-        config::get_config(&state.db),
-    );
-    let cfg = cfg_res.ok().flatten();
+    // One config read serves the whole page: the error and success
+    // paths, the resolver's MAL switch, and the episode list's media
+    // root and Kitsu switch.
+    let cfg = config::get_config(&state.db).await.ok().flatten();
+    let force_mal_fallback = cfg.as_ref().map(|c| c.force_mal_fallback).unwrap_or(false);
+    let resolve_res =
+        resolve_series_context_with(&state.db, request_id, kind.by_anilist(), force_mal_fallback)
+            .await;
     let recycle_enabled = cfg
         .as_ref()
         .map(|c| !c.recycle_bin_path.trim().is_empty())
@@ -607,7 +604,7 @@ pub async fn series_detail(
             .map(|c| c.title_language.clone())
             .unwrap_or_else(|| "english".to_string())
     };
-    let (db_series, provider_id, mut detail) = match resolve_res {
+    let (db_series, provider_id, mut detail, detail_from_series_cache) = match resolve_res {
         Ok(v) => v,
         Err(e) => {
             logger::error(
@@ -658,22 +655,31 @@ pub async fn series_detail(
 
     // Ensure monitoring rows first — this writes to DB, and `build_episodes`
     // below reads the monitored set, so these cannot run concurrently
-    // without a read-your-writes race. Everything *after* this point is
-    // read-only and fans out in parallel.
-    let mut monitor_mode = "future".to_string();
+    // without a read-your-writes race. The small reads beside it touch
+    // no monitor row; everything *after* this point is read-only and
+    // fans out in parallel.
     let monitor_mode_manual_override = db_series
         .as_ref()
         .map(|s| s.monitor_mode_manual_override)
         .unwrap_or(false);
-    if let Some(ref tracked) = db_series {
-        if let Ok(summary) =
-            monitoring_service::ensure_series_monitoring_rows(&state.db, tracked).await
-        {
-            monitor_mode = summary.mode.as_str().to_string();
-        } else {
-            monitor_mode = tracked.monitor_mode.clone();
-        }
-    }
+    // The detail is passed only when it is the series' cached row, which
+    // is what `ensure` would read for the episode count otherwise.
+    let ensure_fut = async {
+        let tracked = db_series.as_ref()?;
+        let cached_detail = detail_from_series_cache.then_some(&detail);
+        Some(
+            match monitoring_service::ensure_series_monitoring_rows_with_detail(
+                &state.db,
+                tracked,
+                cached_detail,
+            )
+            .await
+            {
+                Ok(summary) => summary.mode.as_str().to_string(),
+                Err(_) => tracked.monitor_mode.clone(),
+            },
+        )
+    };
 
     // #62: whether this series came from the watch-list sync: an
     // account is linked, and the row's
@@ -683,19 +689,39 @@ pub async fn series_detail(
     // AL/MAL" row itself is offered whenever an account is linked
     // (`monitor_choices` below): choosing it on a series the list does
     // not hold yet is how it starts following the list once it does.
-    let synced_from = sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT synced_from_external_account_id FROM series WHERE id = ?",
+    // Read in one statement with whether any series uses Future Seasons.
+    let series_flags_fut = sqlx::query_as::<_, (Option<i64>, i64)>(
+        "SELECT (SELECT synced_from_external_account_id FROM series WHERE id = ?), \
+         EXISTS(SELECT 1 FROM series WHERE monitor_mode = 'future_seasons')",
     )
     .bind(db_id.unwrap_or(0))
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .flatten();
-    let linked_account = crate::models::external_accounts::get_current(&state.db)
-        .await
-        .ok()
-        .flatten();
+    .fetch_one(&state.db);
+    // #62 — read AL custom-list memberships for the badge row.
+    // Empty when this series isn't on any user-defined list; the
+    // template hides the row in that case. Sorted alphabetically by
+    // the model layer so the badge order is stable across renders.
+    let custom_lists_fut = async {
+        match db_id {
+            Some(id) => crate::models::series_custom_lists::list_for_series(&state.db, id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.list_name)
+                .collect(),
+            None => Vec::new(),
+        }
+    };
+    let (ensured_mode, series_flags, linked_account, custom_list_memberships) = tokio::join!(
+        ensure_fut,
+        series_flags_fut,
+        crate::models::external_accounts::get_current(&state.db),
+        custom_lists_fut,
+    );
+    let monitor_mode = ensured_mode.unwrap_or_else(|| "future".to_string());
+    let (synced_from, future_seasons_in_use) = series_flags
+        .map(|(synced_from, in_use)| (synced_from, in_use != 0))
+        .unwrap_or((None, false));
+    let linked_account = linked_account.ok().flatten();
     let can_sync_from_external_account = matches!(
         (linked_account.as_ref(), synced_from),
         (Some(acct), Some(sf)) if acct.id == sf
@@ -705,13 +731,6 @@ pub async fn series_detail(
         Some(crate::models::external_accounts::PROVIDER_MAL) => "MyAnimeList".to_string(),
         _ => String::new(),
     };
-    let future_seasons_in_use = sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM series WHERE monitor_mode = 'future_seasons')",
-    )
-    .fetch_one(&state.db)
-    .await
-    .unwrap_or(0)
-        != 0;
     // The menu's rows, shared with the Add New and bulk dialogs.
     let monitor_choices = crate::models::monitoring::picker_choices(
         (!sync_provider_label.is_empty()).then_some(sync_provider_label.as_str()),
@@ -740,53 +759,31 @@ pub async fn series_detail(
         _ => None,
     };
 
-    // #62 — read AL custom-list memberships for the badge row.
-    // Empty when this series isn't on any user-defined list; the
-    // template hides the row in that case. Sorted alphabetically by
-    // the model layer so the badge order is stable across renders.
-    let custom_list_memberships = match db_id {
-        Some(id) => crate::models::series_custom_lists::list_for_series(&state.db, id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| m.list_name)
-            .collect(),
-        None => Vec::new(),
-    };
-
     // Fan out the four remaining independent read paths. Each one was
     // previously awaited serially — on a cold cache that meant 4+
     // sequential DB round trips + the build_episodes fs-walk + the
     // relation-group artwork lookups all stacked end to end. Running
     // them concurrently collapses the total wait to ~max(...) instead
-    // of sum(...). cfg is fetched at the top of the handler alongside
-    // resolve_series_context so it's already in scope here.
+    // of sum(...). cfg is read at the top of the handler, before
+    // resolve_series_context, so it's already in scope here.
     let relation_groups_fut = build_relation_groups(&state.db, db_id, &detail);
 
-    let detail_for_episodes = detail.clone();
-    let db_for_episodes = state.db.clone();
-    let folder_for_episodes = folder_name.clone();
-    let episodes_fut = async move {
-        // Pull media_root from config inside the task so build_episodes
-        // can still run in parallel with the outer config fetch. The
-        // extra `get_config` hit here is harmless — the WAL page cache
-        // will serve it from memory after the first concurrent fetch.
-        let media_root = config::get_config(&db_for_episodes)
-            .await
-            .ok()
-            .flatten()
-            .map(|c| c.media_root)
-            .unwrap_or_default();
-        let out = build_episodes(
-            &db_for_episodes,
-            &detail_for_episodes,
-            db_id,
-            &folder_for_episodes,
-            &media_root,
-        )
-        .await;
-        (out, media_root)
-    };
+    let media_root = cfg
+        .as_ref()
+        .map(|c| c.media_root.clone())
+        .unwrap_or_default();
+    let force_kitsu_fallback = cfg
+        .as_ref()
+        .map(|c| c.force_kitsu_fallback)
+        .unwrap_or(false);
+    let episodes_fut = build_episodes(
+        &state.db,
+        &detail,
+        db_id,
+        &folder_name,
+        &media_root,
+        force_kitsu_fallback,
+    );
 
     let cover_key = db_series.as_ref().map(|s| format!("series-{}-cover", s.id));
     let banner_key = db_series
@@ -849,11 +846,10 @@ pub async fn series_detail(
     // re-deriving it from `cached_at` client-side.
     let db_for_refresh = state.db.clone();
     let refresh_fut = async move {
-        crate::models::metadata_cache::get_by_provider_id(&db_for_refresh, provider_id)
+        crate::models::metadata_cache::freshness_by_provider_id(&db_for_refresh, provider_id)
             .await
             .ok()
             .flatten()
-            .map(|row| (row.cached_at, row.is_stale))
             .unwrap_or_default()
     };
 
@@ -865,8 +861,24 @@ pub async fn series_detail(
         refresh_fut,
     );
     let (metadata_refreshed_at, metadata_is_stale) = refresh_meta;
-    let ((episodes, on_disk_count, downloaded_count, size_display, monitored_count), media_root) =
-        episodes_out;
+    let (episodes, on_disk_count, downloaded_count, size_display, monitored_count) = episodes_out;
+    // An entry outside the library has its own art cached by its page
+    // views, not by every metadata refresh whose relation tree holds it.
+    // Every view starts the task, cached or not: `cache_image` asks the
+    // host only for a changed URL or once the image's unasked time is
+    // over, and its confirmation keeps a viewed entry's art from aging out.
+    if db_series.is_none()
+        && detail_id != 0
+        && !(detail.cover_url.trim().is_empty() && detail.banner_url.trim().is_empty())
+    {
+        artwork::cache_provider_images_on_view(
+            &state.db,
+            detail_id,
+            detail_mal_id,
+            detail.cover_url.clone(),
+            detail.banner_url.clone(),
+        );
+    }
     detail.cover_url = cover_url;
     detail.banner_url = banner_url;
 
@@ -1056,37 +1068,40 @@ fn disk_files_by_episode(
 }
 
 /// Build the episode list for a single series (no chain walking).
+/// `media_root` and `force_kitsu_fallback` are the config's, read once by
+/// the caller.
 pub(super) async fn build_episodes(
     db: &SqlitePool,
     detail: &anilist::AnimeDetail,
     db_id: Option<i64>,
     folder_name: &str,
     media_root: &str,
+    force_kitsu_fallback: bool,
 ) -> (Vec<Episode>, i32, i32, String, i32) {
     let ep_count = detail.effective_episode_count();
-    // Fan out the four independent pre-fetches in parallel:
+    // Fan out the independent pre-fetches in parallel:
     //   1. disk file walk (blocking pool)
     //   2. cached episode metadata map (DB, with a fallback path)
-    //   3. force_kitsu_fallback config flag (DB)
-    //   4. monitored-episode set (DB, only when the series is tracked)
-    //   5. per-episode quality tags (DB, only when the series is tracked)
+    //   3. monitored-episode set (DB, only when the series is tracked)
+    //   4. per-episode quality tags (DB, only when the series is tracked)
+    //   5. the airing schedule's aired bound (DB, only when tracked)
     let disk_files_fut = media::scan_series_folder(media_root, folder_name);
 
     let detail_id = detail.id;
     let cached_eps_fut = async move {
         if let Some(sid) = db_id {
-            let rows = local_metadata::get_episode_map_for_series(db, sid)
+            let rows = local_metadata::get_episode_map_compact_for_series(db, sid)
                 .await
                 .unwrap_or_default();
             if rows.is_empty() && detail_id != 0 {
-                local_metadata::get_episode_map_for_provider(db, detail_id)
+                local_metadata::get_episode_map_compact_for_provider(db, detail_id)
                     .await
                     .unwrap_or_default()
             } else {
                 rows
             }
         } else if detail_id != 0 {
-            local_metadata::get_episode_map_for_provider(db, detail_id)
+            local_metadata::get_episode_map_compact_for_provider(db, detail_id)
                 .await
                 .unwrap_or_default()
         } else {
@@ -1114,12 +1129,24 @@ pub(super) async fn build_episodes(
         }
     };
 
-    let (disk_files, cached_eps, force_kitsu_fallback, monitored_lookup, quality_tags) = tokio::join!(
+    // For an episode with no air date: how many episodes the airing
+    // schedule says have aired, else the detail's next airing episode.
+    let scheduled_aired_fut = async move {
+        match db_id {
+            Some(id) => local_metadata::scheduled_aired_bound(db, id)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        }
+    };
+
+    let (disk_files, mut cached_eps, monitored_lookup, quality_tags, scheduled_aired) = tokio::join!(
         disk_files_fut,
         cached_eps_fut,
-        force_kitsu_fallback_enabled(db),
         monitored_fut,
         quality_tags_fut,
+        scheduled_aired_fut,
     );
     let cached_matches_force =
         !force_kitsu_fallback || cached_eps.values().any(|ep| ep.source == "kitsu");
@@ -1196,7 +1223,7 @@ pub(super) async fn build_episodes(
 
     let is_tracked = db_id.is_some();
 
-    let mut episodes = Vec::new();
+    let mut episodes = Vec::with_capacity(ep_count.max(0) as usize);
     let mut on_disk_count = 0i32;
     let mut downloaded_count = 0i32;
     let mut total_size: u64 = 0;
@@ -1208,16 +1235,8 @@ pub(super) async fn build_episodes(
     // For the unaired-vs-missing split below. Date-only, UTC: provider
     // air dates are calendar dates, not timestamps.
     let today = crate::services::datetime::today();
-    // For an episode with no air date: how many episodes the airing
-    // schedule says have aired, else the detail's next airing episode.
-    let scheduled_aired = match db_id {
-        Some(id) => local_metadata::scheduled_aired_bound(db, id)
-            .await
-            .ok()
-            .flatten(),
-        None => None,
-    }
-    .or_else(|| detail.next_airing_episode.map(|n| i64::from(n) - 1));
+    let scheduled_aired =
+        scheduled_aired.or_else(|| detail.next_airing_episode.map(|n| i64::from(n) - 1));
 
     let disk_by_episode = disk_files_by_episode(&disk_files, ep_count);
     for ep_num in 1..=ep_count.max(0) {
@@ -1271,13 +1290,14 @@ pub(super) async fn build_episodes(
 
         let (ep_title, ep_title_romaji, ep_title_english, ep_title_native, ep_aired) =
             if use_cached_eps {
-                if let Some(info) = cached_eps.get(&ep_num) {
+                // Each episode is read once, so its strings move out.
+                if let Some(info) = cached_eps.remove(&ep_num) {
                     (
-                        non_empty_or(&info.title, &fallback_title),
-                        non_empty_or(&info.title_romaji, &fallback_romaji),
-                        non_empty_or(&info.title_english, &fallback_english),
-                        non_empty_or(&info.title_native, &fallback_native),
-                        info.aired.clone(),
+                        non_empty_or_owned(info.title, &fallback_title),
+                        non_empty_or_owned(info.title_romaji, &fallback_romaji),
+                        non_empty_or_owned(info.title_english, &fallback_english),
+                        non_empty_or_owned(info.title_native, &fallback_native),
+                        info.aired,
                     )
                 } else {
                     (
@@ -1901,16 +1921,17 @@ async fn build_relation_groups(
         .iter()
         .filter(|r| matches!(r.media_type.as_str(), "ANIME" | "MUSIC"))
         .collect();
-    let library_rows = relation_library_rows(db, &card_relations).await;
     let mut cover_keys: Vec<String> = card_relations
         .iter()
         .flat_map(|r| relation_cover_keys(db_id, r.id, r.id_mal))
         .collect();
     cover_keys.sort_unstable();
     cover_keys.dedup();
-    let cached_covers = crate::models::artwork_cache::get_local_urls_batch(db, &cover_keys)
-        .await
-        .unwrap_or_default();
+    let (library_rows, cached_covers) = tokio::join!(
+        relation_library_rows(db, &card_relations),
+        crate::models::artwork_cache::get_local_urls_batch(db, &cover_keys),
+    );
+    let cached_covers = cached_covers.unwrap_or_default();
 
     let mut resolved: HashMap<usize, (i64, bool, String)> = HashMap::new();
     for (idx, related) in relations.iter().enumerate() {
@@ -2010,6 +2031,15 @@ fn format_relation_label(rel_type: &str) -> String {
 fn non_empty_or(value: &str, fallback: &str) -> String {
     if !value.trim().is_empty() {
         value.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+/// [`non_empty_or`] for a value the caller owns: kept without a copy.
+fn non_empty_or_owned(value: String, fallback: &str) -> String {
+    if !value.trim().is_empty() {
+        value
     } else {
         fallback.to_string()
     }

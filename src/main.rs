@@ -380,8 +380,91 @@ fn resolve_live_db_path() -> std::path::PathBuf {
     services::paths::live_db_path()
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    tune_malloc();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads(
+            std::env::var("TOKIO_WORKER_THREADS").ok().as_deref(),
+            std::thread::available_parallelism().ok().map(|n| n.get()),
+        ))
+        .enable_all()
+        .build()
+        .expect("Failed building the Runtime")
+        .block_on(async_main());
+}
+
+/// Tokio workers when `TOKIO_WORKER_THREADS` doesn't say: one per CPU, at
+/// most this many. Under glibc every thread that allocates gets an arena
+/// of its own, and an arena keeps its peak; one worker per CPU (16 here)
+/// left eight concurrent clients' peaks in 16 arenas, and spent 107 ms of
+/// CPU per brotli One Piece view among them against 69 ms with four.
+const MAX_DEFAULT_WORKERS: usize = 4;
+
+/// The worker count: `TOKIO_WORKER_THREADS` when it is a positive number,
+/// else one per CPU up to [`MAX_DEFAULT_WORKERS`] (that many when the CPU
+/// count is unknown). Read here because the builder ignores the variable
+/// once a count is set.
+fn worker_threads(env: Option<&str>, cpus: Option<usize>) -> usize {
+    env.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            cpus.unwrap_or(MAX_DEFAULT_WORKERS)
+                .clamp(1, MAX_DEFAULT_WORKERS)
+        })
+}
+
+/// Fixed glibc malloc thresholds, set before any other thread exists; a
+/// value the environment sets is left alone. A block of 1 MiB or more gets
+/// its own mmap, so it goes back to the OS when freed: brotli's window for
+/// each compressed response, a large JSON body. By default that threshold
+/// rises to the largest such block freed so far (up to 32 MiB), and from
+/// then on those buffers came out of the arenas and stayed there. Fixing it
+/// also stops glibc raising the trim threshold with it, and at its 128 KiB
+/// start every request shrank and regrew its arena (8% more CPU over the
+/// endpoint soak), hence 8 MiB; `release_free_memory` hands back the rest.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_malloc() {
+    use nix::libc::{M_MMAP_THRESHOLD, M_TRIM_THRESHOLD, mallopt};
+    let tunables = std::env::var("GLIBC_TUNABLES").unwrap_or_default();
+    for (param, value, env, tunable) in [
+        (
+            M_MMAP_THRESHOLD,
+            1 << 20,
+            "MALLOC_MMAP_THRESHOLD_",
+            "glibc.malloc.mmap_threshold",
+        ),
+        (
+            M_TRIM_THRESHOLD,
+            8 << 20,
+            "MALLOC_TRIM_THRESHOLD_",
+            "glibc.malloc.trim_threshold",
+        ),
+    ] {
+        if std::env::var_os(env).is_none() && !tunables.contains(tunable) {
+            // SAFETY: mallopt only sets a field of glibc's allocator,
+            // under its own lock.
+            unsafe { mallopt(param, value) };
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_malloc() {}
+
+/// Hands the memory glibc holds free in its arenas back to the OS. An
+/// arena keeps its peak otherwise: the anibridge parse at boot left about
+/// 170 MB of it, and every burst of requests its own. The first call after
+/// boot takes 15 to 35 ms, hence the blocking thread.
+async fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let _ = tokio::task::spawn_blocking(|| {
+        // SAFETY: malloc_trim takes each arena's lock itself.
+        unsafe { nix::libc::malloc_trim(0) }
+    })
+    .await;
+}
+
+async fn async_main() {
     // One-shot CLI modes run BEFORE tracing init so their output isn't
     // interleaved with startup log lines. Each mode exits the process
     // on completion; falling through means "boot the server normally."
@@ -441,8 +524,9 @@ async fn main() {
     // happens to be running. `synchronous=NORMAL` is safe under WAL (durable
     // across application crashes; the usual caveat is only crash-safe across
     // OS power loss, which matches what Sonarr/Radarr ship). The pragmas
-    // below size the page cache and enable mmap'd reads so hot tables stay
-    // in memory on subsequent lookups.
+    // below give each connection an 8 MB page cache and no mmap (each
+    // connection's mapping counted the file in RSS once more); the six
+    // connections stay open, so no request pays to reopen one.
     // Issue #126: a restore staged from System → Backup is applied
     // here, before the pool opens, by swapping the staged files into
     // place. The previous database stays beside the restored one as
@@ -510,12 +594,15 @@ async fn main() {
     .journal_mode(SqliteJournalMode::Wal)
     .synchronous(SqliteSynchronous::Normal)
     .busy_timeout(Duration::from_secs(5))
-    .pragma("cache_size", "-65536") // ~64MB page cache (negative = KB)
+    .pragma("cache_size", "-8192") // ~8MB page cache per connection (negative = KB)
     .pragma("temp_store", "MEMORY")
-    .pragma("mmap_size", "268435456"); // 256MB memory-mapped region
+    .pragma("mmap_size", "0"); // no memory-mapped reads (SQLite's default)
 
     let db = SqlitePoolOptions::new()
-        .max_connections(16)
+        .max_connections(6)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .test_before_acquire(false)
         .connect_with(connect_opts)
         .await
         .expect("Failed to connect to database");
@@ -1636,9 +1723,11 @@ async fn main() {
         .with_state(state.clone());
 
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8978".to_string());
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .expect("Failed to bind");
+    let listener = no_delay(
+        tokio::net::TcpListener::bind(&addr)
+            .await
+            .expect("Failed to bind"),
+    );
 
     tracing::info!("Ryokan listening on {}", addr);
 
@@ -1738,6 +1827,7 @@ async fn main() {
             if services::anibridge::ensure_loaded().await {
                 services::metadata_sync::apply_split_offsets(&db).await;
             }
+            release_free_memory().await;
         });
     }
 
@@ -2583,7 +2673,7 @@ async fn main() {
                                     let _ = models::scheduled_tasks::mark_finished(
                                         &upgrade_state.db,
                                         "upgrade_search",
-                                        "ok",
+                                        summary.status,
                                         &summary.detail,
                                     )
                                     .await;
@@ -2698,18 +2788,25 @@ async fn main() {
     // registry. Jobs are kept for 60s past their terminal event so a
     // frontend that's mid-poll still sees the final state on its next
     // tick, then dropped. The sweep itself is cheap (one mutex acquire,
-    // a HashMap retain) so a 30s tick is fine.
+    // a HashMap retain) so a 30s tick is fine. The same tick drops stale
+    // interactive-search lists and idle Library Import sessions, then
+    // hands memory freed since the last one back to the OS.
     {
         let progress_state = state.clone();
         tokio::spawn(async move {
             let registry = progress_state.tasks.clone();
             supervise(&registry, "progress_sweep", move || {
                 let progress = progress_state.progress.clone();
+                let searches = progress_state.interactive_search_cache.clone();
+                let imports = progress_state.import_sessions.clone();
                 async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
                     loop {
                         interval.tick().await;
                         progress.sweep(std::time::Duration::from_secs(60)).await;
+                        services::interactive_search_cache::purge_expired(&searches);
+                        services::manual_import::session::sweep(&imports);
+                        release_free_memory().await;
                     }
                 }
             })
@@ -2953,6 +3050,37 @@ async fn main() {
 /// How long requests in flight get to finish once a stop is asked for.
 const HTTP_DRAIN: Duration = Duration::from_secs(5);
 
+/// The listener with TCP_NODELAY and TCP keepalive set on every accepted
+/// connection. Without TCP_NODELAY a body written after its headers
+/// (every `/static` file) waited for the browser's delayed ACK, about
+/// 40 ms per file on a reused connection. Without keepalive a client that
+/// vanished with no FIN (a laptop asleep, a phone that changed networks)
+/// held its socket and buffers for good; [`TCP_KEEPALIVE`] closes it about
+/// two minutes after it went silent. The concrete type, not
+/// `impl Listener`, keeps `ConnectInfo<SocketAddr>` (the login throttle's
+/// peer IP) working.
+fn no_delay(
+    listener: tokio::net::TcpListener,
+) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
+    use axum::serve::ListenerExt;
+    fn set(tcp: &mut tokio::net::TcpStream) {
+        if let Err(e) = tcp.set_nodelay(true) {
+            tracing::trace!("TCP_NODELAY: {e}");
+        }
+        if let Err(e) = socket2::SockRef::from(&*tcp).set_tcp_keepalive(&TCP_KEEPALIVE) {
+            tracing::trace!("TCP keepalive: {e}");
+        }
+    }
+    listener.tap_io(set as fn(&mut tokio::net::TcpStream))
+}
+
+/// First probe after 60 s idle, then every 10 s; the sixth unanswered
+/// one closes the connection.
+const TCP_KEEPALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new()
+    .with_time(Duration::from_secs(60))
+    .with_interval(Duration::from_secs(10))
+    .with_retries(6);
+
 /// SIGTERM and SIGINT, as streams. Having a handler at all is what lets
 /// either signal reach Ryokan when it is a container's first process:
 /// Linux does not deliver a signal to PID 1 that it has no handler for,
@@ -3056,6 +3184,87 @@ async fn shutdown_gently(db: &sqlx::SqlitePool) -> ! {
     }
     tracing::info!("Ryokan stopped");
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod worker_threads_tests {
+    use super::worker_threads;
+
+    #[test]
+    fn unset_is_one_per_cpu_up_to_four() {
+        assert_eq!(worker_threads(None, Some(16)), 4);
+        assert_eq!(worker_threads(None, Some(4)), 4);
+        assert_eq!(worker_threads(None, Some(2)), 2);
+        assert_eq!(worker_threads(None, Some(1)), 1);
+        assert_eq!(worker_threads(None, None), 4);
+    }
+
+    #[test]
+    fn a_positive_count_wins_either_way() {
+        assert_eq!(worker_threads(Some("2"), Some(16)), 2);
+        assert_eq!(worker_threads(Some("12"), Some(16)), 12);
+        assert_eq!(worker_threads(Some("12"), Some(2)), 12);
+    }
+
+    #[test]
+    fn anything_else_is_the_default() {
+        for bad in ["0", "", "x", "-3", "2.5"] {
+            assert_eq!(worker_threads(Some(bad), Some(16)), 4, "{bad:?}");
+            assert_eq!(worker_threads(Some(bad), Some(2)), 2, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod mmap_threshold_tests {
+    /// Whether glibc served a block of `size` with its own mmap: such a
+    /// block is whole pages, so it has most of a page to spare.
+    fn mmapped(size: usize) -> bool {
+        use nix::libc::{free, malloc, malloc_usable_size};
+        // SAFETY: the pointer comes from malloc, is checked, and is freed once.
+        unsafe {
+            let p = malloc(size);
+            assert!(!p.is_null());
+            let spare = malloc_usable_size(p) - size;
+            free(p);
+            spare >= 2048
+        }
+    }
+
+    #[test]
+    fn a_freed_big_block_does_not_raise_the_threshold() {
+        let tunables = std::env::var("GLIBC_TUNABLES").unwrap_or_default();
+        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_some()
+            || tunables.contains("glibc.malloc.mmap_threshold")
+        {
+            return;
+        }
+        super::tune_malloc();
+        // Freeing an mmapped 8 MiB block is what raised glibc's threshold
+        // past 8 MiB, so a 2 MiB block came from an arena next.
+        assert!(mmapped(8 << 20));
+        assert!(mmapped(2 << 20));
+        assert!(!mmapped(64 << 10));
+    }
+}
+
+#[cfg(test)]
+mod no_delay_tests {
+    #[tokio::test]
+    async fn accepted_connections_have_tcp_nodelay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut listener = super::no_delay(listener);
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (stream, peer) = axum::serve::Listener::accept(&mut listener).await;
+        assert!(peer.ip().is_loopback());
+        assert!(stream.nodelay().unwrap());
+        let sock = socket2::SockRef::from(&stream);
+        assert!(sock.keepalive().unwrap());
+        assert_eq!(sock.tcp_keepalive_time().unwrap().as_secs(), 60);
+        assert_eq!(sock.tcp_keepalive_interval().unwrap().as_secs(), 10);
+        assert_eq!(sock.tcp_keepalive_retries().unwrap(), 6);
+    }
 }
 
 #[cfg(test)]

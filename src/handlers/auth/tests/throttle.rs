@@ -448,6 +448,50 @@ async fn a_throttled_username_logs_once_per_window_whatever_the_client() {
 }
 
 #[tokio::test]
+async fn an_ipv6_client_is_throttled_by_its_own_address() {
+    // Keyed by the whole address, as Sonarr does: another device in the
+    // same /64 (one LAN, one Docker IPv6 network) is not locked out.
+    let db = crate::test_support::in_memory_pool().await;
+    let state = crate::test_support::build_test_app_state(db, None);
+    let throttled = |response: axum::response::Response| async move {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&body).contains("Too many failed attempts")
+    };
+    for i in 0..LOGIN_MAX_FAILURES {
+        let user = format!("v6-throttle-user-{i}");
+        let response = login(
+            state.clone(),
+            &user,
+            "[2001:db8:64:1::1]:5000",
+            None,
+            "wrong",
+        )
+        .await;
+        assert!(!throttled(response).await, "attempt {i}");
+    }
+    let same_address = login(
+        state.clone(),
+        "v6-throttle-user-next",
+        "[2001:db8:64:1::1]:6000",
+        None,
+        "wrong",
+    )
+    .await;
+    assert!(throttled(same_address).await);
+    let same_64 = login(
+        state,
+        "v6-throttle-user-neighbor",
+        "[2001:db8:64:1:ffff::9]:5000",
+        None,
+        "wrong",
+    )
+    .await;
+    assert!(!throttled(same_64).await);
+}
+
+#[tokio::test]
 async fn a_first_login_from_a_browser_sets_the_device_cookie() {
     let user = "first-login-admin";
     let db = crate::test_support::in_memory_pool().await;
@@ -519,4 +563,113 @@ async fn a_stale_radarr_key_does_not_throttle_sonarr_calls() {
         .await,
         axum::http::StatusCode::OK
     );
+}
+
+// ─── Class caps ────────────────────────────────────────────────────
+//
+// These fill a map of their own: filling the process-wide one would
+// evict the buckets other tests count on under plain `cargo test`.
+
+use crate::handlers::auth::{
+    EVICTION_BATCH, FailureBuckets, MAX_API_KEY_BUCKETS, MAX_LOGIN_BUCKETS,
+};
+
+fn wrong_key(i: usize) -> String {
+    format!("key:sonarr:flood-{i}")
+}
+
+fn holds(buckets: &mut FailureBuckets, key: &str) -> bool {
+    buckets.get_mut(key).is_some()
+}
+
+/// Distinct instants in order, all inside one window of each other.
+fn at(start: Instant, i: usize) -> Instant {
+    start + Duration::from_micros(i as u64)
+}
+
+#[test]
+fn a_full_api_key_class_evicts_its_own_stalest_bucket_only() {
+    let mut buckets = FailureBuckets::default();
+    let start = Instant::now();
+    // Older than every wrong key, so one shared map would evict it first.
+    let account = "u:test-class-cap-account".to_string();
+    buckets.attempt(std::slice::from_ref(&account), start);
+    for i in 0..MAX_API_KEY_BUCKETS {
+        buckets.count_failure(&wrong_key(i), at(start, i + 1));
+    }
+    assert_eq!(buckets.api_keys.len(), MAX_API_KEY_BUCKETS);
+
+    let next = wrong_key(MAX_API_KEY_BUCKETS);
+    buckets.count_failure(&next, at(start, MAX_API_KEY_BUCKETS + 1));
+    assert_eq!(
+        buckets.api_keys.len(),
+        MAX_API_KEY_BUCKETS - EVICTION_BATCH + 1
+    );
+    // The stalest batch goes, and only it.
+    assert!((0..EVICTION_BATCH).all(|i| !holds(&mut buckets, &wrong_key(i))));
+    assert!((EVICTION_BATCH..=MAX_API_KEY_BUCKETS).all(|i| holds(&mut buckets, &wrong_key(i))));
+    assert_eq!(buckets.logins.len(), 1);
+    assert_eq!(
+        buckets.get_mut(&account),
+        Some(&mut vec![start]),
+        "u: untouched"
+    );
+}
+
+#[test]
+fn an_account_bucket_survives_a_wrong_key_flood_and_still_throttles() {
+    let mut buckets = FailureBuckets::default();
+    let start = Instant::now();
+    let account = vec!["u:test-flood-account".to_string()];
+    for _ in 0..LOGIN_MAX_FAILURES {
+        assert_eq!(buckets.attempt(&account, start), vec![LoginCheck::Allow]);
+    }
+    for i in 0..=3 * MAX_API_KEY_BUCKETS {
+        buckets.count_failure(&wrong_key(i), at(start, i + 1));
+        assert!(buckets.api_keys.len() <= MAX_API_KEY_BUCKETS);
+    }
+    assert_eq!(
+        buckets.attempt(&account, at(start, 3 * MAX_API_KEY_BUCKETS + 2)),
+        vec![LoginCheck::SoftThrottled]
+    );
+}
+
+#[test]
+fn a_full_login_class_passes_over_a_throttling_bucket() {
+    // A hard-capped bucket takes no new failures, so it looks the
+    // stalest; evicting it would hand its client fresh guesses.
+    let mut buckets = FailureBuckets::default();
+    let start = Instant::now();
+    let throttled = vec!["u:test-throttled-account".to_string()];
+    for _ in 0..LOGIN_HARD_CAP {
+        buckets.attempt(&throttled, start);
+    }
+    for i in 1..MAX_LOGIN_BUCKETS {
+        buckets.attempt(&[format!("ip:flood-{i}")], at(start, i));
+    }
+    assert_eq!(buckets.logins.len(), MAX_LOGIN_BUCKETS);
+
+    buckets.attempt(&["ip:flood-new".to_string()], at(start, MAX_LOGIN_BUCKETS));
+    assert!(!holds(&mut buckets, "ip:flood-1"), "stalest other goes");
+    assert_eq!(
+        buckets.attempt(&throttled, at(start, MAX_LOGIN_BUCKETS + 1)),
+        vec![LoginCheck::HardThrottled]
+    );
+}
+
+#[test]
+fn a_full_class_drops_expired_buckets_before_evicting_a_live_one() {
+    let mut buckets = FailureBuckets::default();
+    let start = Instant::now();
+    buckets.count_failure("key:sonarr:expired-a", start);
+    buckets.count_failure("key:sonarr:expired-b", start);
+    let later = start + LOGIN_WINDOW + Duration::from_secs(1);
+    for i in 2..MAX_API_KEY_BUCKETS {
+        buckets.count_failure(&wrong_key(i), at(later, i));
+    }
+    assert_eq!(buckets.api_keys.len(), MAX_API_KEY_BUCKETS);
+
+    buckets.count_failure("key:sonarr:new", at(later, MAX_API_KEY_BUCKETS));
+    assert_eq!(buckets.api_keys.len(), MAX_API_KEY_BUCKETS - 1);
+    assert!((2..MAX_API_KEY_BUCKETS).all(|i| holds(&mut buckets, &wrong_key(i))));
 }

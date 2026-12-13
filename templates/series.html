@@ -4,6 +4,15 @@
 
 {% block title %} - {% if title_language == "romaji" %}{% if !detail.title_romaji.is_empty() %}{{ detail.title_romaji }}{% else if !detail.title_english.is_empty() %}{{ detail.title_english }}{% else %}{{ detail.title_native }}{% endif %}{% else if title_language == "native" %}{% if !detail.title_native.is_empty() %}{{ detail.title_native }}{% else if !detail.title_romaji.is_empty() %}{{ detail.title_romaji }}{% else %}{{ detail.title_english }}{% endif %}{% else %}{% if !detail.title_english.is_empty() %}{{ detail.title_english }}{% else if !detail.title_romaji.is_empty() %}{{ detail.title_romaji }}{% else %}{{ detail.title_native }}{% endif %}{% endif %}{% endblock %}
 
+{# The faces this page draws that not every page does: the title's
+   (Latin unless titles are native) and the tags' and episode numbers'
+   (base.html preloads the ones every page draws). A preload the page
+   does not use is a console warning. #}
+{% block head_preload %}
+    {% if title_language != "native" %}<link rel="preload" href="/static/fonts/murecho-latin-800.woff2" as="font" type="font/woff2" crossorigin>{% endif %}
+    <link rel="preload" href="/static/fonts/noto-sans-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+{% endblock %}
+
 {% block content %}
 {# ── Page toolbar (`.page-toolbar` in topbar.css), split like the
    library's: what refreshes and searches at the left, what changes the
@@ -85,7 +94,10 @@
 <!-- Banner -->
 {% if !detail.banner_url.is_empty() %}
 <div class="detail-banner">
-    <img src="{{ detail.banner_url }}" alt="" loading="lazy">
+    {# The banner and the cover are the first thing on the page, so
+       they load at once and not lazily (a lazy image waits for layout,
+       which the episode table makes long). #}
+    <img src="{{ detail.banner_url }}" alt="">
     <div class="detail-banner-gradient"></div>
 </div>
 {% endif %}
@@ -94,9 +106,9 @@
     <div class="detail-cover">
         {# Decorative — the title renders as a visible <h1> in
            .detail-info to the right. Empty alt avoids the alt-text
-           flash during lazy-load and stops screen readers from
+           flash while it loads and stops screen readers from
            announcing the title twice. #}
-        <img src="{{ detail.cover_url }}" alt="" loading="lazy">
+        <img src="{{ detail.cover_url }}" alt="" fetchpriority="high">
     </div>
     <div class="detail-info">
         <h1 class="detail-title title-switcher">
@@ -153,7 +165,8 @@
         {# What the series is about, then what there is to look up
            about it. The synopsis is on the page, cut to four lines by
            the stylesheet, with a More button `series.js` shows when
-           there is more (it was folded away behind "Synopsis:"). The
+           there is more (it was folded away behind "Synopsis:"); drawn
+           shown where the text is surely longer (`synopsis_long`). The
            rest is one list of name and value (`.detail-facts`): it was
            a row of round genre chips, a row of list chips after a
            "Lists:" caption, two bare words for the provider links, a
@@ -164,7 +177,7 @@
             {% if !detail.description.is_empty() %}
             <div class="detail-synopsis">
                 <div class="synopsis-body" id="synopsis-body">{{ detail.description|safe }}</div>
-                <button type="button" class="synopsis-toggle" aria-controls="synopsis-body" aria-expanded="false" hidden>More</button>
+                <button type="button" class="synopsis-toggle" aria-controls="synopsis-body" aria-expanded="false"{% if !self.synopsis_long() %} hidden{% endif %}>More</button>
             </div>
             {% endif %}
             <dl class="detail-facts">
@@ -331,7 +344,11 @@
             <p>No episode information available.</p>
         </div>
         {% else %}
-        <table class="episode-table">
+        {# `hx-ignore`: htmx's processing walk leaves out the table's
+           20,000 elements on One Piece (base.html's head listener). No
+           element in it may carry hx-* attributes: a row acts through
+           a delegated listener and `htmx.ajax`. #}
+        <table class="episode-table" hx-ignore>
             <thead>
                 <tr>
                     <th class="ep-col-monitor"><span class="visually-hidden">Monitored</span></th>
@@ -346,14 +363,19 @@
                 </tr>
             </thead>
             <tbody>
-                {% for ep in episodes %}
-                {# `downloaded` is true when the file is either in the
+                {#- No whitespace between the rows' tags (the `-` markers):
+                    the indentation, repeated over One Piece's 1,180 rows,
+                    was a third of its page and some 25,000 text nodes. A
+                    space stays where it shows: before the review tag. The
+                    action buttons are spaced by their margin. -#}
+                {%- for ep in episodes -%}
+                {#- `downloaded` is true when the file is either in the
                    media_root library (on_disk) OR Ryokan has marked the
                    grab state as 'completed' without it having landed in
                    the library — the latter is the post-processing-off
                    case. Mirrors Sonarr's Activity "downloaded" vs
-                   library "HasFile" split. #}
-                {# Row class mirrors what `patchEpisodeRows` would
+                   library "HasFile" split. -#}
+                {#- Row class mirrors what `patchEpisodeRows` would
                    produce after one /api/series/<id>/episodes call,
                    so the post-refresh state matches the live state.
                    Without the `quality_state == "grabbed"` branch,
@@ -367,47 +389,50 @@
                    The `ep.downloaded` branch wins over `grabbed`
                    because the post-processing-off case
                    (`downloaded=true, on_disk=false, quality_state="completed"`)
-                   should render as on-hand, not queued. #}
-                {# `data-unaired` mirrors Episode.unaired so client-side
+                   should render as on-hand, not queued. -#}
+                {#- `data-unaired` mirrors Episode.unaired so client-side
                    optimistic patches (cancel-pending's "deleted" flip in
                    series.js) can restore the correct no-file state
-                   without waiting for the next /episodes poll. #}
+                   without waiting for the next /episodes poll. -#}
                 <tr class="{% if ep.downloaded %}ep-row-have{% else if ep.quality_state == "grabbed" %}ep-row-queued{% else if ep.unaired %}ep-row-unaired{% else %}ep-row-missing{% endif %}" data-unaired="{{ ep.unaired }}">
+                    {#- -#}
                     <td class="ep-col-monitor">
-                        {% if is_tracked %}
-                        {% if let Some(id) = db_id %}
-                        {%~ include "partials/series/episode_monitor_button.html" ~%}
-                        {% endif %}
-                        {% endif %}
+                        {%- if is_tracked && db_id.is_some() -%}
+                        {%- include "partials/series/episode_monitor_button.html" -%}
+                        {%- endif -%}
                     </td>
-                    <td class="ep-col-status">
-                        {% if ep.on_disk %}
-                        <span class="ep-status-icon ep-have" title="On disk"></span>
-                        {% else if ep.downloaded %}
-                        <span class="ep-status-icon ep-have" title="Downloaded, not imported"></span>
-                        {% else if ep.unaired %}
-                        {# Clock icon, neutral color: nothing is wrong,
-                           the episode just hasn't aired yet. Red X is
-                           reserved for aired-but-absent (actionable). #}
-                        <span class="ep-status-icon ep-unaired" title="Unaired"></span>
-                        {% else %}
-                        <span class="ep-status-icon ep-missing" title="Missing"></span>
-                        {% endif %}
-                    </td>
+                    {#- -#}
+                    {#- The cell draws the status icon itself (a mask on its
+                       `::before`, pages/series.css), with no span inside.
+                       Unaired is a clock in a neutral color: nothing is
+                       wrong, the episode just hasn't aired yet. The red X
+                       is for aired-but-absent (actionable). `setStatusCell`
+                       (series.js) writes the same. -#}
+                    {%- if ep.on_disk -%}
+                    <td class="ep-col-status ep-status-icon ep-have" title="On disk"></td>
+                    {%- else if ep.downloaded -%}
+                    <td class="ep-col-status ep-status-icon ep-have" title="Downloaded, not imported"></td>
+                    {%- else if ep.unaired -%}
+                    <td class="ep-col-status ep-status-icon ep-unaired" title="Unaired"></td>
+                    {%- else -%}
+                    <td class="ep-col-status ep-status-icon ep-missing" title="Missing"></td>
+                    {%- endif -%}
+                    {#- -#}
                     <td class="ep-col-num">{{ ep.number }}</td>
+                    {#- -#}
                     <td class="ep-col-title">
-                        {% if !ep.title.is_empty() %}
-                        <button class="ep-title-btn" type="button"
-                            onclick="showEpisodeDetail({{ ep.number }}, this)"
-                            data-filename="{{ ep.filename }}"
-                            data-size="{{ ep.size_display }}"
-                            data-on-disk="{{ ep.on_disk }}">
-                            <span class="ep-title-name">
-                                {% let picked = crate::services::library_link::pick_title(title_language.as_str(), ep.title_english.as_str(), ep.title_romaji.as_str(), ep.title_native.as_str()) %}{% if !picked.is_empty() %}{{ picked }}{% else %}{{ ep.title }}{% endif %}
-                            </span>
+                        {%- if !ep.title.is_empty() -%}
+                        {#- The title is the button's own text (no span of its
+                           own): the dialog reads the file name, the size and
+                           whether the file is there from the row's cells.
+                           No row button has an onclick: one listener in
+                           series_episode_actions.js takes their clicks. -#}
+                        <button class="ep-title-btn">
+                            {%- let picked = crate::services::library_link::pick_title(title_language.as_str(), ep.title_english.as_str(), ep.title_romaji.as_str(), ep.title_native.as_str()) -%}
+                            {%- if !picked.is_empty() %}{{ picked }}{% else %}{{ ep.title }}{% endif -%}
                         </button>
-                        {% else %}
-                        {# Fallback branch: any row without a title goes
+                        {%- else -%}
+                        {#- Fallback branch: any row without a title goes
                            through the same clickable button shape as the
                            branches above, regardless of whether it has
                            an on-disk filename, a recorded grab tag, or
@@ -428,48 +453,56 @@
                            the eps yet but the metadata-sync wrote
                            `source="series"` placeholders). Always
                            rendering as a button avoids that whole class
-                           of dead-click bug. #}
-                        <button class="ep-title-btn" type="button"
-                            onclick="showEpisodeDetail({{ ep.number }}, this)"
-                            data-filename="{{ ep.filename }}"
-                            data-size="{{ ep.size_display }}"
-                            data-on-disk="{{ ep.on_disk }}">
+                           of dead-click bug. -#}
+                        <button class="ep-title-btn ep-title-none">
+                            {#- -#}
                             <span class="ep-missing-text">Episode {{ ep.number }}</span>
+                            {#- -#}
                         </button>
-                        {% endif %}
+                        {%- endif -%}
                     </td>
-                    {# File name and Size are off until turned on in Table
+                    {#- File name and Size are off until turned on in Table
                        options; `syncEpisodeDataset` (series.js) keeps
-                       both current as imports land. #}
-                    <td class="ep-col-file" title="{{ ep.filename }}"><span class="ep-file-name">{{ ep.filename }}</span></td>
-                    <td class="ep-col-aired">{{ ep.aired }}</td>
-                    <td class="ep-col-size">{{ ep.size_display }}</td>
-                    <td class="ep-col-quality"
-                        {% if ep.quality_state == "grabbed" %}data-original-html="<span class='tag tag-quality-grabbed'>{{ ep.quality }}</span>"{% endif %}>
-                        {% if ep.quality_state == "grabbed" %}
-                        <div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:0%"></div></div><span class="dl-progress-text">0.0%</span></div>
-                        {% else if ep.quality_state == "completed" %}
-                        <span class="tag tag-quality">{{ ep.quality }}</span>
-                        {% else if !ep.quality.is_empty() %}
-                            {% if ep.quality_state == "failed" %}
-                            <span class="tag tag-quality-failed">{{ ep.quality }} ✗</span>
-                            {% else %}
-                            <span class="tag tag-quality">{{ ep.quality }}</span>
-                            {% endif %}
-                        {% else if ep.on_disk %}
-                        <span class="tag tag-quality">UNKNOWN</span>
-                        {% else if ep.unaired %}
-                        <span class="ep-unaired-label">Unaired</span>
-                        {% else %}
-                        <span class="ep-missing-label">Missing</span>
-                        {% endif %}
-                        {% if ep.needs_review && !ep.manual_override %}
-                        <span class="tag tag-needs-review" title="Low-confidence tag">⚠ review</span>
-                        {% endif %}
+                       both current as imports land. A row with no file
+                       has an empty cell. -#}
+                    <td class="ep-col-file"
+                        {%- if !ep.filename.is_empty() %} title="{{ ep.filename }}"><span class="ep-file-name">{{ ep.filename }}</span>{% else %}>{% endif -%}
                     </td>
+                    {#- -#}
+                    <td class="ep-col-aired">{{ ep.aired }}</td>
+                    {#- -#}
+                    <td class="ep-col-size">{{ ep.size_display }}</td>
+                    {#- -#}
+                    {#- A cell with no tag says Missing or Unaired in its own
+                       text, styled by the cell's class (`ep-q-missing`,
+                       `ep-q-unaired`); series.js writes the same. -#}
+                    <td class="ep-col-quality
+                        {%- if ep.quality_state != "grabbed" && ep.quality_state != "completed" && ep.quality.is_empty() && !ep.on_disk %}{% if ep.unaired %} ep-q-unaired{% else %} ep-q-missing{% endif %}{% endif %}"
+                        {%- if ep.quality_state == "grabbed" %} data-original-html="<span class='tag tag-quality-grabbed'>{{ ep.quality }}</span>"{% endif -%}
+                    >
+                        {%- if ep.quality_state == "grabbed" -%}
+                        <div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:0%"></div></div><span class="dl-progress-text">0.0%</span></div>
+                        {%- else if ep.quality_state == "completed" -%}
+                        <span class="tag tag-quality">{{ ep.quality }}</span>
+                        {%- else if !ep.quality.is_empty() -%}
+                            {%- if ep.quality_state == "failed" -%}
+                            <span class="tag tag-quality-failed">{{ ep.quality }} ✗</span>
+                            {%- else -%}
+                            <span class="tag tag-quality">{{ ep.quality }}</span>
+                            {%- endif -%}
+                        {%- else if ep.on_disk -%}
+                        <span class="tag tag-quality">UNKNOWN</span>
+                        {%- else if ep.unaired -%}
+                        Unaired
+                        {%- else -%}
+                        Missing
+                        {%- endif -%}
+                        {%- if ep.needs_review && !ep.manual_override %} <span class="tag tag-needs-review" title="Low-confidence tag">⚠ review</span>{% endif -%}
+                    </td>
+                    {#- -#}
                     <td class="ep-col-actions">
-                        {% if ep.can_auto_search %}
-                        {# Auto search, interactive search (a list with a
+                        {%- if ep.can_auto_search -%}
+                        {#- Auto search, interactive search (a list with a
                            magnifying glass: pick one of the releases) and
                            the tag override (vertical sliders; red through
                            `is-manual-override` while a tag is pinned).
@@ -477,22 +510,38 @@
                            status icon's, are masks drawn by
                            pages/series.css, so a row holds no SVG: on a
                            1,000-episode series inline icons were half the
-                           page's elements. #}
-                        <button class="icon-btn btn-episode-search" type="button" onclick="autoSearchEpisode({{ ep.number }}, this)" title="Auto search episode {{ ep.number }}" aria-label="Auto search episode {{ ep.number }}"></button>
-                        <button class="icon-btn btn-episode-isearch" type="button" onclick="openInteractiveSearch({{ ep.number }}, this)" title="Interactive search episode {{ ep.number }}" aria-label="Interactive search episode {{ ep.number }}"></button>
-                        <button class="icon-btn btn-episode-override{% if ep.manual_override %} is-manual-override{% endif %}" type="button" onclick="openManualOverride({{ ep.number }}, '{{ ep.class_source }}', '{{ ep.class_resolution }}', {{ ep.class_is_remux }}, {{ ep.class_is_bdmv }}, '{{ ep.class_web_kind }}')" title="{% if ep.manual_override %}Edit pinned tag{% else %}Override tag{% endif %}" aria-label="{% if ep.manual_override %}Edit pinned source/resolution tag for episode {{ ep.number }}{% else %}Override source/resolution tag for episode {{ ep.number }}{% endif %}"></button>
-                        {% else %}
+                           page's elements. The buttons in a row have no
+                           `type` (the table is in no form) and no
+                           `aria-label` that would repeat the title, which
+                           names a button with no content (a search keeps
+                           the auto search's as its label before it
+                           rewrites the title). No onclick
+                           either: one listener in
+                           series_episode_actions.js takes their clicks,
+                           and the override's prefill is its `data-class`
+                           (source|resolution|remux|bdmv|web kind, absent
+                           with no tag). Their margin spaces them, not a
+                           space between them. -#}
+                        <button class="icon-btn btn-episode-search" title="Auto search episode {{ ep.number }}"></button>
+                        {#- -#}
+                        <button class="icon-btn btn-episode-isearch" title="Interactive search episode {{ ep.number }}"></button>
+                        {#- -#}
+                        <button class="icon-btn btn-episode-override{% if ep.manual_override %} is-manual-override{% endif %}"{% if !ep.class_source.is_empty() %} data-class="{{ ep.class_source }}|{{ ep.class_resolution }}|{{ ep.class_is_remux }}|{{ ep.class_is_bdmv }}|{{ ep.class_web_kind }}"{% endif %} title="{% if ep.manual_override %}Edit pinned tag{% else %}Override tag{% endif %}" aria-label="{% if ep.manual_override %}Edit pinned source/resolution tag for episode {{ ep.number }}{% else %}Override source/resolution tag for episode {{ ep.number }}{% endif %}"></button>
+                        {%- else -%}
                         <span class="ep-action-placeholder">—</span>
-                        {% endif %}
+                        {%- endif -%}
                     </td>
+                    {#- -#}
                 </tr>
-                {% endfor %}
+                {%- endfor -%}
             </tbody>
         </table>
         {# The browser's column order (Table options), applied here
            so the table never paints in the default order first. The
-           function is defined in base.html's opening script. #}
-        <script>window.ryokanEpisodeColumns && window.ryokanEpisodeColumns.applyOrder();</script>
+           function is defined in base.html's opening script, as is
+           `ryokanShowEpisodes`, which shows the table hidden while the
+           page was parsed. #}
+        <script>window.ryokanEpisodeColumns && window.ryokanEpisodeColumns.applyOrder(); window.ryokanShowEpisodes && window.ryokanShowEpisodes();</script>
         {% endif %}
     </div>
 </div>

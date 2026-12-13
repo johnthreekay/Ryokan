@@ -471,11 +471,6 @@ pub(super) async fn fetch_seadex_payload(
             )
             .await;
 
-            // Fetch each usable torrent's view page in parallel via
-            // JoinSet — a typical SeaDex entry has 1–4 usable torrents
-            // and the previous serial loop turned that into 1–4 ×
-            // ~500ms of wall time on cache miss. Concurrency is
-            // self-bounded by `usable.len()`, so no semaphore needed.
             let opts_for_score = nyaa::SearchOptions {
                 query: series_title.to_string(),
                 category: "1_0".to_string(),
@@ -489,50 +484,21 @@ pub(super) async fn fetch_seadex_payload(
                 // policy says, since the pick itself is curated.
                 prefer_revisions: true,
             };
-            let mut join_set: tokio::task::JoinSet<(String, Result<SearchResult, String>)> =
-                tokio::task::JoinSet::new();
-            for torrent in entry.torrents.iter() {
-                if !seadex::is_usable(torrent, &entry.notes) {
-                    continue;
-                }
-                let view_url = seadex::to_nyaa_view_url(torrent).to_string();
-                let opts = opts_for_score.clone();
-                join_set.spawn(async move {
-                    let result = nyaa::fetch_view_result(&view_url, &opts).await;
-                    (view_url, result)
-                });
-            }
-            let mut candidates = Vec::new();
-            while let Some(joined) = join_set.join_next().await {
-                match joined {
-                    Ok((view_url, Ok(result))) => {
-                        tracing::debug!(
-                            "seadex: injected curated candidate from view url={} title={:?} hash={}",
-                            view_url,
-                            result.title,
-                            result.info_hash
-                        );
-                        candidates.push(result);
-                    }
-                    Ok((view_url, Err(e))) => {
-                        tracing::warn!("seadex: failed to fetch view page for {}: {}", view_url, e);
-                        logger::warn(
-                            db,
-                            LogCategory::AutoSearch,
-                            &format!("SeaDex view-page fetch failed for {series_title}"),
-                            &format!("url={view_url}, error={e}"),
-                        )
-                        .await;
-                    }
-                    Err(join_err) => {
-                        tracing::warn!("seadex: view-page task failed to join: {join_err}");
-                    }
-                }
-            }
-            let payload = SeaDexPayload { hashes, candidates };
-            seadex_cache_put(anilist_id, payload.clone());
-            seadex_persist_to_db(db, anilist_id, &payload).await;
-            payload
+            let view_urls = entry
+                .torrents
+                .iter()
+                .filter(|torrent| seadex::is_usable(torrent, &entry.notes))
+                .map(|torrent| seadex::to_nyaa_view_url(torrent).to_string())
+                .collect();
+            payload_with_candidates(
+                db,
+                anilist_id,
+                series_title,
+                hashes,
+                view_urls,
+                opts_for_score,
+            )
+            .await
         }
         Ok(None) => {
             tracing::debug!("seadex: releases.moe has no entry for anilist_id={anilist_id}");
@@ -566,6 +532,74 @@ pub(super) async fn fetch_seadex_payload(
             SeaDexPayload::default()
         }
     }
+}
+
+/// The payload for an entry: `hashes` plus a candidate fetched from
+/// each curated torrent's Nyaa listing page in `view_urls`, cached and
+/// persisted. A failed fetch leaves its candidate out, so that payload
+/// is cached for [`SEADEX_ERROR_TTL`] only and not persisted: kept for
+/// a day (and across a restart), it hid the curated release from every
+/// search's seed until it expired.
+async fn payload_with_candidates(
+    db: &SqlitePool,
+    anilist_id: i64,
+    series_title: &str,
+    hashes: HashSet<String>,
+    view_urls: Vec<String>,
+    opts_for_score: nyaa::SearchOptions,
+) -> SeaDexPayload {
+    // Fetch each usable torrent's view page in parallel via
+    // JoinSet — a typical SeaDex entry has 1–4 usable torrents
+    // and the previous serial loop turned that into 1–4 ×
+    // ~500ms of wall time on cache miss. Concurrency is
+    // self-bounded by `view_urls.len()`, so no semaphore needed.
+    let mut join_set: tokio::task::JoinSet<(String, Result<SearchResult, String>)> =
+        tokio::task::JoinSet::new();
+    for view_url in view_urls {
+        let opts = opts_for_score.clone();
+        join_set.spawn(async move {
+            let result = nyaa::fetch_view_result(&view_url, &opts).await;
+            (view_url, result)
+        });
+    }
+    let mut candidates = Vec::new();
+    let mut complete = true;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((view_url, Ok(result))) => {
+                tracing::debug!(
+                    "seadex: injected curated candidate from view url={} title={:?} hash={}",
+                    view_url,
+                    result.title,
+                    result.info_hash
+                );
+                candidates.push(result);
+            }
+            Ok((view_url, Err(e))) => {
+                complete = false;
+                tracing::warn!("seadex: failed to fetch view page for {}: {}", view_url, e);
+                logger::warn(
+                    db,
+                    LogCategory::AutoSearch,
+                    &format!("SeaDex view-page fetch failed for {series_title}"),
+                    &format!("url={view_url}, error={e}"),
+                )
+                .await;
+            }
+            Err(join_err) => {
+                complete = false;
+                tracing::warn!("seadex: view-page task failed to join: {join_err}");
+            }
+        }
+    }
+    let payload = SeaDexPayload { hashes, candidates };
+    if complete {
+        seadex_cache_put(anilist_id, payload.clone());
+        seadex_persist_to_db(db, anilist_id, &payload).await;
+    } else {
+        seadex_cache_put_with_ttl(anilist_id, payload.clone(), SEADEX_ERROR_TTL);
+    }
+    payload
 }
 
 /// Decide whether the current search call needs to make a SeaDex
@@ -869,6 +903,59 @@ mod tests {
         assert_eq!(count.0, 0);
         // But the in-memory cache should hold the (default) negative entry.
         assert!(seadex_cache_get(anilist_id).is_some());
+    }
+
+    async fn persisted_rows(db: &SqlitePool, anilist_id: i64) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM seadex_lookup_cache WHERE anilist_id = ?")
+            .bind(anilist_id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    fn expires_at(anilist_id: i64) -> Instant {
+        SEADEX_CACHE.lock().unwrap()[&anilist_id].0
+    }
+
+    #[tokio::test]
+    async fn a_payload_missing_a_curated_candidate_is_not_kept_for_a_day() {
+        // A view page that failed to load (a 503 from Nyaa, or here a
+        // link that is not the Nyaa origin, which fails with no request)
+        // leaves that curated release out of the payload. Kept for 24 h
+        // and persisted, it hid the release from every seed that day.
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::models::migrate(&db).await.unwrap();
+        let anilist_id = 990_000_005;
+        let before = Instant::now();
+
+        let payload = payload_with_candidates(
+            &db,
+            anilist_id,
+            "Probe",
+            one_hash("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+            vec!["http://127.0.0.1:9/view/1".to_string()],
+            nyaa::SearchOptions::default(),
+        )
+        .await;
+        assert!(payload.candidates.is_empty());
+        assert_eq!(payload.hashes.len(), 1);
+        assert_eq!(persisted_rows(&db, anilist_id).await, 0);
+        assert!(expires_at(anilist_id) <= Instant::now() + SEADEX_ERROR_TTL);
+        assert!(expires_at(anilist_id) >= before + SEADEX_ERROR_TTL);
+
+        // Every view page fetched (here: none to fetch): a day, persisted.
+        let complete_id = 990_000_006;
+        payload_with_candidates(
+            &db,
+            complete_id,
+            "Probe",
+            one_hash("ffffffffffffffffffffffffffffffffffffffff"),
+            vec![],
+            nyaa::SearchOptions::default(),
+        )
+        .await;
+        assert_eq!(persisted_rows(&db, complete_id).await, 1);
+        assert!(expires_at(complete_id) >= before + SEADEX_CACHE_TTL);
     }
 
     #[tokio::test]

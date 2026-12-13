@@ -24,15 +24,15 @@ use crate::services::{
 };
 
 /// Per-episode monitor button — used as both an in-loop include in
-/// `templates/series.html` (the parent loop provides `id` and `ep`)
-/// and as the standalone HTMX swap response from `set_episode_monitoring`.
-/// The two contexts share field names (`id` for the series row id and
-/// `ep.number` / `ep.monitored`) so the same partial template compiles
-/// in both call sites without divergence.
+/// `templates/series.html` (the parent loop provides `ep`) and as the
+/// standalone HTMX swap response from `set_episode_monitoring`. The two
+/// contexts share field names (`ep.number` / `ep.monitored`) so the
+/// same partial template compiles in both call sites without
+/// divergence. The button names no series: the page's click listener
+/// sends the series id.
 #[derive(Template)]
 #[template(path = "partials/series/episode_monitor_button.html")]
 struct EpisodeMonitorButtonPartial {
-    id: i64,
     ep: EpisodeMonitorButtonContext,
 }
 
@@ -1135,14 +1135,14 @@ pub async fn set_episode_monitoring(
     let monitored_count = states.iter().filter(|s| s.monitored).count();
     let all_monitored = total_count > 0 && monitored_count >= total_count;
     // HTMX migration (issue #129) — the per-episode monitor button on
-    // the series detail page uses `hx-target="this" hx-swap="outerHTML"`,
-    // so the response body must be the swapped button HTML. The partial
-    // shares the same template file as the in-loop include so both call
-    // sites stay in sync. JSON-on-non-HTMX path preserves the existing
-    // API contract for any future programmatic caller.
+    // the series detail page is swapped out whole (`outerHTML`, by the
+    // click listener in series_episode_actions.js), so the response
+    // body must be the swapped button HTML. The partial shares the same
+    // template file as the in-loop include so both call sites stay in
+    // sync. JSON-on-non-HTMX path preserves the existing API contract
+    // for any future programmatic caller.
     if is_htmx {
         let html = EpisodeMonitorButtonPartial {
-            id: form.series_id,
             ep: EpisodeMonitorButtonContext {
                 number: form.episode_number,
                 monitored: form.monitored,

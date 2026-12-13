@@ -2323,8 +2323,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+
+[[package]]
 name = "ryokan"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "ammonia",
  "askama",
@@ -2333,6 +2339,7 @@ dependencies = [
  "axum-htmx",
  "base64 0.23.1",
  "bcrypt",
+ "brotli",
  "chacha20poly1305",
  "fancy-regex",
  "flate2",
@@ -2346,11 +2353,13 @@ dependencies = [
  "regex-lite",
  "reqwest",
  "rstest",
+ "ruzstd",
  "scraper",
  "serde",
  "serde_json",
  "sha1_smol",
  "sha2",
+ "socket2",
  "sqlx",
  "subtle",
  "tar",

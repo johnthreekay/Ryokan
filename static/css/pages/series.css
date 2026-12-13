@@ -418,6 +418,13 @@
     font-size: 13px;
 }
 
+/* Not drawn while a full load is parsing the page (`ep-parsing`, which
+   base.html's opening script sets and takes off): the half-parsed
+   table was painted several times on a long series. */
+html.ep-parsing .episode-table {
+    display: none;
+}
+
 .episode-table thead th {
     text-align: left;
     padding: 8px 12px;
@@ -639,7 +646,10 @@ html:not([data-ep-hide]) .ep-col-size {
     user-select: none;
 }
 
-.ep-status-icon { display: flex; align-items: center; justify-content: center; }
+/* The status cell draws its icon itself, on its own `::before`: a
+   block centered in the cell (a flex item, centered the same, in the
+   phone layout). */
+.ep-col-status.ep-status-icon::before { display: block; margin: 0 auto; }
 
 /* The episode row's icons are masks from the `--icon-*` tokens in
    base.css, drawn in the element's own color: a row holds no SVG, which
@@ -740,36 +750,43 @@ html:not([data-ep-hide]) .ep-col-size {
 
 .ep-have { color: var(--green); }
 
-.ep-missing { color: var(--red); opacity: 0.5; }
+/* Dimmed by the color's alpha, not `opacity`, which gave each icon a
+   layer of its own to blend. */
+.ep-missing { color: color-mix(in srgb, var(--red) 50%, transparent); }
 
 /* Unaired (no file, air date in the future or unknown on a still-
    airing series): deliberately neutral. Red is reserved for
    aired-but-absent episodes, where "go grab it" is a real action. */
-.ep-unaired { color: var(--text-dim); opacity: 0.5; }
+.ep-unaired { color: color-mix(in srgb, var(--text-dim) 50%, transparent); }
 
 .ep-row-have .ep-col-num { color: var(--text); }
-
-.ep-title-name {
-    color: var(--text-bright);
-    font-size: 13px;
-    font-weight: 500;
-    display: block;
-}
 
 .ep-missing-text {
     color: var(--text-dim);
 }
 
-.ep-missing-label {
+/* A quality cell with no tag says Missing or Unaired in its own text
+   (series.html, series.js), in a small type. The empty box before the
+   text holds the table's own type (13px, 12px on a phone, as
+   `.episode-table`), so the line, and the text on it, sit where they
+   did when the label was a span inside the cell. */
+.episode-table td.ep-q-missing,
+.episode-table td.ep-q-unaired {
     font-size: 11px;
-    color: var(--red);
-    opacity: 0.6;
 }
 
-.ep-unaired-label {
-    font-size: 11px;
-    color: var(--text-dim);
-    opacity: 0.8;
+.episode-table td.ep-q-missing::before,
+.episode-table td.ep-q-unaired::before {
+    content: "";
+    font-size: 13px;
+}
+
+.episode-table td.ep-q-missing {
+    color: color-mix(in srgb, var(--red) 60%, transparent);
+}
+
+.episode-table td.ep-q-unaired {
+    color: color-mix(in srgb, var(--text-dim) 80%, transparent);
 }
 
 @media (max-width: 640px) {
@@ -786,6 +803,8 @@ html:not([data-ep-hide]) .ep-col-size {
     /* `.season-header` in front: the base rule comes later in the file. */
     .season-header .season-header-actions { gap: 0; padding-right: 0; flex-shrink: 0; }
     .episode-table { font-size: 12px; }
+    .episode-table td.ep-q-missing::before,
+    .episode-table td.ep-q-unaired::before { font-size: 12px; }
     .episode-table thead { display: none; }
     .episode-table tbody,
     .episode-table { display: block; width: 100%; }
@@ -1232,13 +1251,12 @@ html:not([data-ep-hide]) .ep-col-size {
 }
 
 .ep-mon-btn.ep-mon-no {
-    opacity: 0.6;
+    color: color-mix(in srgb, var(--text-dim) 60%, transparent);
 }
 
 .ep-mon-btn:hover:not(:disabled) {
     color: var(--accent);
     background: color-mix(in srgb, var(--accent) 12%, transparent);
-    opacity: 1;
 }
 
 .ep-mon-btn:disabled {
@@ -1246,6 +1264,7 @@ html:not([data-ep-hide]) .ep-col-size {
     cursor: default;
 }
 
+/* The episode's title is the button's own text. */
 .ep-title-btn {
     background: none;
     border: none;
@@ -1255,16 +1274,22 @@ html:not([data-ep-hide]) .ep-col-size {
     display: block;
     width: 100%;
     min-height: var(--tap, auto);
-}
-
-.ep-title-btn .ep-title-name {
     color: var(--text-bright);
+    font-size: 13px;
+    font-weight: 500;
     text-decoration: none;
     transition: color 0.15s;
 }
 
-.ep-title-btn:hover .ep-title-name {
+.ep-title-btn:hover {
     color: var(--accent);
+}
+
+/* A row with no title says "Episode N" (`.ep-missing-text`) in the
+   button's own type, as the browser draws a button. */
+.ep-title-btn.ep-title-none {
+    font-size: revert;
+    font-weight: revert;
 }
 
 .ep-search-spinner {
@@ -1321,10 +1346,19 @@ html:not([data-ep-hide]) .ep-col-size {
 }
 
 /* The gap after the two search buttons, at every width (it was an
-   inline style, which the phone rule's `margin: 0` did not reach). */
+   inline style, which the phone rule's `margin: 0` did not reach).
+   Wider, the 3px of a space between the buttons is in it too: the
+   template writes none (a phone's cell is flex, where it never showed). */
 .episode-table .ep-col-actions .btn-episode-search,
 .episode-table .ep-col-actions .btn-episode-isearch {
     margin-right: 4px;
+}
+
+@media (min-width: 641px) {
+    .episode-table .ep-col-actions .btn-episode-search,
+    .episode-table .ep-col-actions .btn-episode-isearch {
+        margin-right: 7px;
+    }
 }
 
 .tag-quality-failed {

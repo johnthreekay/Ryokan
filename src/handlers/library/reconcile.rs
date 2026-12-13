@@ -14,8 +14,9 @@
 //! - `force_mal_fallback_enabled` / `force_kitsu_fallback_enabled` — config getters
 //! - `ReconcileReport` — the handler return type for the bulk reconcile endpoint
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -58,6 +59,118 @@ pub(super) async fn force_kitsu_fallback_enabled(db: &SqlitePool) -> bool {
 /// re-try naturally.
 static HYDRATED_CUMULATIVE: LazyLock<Mutex<HashSet<i64>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// How long after a background refresh of a stale series started
+/// before a view may start another. One that worked leaves the cache
+/// fresh for 12 hours; one that failed (AniList down, say) is tried
+/// again this often, not on every view.
+const STALE_REFRESH_RETRY: Duration = Duration::from_secs(10 * 60);
+
+/// The most series [`STALE_REFRESHES`] holds; past it the map is
+/// cleared whole. Entries are pruned once finished and older than
+/// [`STALE_REFRESH_RETRY`], so in practice it holds no more than the
+/// library.
+const STALE_REFRESH_CAP: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StaleRefresh {
+    started_at: Instant,
+    in_flight: bool,
+}
+
+/// The background refreshes `resolve_series_context_raw` starts for a
+/// stale `series_metadata_cache` row, by series id. The series page,
+/// the episode endpoints, searches and grabs all resolve a series, and
+/// each used to spawn a refresh of its own: 30 views of a stale One
+/// Piece queued 30 refreshes in the AniList pacer (2.2 s a turn), an
+/// Add New search behind them took 69 s, and every queued task held
+/// its memory until its turn. Now one runs at a time per series.
+/// Bounded by [`STALE_REFRESH_CAP`] and the prune in `try_start`.
+struct StaleRefreshGate {
+    entries: Mutex<HashMap<i64, StaleRefresh>>,
+}
+
+static STALE_REFRESHES: LazyLock<StaleRefreshGate> = LazyLock::new(StaleRefreshGate::new);
+
+impl StaleRefreshGate {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Claims the refresh of `series_id` at `now`. `None` while one is
+    /// running, or when the last one started under
+    /// [`STALE_REFRESH_RETRY`] ago. Dropping the claim marks the
+    /// refresh finished, so a refresh that panics is finished too.
+    fn try_start(&self, series_id: i64, now: Instant) -> Option<StaleRefreshClaim<'_>> {
+        let recent = |e: &StaleRefresh| {
+            e.in_flight || now.saturating_duration_since(e.started_at) < STALE_REFRESH_RETRY
+        };
+        let mut entries = self.entries.lock().unwrap();
+        if entries.get(&series_id).is_some_and(recent) {
+            return None;
+        }
+        entries.retain(|_, e| recent(e));
+        if entries.len() >= STALE_REFRESH_CAP {
+            entries.clear();
+        }
+        entries.insert(
+            series_id,
+            StaleRefresh {
+                started_at: now,
+                in_flight: true,
+            },
+        );
+        Some(StaleRefreshClaim {
+            gate: self,
+            series_id,
+            started_at: now,
+        })
+    }
+}
+
+/// A running refresh's hold on its [`StaleRefreshGate`] entry.
+struct StaleRefreshClaim<'a> {
+    gate: &'a StaleRefreshGate,
+    series_id: i64,
+    started_at: Instant,
+}
+
+impl Drop for StaleRefreshClaim<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.gate.entries.lock().unwrap();
+        // The entry may be gone (the cap cleared the map) or belong to
+        // a later refresh; leave either alone.
+        if let Some(e) = entries.get_mut(&self.series_id)
+            && e.started_at == self.started_at
+        {
+            e.in_flight = false;
+        }
+    }
+}
+
+/// Starts a background refresh of `tracked`'s stale cached metadata,
+/// unless [`STALE_REFRESHES`] refuses it. Starts and records nothing
+/// while a library sweep runs (it reaches every series) or while
+/// AniList cools down after a 429 (the refresh would only wait).
+fn spawn_stale_refresh(db: &SqlitePool, tracked: &series::Series, force_mal_fallback: bool) {
+    if metadata_sync::METADATA_SWEEP_LOCK.try_lock().is_err() {
+        return;
+    }
+    if tracked.anilist_id > 0 && !force_mal_fallback && anilist::anilist_cooldown_active() {
+        return;
+    }
+    let Some(claim) = STALE_REFRESHES.try_start(tracked.id, Instant::now()) else {
+        return;
+    };
+    let db = db.clone();
+    let tracked = tracked.clone();
+    tokio::spawn(async move {
+        let _claim = claim;
+        let _ = metadata_sync::refresh_series_metadata(&db, &tracked, force_mal_fallback).await;
+    });
+}
 
 /// #26 — Grab-time lazy hydration of `cumulative_prior_episodes`.
 ///
@@ -346,21 +459,38 @@ pub(super) async fn resolve_series_context_by(
     request_id: i64,
     by_anilist: bool,
 ) -> Result<(Option<series::Series>, i64, anilist::AnimeDetail), String> {
-    let (row, provider_id, detail) = resolve_series_context_raw(db, request_id, by_anilist).await?;
+    let force_fallback = force_mal_fallback_enabled(db).await;
+    let (row, provider_id, detail, _) =
+        resolve_series_context_with(db, request_id, by_anilist, force_fallback).await?;
+    Ok((row, provider_id, detail))
+}
+
+/// [`resolve_series_context_by`] for a caller that has read the config
+/// already and passes its `force_mal_fallback`. The last value says the
+/// detail is the series' `series_metadata_cache` row as stored (its
+/// alternate titles aside), so the caller need not read that row again.
+pub(super) async fn resolve_series_context_with(
+    db: &SqlitePool,
+    request_id: i64,
+    by_anilist: bool,
+    force_mal_fallback: bool,
+) -> Result<(Option<series::Series>, i64, anilist::AnimeDetail, bool), String> {
+    let (row, provider_id, detail, from_series_cache) =
+        resolve_series_context_raw(db, request_id, by_anilist, force_mal_fallback).await?;
     let alt = row
         .as_ref()
         .map(|s| s.alternate_titles.as_str())
         .unwrap_or("");
     let detail = crate::services::auto_search::with_alternate_titles(detail, alt);
-    Ok((row, provider_id, detail))
+    Ok((row, provider_id, detail, from_series_cache))
 }
 
 async fn resolve_series_context_raw(
     db: &SqlitePool,
     request_id: i64,
     by_anilist: bool,
-) -> Result<(Option<series::Series>, i64, anilist::AnimeDetail), String> {
-    let force_fallback = force_mal_fallback_enabled(db).await;
+    force_fallback: bool,
+) -> Result<(Option<series::Series>, i64, anilist::AnimeDetail, bool), String> {
     let (resolved_row, mut provider_id) = resolve_series_request(db, request_id, by_anilist)
         .await
         .map_err(|e| e.to_string())?;
@@ -369,43 +499,28 @@ async fn resolve_series_context_raw(
     if let Some(ref tracked) = db_series {
         if let Ok(Some(cached)) = metadata_cache::get_by_series_id(db, tracked.id).await {
             if !cached.is_fresh {
-                let db_clone = db.clone();
-                let tracked_clone = tracked.clone();
-                tokio::spawn(async move {
-                    let force_fallback = crate::models::config::get_config(&db_clone)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|c| c.force_mal_fallback)
-                        .unwrap_or(false);
-                    let _ = metadata_sync::refresh_series_metadata(
-                        &db_clone,
-                        &tracked_clone,
-                        force_fallback,
-                    )
-                    .await;
-                });
+                spawn_stale_refresh(db, tracked, force_fallback);
             }
-            return Ok((db_series, cached.provider_id, cached.detail));
+            return Ok((db_series, cached.provider_id, cached.detail, true));
         }
         if tracked.anilist_id > 0 {
             if let Ok(Some(cached)) =
                 metadata_cache::get_by_provider_id(db, tracked.anilist_id).await
             {
-                return Ok((db_series, cached.provider_id, cached.detail));
+                return Ok((db_series, cached.provider_id, cached.detail, false));
             }
         } else if tracked.anilist_id < 0 {
             // MAL-sourced entry: check provider cache with the negative ID.
             if let Ok(Some(cached)) =
                 metadata_cache::get_by_provider_id(db, tracked.anilist_id).await
             {
-                return Ok((db_series, cached.provider_id, cached.detail));
+                return Ok((db_series, cached.provider_id, cached.detail, false));
             }
         }
     } else if provider_id != 0
         && let Ok(Some(cached)) = metadata_cache::get_by_provider_id(db, provider_id).await
     {
-        return Ok((db_series, cached.provider_id, cached.detail));
+        return Ok((db_series, cached.provider_id, cached.detail, false));
     }
 
     let mal_hint = db_series.as_ref().and_then(|s| s.mal_id);
@@ -444,7 +559,7 @@ async fn resolve_series_context_raw(
                             &format!("cached_at={}", cached.cached_at),
                         )
                         .await;
-                        return Ok((db_series, cached.provider_id, cached.detail));
+                        return Ok((db_series, cached.provider_id, cached.detail, true));
                     }
                     match jikan::get_anime_detail_cached(mid).await {
                         Ok(detail) => detail,
@@ -457,7 +572,7 @@ async fn resolve_series_context_raw(
                                     kitsu::get_anime_detail_by_mal_id(mid).await
                                 {
                                     logger::warn(db, LogCategory::AniList, "AniList and MAL detail failed; using Kitsu fallback (mapping)", &tracked.title).await;
-                                    return Ok((db_series, kitsu_detail.id, kitsu_detail));
+                                    return Ok((db_series, kitsu_detail.id, kitsu_detail, false));
                                 }
                                 let kitsu_titles = vec![
                                     tracked.title.clone(),
@@ -473,7 +588,7 @@ async fn resolve_series_context_raw(
                                 .await
                                 {
                                     logger::warn(db, LogCategory::AniList, "AniList and MAL detail failed; using Kitsu fallback (titles)", &tracked.title).await;
-                                    return Ok((db_series, kitsu_detail.id, kitsu_detail));
+                                    return Ok((db_series, kitsu_detail.id, kitsu_detail, false));
                                 }
                             }
                             return Err(format!("{} (Jikan fallback also failed: {})", e, je));
@@ -491,7 +606,7 @@ async fn resolve_series_context_raw(
                                 &format!("cached_at={}", cached.cached_at),
                             )
                             .await;
-                            return Ok((db_series, cached.provider_id, cached.detail));
+                            return Ok((db_series, cached.provider_id, cached.detail, true));
                         }
                         // Prefer Kitsu's MAL-mapping filter when a MAL id is
                         // available — single exact-match request rather than the
@@ -507,7 +622,7 @@ async fn resolve_series_context_raw(
                                 &tracked.title,
                             )
                             .await;
-                            return Ok((db_series, kitsu_detail.id, kitsu_detail));
+                            return Ok((db_series, kitsu_detail.id, kitsu_detail, false));
                         }
                         let kitsu_titles = vec![
                             tracked.title.clone(),
@@ -526,7 +641,7 @@ async fn resolve_series_context_raw(
                                 &tracked.title,
                             )
                             .await;
-                            return Ok((db_series, kitsu_detail.id, kitsu_detail));
+                            return Ok((db_series, kitsu_detail.id, kitsu_detail, false));
                         }
                     }
                     return Err(e);
@@ -574,7 +689,7 @@ async fn resolve_series_context_raw(
     // with the same (db, detail) arguments; calling it here too would double
     // the work on every page load (cache lookup + decode) for zero benefit.
 
-    Ok((db_series, provider_id, detail))
+    Ok((db_series, provider_id, detail, false))
 }
 
 fn should_persist_detail_cache(tracked_anilist_id: i64, detail: &anilist::AnimeDetail) -> bool {
@@ -676,5 +791,107 @@ mod series_id_kind_tests {
             Some(first),
             "unmarked ids stay internal-first"
         );
+    }
+}
+
+#[cfg(test)]
+mod stale_refresh_tests {
+    use super::*;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn entry(gate: &StaleRefreshGate, series_id: i64) -> Option<StaleRefresh> {
+        gate.entries.lock().unwrap().get(&series_id).copied()
+    }
+
+    #[test]
+    fn a_second_refresh_waits_for_the_running_one() {
+        let gate = StaleRefreshGate::new();
+        let t0 = Instant::now();
+        let claim = gate.try_start(15, t0).expect("first view starts a refresh");
+        assert!(gate.try_start(15, t0 + Duration::from_secs(1)).is_none());
+        // Still running eleven minutes on: still one refresh.
+        assert!(gate.try_start(15, t0 + 11 * MINUTE).is_none());
+        // Another series is not held up.
+        assert!(gate.try_start(16, t0).is_some());
+        drop(claim);
+    }
+
+    #[test]
+    fn a_finished_refresh_is_tried_again_after_ten_minutes() {
+        let gate = StaleRefreshGate::new();
+        let t0 = Instant::now();
+        drop(gate.try_start(15, t0).expect("first view starts a refresh"));
+        assert!(gate.try_start(15, t0 + 5 * MINUTE).is_none());
+        assert!(gate.try_start(15, t0 + 11 * MINUTE).is_some());
+    }
+
+    #[test]
+    fn dropping_the_claim_marks_the_refresh_finished() {
+        let gate = StaleRefreshGate::new();
+        let t0 = Instant::now();
+        let claim = gate.try_start(15, t0).unwrap();
+        assert_eq!(
+            entry(&gate, 15),
+            Some(StaleRefresh {
+                started_at: t0,
+                in_flight: true
+            })
+        );
+        drop(claim);
+        assert_eq!(
+            entry(&gate, 15),
+            Some(StaleRefresh {
+                started_at: t0,
+                in_flight: false
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_panics_is_finished_too() {
+        let gate: &'static StaleRefreshGate = Box::leak(Box::new(StaleRefreshGate::new()));
+        let claim = gate.try_start(15, Instant::now()).unwrap();
+        let task = tokio::spawn(async move {
+            let _claim = claim;
+            panic!("refresh panicked");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(!entry(gate, 15).unwrap().in_flight);
+    }
+
+    #[test]
+    fn old_finished_entries_are_pruned_and_running_ones_kept() {
+        let gate = StaleRefreshGate::new();
+        let t0 = Instant::now();
+        for id in 1..=3 {
+            drop(gate.try_start(id, t0).unwrap());
+        }
+        let running = gate.try_start(4, t0).unwrap();
+        drop(gate.try_start(5, t0 + 11 * MINUTE).unwrap());
+        let mut ids: Vec<i64> = gate.entries.lock().unwrap().keys().copied().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![4, 5], "finished and old: pruned; running: kept");
+        drop(running);
+    }
+
+    #[test]
+    fn the_cap_clears_the_map_and_an_old_claim_leaves_a_new_entry_alone() {
+        let gate = StaleRefreshGate::new();
+        let t0 = Instant::now();
+        let old = gate.try_start(0, t0).unwrap();
+        for id in 1..STALE_REFRESH_CAP as i64 {
+            drop(gate.try_start(id, t0).unwrap());
+        }
+        assert_eq!(gate.entries.lock().unwrap().len(), STALE_REFRESH_CAP);
+        let t1 = t0 + Duration::from_secs(1);
+        let _next = gate.try_start(-1, t1).unwrap();
+        assert_eq!(gate.entries.lock().unwrap().len(), 1, "cleared at the cap");
+        // Series 0's refresh is still running, but its entry went with
+        // the clear: a view may start another, and the first one
+        // finishing does not mark the second finished.
+        let _again = gate.try_start(0, t1).unwrap();
+        drop(old);
+        assert!(entry(&gate, 0).unwrap().in_flight);
     }
 }

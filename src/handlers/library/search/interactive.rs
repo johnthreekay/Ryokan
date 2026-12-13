@@ -204,7 +204,8 @@ struct SearchFailures {
 }
 
 /// The sources this search asked that failed at or after `started`:
-/// Nyaa (`nyaa::search_failure_since`, when the built-in search is on)
+/// Nyaa (`nyaa::search_failure_since_for`, a person's search, when the
+/// built-in search is on)
 /// and every configured indexer (`indexers::search_failures_since`).
 /// The collectors keep only the hits, so this is where a failed query
 /// shows.
@@ -218,7 +219,10 @@ async fn search_failures(
     // With the Nyaa card off no collector asks Nyaa, and a failure on
     // record is the Search page's.
     if cfg.nyaa_enabled
-        && let Some(error) = crate::services::nyaa::search_failure_since(started)
+        && let Some(error) = crate::services::nyaa::search_failure_since_for(
+            started,
+            crate::services::nyaa::Asked::by_person(),
+        )
     {
         failed.push(FailedSource {
             name: "Nyaa".to_string(),

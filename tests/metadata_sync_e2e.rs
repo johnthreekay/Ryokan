@@ -1657,13 +1657,37 @@ struct TreeResponder {
     tree: std::collections::HashMap<i64, Vec<i64>>,
     single: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     batch: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// When set, every node gets art on this host ([`with_art`]).
+    art_base: Option<String>,
+}
+
+/// Gives a [`tree_node`] a cover and a banner, and each of its relation
+/// edges a cover, at `<base>/img/<id>-<kind>.jpg`.
+fn with_art(mut node: serde_json::Value, base: &str) -> serde_json::Value {
+    let id = node["id"].as_i64().unwrap();
+    node["coverImage"] = json!({
+        "large": format!("{base}/img/{id}-large.jpg"),
+        "extraLarge": format!("{base}/img/{id}-xl.jpg")
+    });
+    node["bannerImage"] = json!(format!("{base}/img/{id}-banner.jpg"));
+    for edge in node["relations"]["edges"].as_array_mut().unwrap() {
+        let rid = edge["node"]["id"].as_i64().unwrap();
+        edge["node"]["coverImage"] = json!({ "large": format!("{base}/img/{rid}-edge.jpg") });
+    }
+    node
 }
 
 impl wiremock::Respond for TreeResponder {
     fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
         use std::sync::atomic::Ordering;
         let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-        let node = |id: i64| tree_node(id, self.tree.get(&id).map_or(&[][..], |v| v));
+        let node = |id: i64| {
+            let node = tree_node(id, self.tree.get(&id).map_or(&[][..], |v| v));
+            match &self.art_base {
+                Some(base) => with_art(node, base),
+                None => node,
+            }
+        };
         if let Some(ids) = body["variables"]["ids"].as_array() {
             self.batch.fetch_add(1, Ordering::SeqCst);
             let media: Vec<_> = ids.iter().filter_map(|v| v.as_i64()).map(node).collect();
@@ -1707,6 +1731,7 @@ async fn relation_tree_is_fetched_in_batches_not_one_request_per_entry() {
             tree,
             single: single.clone(),
             batch: batch.clone(),
+            art_base: None,
         })
         .mount(&mock)
         .await;
@@ -1743,4 +1768,713 @@ async fn relation_tree_is_fetched_in_batches_not_one_request_per_entry() {
             "entry {id} cached"
         );
     }
+}
+
+#[tokio::test]
+async fn a_refresh_caches_the_series_art_and_its_cards_but_no_relative_s_own_art() {
+    // Adding Attack on Titan downloaded 22.9 MB from AniList's image
+    // host: the relation tree walk cached every relative's cover and
+    // banner (and the series' own a second time, under its provider
+    // keys), which only the page of an entry outside the library reads.
+    // That page now caches them when it is viewed.
+    use sha2::{Digest, Sha256};
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+
+    const ROOT: i64 = 7_800_000;
+    let (a, b, c) = (ROOT + 1, ROOT + 2, ROOT + 3);
+    // The root names a and b; a names c, which has relations of its own.
+    let mut tree = std::collections::HashMap::new();
+    tree.insert(ROOT, vec![a, b]);
+    tree.insert(a, vec![c, ROOT]);
+    tree.insert(c, vec![a, ROOT + 4]);
+
+    let mock = MockServer::start().await;
+    let mut image = b"\xFF\xD8\xFF\xE0".to_vec();
+    image.extend_from_slice(format!("tree-art-{}", std::process::id()).as_bytes());
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(r"^/img/"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(image.clone()))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(TreeResponder {
+            tree,
+            single: Default::default(),
+            batch: Default::default(),
+            art_base: Some(mock.uri()),
+        })
+        .mount(&mock)
+        .await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series(&db, ROOT).await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let result = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    let _ = std::fs::remove_file(
+        ryokan::services::artwork::media_cache_dir()
+            .join("blobs")
+            .join(format!("{}.jpg", hex::encode(Sha256::digest(&image)))),
+    );
+    result.expect("refresh succeeds");
+    for id in [a, b, c, ROOT + 4] {
+        assert!(
+            metadata_cache::get_by_provider_id(&db, id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the walk still caches entry {id}"
+        );
+    }
+
+    let keys: Vec<String> =
+        sqlx::query_scalar("SELECT cache_key FROM image_refs ORDER BY cache_key")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    let mut want = vec![
+        format!("series-{series_id}-banner"),
+        format!("series-{series_id}-cover"),
+        format!("series-{series_id}-relation-al-{a}-cover"),
+        format!("series-{series_id}-relation-al-{b}-cover"),
+    ];
+    want.sort();
+    assert_eq!(keys, want, "no provider- keys");
+
+    let mut fetched: Vec<String> = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .filter(|p| p.starts_with("/img/"))
+        .collect();
+    fetched.sort();
+    let mut want = vec![
+        format!("/img/{ROOT}-xl.jpg"),
+        format!("/img/{ROOT}-banner.jpg"),
+        format!("/img/{a}-edge.jpg"),
+        format!("/img/{b}-edge.jpg"),
+    ];
+    want.sort();
+    assert_eq!(
+        fetched, want,
+        "the series' cover and banner and its direct relations' covers, once each"
+    );
+    anilist::reset_state_for_tests();
+}
+
+/// Answers the by-id detail query and the `id_in` batch query from
+/// `nodes`, and writes down every id asked for, either way.
+struct AskedResponder {
+    nodes: std::collections::HashMap<i64, serde_json::Value>,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
+}
+
+impl wiremock::Respond for AskedResponder {
+    fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        let mut asked = self.asked.lock().unwrap();
+        if let Some(ids) = body["variables"]["ids"].as_array() {
+            let ids: Vec<i64> = ids.iter().filter_map(|v| v.as_i64()).collect();
+            asked.extend(&ids);
+            let media: Vec<_> = ids.iter().filter_map(|id| self.nodes.get(id)).collect();
+            return ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": { "Page": { "media": media } } }));
+        }
+        let id = body["variables"]["id"]
+            .as_i64()
+            .expect("a by-id detail query");
+        asked.push(id);
+        ResponseTemplate::new(200).set_body_json(json!({ "data": { "Media": self.nodes[&id] } }))
+    }
+}
+
+/// `tree_node` with another status.
+fn node_with_status(id: i64, related: &[i64], status: &str) -> serde_json::Value {
+    let mut node = tree_node(id, related);
+    node["status"] = json!(status);
+    node
+}
+
+/// The detail a walk stored for `node` (an AniList `Media` node of the
+/// [`tree_node`] shape), with its one-episode list, `age` ago.
+async fn seed_walked_entry(db: &SqlitePool, node: &serde_json::Value, age: &str) {
+    let id = node["id"].as_i64().unwrap();
+    let related: Vec<serde_json::Value> = node["relations"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| {
+            let n = &edge["node"];
+            json!({
+                "id": n["id"], "id_mal": null, "title_romaji": n["title"]["romaji"],
+                "title_english": "", "title_native": "", "cover_url": "",
+                "format": n["format"], "status": n["status"], "status_display": "",
+                "episodes": n["episodes"], "relation_type": edge["relationType"],
+                "season_year": n["seasonYear"], "media_type": n["type"]
+            })
+        })
+        .collect();
+    let detail: anilist::AnimeDetail = serde_json::from_value(json!({
+        "id": id, "id_mal": null, "title_romaji": node["title"]["romaji"],
+        "title_english": "", "title_native": "", "cover_url": "", "banner_url": "",
+        "format": node["format"], "status": node["status"], "status_display": "",
+        "episodes": node["episodes"], "duration": null, "season": "", "season_year": 2020,
+        "end_year": 2020, "description": "", "genres": [], "average_score": null,
+        "average_score_display": null, "score_is_ten_point": false, "score_class": "",
+        "next_airing_episode": null, "next_airing_at": null, "synonyms": [],
+        "streaming_episodes": [], "relations": related
+    }))
+    .unwrap();
+    metadata_cache::upsert_provider(db, id, None, &detail)
+        .await
+        .unwrap();
+    local_metadata::replace_relations_for_provider(db, id, &detail)
+        .await
+        .unwrap();
+    let title = detail.title_romaji.clone();
+    local_metadata::replace_episode_metadata_for_provider(
+        db,
+        id,
+        &[local_metadata::CachedEpisodeMetadata {
+            episode_number: 1,
+            title: title.clone(),
+            title_romaji: title.clone(),
+            title_english: title.clone(),
+            title_native: title,
+            aired: String::new(),
+            source: "series".to_string(),
+        }],
+    )
+    .await
+    .unwrap();
+    backdate_provider_row(db, id, age).await;
+}
+
+async fn backdate_provider_row(db: &SqlitePool, id: i64, age: &str) {
+    sqlx::query(
+        "UPDATE provider_metadata_cache SET cached_at = datetime('now', ?) WHERE provider_id = ?",
+    )
+    .bind(age)
+    .bind(id)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+async fn provider_cached_at(db: &SqlitePool, id: i64) -> String {
+    metadata_cache::get_by_provider_id(db, id)
+        .await
+        .unwrap()
+        .expect("cached entry")
+        .cached_at
+}
+
+#[tokio::test]
+async fn a_refresh_reads_fresh_relations_from_the_cache_and_a_rebuild_asks_again() {
+    // The root names a finished entry and an airing one, both cached a
+    // day ago, and a finished one cached six days and an hour ago. A
+    // finished entry's copy stands for six days (a sweep interval and
+    // more under the series page's 7-day "may be out of date" banner)
+    // and an airing one's for six hours, so the refresh asks AniList
+    // for the airing one and the older finished one only; the other
+    // finished one's relations are walked from its cached copy (its
+    // relative is asked for). The manual rebuild asks again.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+
+    const ROOT: i64 = 7_900_000;
+    let (done, airing, after_done, after_airing) = (ROOT + 1, ROOT + 2, ROOT + 3, ROOT + 4);
+    let aged = ROOT + 5;
+    let mut nodes = std::collections::HashMap::new();
+    nodes.insert(ROOT, tree_node(ROOT, &[done, airing, aged]));
+    nodes.insert(aged, tree_node(aged, &[ROOT]));
+    nodes.insert(done, tree_node(done, &[after_done, ROOT]));
+    nodes.insert(
+        airing,
+        node_with_status(airing, &[after_airing, ROOT], "RELEASING"),
+    );
+    nodes.insert(after_done, tree_node(after_done, &[done]));
+    nodes.insert(after_airing, tree_node(after_airing, &[airing]));
+
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(AskedResponder {
+            nodes: nodes.clone(),
+            asked: asked.clone(),
+        })
+        .mount(&mock)
+        .await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series(&db, ROOT).await;
+    seed_walked_entry(&db, &nodes[&done], "-1 day").await;
+    seed_walked_entry(&db, &nodes[&airing], "-1 day").await;
+    seed_walked_entry(&db, &nodes[&aged], "-145 hours").await;
+    let done_cached_at = provider_cached_at(&db, done).await;
+
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let refreshed = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
+    let mut refresh_asked = std::mem::take(&mut *asked.lock().unwrap());
+    refresh_asked.sort();
+    let rebuilt = metadata_sync::rebuild_cached_metadata_for_all(&db).await;
+    let rebuild_asked = std::mem::take(&mut *asked.lock().unwrap());
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    refreshed.expect("refresh succeeds");
+    assert_eq!(
+        refresh_asked,
+        vec![ROOT, airing, after_done, after_airing, aged],
+        "the finished entry's fresh copy is read from the cache"
+    );
+    assert_eq!(
+        rebuilt.expect("no other sweep runs"),
+        (1, 0, 0),
+        "the rebuild refreshes the series"
+    );
+    // The root and the others are in AniList's detail cache by now; the
+    // finished entry is the one the rebuild has to ask for.
+    assert_eq!(rebuild_asked, vec![done], "the rebuild asks again");
+    assert_ne!(
+        provider_cached_at(&db, done).await,
+        done_cached_at,
+        "and caches it again"
+    );
+    anilist::reset_state_for_tests();
+}
+
+/// A TV entry still airing, ten episodes out, with MAL id `mal_id`.
+fn airing_tv_node(id: i64, mal_id: i64, related: &[i64]) -> serde_json::Value {
+    let mut node = node_with_status(id, related, "RELEASING");
+    node["idMal"] = json!(mal_id);
+    node["format"] = json!("TV");
+    node["episodes"] = json!(null);
+    node["nextAiringEpisode"] = json!({ "episode": 11, "airingAt": 4_000_000_000i64 });
+    node
+}
+
+/// Mounts Tenrai's three-episode list for `mal_id`, asked `times`
+/// times, and an empty answer for any other GET (Tenrai's relations,
+/// Kitsu's mappings).
+async fn mount_short_episode_list(mock: &MockServer, mal_id: i64, times: u64) {
+    Mock::given(method("GET"))
+        .and(path(format!("/anime/{mal_id}/episodes")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(jikan_three_episodes()))
+        .expect(times)
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [], "included": []})))
+        .mount(mock)
+        .await;
+}
+
+#[tokio::test]
+async fn a_refresh_builds_the_series_episode_list_once() {
+    // Tenrai lists 3 of the 10 aired episodes, so each build of the
+    // list asks it again. The refresh used to build the series' list
+    // three times (for its entry, again when the walk reached the
+    // root, and for the series); `.expect(1)` is the assertion.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+
+    const ROOT: i64 = 7_910_000;
+    const MAL: i64 = 7_910_001;
+    let mut nodes = std::collections::HashMap::new();
+    nodes.insert(ROOT, airing_tv_node(ROOT, MAL, &[]));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(AskedResponder {
+            nodes,
+            asked: Default::default(),
+        })
+        .mount(&mock)
+        .await;
+    mount_short_episode_list(&mock, MAL, 1).await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series_tv(&db, ROOT).await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let result = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    result.expect("refresh succeeds");
+    let own = local_metadata::get_episode_map_for_series(&db, series_id)
+        .await
+        .unwrap();
+    let entry = local_metadata::get_episode_map_for_provider(&db, ROOT)
+        .await
+        .unwrap();
+    assert_eq!(own.len(), 10, "every aired episode has a row");
+    assert_eq!(own.get(&1).map(|e| e.title.as_str()), Some("Pilot Episode"));
+    let titles = |m: &std::collections::HashMap<i32, local_metadata::CachedEpisodeMetadata>| {
+        let mut v: Vec<(i32, String, String)> = m
+            .values()
+            .map(|e| (e.episode_number, e.title.clone(), e.source.clone()))
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(titles(&own), titles(&entry), "both lists from one build");
+    anilist::reset_state_for_tests();
+}
+
+#[tokio::test]
+async fn a_relative_that_arms_the_jikan_cooldown_leaves_the_series_its_titles() {
+    // The walk asks Tenrai for each relative it caches; this one's list
+    // answers 429 until the cooldown is armed (about 5 s of retries).
+    // The series' own list, asked after the walk, came back empty, and
+    // a series added a moment ago kept untitled rows until the next
+    // refresh. It is asked before the walk, once.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+
+    const ROOT: i64 = 7_915_000;
+    const MAL: i64 = 7_915_001;
+    const REL: i64 = 7_915_002;
+    const REL_MAL: i64 = 7_915_003;
+    let mut nodes = std::collections::HashMap::new();
+    nodes.insert(ROOT, airing_tv_node(ROOT, MAL, &[REL]));
+    nodes.insert(REL, airing_tv_node(REL, REL_MAL, &[ROOT]));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(AskedResponder {
+            nodes,
+            asked: Default::default(),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/anime/{REL_MAL}/episodes")))
+        .respond_with(ResponseTemplate::new(429).set_body_string("rate limit"))
+        .with_priority(1)
+        .expect(1..)
+        .mount(&mock)
+        .await;
+    mount_short_episode_list(&mock, MAL, 1).await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series_tv(&db, ROOT).await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let result = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    ryokan::services::jikan::reset_state_for_tests().await;
+    result.expect("refresh succeeds");
+    let own = local_metadata::get_episode_map_for_series(&db, series_id)
+        .await
+        .unwrap();
+    let entry = local_metadata::get_episode_map_for_provider(&db, ROOT)
+        .await
+        .unwrap();
+    assert_eq!(own.get(&1).map(|e| e.title.as_str()), Some("Pilot Episode"));
+    assert_eq!(
+        entry.get(&1).map(|e| e.title.as_str()),
+        Some("Pilot Episode")
+    );
+    anilist::reset_state_for_tests();
+}
+
+#[tokio::test]
+async fn a_split_the_walk_reveals_renumbers_the_series_list() {
+    // #303: three AniList parts of one MAL entry, one episode each. The
+    // third part's own relations name only the second, so its list is
+    // built at a split of 1 before the walk; the walk caches the second
+    // part's relations, which add the first part's episode. The list is
+    // renumbered from the MAL list in hand: the third part's episode 1
+    // is MAL's episode 3, and Tenrai is asked once.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+
+    const MAL: i64 = 7_916_000;
+    let (first, second, third) = (7_916_001, 7_916_002, 7_916_003);
+    let part = |id: i64, edges: &[(i64, &str)]| {
+        let ids: Vec<i64> = edges.iter().map(|(rid, _)| *rid).collect();
+        let mut node = tree_node(id, &ids);
+        node["idMal"] = json!(MAL);
+        node["format"] = json!("TV");
+        let rendered = node["relations"]["edges"].as_array_mut().unwrap();
+        for (edge, (_, kind)) in rendered.iter_mut().zip(edges) {
+            edge["relationType"] = json!(kind);
+            edge["node"]["idMal"] = json!(MAL);
+            edge["node"]["format"] = json!("TV");
+        }
+        node
+    };
+    let mut nodes = std::collections::HashMap::new();
+    nodes.insert(first, part(first, &[(second, "SEQUEL")]));
+    nodes.insert(
+        second,
+        part(second, &[(first, "PREQUEL"), (third, "SEQUEL")]),
+    );
+    nodes.insert(third, part(third, &[(second, "PREQUEL")]));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(AskedResponder {
+            nodes,
+            asked: Default::default(),
+        })
+        .mount(&mock)
+        .await;
+    mount_short_episode_list(&mock, MAL, 1).await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series_tv(&db, third).await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let result = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    result.expect("refresh succeeds");
+    let own = local_metadata::get_episode_map_for_series(&db, series_id)
+        .await
+        .unwrap();
+    let entry = local_metadata::get_episode_map_for_provider(&db, third)
+        .await
+        .unwrap();
+    assert_eq!(own.get(&1).map(|e| e.title.as_str()), Some("Resolution"));
+    assert_eq!(entry.get(&1).map(|e| e.title.as_str()), Some("Resolution"));
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_sweep_caches_an_entry_two_series_share_once() {
+    // Two library series name the same airing entry, whose episode list
+    // Tenrai answers short (so each build asks again). Even in a manual
+    // rebuild, which reads no cached copy as fresh, the second series'
+    // walk reuses what the first one cached minutes before.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+
+    const FIRST: i64 = 7_920_000;
+    const SECOND: i64 = 7_920_001;
+    const SHARED: i64 = 7_920_002;
+    const SHARED_MAL: i64 = 7_920_003;
+    let mut nodes = std::collections::HashMap::new();
+    nodes.insert(FIRST, tree_node(FIRST, &[SHARED]));
+    nodes.insert(SECOND, tree_node(SECOND, &[SHARED]));
+    nodes.insert(SHARED, airing_tv_node(SHARED, SHARED_MAL, &[FIRST, SECOND]));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(AskedResponder {
+            nodes,
+            asked: Default::default(),
+        })
+        .mount(&mock)
+        .await;
+    mount_short_episode_list(&mock, SHARED_MAL, 1).await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    seed_minimal_series(&db, FIRST).await;
+    seed_minimal_series(&db, SECOND).await;
+    let rebuilt = metadata_sync::rebuild_cached_metadata_for_all(&db).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    assert_eq!(rebuilt.expect("no other sweep runs"), (2, 0, 0));
+    let entry = local_metadata::get_episode_map_for_provider(&db, SHARED)
+        .await
+        .unwrap();
+    assert_eq!(entry.len(), 10, "the shared entry's list is cached");
+    anilist::reset_state_for_tests();
+}
+
+#[tokio::test]
+async fn a_relative_read_from_the_cache_still_writes_its_edges_back() {
+    // A side story names the series as its parent; the series does not
+    // name it back, and the walk reaches it through another entry. Its
+    // parent edge is stored in the series' rows too (as SIDE_STORY), and
+    // writing the series' own relations drops that row. Read from the
+    // cache, the side story still writes its relations, which puts the
+    // row back, as when it was fetched.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+
+    const ROOT: i64 = 7_930_000;
+    let (via, side) = (ROOT + 1, ROOT + 2);
+    let mut side_node = tree_node(side, &[ROOT, via]);
+    side_node["relations"]["edges"][0]["relationType"] = json!("PARENT");
+    let mut nodes = std::collections::HashMap::new();
+    nodes.insert(ROOT, tree_node(ROOT, &[via]));
+    nodes.insert(via, tree_node(via, &[side]));
+    nodes.insert(side, side_node);
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(AskedResponder {
+            nodes: nodes.clone(),
+            asked: asked.clone(),
+        })
+        .mount(&mock)
+        .await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series(&db, ROOT).await;
+    seed_walked_entry(&db, &nodes[&side], "-1 day").await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let result = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    result.expect("refresh succeeds");
+    assert!(
+        !asked.lock().unwrap().contains(&side),
+        "the side story is read from the cache"
+    );
+    let mut own: Vec<(i64, String)> = local_metadata::get_relations_for_provider(&db, ROOT)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.id, r.relation_type))
+        .collect();
+    own.sort();
+    assert_eq!(
+        own,
+        vec![
+            (via, "SIDE_STORY".to_string()),
+            (side, "SIDE_STORY".to_string())
+        ],
+        "the series' rows keep the side story's edge"
+    );
+    anilist::reset_state_for_tests();
+}
+
+#[tokio::test]
+async fn a_relative_whose_copy_misses_a_new_neighbor_is_asked_again() {
+    // The series is a new sequel. Its prequel finished long ago and was
+    // cached a day ago, before AniList linked the sequel to it, so its
+    // copy names only its own prequel. Writing the series' relations
+    // puts the SEQUEL edge into the prequel's rows; rewriting those from
+    // the old copy dropped that edge for as long as the copy stood. The
+    // walk asks AniList again instead, and the edge stays.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+
+    const ROOT: i64 = 7_940_000;
+    let (prev, older) = (ROOT + 1, ROOT + 2);
+    let with_types = |mut node: serde_json::Value, types: &[&str]| {
+        for (i, t) in types.iter().enumerate() {
+            node["relations"]["edges"][i]["relationType"] = json!(t);
+        }
+        node
+    };
+    let mut nodes = std::collections::HashMap::new();
+    nodes.insert(ROOT, with_types(tree_node(ROOT, &[prev]), &["PREQUEL"]));
+    nodes.insert(
+        prev,
+        with_types(tree_node(prev, &[older, ROOT]), &["PREQUEL", "SEQUEL"]),
+    );
+    nodes.insert(older, with_types(tree_node(older, &[prev]), &["SEQUEL"]));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(AskedResponder {
+            nodes: nodes.clone(),
+            asked: asked.clone(),
+        })
+        .mount(&mock)
+        .await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series(&db, ROOT).await;
+    let old_copy = with_types(tree_node(prev, &[older]), &["PREQUEL"]);
+    seed_walked_entry(&db, &old_copy, "-1 day").await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let result = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    result.expect("refresh succeeds");
+    assert!(
+        asked.lock().unwrap().contains(&prev),
+        "the prequel's old copy is not read from the cache"
+    );
+    let mut rows: Vec<(i64, String)> = local_metadata::get_relations_for_provider(&db, prev)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.id, r.relation_type))
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![(ROOT, "SEQUEL".to_string()), (older, "PREQUEL".to_string())],
+        "the prequel's rows keep the series as its sequel"
+    );
+    anilist::reset_state_for_tests();
 }

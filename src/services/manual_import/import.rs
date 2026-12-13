@@ -1354,6 +1354,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn season_sidecars_go_into_the_configured_season_folder() {
+        // The sidecars used to go into a fixed `Season 01` beside the
+        // `Season 1` the files went into.
+        let f = fixture("hardlink", false).await;
+        let mut cfg = config::get_config(&f.state.db).await.unwrap().unwrap();
+        cfg.season_folder_format = "Season {season.number}".into();
+        config::save_config(&f.state.db, &cfg).await.unwrap();
+        let files = vec![candidate(
+            &f.src,
+            "Show/[G] Show - 01 [WEB 1080p].mkv",
+            Some(1),
+        )];
+        let id = ready_session(
+            &f.state,
+            &f.src,
+            ImportMode::Hardlink,
+            vec![group(files, entry(100, "Show"))],
+        );
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        assert_eq!(report.files_written, 1, "{report:?}");
+        let show = f.media.join("Show");
+        assert!(show.join("Season 1/[G] Show - 01 [WEB 1080p].mkv").exists());
+        assert!(show.join("Season 1/season.nfo").exists(), "season NFO");
+        assert!(show.join("tvshow.nfo").exists(), "series NFO");
+        assert!(!show.join("Season 01").exists(), "no stray season folder");
+    }
+
+    #[tokio::test]
     async fn merge_replaces_lower_quality_through_recycle_bin() {
         let f = fixture("hardlink", true).await;
         let sid = seed_series(&f.state.db, 100, "Show").await;

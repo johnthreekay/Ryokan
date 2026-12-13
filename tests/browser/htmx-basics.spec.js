@@ -1,9 +1,11 @@
 // The basic htmx loop, end to end in a real browser:
 //
 //   - the static htmx script loads from `/static/vendor/`
-//   - `hx-vals` form-encoding round-trips to the `Form` extractor
-//   - the handler's HTML response swaps into the DOM at `hx-target`
-//     with `hx-swap=outerHTML`
+//   - the episode bookmark's click listener (series_episode_actions.js)
+//     sends its values through `htmx.ajax`, form-encoded, and they
+//     round-trip to the `Form` extractor
+//   - the handler's HTML response swaps into the DOM in the button's
+//     place (`outerHTML`)
 //
 // Handler unit tests check each piece alone. A regression in any of
 // script-loaded / form-encoding / response-shape only shows when the
@@ -12,8 +14,9 @@
 import { test, expect, exec, fixtureErrors } from './harness.js';
 
 test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
-  // A series with one monitored episode. The fixture page renders the
-  // partial directly, so the test isolates the swap from page concerns.
+  // A series with one monitored episode. The fixture page holds one
+  // bookmark in a one-row table and the scripts that post its clicks,
+  // so the test isolates the swap from page concerns.
   const seriesId = await app.seed('series', { anilist_id: 12345, title: 'BrowserTest Anime' });
   await app.seed('episode_monitored', { series_id: seriesId, episode: 1, monitored: true });
 
@@ -31,9 +34,15 @@ test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
     'pre-click button should carry ep-mon-yes class',
   ).toContain('ep-mon-yes');
 
-  // Click. htmx posts, the handler returns a fresh button partial with
-  // monitored = false, and outerHTML replaces the element.
+  // Click. The listener posts through htmx, the handler returns a fresh
+  // button partial with monitored = false, and outerHTML replaces the
+  // element.
+  const posted = page.waitForRequest((r) => r.url().endsWith('/api/library/episode-monitoring'));
   await button.click();
+  expect(
+    new URLSearchParams((await posted).postData() || '').toString(),
+    'the listener sends the series, the episode and the opposite of what is shown',
+  ).toBe(`series_id=${seriesId}&episode_number=1&monitored=false`);
 
   await expect(async () => {
     const swapped = page.locator('button.ep-mon-btn');
@@ -45,6 +54,11 @@ test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
     expect(await swapped.getAttribute('class')).toContain('ep-mon-no');
     expect(await swapped.getAttribute('title')).toBe('Not monitored. Click to monitor.');
     expect((await swapped.textContent()).trim()).toBe('');
+    // The partial carries no htmx attributes: the listener sends the
+    // next click too.
+    expect(
+      await swapped.evaluate((b) => [...b.attributes].map((a) => a.name).filter((n) => n.startsWith('hx-'))),
+    ).toEqual([]);
   }, 'button did not swap to monitored=false within 3s').toPass({ timeout: 3000 });
 
   // The handler renders the partial from the request's `monitored`

@@ -283,17 +283,15 @@ pub struct MediaListCollectionFetch {
     pub score_format: String,
 }
 
-pub async fn fetch_media_list_collection(
-    token: &str,
-    user_id: i64,
-) -> Result<MediaListCollectionFetch, String> {
-    // Just the fields the sync engine reads. Each entry's `customLists`
-    // is AL's per-entry membership map; the outer `lists[].isCustomList`
-    // is the bucket flag we use to skip the custom-list duplicates.
-    // `User.mediaListOptions.scoreFormat` lets the sync refresh the
-    // local `score_format` column on every tick — that way switching
-    // POINT_X on AL post-link takes effect on the next sync.
-    const QUERY: &str = r#"
+/// Just the fields the sync engine reads. Each entry's `customLists`
+/// is AL's per-entry membership map; the outer `lists[].isCustomList`
+/// is the bucket flag we use to skip the custom-list duplicates.
+/// `User.mediaListOptions.scoreFormat` lets the sync refresh the
+/// local `score_format` column on every tick — that way switching
+/// POINT_X on AL post-link takes effect on the next sync.
+static MEDIA_LIST_COLLECTION_QUERY: LazyLock<String> = LazyLock::new(|| {
+    compact_gql(
+        r#"
         query ($userId: Int!) {
             MediaListCollection(userId: $userId, type: ANIME) {
                 lists {
@@ -316,10 +314,16 @@ pub async fn fetch_media_list_collection(
                 }
             }
         }
-    "#;
+    "#,
+    )
+});
 
+pub async fn fetch_media_list_collection(
+    token: &str,
+    user_id: i64,
+) -> Result<MediaListCollectionFetch, String> {
     let body = serde_json::json!({
-        "query": QUERY,
+        "query": &*MEDIA_LIST_COLLECTION_QUERY,
         "variables": { "userId": user_id },
     });
 
@@ -578,6 +582,35 @@ pub async fn search_anime(query: &str) -> Result<Vec<AnimeEntry>, String> {
     search_anime_with_options(query, false).await
 }
 
+static SEARCH_QUERY: LazyLock<String> = LazyLock::new(|| {
+    compact_gql(
+        r#"
+            query ($search: String) {
+                Page(page: 1, perPage: 10) {
+                    media(search: $search, type: ANIME, sort: SEARCH_MATCH) {
+                        id
+                        idMal
+                        title {
+                            romaji
+                            english
+                            native
+                        }
+                        coverImage {
+                            large
+                        }
+                        format
+                        status
+                        episodes
+                        isAdult
+                        seasonYear
+                        averageScore
+                    }
+                }
+            }
+        "#,
+    )
+});
+
 pub async fn search_anime_with_options(
     query: &str,
     force_mal_fallback: bool,
@@ -624,30 +657,7 @@ pub async fn search_anime_with_options(
     }
 
     let gql = serde_json::json!({
-        "query": r#"
-            query ($search: String) {
-                Page(page: 1, perPage: 10) {
-                    media(search: $search, type: ANIME, sort: SEARCH_MATCH) {
-                        id
-                        idMal
-                        title {
-                            romaji
-                            english
-                            native
-                        }
-                        coverImage {
-                            large
-                        }
-                        format
-                        status
-                        episodes
-                        isAdult
-                        seasonYear
-                        averageScore
-                    }
-                }
-            }
-        "#,
+        "query": &*SEARCH_QUERY,
         "variables": { "search": query }
     });
 
@@ -1095,8 +1105,9 @@ fn build_media_selector_variables(
     variables
 }
 
-/// The `Media` field selection every single-entry detail fetch asks
-/// for, shared by the by-id and by-MAL-id query shapes.
+/// The `Media` field selection every detail fetch asks for, shared by
+/// the by-id, by-MAL-id and batch query shapes. No `streamingEpisodes`:
+/// nothing reads them, and they were a third to a half of a response.
 const MEDIA_DETAIL_FIELDS: &str = r#"
     id
     idMal
@@ -1119,12 +1130,6 @@ const MEDIA_DETAIL_FIELDS: &str = r#"
         episode
         airingAt
     }
-    streamingEpisodes {
-        title
-        thumbnail
-        url
-        site
-    }
     relations {
         edges {
             relationType(version: 2)
@@ -1142,6 +1147,26 @@ const MEDIA_DETAIL_FIELDS: &str = r#"
         }
     }
 "#;
+
+static DETAIL_BY_ID_QUERY: LazyLock<String> = LazyLock::new(|| {
+    compact_gql(&format!(
+        "query ($id: Int) {{ Media(id: $id, type: ANIME) {{ {MEDIA_DETAIL_FIELDS} }} }}"
+    ))
+});
+
+static DETAIL_BY_MAL_ID_QUERY: LazyLock<String> = LazyLock::new(|| {
+    compact_gql(&format!(
+        "query ($idMal: Int) {{ Page(perPage: 10) {{ media(idMal: $idMal, type: ANIME) {{ {MEDIA_DETAIL_FIELDS} }} }} }}"
+    ))
+});
+
+/// A GraphQL document as sent: every run of whitespace one space. The
+/// queries are written indented for reading, and the indentation was
+/// most of a request's body. None of them holds a quoted string, where
+/// whitespace would count. Each is built once, into a `LazyLock`.
+pub(crate) fn compact_gql(query: &str) -> String {
+    query.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>, String> {
     // Skip the round trip entirely when a recent 429/403/5xx has tripped
@@ -1163,13 +1188,9 @@ async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>,
     // `Media(idMal:)` answers with one entry even when AniList has split
     // the MAL entry into several (#292), so the MAL-id shape asks a
     // `Page` for all of them.
-    let query = match selector {
-        MediaSelector::Id(_) => format!(
-            "query ($id: Int) {{ Media(id: $id, type: ANIME) {{ {MEDIA_DETAIL_FIELDS} }} }}"
-        ),
-        MediaSelector::IdMal(_) => format!(
-            "query ($idMal: Int) {{ Page(perPage: 10) {{ media(idMal: $idMal, type: ANIME) {{ {MEDIA_DETAIL_FIELDS} }} }} }}"
-        ),
+    let query: &str = match selector {
+        MediaSelector::Id(_) => &DETAIL_BY_ID_QUERY,
+        MediaSelector::IdMal(_) => &DETAIL_BY_MAL_ID_QUERY,
     };
     let gql = serde_json::json!({
         "query": query,
@@ -1413,6 +1434,17 @@ pub async fn find_anime_details_by_mal_id(mal_id: i64) -> Result<Vec<AnimeDetail
 /// relations on every node it processes.
 const ANILIST_BATCH_SIZE: usize = 25;
 
+/// The batch detail query. [`ANILIST_BATCH_SIZE`] is injected as the
+/// `perPage` literal so the two cannot drift apart: bumping the const
+/// used to leave the query truncating to the old value, and the extra
+/// ids just disappeared from the response.
+static BATCH_QUERY: LazyLock<String> = LazyLock::new(|| {
+    compact_gql(&format!(
+        "query ($ids: [Int]) {{ Page(perPage: {ANILIST_BATCH_SIZE}) {{ \
+         media(id_in: $ids, type: ANIME) {{ {MEDIA_DETAIL_FIELDS} }} }} }}"
+    ))
+});
+
 /// `ids` less those `DETAIL_CACHE` holds a fresh detail for, so a
 /// prefetch asks AniList only for what the per-id path would fetch.
 pub async fn ids_without_fresh_detail(ids: &[i64]) -> Vec<i64> {
@@ -1476,53 +1508,7 @@ pub async fn get_anime_details_batch(ids: &[i64]) -> Result<HashMap<i64, AnimeDe
         }
 
         let gql = serde_json::json!({
-            // Inject ANILIST_BATCH_SIZE into the query so the const and the
-            // GraphQL `perPage` literal can't drift apart silently — bumping
-            // the const used to leave the query truncating to the old value
-            // and the extra ids would just disappear from the response.
-            "query": format!(r#"
-                query ($ids: [Int]) {{
-                    Page(perPage: {batch_size}) {{
-                        media(id_in: $ids, type: ANIME) {{
-                            id
-                            idMal
-                            title {{ romaji english native }}
-                            synonyms
-                            coverImage {{ large extraLarge }}
-                            bannerImage
-                            format
-                            status
-                            episodes
-                            isAdult
-                            duration
-                            season
-                            seasonYear
-                            endDate {{ year }}
-                            description(asHtml: true)
-                            genres
-                            averageScore
-                            nextAiringEpisode {{ episode airingAt }}
-                            streamingEpisodes {{ title thumbnail url site }}
-                            relations {{
-                                edges {{
-                                    relationType(version: 2)
-                                    node {{
-                                        id
-                                        idMal
-                                        title {{ romaji english native }}
-                                        format
-                                        status
-                                        episodes
-                                        coverImage {{ large }}
-                                        type
-                                        seasonYear
-                                    }}
-                                }}
-                            }}
-                        }}
-                    }}
-                }}
-            "#, batch_size = ANILIST_BATCH_SIZE),
+            "query": &*BATCH_QUERY,
             "variables": { "ids": chunk }
         });
 
@@ -1772,6 +1758,46 @@ mod tests {
             !by_mal.contains_key("id"),
             "IdMal selector must NOT include id var (even as null) — sending null trips an AniList 404"
         );
+    }
+
+    /// The queries go out without their source indentation, and the
+    /// detail queries without `streamingEpisodes`, which nothing reads.
+    /// Compacting joins the lines, so a quoted string would change and a
+    /// `#` comment would swallow the rest of the query. The batch keeps
+    /// its `perPage` tied to `ANILIST_BATCH_SIZE`, and every detail shape
+    /// asks for the same fields.
+    #[test]
+    fn detail_queries_are_compact_and_lean() {
+        for query in [
+            &*DETAIL_BY_ID_QUERY,
+            &*DETAIL_BY_MAL_ID_QUERY,
+            &*BATCH_QUERY,
+            &*SEARCH_QUERY,
+            &*MEDIA_LIST_COLLECTION_QUERY,
+            &*airing_schedules::QUERY,
+        ] {
+            assert!(query.starts_with("query ("), "{query}");
+            assert!(!query.contains('\n'), "{query}");
+            assert!(!query.contains("  "), "{query}");
+            assert!(!query.contains('"'), "no string literal: {query}");
+            assert!(!query.contains('#'), "no comment: {query}");
+        }
+        let fields = compact_gql(MEDIA_DETAIL_FIELDS);
+        for query in [
+            &*DETAIL_BY_ID_QUERY,
+            &*DETAIL_BY_MAL_ID_QUERY,
+            &*BATCH_QUERY,
+        ] {
+            assert!(!query.contains("streamingEpisodes"), "{query}");
+            assert!(query.contains(&fields), "{query}");
+        }
+        assert!(
+            BATCH_QUERY.contains(&format!("Page(perPage: {ANILIST_BATCH_SIZE})")),
+            "{}",
+            *BATCH_QUERY
+        );
+        assert!(DETAIL_BY_ID_QUERY.starts_with("query ($id: Int) { Media(id: $id, type: ANIME) {"));
+        assert_eq!(compact_gql("\n  a {\n\tb\n  }\n"), "a { b }");
     }
 
     #[test]

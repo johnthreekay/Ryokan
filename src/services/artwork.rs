@@ -171,10 +171,10 @@ pub async fn first_cached_url(db: &SqlitePool, cache_keys: &[String], source_url
 }
 
 /// A reference written, or confirmed by its host, is not asked about
-/// again for at least this long. The metadata sweep reaches the same
-/// entry through every library series whose relation tree holds it, and
-/// a sweep of a large library runs for hours: half its 12 hours keeps
-/// those repeats out while every sweep still asks once.
+/// again for at least this long. A refresh run again soon after (by
+/// hand, or after a restart) and repeat views of an entry's page then
+/// ask nothing, while half the sweep's 12 hours still lets every sweep
+/// ask once.
 const CHECKED_RECENTLY_SECS: i64 = 6 * 60 * 60;
 
 /// The longest a host's own word on freshness is taken for. AniList's
@@ -507,22 +507,6 @@ pub async fn cache_relation_artwork(
     .await;
 }
 
-pub async fn cache_provider_detail_artwork(
-    db: &SqlitePool,
-    provider_id: i64,
-    mal_id: Option<i64>,
-    detail: &crate::services::anilist::AnimeDetail,
-) {
-    cache_provider_images(
-        db,
-        provider_id,
-        mal_id,
-        &detail.cover_url,
-        &detail.banner_url,
-    )
-    .await;
-}
-
 /// A provider entry's own cover and banner, found by key alone: the
 /// series page of an entry outside the library reads them, and so does
 /// every relation card that names the entry. They have no parent
@@ -531,8 +515,9 @@ pub async fn cache_provider_detail_artwork(
 /// There is deliberately no per-relation copy under the provider
 /// (`provider-<id>-relation-<id>-cover`): the sweep used to download
 /// one for every relation of every entry in a tree, and nothing has
-/// ever read that key. A relation card reads the related entry's own
-/// cover, which the tree walk caches when it reaches the entry.
+/// ever read that key. The tree walk no longer caches these either (21
+/// MB for one large franchise); the entry's page does, when it is
+/// viewed ([`cache_provider_images_on_view`]).
 async fn cache_provider_images(
     db: &SqlitePool,
     provider_id: i64,
@@ -558,6 +543,84 @@ async fn cache_provider_images(
         banner_url,
     )
     .await;
+}
+
+/// Most entries whose artwork page views are caching at once.
+const ON_VIEW_MAX: usize = 64;
+
+/// Entries whose on-view artwork task is running, by provider id.
+static ON_VIEW_IN_FLIGHT: LazyLock<InFlight> = LazyLock::new(|| InFlight::new(ON_VIEW_MAX));
+
+/// A bounded set of ids with work running: an id is in it from a
+/// successful [`InFlight::claim`] until that claim is dropped.
+struct InFlight {
+    ids: std::sync::Mutex<std::collections::HashSet<i64>>,
+    cap: usize,
+}
+
+struct InFlightClaim<'a> {
+    set: &'a InFlight,
+    id: i64,
+}
+
+impl InFlight {
+    fn new(cap: usize) -> Self {
+        Self {
+            ids: std::sync::Mutex::new(std::collections::HashSet::new()),
+            cap,
+        }
+    }
+
+    /// `None` when the id already has work running or the set is full.
+    fn claim(&self, id: i64) -> Option<InFlightClaim<'_>> {
+        let mut ids = self.ids.lock().unwrap();
+        if ids.len() >= self.cap || !ids.insert(id) {
+            return None;
+        }
+        Some(InFlightClaim { set: self, id })
+    }
+}
+
+impl Drop for InFlightClaim<'_> {
+    fn drop(&mut self) {
+        self.set.ids.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// Caches an entry's own cover and banner in the background, on every
+/// view of the series page of an entry outside the library. The first
+/// view shows the source URLs and the next the cached copies; a later
+/// one lets [`cache_image`] fetch a changed URL, or confirm an unchanged
+/// one once its unasked time is over. Starts nothing (returns `false`)
+/// while a task for the same entry runs or [`ON_VIEW_MAX`] do.
+pub fn cache_provider_images_on_view(
+    db: &SqlitePool,
+    provider_id: i64,
+    mal_id: Option<i64>,
+    cover_url: String,
+    banner_url: String,
+) -> bool {
+    let Some(claim) = ON_VIEW_IN_FLIGHT.claim(provider_id) else {
+        return false;
+    };
+    let db = db.clone();
+    tokio::spawn(async move {
+        let _claim = claim;
+        cache_provider_images(&db, provider_id, mal_id, &cover_url, &banner_url).await;
+    });
+    true
+}
+
+/// Waits until no on-view task for `provider_id` runs (5 s at most).
+#[cfg(test)]
+pub(crate) async fn on_view_settled(provider_id: i64) {
+    for _ in 0..100 {
+        if !ON_VIEW_IN_FLIGHT.ids.lock().unwrap().contains(&provider_id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the on-view artwork task for {provider_id} did not end");
 }
 
 pub async fn cached_or_source_url(db: &SqlitePool, cache_key: &str, source_url: &str) -> String {
@@ -1350,6 +1413,59 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(blob_file(&bytes));
+    }
+
+    #[test]
+    fn on_view_work_refuses_a_running_entry_and_any_entry_past_its_cap() {
+        let set = InFlight::new(ON_VIEW_MAX);
+        let first = set.claim(1).expect("a free id is claimed");
+        assert!(set.claim(1).is_none(), "a second start while it runs");
+        let rest: Vec<_> = (2..=ON_VIEW_MAX as i64)
+            .map(|id| set.claim(id).expect("under the cap"))
+            .collect();
+        assert!(set.claim(ON_VIEW_MAX as i64 + 1).is_none(), "the 65th id");
+        drop(first);
+        assert!(set.claim(1).is_some(), "free again once its work ends");
+        drop(rest);
+        assert!(set.ids.lock().unwrap().is_empty(), "every id leaves");
+    }
+
+    #[tokio::test]
+    async fn a_page_view_caches_an_entry_s_cover_and_banner_once() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let db = crate::test_support::in_memory_pool().await;
+        let bytes = unique_jpeg("on-view");
+        let server = MockServer::start().await;
+        // Slow enough that the second view comes while the first runs.
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(bytes.clone())
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let cover = format!("{}/cover.jpg", server.uri());
+        let banner = format!("{}/banner.jpg", server.uri());
+        const ID: i64 = 9_900_001;
+
+        let view = || cache_provider_images_on_view(&db, ID, None, cover.clone(), banner.clone());
+        assert!(view(), "the first view starts the task");
+        assert!(!view(), "a second view while it runs starts nothing");
+        on_view_settled(ID).await;
+        for key in [provider_cover_key(ID, None), provider_banner_key(ID, None)] {
+            assert!(
+                artwork_cache::get_local_url(&db, &key)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{key} cached"
+            );
+        }
+        let _ = std::fs::remove_file(blob_file(&bytes));
+        server.verify().await;
     }
 
     #[tokio::test]

@@ -1091,6 +1091,30 @@ pub async fn mark_grab_failed_for_episodes(
     Ok(result.rows_affected())
 }
 
+/// The episodes whose tag or history row this release wrote for the
+/// series is still `grabbed`, ascending: what
+/// [`mark_grab_failed_for_episodes`] may fail once an import is done.
+pub async fn grabbed_episodes_for_release(
+    db: &SqlitePool,
+    series_id: i64,
+    release_title: &str,
+) -> Result<Vec<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT episode_number FROM episode_quality_tags \
+         WHERE series_id = ? AND release_title = ? AND state = 'grabbed' \
+         UNION \
+         SELECT episode_number FROM episode_grab_history \
+         WHERE series_id = ? AND release_title = ? AND state = 'grabbed' \
+         ORDER BY episode_number",
+    )
+    .bind(series_id)
+    .bind(release_title)
+    .bind(series_id)
+    .bind(release_title)
+    .fetch_all(db)
+    .await
+}
+
 /// Misgrab guardrails: fail every `grabbed` history row this release
 /// wrote for the series (the grab's own episodes plus any auto-expand
 /// backfill) and the matching quality tags, keyed by release title

@@ -293,6 +293,65 @@ struct SeriesTemplate {
     grab_preview_mode: String,
 }
 
+impl SeriesTemplate {
+    /// The synopsis is surely longer than its four lines, so the page
+    /// draws the More button shown (`synopsis_long`).
+    fn synopsis_long(&self) -> bool {
+        synopsis_long(&self.detail.description)
+    }
+}
+
+/// Whether a synopsis (sanitized HTML) cannot fit in the four lines the
+/// stylesheet cuts it to: 600 characters of text (a 700px column at
+/// 14px holds about 400), or five line or paragraph breaks. Tags are not
+/// counted, an entity is one character and a run of white space is one,
+/// as the browser draws them. `series.js` measures the text and shows
+/// the More button when there is more; drawn shown where that is
+/// certain, the button no longer appears after the episode table is
+/// laid out, which moved the table and drew its 1,180 rows on One
+/// Piece's page twice. A wrong guess is corrected by that measure.
+fn synopsis_long(html: &str) -> bool {
+    let mut chars = 0;
+    let mut breaks = 0;
+    let mut after_space = false;
+    let mut rest = html;
+    while let Some(c) = rest.chars().next() {
+        let space = c.is_whitespace();
+        match c {
+            _ if space => {
+                chars += usize::from(!after_space);
+                rest = &rest[c.len_utf8()..];
+            }
+            '<' => {
+                let name_len = rest[1..]
+                    .bytes()
+                    .take_while(u8::is_ascii_alphanumeric)
+                    .count();
+                let name = &rest[1..1 + name_len];
+                if name.eq_ignore_ascii_case("br") || name.eq_ignore_ascii_case("p") {
+                    breaks += 1;
+                }
+                rest = rest.find('>').map_or("", |end| &rest[end + 1..]);
+            }
+            '&' => {
+                chars += 1;
+                let end = rest.bytes().take(12).position(|b| b == b';');
+                rest = &rest[end.unwrap_or(0) + 1..];
+            }
+            _ => {
+                chars += 1;
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        // A tag between two spaces leaves them one.
+        after_space = if c == '<' { after_space } else { space };
+        if chars >= 600 || breaks >= 5 {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Template)]
 #[template(path = "error.html")]
 struct ErrorTemplate {
@@ -741,5 +800,39 @@ mod adult_indexer_tests {
         assert!(!search_has_no_source(false, 1));
         assert!(!search_has_no_source(true, 0));
         assert!(!search_has_no_source(true, 2));
+    }
+}
+
+#[cfg(test)]
+mod synopsis_tests {
+    use super::synopsis_long;
+
+    #[test]
+    fn synopsis_long_counts_text_and_breaks_not_tags() {
+        assert!(!synopsis_long(""));
+        assert!(!synopsis_long(
+            "<p>A short synopsis.<br><br>(Source: AniList)</p>"
+        ));
+        assert!(synopsis_long(&"a".repeat(700)));
+        assert!(synopsis_long("<p>a<br>b<br>c<br>d<br>e</p>"));
+        assert!(synopsis_long("<P>a<BR/>b<br />c<br>d<br>e</P>"));
+        // Tags are not text: 590 characters in a pile of markup.
+        let tagged = format!(
+            "<p><b>{}</b><i class=\"x\">{}</i></p>",
+            "a".repeat(295),
+            "b".repeat(295)
+        );
+        assert!(tagged.len() > 600);
+        assert!(!synopsis_long(&tagged));
+        // An entity is one character, and closing tags or a <pre> or
+        // <param> are not breaks.
+        assert!(!synopsis_long(&"&quot;".repeat(590)));
+        assert!(!synopsis_long(
+            "<pre>a</pre><pre>b</pre><param><param></p></p></p></p></p>"
+        ));
+        // A run of white space is one space, across a tag too.
+        assert!(!synopsis_long(&format!("a{}b", " \n".repeat(400))));
+        assert!(!synopsis_long(&"x <i> </i> ".repeat(150)));
+        assert!(synopsis_long(&"x y ".repeat(150)));
     }
 }

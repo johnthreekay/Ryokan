@@ -168,6 +168,9 @@ struct EpisodeAttributes {
     titles: Option<HashMap<String, String>>,
     number: Option<i32>,
     relative_number: Option<i32>,
+    /// Kitsu sends `airdate`, all lowercase, which `camelCase` does not
+    /// produce: without the alias every Kitsu episode read as unaired.
+    #[serde(alias = "airdate")]
     air_date: Option<String>,
 }
 
@@ -689,6 +692,7 @@ pub async fn fetch_episode_titles_fallback(
     let mut out = HashMap::new();
     let mut offset = 0;
     let mut pages = 0;
+    let mut failed = false;
 
     loop {
         let response = match fetch_episode_page_via_relationship(kitsu_id, offset).await {
@@ -698,7 +702,17 @@ pub async fn fetch_episode_titles_fallback(
 
         let response = match response {
             Ok(v) => v,
-            Err(_) => break,
+            Err(err) => {
+                tracing::warn!(
+                    target: "ryokan::kitsu",
+                    kitsu_id,
+                    offset,
+                    error = %err,
+                    "Kitsu episode page fetch failed; the list is not cached"
+                );
+                failed = true;
+                break;
+            }
         };
 
         let count = response.data.len();
@@ -739,7 +753,12 @@ pub async fn fetch_episode_titles_fallback(
         offset += 20;
     }
 
-    let _ = cache_kitsu_episodes(db, kitsu_id, &out).await;
+    // A failed page is no answer (#235, as Jikan): what was read is
+    // served and nothing is cached, so the next call asks again. The
+    // empty-list sentinel is written only after a page that answered.
+    if !failed {
+        let _ = cache_kitsu_episodes(db, kitsu_id, &out).await;
+    }
     out
 }
 

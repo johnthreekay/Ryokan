@@ -2,8 +2,10 @@
 //! The audit's largest single mutant cluster (~85 missed) lives in this
 //! function's branching logic — alias matching, sibling rejection,
 //! season filtering, SeaDex bypass, and the multi-phase query sweep.
-//! All of that runs through `nyaa::search` against `RYOKAN_NYAA_API_BASE`,
-//! the env-var seam added in commit `c836649`.
+//! All of that runs through `nyaa::search` (the HTML page, which a
+//! person's searches read) or `nyaa::search_rss` (the RSS form, which the
+//! automatic ones read) against `RYOKAN_NYAA_API_BASE`, the env-var seam
+//! added in commit `c836649`.
 //!
 //! Each test stands up a minimal Nyaa-shaped wiremock and asserts the
 //! resulting `Vec<SearchResult>` matches the expected shape. Mirrors the
@@ -15,6 +17,7 @@ use ryokan::AppState;
 use ryokan::models::config::Config;
 use ryokan::services::anilist::AnimeDetail;
 use ryokan::services::auto_search::{SearchTarget, find_all_for_target};
+use ryokan::services::nyaa::Asked;
 use ryokan::test_support::{build_test_app_state, in_memory_pool};
 use std::sync::LazyLock;
 use tokio::sync::Mutex;
@@ -27,50 +30,128 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// binary leakage is impossible.
 static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-// ─── HTML fixture builders ───────────────────────────────────────
+// ─── Nyaa fixture builders ───────────────────────────────────────
 
-/// Produce a Nyaa search-results page wrapping the given rows. The
-/// scraper looks for `table.torrent-list tbody tr` so the wrapper
-/// matches that selector exactly. No pagination → has_next stays false.
-fn nyaa_results_page(rows_html: &str) -> String {
+/// Produce the RSS form of a Nyaa search (`?page=rss`) wrapping the
+/// given items, in Nyaa's shape: the channel has a title of its own,
+/// which is not a release. Fewer than 75 items → has_next stays false.
+fn nyaa_results_page(items_xml: &str) -> String {
+    format!(
+        r#"<rss xmlns:atom="http://www.w3.org/2005/Atom" xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0">
+<channel>
+<title>Nyaa - Torrent File RSS</title>
+<description>RSS Feed</description>
+<link>https://nyaa.si/</link>
+{items_xml}
+</channel>
+</rss>"#
+    )
+}
+
+/// One Nyaa RSS item with the fields the parser reads: the title, the
+/// `.torrent` (`link`), the `/view/` page (`guid`), the upload time,
+/// peers, downloads, the info hash, size and the trusted and remake
+/// flags.
+///
+/// `info_hash` is the 40-char hex string Nyaa prints; the parser builds
+/// the magnet from it, and its hash is the candidate's dedup key.
+fn nyaa_row(info_hash: &str, view_id: u64, title: &str, size: &str, seeders: i32) -> String {
+    let title = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        r#"<item>
+  <title>{title}</title>
+  <link>https://nyaa.si/download/{view_id}.torrent</link>
+  <guid isPermaLink="true">https://nyaa.si/view/{view_id}</guid>
+  <pubDate>Mon, 01 Apr 2024 12:00:00 -0000</pubDate>
+  <nyaa:seeders>{seeders}</nyaa:seeders>
+  <nyaa:leechers>0</nyaa:leechers>
+  <nyaa:downloads>100</nyaa:downloads>
+  <nyaa:infoHash>{info_hash}</nyaa:infoHash>
+  <nyaa:categoryId>1_2</nyaa:categoryId>
+  <nyaa:size>{size}</nyaa:size>
+  <nyaa:trusted>No</nyaa:trusted>
+  <nyaa:remake>No</nyaa:remake>
+</item>
+"#
+    )
+}
+
+/// The HTML results page listing the items of `rss` (a page from
+/// `nyaa_results_page`): the table the scraper reads, eight `<td>` cells
+/// a row (category, name, links, size, date, seeders, leechers,
+/// downloads). A person's searches read this page, the automatic ones
+/// the RSS form.
+fn html_results_page(rss: &str) -> String {
+    let field = |item: &str, open: &str, close: &str| -> String {
+        item.split_once(open)
+            .and_then(|(_, rest)| rest.split_once(close))
+            .map(|(value, _)| value.to_string())
+            .unwrap_or_default()
+    };
+    let rows: String = rss
+        .split("<item>")
+        .skip(1)
+        .map(|item| {
+            let title = field(item, "<title>", "</title>");
+            let view_id = field(item, "/view/", "</guid>");
+            let hash = field(item, "<nyaa:infoHash>", "</nyaa:infoHash>");
+            let size = field(item, "<nyaa:size>", "</nyaa:size>");
+            let seeders = field(item, "<nyaa:seeders>", "</nyaa:seeders>");
+            let leechers = field(item, "<nyaa:leechers>", "</nyaa:leechers>");
+            let downloads = field(item, "<nyaa:downloads>", "</nyaa:downloads>");
+            format!(
+                r#"    <tr>
+      <td><a href="/c/1_2"></a></td>
+      <td><a href="/view/{view_id}">{title}</a></td>
+      <td>
+        <a href="/download/{view_id}.torrent"></a>
+        <a href="magnet:?xt=urn:btih:{hash}&amp;dn={title}"></a>
+      </td>
+      <td>{size}</td>
+      <td>2024-04-01 12:00</td>
+      <td>{seeders}</td>
+      <td>{leechers}</td>
+      <td>{downloads}</td>
+    </tr>
+"#
+            )
+        })
+        .collect();
     format!(
         r#"<!DOCTYPE html>
 <html><body>
 <table class="torrent-list">
   <tbody>
-{rows_html}
-  </tbody>
+{rows}  </tbody>
 </table>
 </body></html>"#
     )
 }
 
-/// One Nyaa-shape table row. Eight `<td>` cells in the order the parser
-/// reads them: category, name (with /view/ link), links (torrent +
-/// magnet), size, date, seeders, leechers, downloads.
-///
-/// `info_hash` is the 40-char hex string used in the magnet xt; the
-/// scraper extracts it via `extract_hash` and uses it as the candidate's
-/// dedup key.
-fn nyaa_row(info_hash: &str, view_id: u64, title: &str, size: &str, seeders: i32) -> String {
-    format!(
-        r#"    <tr>
-      <td><a href="/c/1_2"></a></td>
-      <td>
-        <a href="/view/{view_id}">{title}</a>
-      </td>
-      <td>
-        <a href="/download/{view_id}.torrent"></a>
-        <a href="magnet:?xt=urn:btih:{info_hash}&amp;dn={title}"></a>
-      </td>
-      <td>{size}</td>
-      <td>2024-04-01 12:00</td>
-      <td>{seeders}</td>
-      <td>0</td>
-      <td>100</td>
-    </tr>
-"#
-    )
+/// Whether `request` asks for the RSS form of a search (`?page=rss`).
+fn asks_for_rss(request: &wiremock::Request) -> bool {
+    request
+        .url
+        .query_pairs()
+        .any(|(key, value)| key == "page" && value == "rss")
+}
+
+/// Nyaa's answer listing the items of an RSS page, in the form the
+/// search asked for: the RSS form for the automatic searches, the HTML
+/// page for a person's.
+struct Listing(String);
+
+impl wiremock::Respond for Listing {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_string(if asks_for_rss(request) {
+            self.0.clone()
+        } else {
+            html_results_page(&self.0)
+        })
+    }
 }
 
 // ─── AppState / fixture builders ─────────────────────────────────
@@ -155,8 +236,8 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
     Mock::given(method("GET"))
         .and(path("/"))
         .respond_with(
-            ResponseTemplate::new(503)
-                .set_body_string("<html><body>Service Unavailable</body></html>"),
+            ResponseTemplate::new(500)
+                .set_body_string("<html><body>Internal Server Error</body></html>"),
         )
         .mount(&server)
         .await;
@@ -167,11 +248,11 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
         category: "1_2".into(),
         ..Default::default()
     };
-    let err = ryokan::services::nyaa::search(&opts, 1)
+    let err = ryokan::services::nyaa::search_rss(&opts, Asked::Automatically)
         .await
         .expect_err("an error page is an error");
     assert!(
-        err.starts_with("Nyaa request failed: HTTP 503"),
+        err.starts_with("Nyaa request failed: HTTP 500"),
         "the error keeps its prefix and names the status: {err}"
     );
 
@@ -195,14 +276,14 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
     assert!(results.is_empty());
     let noted = ryokan::services::nyaa::search_failure_since(started)
         .expect("the failed queries are on record");
-    assert!(noted.contains("HTTP 503"), "{noted}");
+    assert!(noted.contains("HTTP 500"), "{noted}");
 
     // Nyaa answers again (with nothing): an empty list is now just an
     // empty list.
     server.reset().await;
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .respond_with(Listing(nyaa_results_page("")))
         .mount(&server)
         .await;
     let started = std::time::Instant::now();
@@ -279,11 +360,12 @@ async fn a_gzip_encoded_results_page_reads_the_same_as_a_plain_one() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(page.clone()))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
-    let plain = ryokan::services::nyaa::search(&opts, 1)
+    let plain = ryokan::services::nyaa::search_rss(&opts, Asked::Automatically)
         .await
         .expect("plain page");
 
@@ -294,15 +376,16 @@ async fn a_gzip_encoded_results_page_reads_the_same_as_a_plain_one() {
     server.reset().await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("Content-Encoding", "gzip")
-                .insert_header("Content-Type", "text/html; charset=utf-8")
+                .insert_header("Content-Type", "application/xml")
                 .set_body_bytes(compressed),
         )
         .mount(&server)
         .await;
-    let gzipped = ryokan::services::nyaa::search(&opts, 1)
+    let gzipped = ryokan::services::nyaa::search_rss(&opts, Asked::Automatically)
         .await
         .expect("gzip page");
 
@@ -321,6 +404,7 @@ async fn a_nyaa_search_asks_for_gzip() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(two_release_page()))
         .mount(&server)
         .await;
@@ -330,7 +414,9 @@ async fn a_nyaa_search_asks_for_gzip() {
         query: "wire show".into(),
         ..Default::default()
     };
-    ryokan::services::nyaa::search(&opts, 1).await.unwrap();
+    ryokan::services::nyaa::search_rss(&opts, Asked::Automatically)
+        .await
+        .unwrap();
 
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
@@ -371,7 +457,7 @@ async fn an_interactive_search_during_a_nyaa_outage_is_reported_and_not_cached()
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(503))
+        .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -401,7 +487,7 @@ async fn an_interactive_search_during_a_nyaa_outage_is_reported_and_not_cached()
     assert!(html.contains("Nyaa could not be searched."), "{html}");
     assert!(
         html.contains(
-            "Nyaa request failed: HTTP 503 Service Unavailable. \
+            "Nyaa request failed: HTTP 500 Internal Server Error. \
              This is not an empty result: close this and search again in a moment."
         ),
         "{html}"
@@ -422,13 +508,13 @@ async fn an_interactive_search_during_a_nyaa_outage_is_reported_and_not_cached()
     .await
     .expect_err("an API caller gets an error status");
     assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
-    assert_eq!(body, "Nyaa request failed: HTTP 503 Service Unavailable");
+    assert_eq!(body, "Nyaa request failed: HTTP 500 Internal Server Error");
 
     // Nyaa answers again, with nothing: the plain empty state, cached.
     server.reset().await;
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .respond_with(Listing(nyaa_results_page("")))
         .mount(&server)
         .await;
     let response = interactive_search_episode(
@@ -468,7 +554,7 @@ async fn find_all_for_target_returns_matching_release_from_nyaa() {
     ));
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .respond_with(Listing(html))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -540,7 +626,7 @@ async fn find_all_for_target_returns_empty_when_nyaa_returns_no_rows() {
     let html = nyaa_results_page(""); // no rows
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .respond_with(Listing(html))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -595,7 +681,7 @@ async fn find_all_for_target_filters_unrelated_titles_via_alias_match() {
     let html = nyaa_results_page(&rows);
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .respond_with(Listing(html))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -660,7 +746,7 @@ async fn find_all_for_target_drops_episode_mismatches_for_single_episode_targets
     let html = nyaa_results_page(&rows);
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .respond_with(Listing(html))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -714,15 +800,13 @@ async fn find_all_for_target_runs_group_query_pass_when_preferred_groups_configu
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_string(nyaa_results_page(&nyaa_row(
-                "6666666666666666666666666666666666666666",
-                400,
-                "[SubsPlease] Test Show - 02 (1080p) [WEB].mkv",
-                "1.0 GiB",
-                40,
-            ))),
-        )
+        .respond_with(Listing(nyaa_results_page(&nyaa_row(
+            "6666666666666666666666666666666666666666",
+            400,
+            "[SubsPlease] Test Show - 02 (1080p) [WEB].mkv",
+            "1.0 GiB",
+            40,
+        ))))
         // .expect(1..) means "at least one call." Without group queries,
         // the canonical pass alone would generate ~4 queries (build_
         // queries_from_aliases per alias × 4 query-shape variants).
@@ -805,15 +889,13 @@ async fn find_all_for_target_skips_group_pass_when_restrict_user_active() {
         .await;
     Mock::given(method("GET"))
         .and(path("/user/Trusted"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_string(nyaa_results_page(&nyaa_row(
-                "7777777777777777777777777777777777777777",
-                500,
-                "[Trusted] Test Show - 04 (1080p).mkv",
-                "1.0 GiB",
-                30,
-            ))),
-        )
+        .respond_with(Listing(nyaa_results_page(&nyaa_row(
+            "7777777777777777777777777777777777777777",
+            500,
+            "[Trusted] Test Show - 04 (1080p).mkv",
+            "1.0 GiB",
+            30,
+        ))))
         .expect(1..)
         .mount(&server)
         .await;
@@ -945,7 +1027,7 @@ async fn find_all_for_target_runs_franchise_pass_when_absolute_offset_set() {
     // "<alias> <ep:02>" and "<alias> - <ep:02>" non-collapsed.
     Mock::given(method("GET"))
         .and(query_param("q", "Test Franchise 56"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .respond_with(Listing(nyaa_results_page("")))
         .expect(1..)
         .mount(&server)
         .await;
@@ -969,7 +1051,7 @@ async fn find_all_for_target_runs_franchise_pass_when_absolute_offset_set() {
     // bodies; we don't care about their content for this test.
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .respond_with(Listing(nyaa_results_page("")))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -1030,7 +1112,7 @@ async fn find_all_for_target_dedups_same_info_hash_across_query_passes() {
     Mock::given(method("GET"))
         .and(path("/"))
         .and(query_param("c", "1_2"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .respond_with(Listing(html))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -1102,21 +1184,27 @@ async fn nyaa_and_the_indexers_are_searched_at_the_same_time() {
     let _gate = ENV_LOCK.lock().await;
     let nyaa = MockServer::start().await;
     let nyaa_arrivals = Arc::new(Mutex::new(Vec::<Instant>::new()));
-    Mock::given(method("GET"))
-        .and(path("/"))
-        .respond_with(Timed {
-            arrivals: nyaa_arrivals.clone(),
-            body: nyaa_results_page(&nyaa_row(
-                "6666666666666666666666666666666666666666",
-                600,
-                "[Group] Overlap Show - 07 (1080p).mkv",
-                "1.0 GiB",
-                50,
-            )),
-            delay: NYAA_DELAY,
-        })
-        .mount(&nyaa)
-        .await;
+    let rss = nyaa_results_page(&nyaa_row(
+        "6666666666666666666666666666666666666666",
+        600,
+        "[Group] Overlap Show - 07 (1080p).mkv",
+        "1.0 GiB",
+        50,
+    ));
+    // The interactive search reads the HTML page, the automatic one the
+    // RSS form.
+    for (rss_form, body) in [(false, html_results_page(&rss)), (true, rss)] {
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .and(move |request: &wiremock::Request| asks_for_rss(request) == rss_form)
+            .respond_with(Timed {
+                arrivals: nyaa_arrivals.clone(),
+                body,
+                delay: NYAA_DELAY,
+            })
+            .mount(&nyaa)
+            .await;
+    }
     set_nyaa_base(&nyaa.uri());
 
     let torznab = MockServer::start().await;
@@ -1224,6 +1312,8 @@ async fn nyaa_and_the_indexers_are_searched_at_the_same_time() {
         false,
         &cfs,
         &state.indexers,
+        None,
+        Asked::Automatically,
     )
     .await;
     let gap = first_gap(&nyaa_arrivals, &torznab_arrivals);
@@ -1377,6 +1467,7 @@ async fn auto_search_episode_handler_grabs_matching_release_end_to_end() {
     ));
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(html))
         .mount(&server)
         .await;
@@ -1449,6 +1540,7 @@ async fn auto_search_episode_handler_returns_empty_grabbed_when_nyaa_has_no_resu
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
         .mount(&server)
         .await;
@@ -1549,6 +1641,7 @@ async fn auto_search_episode_handler_prefers_verbatim_over_fuzzy_and_records_pro
     ));
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(html))
         .mount(&server)
         .await;
@@ -1617,6 +1710,7 @@ async fn auto_search_episode_handler_skips_fuzzy_only_candidate_and_says_why() {
     ));
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(html))
         .mount(&server)
         .await;
@@ -1670,6 +1764,7 @@ async fn auto_search_episode_handler_skips_a_release_that_names_more_than_the_se
     ));
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(html))
         .mount(&server)
         .await;
@@ -1717,6 +1812,7 @@ async fn auto_search_episode_handler_grabs_once_an_alternate_title_names_the_rel
     ));
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(html))
         .mount(&server)
         .await;
@@ -1790,6 +1886,7 @@ async fn auto_search_episode_skips_blocklisted_hash_and_grabs_next_candidate() {
     ));
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(html))
         .mount(&server)
         .await;
@@ -1857,6 +1954,7 @@ async fn auto_search_episode_makes_no_add_call_when_only_candidate_is_blockliste
     ));
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(html))
         .mount(&server)
         .await;
@@ -1997,6 +2095,7 @@ async fn misgrab_sweep_re_searches_a_single_episode_and_grabs_the_next_candidate
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(research_results_page()))
         .mount(&server)
         .await;
@@ -2067,6 +2166,7 @@ async fn misgrab_sweep_re_searches_the_whole_series_for_a_batch_grab() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(research_results_page()))
         .mount(&server)
         .await;
@@ -2137,6 +2237,7 @@ async fn misgrab_sweep_stops_re_searching_after_the_loop_breaker() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(research_results_page()))
         .mount(&server)
         .await;
@@ -2236,12 +2337,14 @@ async fn alternate_title_drives_the_queries_and_counts_as_exact() {
     ));
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .and(query_param("q", "Nickname Show 03"))
         .respond_with(ResponseTemplate::new(200).set_body_string(html))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
         .mount(&server)
         .await;
@@ -2339,6 +2442,7 @@ async fn misgrab_re_search_searches_the_series_its_anilist_id_collides_with_no_m
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(research_results_page()))
         .mount(&server)
         .await;
@@ -2387,6 +2491,7 @@ async fn wanted_search_searches_the_listed_series_not_the_row_its_anilist_id_nam
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(research_results_page()))
         .mount(&server)
         .await;
@@ -2420,6 +2525,229 @@ async fn wanted_search_searches_the_listed_series_not_the_row_its_anilist_id_nam
     unset_nyaa_base();
 }
 
+// ─── Wanted search and a download client that cannot be reached ──
+
+/// A client that could not be reached: every add fails as qBittorrent's
+/// does with nothing listening. Its test answers the first
+/// `answered_tests` times, then fails the same way.
+struct UnreachableClient {
+    answered_tests: usize,
+    tests: std::sync::atomic::AtomicUsize,
+    adds: std::sync::atomic::AtomicUsize,
+}
+
+const UNREACHABLE: &str =
+    "qbit login failed: error sending request for url (http://127.0.0.1:9/api/v2/auth/login)";
+
+#[async_trait]
+impl DownloadClient for UnreachableClient {
+    async fn test(&self) -> Result<String, String> {
+        let n = self.tests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n < self.answered_tests {
+            return Ok("v5.1.4".into());
+        }
+        Err(UNREACHABLE.into())
+    }
+    async fn add_torrent(&self, _url: &str, _info_hash: &str) -> Result<AddOutcome, String> {
+        self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(UNREACHABLE.into())
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        _url: &str,
+        _hash: &str,
+        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(UNREACHABLE.into())
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        Ok(vec![])
+    }
+    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+        Ok(vec![])
+    }
+    async fn pause(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn resume(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+        Ok(())
+    }
+    async fn set_file_wanted(
+        &self,
+        _hash: &str,
+        _files: &[usize],
+        _wanted: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        "QBittorrent"
+    }
+}
+
+/// Alpha Show and Beta Show, every episode monitored and none on disk,
+/// behind a Nyaa page with episode 3 of each, and an unreachable client
+/// whose test answers `answered_tests` times. Returns the two series
+/// ids and the client; `expected_nyaa_requests` is checked on drop.
+async fn wanted_search_fixture(
+    answered_tests: usize,
+    expected_nyaa_requests: impl Into<wiremock::Times>,
+) -> (
+    MockServer,
+    AppState,
+    [i64; 2],
+    std::sync::Arc<UnreachableClient>,
+) {
+    let server = MockServer::start().await;
+    let page = nyaa_results_page(&format!(
+        "{}{}",
+        nyaa_row(
+            "dddddddddddddddddddddddddddddddddddddddd",
+            99401,
+            "[Grp] Alpha Show - 03 (1080p) [WEB].mkv",
+            "1.4 GiB",
+            50,
+        ),
+        nyaa_row(
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            99402,
+            "[Grp] Beta Show - 03 (1080p) [WEB].mkv",
+            "1.4 GiB",
+            50,
+        ),
+    ));
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(page))
+        .expect(expected_nyaa_requests)
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let state = build_state().await;
+    let mut ids = [0; 2];
+    for (slot, (anilist_id, title)) in ids
+        .iter_mut()
+        .zip([(9201, "Alpha Show"), (9202, "Beta Show")])
+    {
+        let id = seed_series_with_cache(&state, anilist_id, title).await;
+        sqlx::query("UPDATE series SET episodes = 12, monitor_mode = 'all' WHERE id = ?")
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let row = ryokan::models::series::get_by_id(&state.db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        ryokan::services::monitoring::ensure_series_monitoring_rows(&state.db, &row)
+            .await
+            .unwrap();
+        *slot = id;
+    }
+    let client = std::sync::Arc::new(UnreachableClient {
+        answered_tests,
+        tests: std::sync::atomic::AtomicUsize::new(0),
+        adds: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut clients: std::collections::HashMap<i64, std::sync::Arc<dyn DownloadClient>> =
+        std::collections::HashMap::new();
+    clients.insert(1, client.clone() as std::sync::Arc<dyn DownloadClient>);
+    *state.download_clients.write().await = std::sync::Arc::new(DownloadClientPool {
+        clients,
+        default_torrent_id: Some(1),
+        default_usenet_id: None,
+    });
+    (server, state, ids, client)
+}
+
+async fn start_wanted_search(state: &AppState, series_ids: [i64; 2]) {
+    let response = ryokan::handlers::wanted::search(
+        axum::extract::State(state.clone()),
+        axum::extract::Query(AutoSearchQuery::default()),
+        axum::Json(ryokan::handlers::wanted::WantedSearchRequest {
+            series_ids: series_ids.to_vec(),
+            tab: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn wanted_search_stops_at_the_first_series_the_client_could_not_take() {
+    // The client answered the check before the first series, then
+    // could not be reached. Before, every later series was searched
+    // in full and failed the same way.
+    let _gate = ENV_LOCK.lock().await;
+    let (server, state, ids, client) = wanted_search_fixture(1, 1..).await;
+    start_wanted_search(&state, ids).await;
+    assert_eq!(
+        wait_for_log_like(
+            &state.db,
+            "Searched 1 of 2 series, grabbed 0 releases, 1 failed. \
+             The search stopped because the download client could not be reached."
+        )
+        .await,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.adds.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let queries = received_queries(&server).await;
+    assert!(
+        queries.iter().any(|q| q.contains("Alpha Show")),
+        "{queries:?}"
+    );
+    assert!(
+        !queries.iter().any(|q| q.contains("Beta Show")),
+        "{queries:?}"
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn wanted_search_with_no_client_reachable_searches_nothing() {
+    let _gate = ENV_LOCK.lock().await;
+    let (server, state, ids, client) = wanted_search_fixture(0, 0).await;
+    start_wanted_search(&state, ids).await;
+    assert_eq!(
+        wait_for_log_like(
+            &state.db,
+            "Searched 0 of 2 series, grabbed 0 releases. \
+             The search stopped because the download client could not be reached."
+        )
+        .await,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.adds.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.verify().await;
+    unset_nyaa_base();
+}
+
+/// The `q` of every search Nyaa was sent, in order.
+async fn received_queries(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| {
+            r.url
+                .query_pairs()
+                .find(|(k, _)| k == "q")
+                .map(|(_, v)| v.into_owned())
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn an_untracked_series_page_searches_by_its_anilist_id() {
     // `/series/1?by=anilist` is Research Show's page while it is not in
@@ -2430,6 +2758,7 @@ async fn an_untracked_series_page_searches_by_its_anilist_id() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(research_results_page()))
         .mount(&server)
         .await;
@@ -2504,7 +2833,7 @@ async fn interactive_batch_list_offers_unnumbered_packs_and_the_auto_grab_does_n
     .collect::<String>();
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .respond_with(Listing(nyaa_results_page(&rows)))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -2582,6 +2911,7 @@ async fn a_queued_pack_skips_only_the_episodes_it_covers() {
     .concat();
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
         .mount(&server)
         .await;
@@ -2713,6 +3043,7 @@ async fn auto_search_episode_handler_skips_a_release_another_entry_fits_better()
     ));
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(html))
         .mount(&server)
         .await;
@@ -2769,6 +3100,7 @@ async fn search_hxh_2011_episode_3(track_1999: bool) -> (Vec<String>, usize) {
     ));
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(html))
         .mount(&server)
         .await;
@@ -2849,6 +3181,7 @@ async fn auto_search_episode_handler_takes_the_sequels_absolute_number_with_the_
     ));
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(html))
         .mount(&server)
         .await;
@@ -2960,7 +3293,7 @@ async fn find_all_for_target_labels_a_rival_and_drops_one_its_names_give_away() 
     ));
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .respond_with(Listing(html))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -3046,7 +3379,7 @@ async fn find_all_for_target_queries_a_split_part_by_its_absolute_number() {
     .concat();
     Mock::given(method("GET"))
         .and(query_param("q", "Steel Ball Run 07"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .respond_with(Listing(nyaa_results_page(&rows)))
         .expect(1..)
         .mount(&server)
         .await;
@@ -3058,7 +3391,7 @@ async fn find_all_for_target_queries_a_split_part_by_its_absolute_number() {
         .await;
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .respond_with(Listing(nyaa_results_page("")))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -3120,7 +3453,7 @@ async fn group_filter_fixture(anilist_id: i64, only_groups: &str) -> (MockServer
     ));
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .respond_with(Listing(nyaa_results_page(&rows)))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -3151,6 +3484,8 @@ async fn auto_search_takes_only_a_group_the_series_filter_allows() {
         false,
         &cfs,
         &state.indexers,
+        None,
+        Asked::Automatically,
     )
     .await;
     let best = best.expect("the allowed group's release is picked");
@@ -3188,6 +3523,8 @@ async fn auto_search_reports_releases_the_group_filter_refused() {
         false,
         &cfs,
         &state.indexers,
+        None,
+        Asked::Automatically,
     )
     .await;
     assert!(best.is_none(), "got {best:?}");
@@ -3241,7 +3578,7 @@ async fn mock_every_query(
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(rows)))
+        .respond_with(Listing(nyaa_results_page(rows)))
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
@@ -3277,6 +3614,7 @@ async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
     .await;
     Mock::given(method("GET"))
         .and(query_param("q", "Probe Show bluray"))
+        .and(query_param("page", "rss"))
         .respond_with(
             ResponseTemplate::new(200).set_body_string(nyaa_results_page(&nyaa_row(
                 "d330d330d330d330d330d330d330d330d330d330",
@@ -3305,6 +3643,8 @@ async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
         false,
         &cfs,
         &state.indexers,
+        None,
+        Asked::Automatically,
     )
     .await;
     assert_eq!(
@@ -3438,6 +3778,7 @@ async fn a_series_search_takes_no_upgrade_from_a_private_tracker_unless_the_seri
     let nyaa = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
+        .and(query_param("page", "rss"))
         .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
         .mount(&nyaa)
         .await;
@@ -3541,5 +3882,562 @@ async fn a_series_search_takes_no_upgrade_from_a_private_tracker_unless_the_seri
             .unwrap();
     assert_eq!(row, (Some(indexer_id), true));
 
+    unset_nyaa_base();
+}
+
+// ─── The series' BD probe memo, and native-script queries ──────────
+
+/// The `(c, q)` of every search `server` received, in arrival order.
+async fn received_searches(server: &MockServer) -> Vec<(String, String)> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| {
+            let param = |name: &str| {
+                r.url
+                    .query_pairs()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.into_owned())
+            };
+            Some((param("c").unwrap_or_default(), param("q")?))
+        })
+        .collect()
+}
+
+/// How many times each BD-probe query (`quality::bd_probe_queries`) was
+/// sent.
+fn bd_probe_counts(searches: &[(String, String)]) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for (_, q) in searches {
+        if [" bluray", " BD", " BDRip", " remux"]
+            .iter()
+            .any(|suffix| q.ends_with(suffix))
+        {
+            *counts.entry(q.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// Episodes 3 and 4 of a finished series with BD preferred, as the
+/// upgrade sweep searches them (one memo for the series, or none).
+async fn search_episodes_3_and_4(
+    state: &AppState,
+    detail: &AnimeDetail,
+    memo: Option<&ryokan::services::auto_search::SearchMemo>,
+) {
+    let cfg = Config {
+        finished_series_quality: "prefer_bd".into(),
+        ..default_config()
+    };
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    for ep in [3, 4] {
+        ryokan::services::auto_search::find_best_for_target(
+            &state.db,
+            detail,
+            &cfg,
+            &SearchTarget::Episode(ep),
+            true,
+            true,
+            &cfs,
+            &state.indexers,
+            memo,
+            Asked::Automatically,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn one_memo_sends_each_bd_probe_query_once_for_the_series() {
+    // The BD probe never names the episode, so every target of a series
+    // sent the same probe queries: twice here, 13 times for a 13-episode
+    // upgrade sweep. A memo the targets share sends each once, to Nyaa
+    // and to the indexers.
+    use std::sync::Arc;
+    let _gate = ENV_LOCK.lock().await;
+    let nyaa = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&nyaa)
+        .await;
+    set_nyaa_base(&nyaa.uri());
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel></channel></rss>"#,
+        ))
+        .mount(&torznab)
+        .await;
+    let state = build_state().await;
+    let row = ryokan::models::indexers::Indexer {
+        id: 9401,
+        name: "memo-indexer".to_string(),
+        kind: ryokan::models::indexers::KIND_TORZNAB.to_string(),
+        url: format!("{}/api", torznab.uri()),
+        api_key: "k".to_string(),
+        priority: 25,
+        enabled: true,
+        is_private_tracker: false,
+        seed_ratio: None,
+        seed_time_minutes: None,
+        min_seeders: 0,
+        request_timeout_secs: Some(5),
+        download_client_id: None,
+        rss_enabled: false,
+        rss_last_polled_at: None,
+        rss_last_poll_error: String::new(),
+        rss_last_item_count: 0,
+        categories: String::new(),
+        caps_json: String::new(),
+        caps_refreshed_at: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let indexer = ryokan::services::indexers::torznab::TorznabIndexer::from_row_arc(&row)
+        .expect("indexer must build");
+    *state.indexers.write().await = Arc::new(vec![indexer]);
+    let detail = detail_for(3401, "Memo Show");
+    let probes = [
+        "Memo Show BD",
+        "Memo Show BDRip",
+        "Memo Show bluray",
+        "Memo Show remux",
+    ];
+
+    // No memo: each target sends the probe again.
+    search_episodes_3_and_4(&state, &detail, None).await;
+    let nyaa_before = received_searches(&nyaa).await;
+    let torznab_before = received_searches(&torznab).await;
+    for counts in [
+        bd_probe_counts(&nyaa_before),
+        bd_probe_counts(&torznab_before),
+    ] {
+        assert_eq!(
+            counts,
+            probes.iter().map(|q| (q.to_string(), 2)).collect(),
+            "without a memo"
+        );
+    }
+
+    // One memo for the series: once each.
+    let memo = ryokan::services::auto_search::SearchMemo::default();
+    search_episodes_3_and_4(&state, &detail, Some(&memo)).await;
+    let nyaa_after = received_searches(&nyaa).await;
+    let torznab_after = received_searches(&torznab).await;
+    for counts in [
+        bd_probe_counts(&nyaa_after[nyaa_before.len()..]),
+        bd_probe_counts(&torznab_after[torznab_before.len()..]),
+    ] {
+        assert_eq!(
+            counts,
+            probes.iter().map(|q| (q.to_string(), 1)).collect(),
+            "with one memo"
+        );
+    }
+    // The episode queries are the target's own and still go out per target.
+    let episode_queries = |searches: &[(String, String)]| {
+        searches
+            .iter()
+            .filter(|(_, q)| q.ends_with(" 03") || q.ends_with(" 04"))
+            .count()
+    };
+    assert_eq!(
+        episode_queries(&nyaa_after[nyaa_before.len()..]),
+        episode_queries(&nyaa_before)
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_failed_probe_search_is_asked_again_by_the_next_target() {
+    // Only answers are kept: a failed search is asked again, and the
+    // failure is still on record for "Nyaa could not be searched".
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("q", "Fail Show bluray"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    let detail = detail_for(3403, "Fail Show");
+    let started = std::time::Instant::now();
+
+    let memo = ryokan::services::auto_search::SearchMemo::default();
+    search_episodes_3_and_4(&state, &detail, Some(&memo)).await;
+    let counts = bd_probe_counts(&received_searches(&server).await);
+    assert_eq!(counts["Fail Show bluray"], 2, "asked again: {counts:?}");
+    assert_eq!(
+        counts["Fail Show BD"], 1,
+        "a good answer is kept: {counts:?}"
+    );
+    assert!(ryokan::services::nyaa::search_failure_since(started).is_some());
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_native_title_is_searched_in_the_english_category_unless_the_setting_skips_it() {
+    // Nyaa's English-translated category almost never names a release by
+    // the native title alone, so the Nyaa card can tell the automatic
+    // paths not to search it there. Off by default: every title is
+    // searched. Either way the title stays an alias, so a release named
+    // by it still wins.
+    let _gate = ENV_LOCK.lock().await;
+    let title = "[Group] 進撃の巨人 - 05 (1080p).mkv";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(nyaa_results_page(&nyaa_row(
+                "f340f340f340f340f340f340f340f340f340f340",
+                340,
+                title,
+                "1.0 GiB",
+                50,
+            ))),
+        )
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    let mut detail = detail_for(3402, "Shingeki no Kyojin");
+    detail.title_english = "Attack on Titan".into();
+    detail.title_native = "進撃の巨人".into();
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    let search = |cfg: Config| {
+        let (state, detail, cfs) = (&state, &detail, &cfs);
+        async move {
+            ryokan::services::auto_search::find_best_for_target(
+                &state.db,
+                detail,
+                &cfg,
+                &SearchTarget::Episode(5),
+                false,
+                false,
+                cfs,
+                &state.indexers,
+                None,
+                Asked::Automatically,
+            )
+            .await
+        }
+    };
+    let skipping = || Config {
+        skip_native_script_queries: true,
+        ..default_config()
+    };
+
+    // The default sends the native title to the English category too.
+    let best = search(default_config()).await;
+    assert_eq!(best.map(|b| b.title).as_deref(), Some(title));
+    let by_default = received_searches(&server).await;
+    assert!(
+        by_default
+            .iter()
+            .any(|(c, q)| c == "1_2" && q.contains("進撃")),
+        "the native title is searched in the English category: {by_default:?}"
+    );
+
+    // With the setting on, it is not.
+    let best = search(skipping()).await;
+    assert_eq!(best.map(|b| b.title).as_deref(), Some(title));
+    let skipped = received_searches(&server).await[by_default.len()..].to_vec();
+    assert!(
+        skipped
+            .iter()
+            .any(|(c, q)| c == "1_2" && q.contains("Titan")),
+        "{skipped:?}"
+    );
+    assert!(
+        skipped.iter().all(|(_, q)| !q.contains("進撃")),
+        "no native-title query in the English category: {skipped:?}"
+    );
+
+    // Anime - All (non-English allowed) is still asked for it.
+    let best = search(Config {
+        allow_non_english: true,
+        ..skipping()
+    })
+    .await;
+    assert_eq!(best.map(|b| b.title).as_deref(), Some(title));
+    let all = received_searches(&server).await;
+    assert!(
+        all[by_default.len() + skipped.len()..]
+            .iter()
+            .any(|(c, q)| c == "1_0" && q.contains("進撃")),
+        "{all:?}"
+    );
+    unset_nyaa_base();
+}
+
+/// Whether each search Nyaa was sent asked for the RSS form, in order.
+async fn rss_forms(server: &MockServer) -> Vec<bool> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == "/")
+        .map(asks_for_rss)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_persons_search_reads_the_html_page_and_an_automatic_one_the_rss_form() {
+    // The RSS form is about half the bytes, but Nyaa's edge may serve it
+    // up to 5 minutes old. The searches a person reads (an episode's,
+    // the batch list) take the HTML page, the newest listing.
+    use ryokan::services::auto_search::{
+        BatchList, collect_scored_batches_for_target, find_best_batch_for_target,
+        find_best_for_target,
+    };
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let rows = [
+        nyaa_row(
+            "1801180118011801180118011801180118011801",
+            1801,
+            "[Group] Form Show - 03 (1080p) [WEB].mkv",
+            "1.4 GiB",
+            40,
+        ),
+        nyaa_row(
+            "1802180218021802180218021802180218021802",
+            1802,
+            "[Group] Form Show (01-12) [BD 1080p]",
+            "20.0 GiB",
+            10,
+        ),
+    ]
+    .concat();
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    let detail = detail_for(1801, "Form Show");
+    let cfg = default_config();
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    let episode = SearchTarget::Episode(3);
+
+    let results = find_all_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &episode,
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert!(
+        results.iter().any(|r| r.title.contains("Form Show - 03")),
+        "{results:?}"
+    );
+    let batches = collect_scored_batches_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+        BatchList::Interactive,
+    )
+    .await;
+    assert!(
+        batches.iter().any(|r| r.title.contains("(01-12)")),
+        "{batches:?}"
+    );
+    let person = rss_forms(&server).await;
+    assert!(!person.is_empty());
+    assert!(
+        person.iter().all(|rss| !rss),
+        "a person's searches read the HTML page"
+    );
+
+    let best = find_best_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &episode,
+        false,
+        false,
+        &cfs,
+        &state.indexers,
+        None,
+        Asked::Automatically,
+    )
+    .await;
+    assert!(best.is_some_and(|b| b.title.contains("Form Show - 03")));
+    find_best_batch_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let automatic = rss_forms(&server).await.split_off(person.len());
+    assert!(!automatic.is_empty());
+    assert!(
+        automatic.iter().all(|rss| *rss),
+        "the automatic searches read the RSS form"
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn during_a_nyaa_cooldown_a_persons_search_goes_out_and_an_automatic_one_waits() {
+    // The cooldown after a 429 holds back the searches nobody waits on
+    // (here the series-wide search). The episode's auto-search button,
+    // Mark failed's replacement search, an interactive search and the
+    // Search page, which a person waits on, still go out, and Nyaa's
+    // answers to them leave the cooldown running.
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&nyaa_row(
+            "9701970197019701970197019701970197019701",
+            9701,
+            "[Group] Cooldown Show - 03 (1080p) [WEB].mkv",
+            "1.4 GiB",
+            40,
+        ))))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, 9701, "Cooldown Show").await;
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 3, true)
+        .await
+        .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+    let opts = ryokan::services::nyaa::SearchOptions {
+        query: "cooldown show".into(),
+        category: "1_2".into(),
+        ..Default::default()
+    };
+    let sent = || async { server.received_requests().await.unwrap_or_default().len() };
+
+    let err = ryokan::services::nyaa::search_rss(&opts, Asked::Automatically)
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("Nyaa request failed: HTTP 429"), "{err}");
+    assert!(ryokan::services::nyaa::cooling_down().is_some());
+
+    let before = sent().await;
+    let axum::response::Json(report) = auto_search_series(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(series_id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("series search");
+    assert_eq!(sent().await, before, "the series search sent nothing");
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.contains("Nyaa cooling down")),
+        "{report:?}"
+    );
+
+    let axum::response::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(client.add_calls().len(), 1);
+    assert!(
+        ryokan::services::nyaa::cooling_down().is_some(),
+        "an answer to a person's search leaves the cooldown running"
+    );
+
+    let history = ryokan::models::episode_tags::get_grab_history(&state.db, series_id, 3)
+        .await
+        .unwrap();
+    let form = serde_json::from_value(serde_json::json!({ "history_id": history[0].id })).unwrap();
+    let before = sent().await;
+    let axum::response::Json(report) = ryokan::handlers::library::episodes::mark_episode_failed(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::Json(form),
+    )
+    .await
+    .expect("mark failed");
+    assert!(sent().await > before, "the replacement search went out");
+    assert!(
+        !report.skipped.iter().any(|s| s.contains("cooling down")),
+        "{report:?}"
+    );
+
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    let results = find_all_for_target(
+        &state.db,
+        &detail_for(9701, "Cooldown Show"),
+        &default_config(),
+        &SearchTarget::Episode(3),
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert!(
+        results
+            .iter()
+            .any(|r| r.title.contains("Cooldown Show - 03")),
+        "{results:?}"
+    );
+
+    let uri: axum::http::Uri = "/api/search/page?query=cooldown+show&category=1_2"
+        .parse()
+        .unwrap();
+    let axum::Json(page) = ryokan::handlers::search::search_page_api(
+        axum::extract::State(state.clone()),
+        axum::extract::Query::try_from_uri(&uri).unwrap(),
+    )
+    .await
+    .expect("the Search page goes out");
+    assert!(
+        page.results
+            .iter()
+            .any(|r| r.title.contains("Cooldown Show - 03")),
+        "{:?}",
+        page.results
+    );
+    assert!(ryokan::services::nyaa::cooling_down().is_some());
+    ryokan::services::nyaa::end_cooldown_for_tests();
     unset_nyaa_base();
 }

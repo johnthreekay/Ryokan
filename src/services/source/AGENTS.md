@@ -2,7 +2,9 @@
 
 Multi-layer source classification pipeline. `source/mod.rs` is the aggregator and pre-download orchestrator; `source/types.rs` holds the primitive enums (`Source`, `WebKind`, `Resolution`, `Origin`, `DecisionRule`) and the `SourceEvidence` / `ClassificationResult` records (re-exported from `services::source` so callers keep the familiar path).
 
-Sibling files `services/source_filename.rs`, `source_description.rs`, `source_temporal.rs`, `source_groups.rs`, `source_dir.rs`, `source_ffprobe.rs` are individual signal layers. Together they produce `(Source, Resolution, is_remux)` used by scoring and upgrade decisions.
+Sibling files `services/source_filename.rs`, `source_description.rs`, `source_temporal.rs`, `source_groups.rs`, `source_dir.rs`, `source_ffprobe.rs` are individual signal layers. Together they produce `(Source, Resolution, is_remux)` used by scoring and upgrade decisions. Layer 2 caches a listing's description only when Nyaa answered about the torrent (a 2xx page with its description block, or 404 / 410 as blank) and sends nothing while `nyaa::cooling_down()` holds, a person's search included. Live fetches go one a second across the process (`source_description::LAST_FETCH`, `MIN_FETCH_INTERVAL`: Nyaa publishes no limit but tarpits scrape-looking bursts), the mutex held across the sleep so two classifier calls never burst.
+
+Layer 5 asks ffprobe only for the fields its scanner reads (`SHOW_ENTRIES`; a new rule reading another field adds it there) and gives mkv / mp4 / m4v / webm a 0.1 s analyze window, probing again with the default one when a real video stream comes back without width or pixel format. `FFPROBE_PERMITS` (min(cores, 4), `source_ffprobe::parallelism()`) caps live probes process-wide, and the classify sweep and a pack import probe that many files at once (a pack probes its sources before landing them, `post_processing::probe_sources`).
 
 ## Source ordering
 

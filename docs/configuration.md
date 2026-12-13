@@ -93,7 +93,7 @@ Each download client has a **Remove failed downloads** box (on by default) that 
 
 ### Display
 
-- **Preferred title language**: `romaji`, `english` or `native`. This sets the title the UI shows and `{series.title}` uses. Searches match all three.
+- **Preferred title language**: `romaji`, `english` or `native`. This sets the title the UI shows and `{series.title}` uses. Searches match all three. If the [Nyaa card](#nyaa)'s **Skip Japanese, Chinese and Korean titles in automatic searches** is on, automatic searches don't look for the native title in Nyaa's English-translated category.
 
 ### Backups
 
@@ -157,6 +157,7 @@ You can't remove the Nyaa card, but you can click it to:
 - turn it off. Automatic and interactive searches then skip Nyaa and its RSS feed stops. The Search page keeps working.
 - turn its RSS feed on or off
 - choose between English-translated releases and all anime for automatic grabs
+- skip Japanese, Chinese and Korean titles in automatic searches. It's off by default. When it's on, automatic searches don't look for a title written in those scripts (or mostly in other non-Latin letters, such as Thai or Cyrillic) in the English-translated category, which saves many requests to Nyaa. A release there named only in Japanese, Chinese or Korean is then missed by automatic searches. RSS sync still catches one when it's posted, and interactive search finds it. To have automatic searches look for such a name anyway, add it under **Alternate titles** in the series' **Edit** dialog.
 - send its grabs to a specific torrent client
 - restrict searches to one uploader. A series can set its own under **Restrict to Nyaa uploader** in its **Edit** dialog.
 

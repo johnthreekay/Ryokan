@@ -188,7 +188,7 @@ async fn render_section(state: &AppState) -> Response {
 // trait is for torznab / newznab, and the source classifier reads
 // Nyaa's description body directly. Its settings live on `config`,
 // and the card on the Indexers tab is rendered from that row. This
-// endpoint is the only writer for those six columns; every tab form
+// endpoint is the only writer for those seven columns; every tab form
 // preserves them (`settings_submit`, `settings_general_submit`,
 // `settings_quality_submit`), so a General save can never clobber a
 // Nyaa change made a moment earlier.
@@ -221,6 +221,11 @@ pub struct NyaaSettingsForm {
     /// anime category). Anything else reads as `english`.
     #[serde(default)]
     pub categories: Option<String>,
+    /// Skip Japanese, Chinese and Korean titles in automatic searches
+    /// of the English-translated category
+    /// (`config.skip_native_script_queries`).
+    #[serde(default)]
+    pub skip_native_script_queries: Option<String>,
     /// Torrent client that receives Nyaa grabs. Empty = the default.
     #[serde(default)]
     pub download_client_id: Option<String>,
@@ -264,7 +269,7 @@ pub async fn settings_indexers_nyaa_form(State(state): State<AppState>) -> Respo
     path = "/settings/indexers/nyaa",
     tag = "Settings",
     summary = "Save the built-in Nyaa card",
-    description = "Writes the Nyaa-only settings (`nyaa_enabled`, the Nyaa RSS toggle, the category choice, the download client pin, and the default uploader restriction) in one place. A usenet client pin is refused: Nyaa returns torrents. HTMX callers get the re-rendered Indexers section; others are redirected back to the tab.",
+    description = "Writes the Nyaa-only settings (`nyaa_enabled`, the Nyaa RSS toggle, the category choice, the native-script title skip, the download client pin, and the default uploader restriction) in one place. A usenet client pin is refused: Nyaa returns torrents. HTMX callers get the re-rendered Indexers section; others are redirected back to the tab.",
     responses(
         (status = 200, description = "Re-rendered Indexers section (HTMX)"),
         (status = 303, description = "Redirect back to the Indexers tab"),
@@ -334,6 +339,7 @@ pub async fn settings_indexers_nyaa_save(
     cfg.rss_enabled = rss_on;
     cfg.disable_nyaa_rss = !rss_on;
     cfg.allow_non_english = form.categories.as_deref() == Some("all");
+    cfg.skip_native_script_queries = form.skip_native_script_queries.is_some();
     cfg.nyaa_download_client_id = pin;
     cfg.default_restrict_to_uploader = form
         .default_restrict_to_uploader
@@ -359,7 +365,7 @@ pub async fn settings_indexers_nyaa_save(
                 LogCategory::System,
                 "Nyaa settings updated",
                 &format!(
-                    "enabled={}, rss={}, categories={}, download_client_id={pin:?}, uploader={:?}",
+                    "enabled={}, rss={}, categories={}, skip_native_titles={}, download_client_id={pin:?}, uploader={:?}",
                     cfg.nyaa_enabled,
                     rss_on,
                     if cfg.allow_non_english {
@@ -367,6 +373,7 @@ pub async fn settings_indexers_nyaa_save(
                     } else {
                         "english"
                     },
+                    cfg.skip_native_script_queries,
                     cfg.default_restrict_to_uploader
                 ),
             )
@@ -1688,6 +1695,7 @@ mod tests {
                 enabled: enabled.then(String::new),
                 rss_enabled: rss.then(String::new),
                 categories: Some(categories.to_string()),
+                skip_native_script_queries: None,
                 download_client_id: Some(pin.map(|p| p.to_string()).unwrap_or_default()),
                 default_restrict_to_uploader: Some(uploader.to_string()),
             }
@@ -1710,7 +1718,10 @@ mod tests {
             let resp = settings_indexers_nyaa_save(
                 State(state.clone()),
                 HxRequest(false),
-                Form(form(false, false, "all", Some(qbit), "  SubsPlease ")),
+                Form(NyaaSettingsForm {
+                    skip_native_script_queries: Some("on".to_string()),
+                    ..form(false, false, "all", Some(qbit), "  SubsPlease ")
+                }),
             )
             .await
             .into_response();
@@ -1723,6 +1734,7 @@ mod tests {
             assert!(!saved.rss_enabled);
             assert!(saved.disable_nyaa_rss);
             assert!(saved.allow_non_english);
+            assert!(saved.skip_native_script_queries);
             assert_eq!(saved.nyaa_download_client_id, Some(qbit));
             assert_eq!(saved.default_restrict_to_uploader, "SubsPlease");
 
@@ -1738,6 +1750,7 @@ mod tests {
             assert!(saved.rss_enabled);
             assert!(!saved.disable_nyaa_rss);
             assert!(!saved.allow_non_english);
+            assert!(!saved.skip_native_script_queries);
             assert_eq!(saved.nyaa_download_client_id, None);
             assert_eq!(saved.default_restrict_to_uploader, "");
         }
@@ -1828,6 +1841,7 @@ mod tests {
             let seed = config::Config {
                 nyaa_enabled: false,
                 allow_non_english: true,
+                skip_native_script_queries: true,
                 default_restrict_to_uploader: "SubsPlease".to_string(),
                 ..Default::default()
             };
@@ -1850,6 +1864,7 @@ mod tests {
             assert!(body.contains(r#"action="/settings/indexers/nyaa""#));
             assert!(!body.contains(r#"name="enabled" checked"#));
             assert!(body.contains(r#"value="all" selected"#));
+            assert!(body.contains(r#"name="skip_native_script_queries" checked"#));
             assert!(body.contains(r#"value="SubsPlease""#));
             assert!(body.contains(">qbit<") || body.contains("qbit"));
             assert!(

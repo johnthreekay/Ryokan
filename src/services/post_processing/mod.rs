@@ -758,6 +758,70 @@ fn resolves_to_file_inside(path: &Path, base: &Path) -> bool {
     }
 }
 
+/// The sources [`probe_sources`] probes just before the import loop
+/// places its first file: files with a slot in the batch plan that the
+/// grab claims by either numbering (`grab_claims_episode` on the raw
+/// and the resolved span, so never narrower than the loop's claim).
+/// A stranger from SAB's
+/// shared complete folder, a special, a superseded version and a lone
+/// file (no plan) are left to the loop.
+pub(crate) fn planned_sources(
+    base: &Path,
+    video_files: &[(usize, &crate::services::download_client::DownloadFile)],
+    plan: &BatchPlan,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    routes_by_file: &HashMap<usize, (i64, i32)>,
+) -> Vec<(usize, PathBuf)> {
+    let claimed = |idx: usize, slot: &ResolvedEpisode| {
+        slot.raw_episodes().chain(slot.episodes()).any(|n| {
+            grab_claims_episode(
+                grab.is_batch,
+                routes_by_file.contains_key(&idx),
+                &grab.episode_numbers,
+                n,
+            )
+        })
+    };
+    video_files
+        .iter()
+        .filter(|(idx, _)| plan.slots.get(idx).is_some_and(|slot| claimed(*idx, slot)))
+        .map(|(idx, file)| (*idx, base.join(&file.name)))
+        .collect()
+}
+
+/// Probe `candidates` ([`planned_sources`]) where they sit, up to
+/// `source_ffprobe::parallelism()` at once, keyed by file index; only a
+/// source that is a file inside `source_base` (the loop refuses any
+/// other before touching it). Nothing is cached under the source path;
+/// the loop caches the probe under the landed file's.
+async fn probe_sources(
+    source_base: &str,
+    candidates: Vec<(usize, PathBuf)>,
+) -> HashMap<usize, crate::services::source_ffprobe::ProbeJson> {
+    use futures_util::{StreamExt, stream};
+
+    let base = PathBuf::from(source_base);
+    let candidates = tokio::task::spawn_blocking(move || {
+        candidates
+            .into_iter()
+            .filter(|(_, path)| resolves_to_file_inside(path, &base))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    stream::iter(candidates)
+        .map(|(idx, path)| async move {
+            (
+                idx,
+                crate::services::source_ffprobe::probe_uncached(&path).await,
+            )
+        })
+        .buffer_unordered(crate::services::source_ffprobe::parallelism())
+        .filter_map(|(idx, probe)| async move { probe.map(|p| (idx, p)) })
+        .collect()
+        .await
+}
+
 /// Sibling temp name an upgrade lands at before the swap (issue #202):
 /// `.<basename>.ryokan-new` in the same directory as `dest`, so the
 /// final step is an atomic rename. The leading dot matters: retiring
@@ -1670,6 +1734,22 @@ async fn import_torrent(
         BatchPlan::default()
     };
     let preflight_ran = requires_episode_map_preflight(grab.is_batch, video_files.len());
+    // Layer 5's ffprobe for every video this pass may land, up to
+    // `source_ffprobe::parallelism()` at once, instead of one by one
+    // after each landing (a 12-file pack spent most of its import in 12
+    // probes in a row). Run once, just before the pass places its first
+    // file, so a grab that waits, is refused, or lands nothing probes
+    // nothing: one whose series context cannot load (an unwritable
+    // media root) comes back NotReady every tick, and probed its whole
+    // pack each time.
+    let mut unprobed_sources = Some(planned_sources(
+        Path::new(&source_base),
+        &video_files,
+        &batch_episode_plan,
+        grab,
+        &routes_by_file,
+    ));
+    let mut source_probes = HashMap::new();
     // Specials of a TV series imported into (or already in) the
     // Specials folder; they carry no episode rows, so they count apart
     // from `imported_count`. `specials_written` dedupes the S00 names
@@ -2350,6 +2430,9 @@ async fn import_torrent(
         } else {
             dest_video.clone()
         };
+        if let Some(candidates) = unprobed_sources.take() {
+            source_probes = probe_sources(&source_base, candidates).await;
+        }
         let placed = do_file_op_reporting(&cfg.post_processing_mode, &src, &landing).await;
 
         if placed.is_ok() && is_upgrade {
@@ -2744,8 +2827,11 @@ async fn import_torrent(
                 // artifacts, then upserts episode_quality_tags.
                 // Rows with manual_override = 1 are left alone by the DB
                 // helpers so user tags stick.
+                // The source's probe stands for the landed file: the same
+                // inode when linked or moved on one filesystem, the same
+                // bytes when copied. A file with none is probed here.
                 let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
-                let post = source::classify_post_download(
+                let post = source::classify_post_download_with_probe(
                     &state.db,
                     &dest_video,
                     Some(&series_root),
@@ -2756,6 +2842,7 @@ async fn import_torrent(
                         end_year: ctx.series.end_year,
                     }),
                     grab.is_batch,
+                    source_probes.remove(file_idx),
                 )
                 .await;
                 // Batch grabs often arrive here with no pre-existing tag
@@ -3223,7 +3310,14 @@ pub async fn write_series_sidecars(state: &AppState, series_id: i64) -> Result<(
         .map(|c| c.detail);
 
     let series_root = Path::new(cfg.media_root.trim()).join(&series_row.folder_name);
-    let season_dir = series_root.join(format!("Season {:02}", 1_i32));
+    // The folder the files went into (`load_series_import_ctx`, Library
+    // Import's placement), not a fixed `Season 01` beside it.
+    let season_dir = series_root.join(naming::season_folder(
+        &cfg.season_folder_format,
+        &cfg.title_language,
+        &naming::SeriesNames::from_series(&series_row),
+        1,
+    ));
     {
         let season_dir = season_dir.clone();
         tokio::task::spawn_blocking(move || std::fs::create_dir_all(&season_dir))
@@ -3776,6 +3870,7 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                 // series_id + per-route episode numbers. Legacy grabs
                 // still get the same flip as before via the
                 // `routes.is_empty()` fallback there.
+                fail_grab_tags_not_on_disk(state, &cfg, grab).await;
             }
             Ok(ImportOutcome::PartiallyImported { failed_episodes }) => {
                 // Some files imported, some failed. Mark the grab
@@ -3808,6 +3903,11 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                     ),
                 )
                 .await;
+                // The episodes that failed never land from this grab
+                // (it is no longer pending), so their `grabbed` rows go
+                // the way `AllFailed`'s do; the ones that landed are
+                // `completed` already.
+                fail_grab_tags(state, grab).await;
             }
             Ok(ImportOutcome::AllFailed { failed_episodes }) => {
                 // Every video file we attempted failed. Mark the grab
@@ -3886,6 +3986,65 @@ async fn fail_grab_tags(state: &AppState, grab: &grabbed_torrents::GrabbedTorren
     let _ =
         episode_tags::mark_grab_failed_for_release(&state.db, grab.series_id, &grab.torrent_name)
             .await;
+}
+
+/// A grab that imported in full can still name episodes its download
+/// did not hold (a pack shorter than its list, a file skipped as a
+/// stranger). Their `grabbed` rows stayed for good, so Wanted and the
+/// upgrade sweep read those episodes as downloading. Fail the rows this
+/// release wrote for episodes no file in the series folder holds (every
+/// episode of a multi-episode file counts); an episode on disk keeps its
+/// row whatever it says. Parent series only, as [`fail_grab_tags`].
+async fn fail_grab_tags_not_on_disk(
+    state: &AppState,
+    cfg: &config::Config,
+    grab: &grabbed_torrents::GrabbedTorrent,
+) {
+    let Ok(claimed) =
+        episode_tags::grabbed_episodes_for_release(&state.db, grab.series_id, &grab.torrent_name)
+            .await
+    else {
+        return;
+    };
+    if claimed.is_empty() {
+        return;
+    }
+    let Ok(Some(series_row)) = series::get_by_id(&state.db, grab.series_id).await else {
+        return;
+    };
+    let files = media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await;
+    // An empty scan proves nothing missing: the read may have failed.
+    if files.is_empty() {
+        return;
+    }
+    let missing: Vec<i32> = claimed
+        .into_iter()
+        .filter(|ep| !files.iter().any(|f| f.holds(*ep)))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let _ = episode_tags::mark_grab_failed_for_episodes(
+        &state.db,
+        grab.series_id,
+        &grab.torrent_name,
+        &missing,
+    )
+    .await;
+    logger::warn(
+        &state.db,
+        LogCategory::PostProcess,
+        &format!(
+            "Imported '{}' without {} episode(s) the grab named",
+            grab.torrent_name,
+            missing.len()
+        ),
+        &format!(
+            "series_id={} missing_episodes={:?}; the download did not hold them",
+            grab.series_id, missing
+        ),
+    )
+    .await;
 }
 
 /// Import robustness (#205): give up on a grab the download client has

@@ -22,7 +22,9 @@ use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
 use crate::services::{auto_search, logger, media};
 
 use super::pages::build_episodes;
-use super::reconcile::{resolve_series_context, resolve_tracked_series};
+use super::reconcile::{
+    resolve_series_context, resolve_series_context_with, resolve_tracked_series,
+};
 use super::search::run_auto_search_targets;
 use super::{Episode, MarkEpisodeFailedForm};
 
@@ -1038,6 +1040,9 @@ pub async fn mark_episode_failed(
             vec![target],
             false,
             Some(series_id),
+            // One episode, and the person waits on the answer: it goes
+            // out during a Nyaa cooldown, like the episode's Auto search.
+            crate::services::nyaa::Asked::by_person(),
         )
         .await
     });
@@ -1360,9 +1365,14 @@ pub async fn series_episodes_json(
     State(state): State<AppState>,
     Path(request_id): Path<i64>,
 ) -> Result<Json<Vec<Episode>>, (axum::http::StatusCode, String)> {
-    let (db_series, _, detail) = resolve_series_context(&state.db, request_id)
-        .await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+    // One config read for the resolver's MAL switch and the episode
+    // list's media root and Kitsu switch.
+    let cfg = config::get_config(&state.db).await.ok().flatten();
+    let force_mal_fallback = cfg.as_ref().map(|c| c.force_mal_fallback).unwrap_or(false);
+    let (db_series, _, detail, _) =
+        resolve_series_context_with(&state.db, request_id, false, force_mal_fallback)
+            .await
+            .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
 
     let db_id = db_series.as_ref().map(|s| s.id);
     let folder_name = db_series
@@ -1370,14 +1380,24 @@ pub async fn series_episodes_json(
         .map(|s| s.folder_name.clone())
         .unwrap_or_default();
 
-    let cfg = config::get_config(&state.db).await.ok().flatten();
     let media_root = cfg
         .as_ref()
         .map(|c| c.media_root.clone())
         .unwrap_or_default();
+    let force_kitsu_fallback = cfg
+        .as_ref()
+        .map(|c| c.force_kitsu_fallback)
+        .unwrap_or(false);
 
-    let (episodes, _, _, _, _) =
-        build_episodes(&state.db, &detail, db_id, &folder_name, &media_root).await;
+    let (episodes, _, _, _, _) = build_episodes(
+        &state.db,
+        &detail,
+        db_id,
+        &folder_name,
+        &media_root,
+        force_kitsu_fallback,
+    )
+    .await;
 
     Ok(Json(episodes))
 }

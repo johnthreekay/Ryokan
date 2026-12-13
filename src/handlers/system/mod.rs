@@ -1652,12 +1652,12 @@ pub async fn api_force_upgrade_search(
                 let _ = scheduled_tasks::mark_finished(
                     &state.db,
                     "upgrade_search",
-                    "ok",
+                    summary.status,
                     &summary.detail,
                 )
                 .await;
                 Ok(Json(serde_json::json!({
-                    "ok": true,
+                    "ok": summary.status == "ok",
                     "message": summary.detail,
                     "series_checked": summary.series_checked,
                     "episodes_checked": summary.episodes_checked,

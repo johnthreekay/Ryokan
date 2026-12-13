@@ -805,8 +805,10 @@ pub async fn fetch_episode_titles(db: &SqlitePool, mal_id: i64) -> HashMap<i32, 
     }
 
     match fetch_from_jikan(mal_id).await {
-        Ok(episodes) => {
-            let _ = cache_episodes(db, mal_id, &episodes).await;
+        Ok((episodes, complete)) => {
+            if complete {
+                let _ = cache_episodes(db, mal_id, &episodes).await;
+            }
             episodes
         }
         // Not cached: see `fetch_from_jikan`. The next caller asks again.
@@ -879,8 +881,13 @@ pub async fn fetch_episode_titles_for_detail(
     let cached = get_cached_episodes(db, mal_id).await.ok().flatten();
     if let Some(cached) = &cached {
         let cached_count = cached.len() as i32;
+        // A finished entry's list is as complete as MAL will make it:
+        // MAL lists fewer episodes than AniList for some (Haruhi 2009,
+        // 14 of 28), and fetching every visit never changed that. It is
+        // asked again when the TTL lapses or the manual rebuild drops it.
         if effective_target <= 0
             || cached.is_empty()
+            || detail.is_finished()
             || cached_count + JIKAN_LAG_TOLERANCE >= effective_target
         {
             return cached.clone();
@@ -893,7 +900,10 @@ pub async fn fetch_episode_titles_for_detail(
     // list, a miss stays a miss) and serves whatever was cached, so the
     // next tick asks again instead of reading a 7-day sentinel (#235).
     let fresh = match fetch_from_jikan(mal_id).await {
-        Ok(fresh) => fresh,
+        Ok((fresh, true)) => fresh,
+        // A later page failed: served for this call, never cached, since
+        // a finished entry's cached list is not checked against its count.
+        Ok((partial, false)) => return partial,
         Err(err) => {
             log_episode_fetch_failure(db, mal_id, &err).await;
             return cached.unwrap_or_default();
@@ -1037,9 +1047,9 @@ pub async fn invalidate_episode_cache(db: &SqlitePool, mal_id: i64) -> Result<()
 /// rate limit, or an active cooldown) and callers must not cache it.
 /// The negative-cache sentinel means "MAL has no episode list"; writing
 /// it on a transient failure pinned the Kitsu fallback for seven days
-/// (#235). A later page failing still returns the short list, which
-/// `fetch_episode_titles_for_detail`'s count check re-fetches.
-async fn fetch_from_jikan(mal_id: i64) -> Result<HashMap<i32, EpisodeInfo>, String> {
+/// (#235). A later page failing still returns the short list, with
+/// `false` beside it: callers serve it and do not cache it.
+async fn fetch_from_jikan(mal_id: i64) -> Result<(HashMap<i32, EpisodeInfo>, bool), String> {
     // Same short-circuit as `search_anime`: a prior 429 already told us
     // to back off, so don't burn the retry ladder on the same storm.
     if let Some(remaining) = jikan_cooldown_remaining() {
@@ -1051,6 +1061,7 @@ async fn fetch_from_jikan(mal_id: i64) -> Result<HashMap<i32, EpisodeInfo>, Stri
     }
 
     let mut episodes = HashMap::new();
+    let mut complete = true;
     let client = &*HTTP_CLIENT;
     let mut page = 1;
     let api_base = std::env::var("JIKAN_API_BASE").unwrap_or_else(|_| JIKAN_API.to_string());
@@ -1075,6 +1086,7 @@ async fn fetch_from_jikan(mal_id: i64) -> Result<HashMap<i32, EpisodeInfo>, Stri
                 if page == 1 {
                     return Err(e);
                 }
+                complete = false;
                 break;
             }
         };
@@ -1122,7 +1134,7 @@ async fn fetch_from_jikan(mal_id: i64) -> Result<HashMap<i32, EpisodeInfo>, Stri
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     }
 
-    Ok(episodes)
+    Ok((episodes, complete))
 }
 
 fn build_description(synopsis: &Option<String>, background: &Option<String>) -> String {

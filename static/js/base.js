@@ -1959,12 +1959,12 @@ window.ryokanCopy = function (text, btn) {
             const rel = humanize(deltaSec);
             const abs = formatAbsolute(d);
             // For very old timestamps, show a short date instead of "... ago"
-            if (rel === null) {
-                el.textContent = abs.slice(0, 10);
-            } else {
-                el.textContent = rel;
-            }
-            el.setAttribute('title', abs);
+            const text = rel === null ? abs.slice(0, 10) : rel;
+            // Only what changed is written: this runs every 30 s and
+            // after every htmx load, and a text node replaced with the
+            // same words still sends the browser back to layout.
+            if (el.textContent !== text) el.textContent = text;
+            if (el.getAttribute('title') !== abs) el.setAttribute('title', abs);
             // Stamp the "rendered" marker so the CSS rule
             // `[data-ts]:not([data-ts-rendered]) { visibility: hidden }`
             // in base.css flips the element visible. Without this
@@ -1974,7 +1974,7 @@ window.ryokanCopy = function (text, btn) {
             // /search, /downloads, /series. The visibility-hidden
             // approach preserves layout (column widths don't reflow)
             // so the flip is just a content reveal, no jolt.
-            el.setAttribute('data-ts-rendered', '1');
+            if (!el.hasAttribute('data-ts-rendered')) el.setAttribute('data-ts-rendered', '1');
         });
     }
 

@@ -504,6 +504,14 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
+    // `identify::load::fingerprint` reads COUNT(*) and MAX(cached_at) of
+    // both provider caches on every franchise load. `cached_at` sits after
+    // the multi-KB `detail_json`, so without an index MAX walks every
+    // overflow chain.
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_provider_metadata_cache_cached_at ON provider_metadata_cache (cached_at)")
+        .execute(db)
+        .await?;
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS provider_relations_cache (
@@ -527,6 +535,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(db)
     .await?;
+
+    // The fingerprint's MAX(cached_at), and the franchise walk's
+    // `related_provider_id IN (...)` (incoming edges), seek instead of scan.
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_provider_relations_cache_cached_at ON provider_relations_cache (cached_at)")
+        .execute(db)
+        .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_provider_relations_cache_related ON provider_relations_cache (related_provider_id)")
+        .execute(db)
+        .await?;
 
     sqlx::query(
         r#"
@@ -3207,6 +3224,12 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // When the upgrade search last started on a series (unix seconds;
+    // NULL = never). Its pass starts with the least recently checked.
+    sqlx::query("ALTER TABLE series ADD COLUMN upgrade_checked_at INTEGER")
+        .execute(db)
+        .await
+        .ok();
     // The Search page's order when its address names none: a
     // `handlers::search::SearchSort` slug. `score` is what the page
     // always did.
@@ -3221,6 +3244,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // The Nyaa card's "Skip Japanese, Chinese and Korean titles in
+    // automatic searches" (`auto_search::native_script_query`). Off by
+    // default: every title is searched in every category.
+    sqlx::query(
+        "ALTER TABLE config ADD COLUMN skip_native_script_queries INTEGER NOT NULL DEFAULT 0",
+    )
+    .execute(db)
+    .await
+    .ok();
     // Before the switch, RSS refused every group off a non-empty
     // Preferred Group list. Turn the switch on once for an install that
     // has a list, so RSS goes on filtering; the other automatic paths

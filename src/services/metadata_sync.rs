@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
@@ -7,9 +8,34 @@ use crate::models::log::LogCategory;
 use crate::models::{
     artwork_cache, config, local_metadata, mal_entry_titles, metadata_cache, series,
 };
-use crate::services::{anilist, anime_relations, artwork, jikan, kitsu, logger, numbering};
+use crate::services::{
+    anilist, anime_relations, artwork, datetime, jikan, kitsu, logger, numbering,
+};
 
 const MAX_RELATION_TREE_NODES: usize = 64;
+
+/// How old a relation entry's cached copy may be before a refresh asks
+/// its provider again. Under the 12-hour sweep interval, so an entry
+/// still airing is fetched on every scheduled sweep, but not again by a
+/// refresh shortly after one.
+const RELATION_FRESH_SECS: i64 = 6 * 60 * 60;
+
+/// The same for a finished or cancelled entry, whose data rarely
+/// changes (6 days). A library series' own entry is fetched on every
+/// refresh, and its relation cards are read from that entry's edges.
+///
+/// Kept a whole sweep interval and more under the series page's "may be
+/// out of date" banner (`METADATA_STALE_WARNING_DAYS`), which reads a
+/// cached entry's age for an entry outside the library too: a reused
+/// copy keeps its `cached_at`, so at the banner's age it would warn of
+/// a provider outage that is not there.
+const FINISHED_RELATION_FRESH_SECS: i64 = (metadata_cache::METADATA_STALE_WARNING_DAYS * 24
+    - 2 * metadata_cache::METADATA_REFRESH_INTERVAL_HOURS)
+    * 3600;
+const _: () = assert!(
+    FINISHED_RELATION_FRESH_SECS + metadata_cache::METADATA_REFRESH_INTERVAL_HOURS * 3600
+        < metadata_cache::METADATA_STALE_WARNING_DAYS * 86400
+);
 
 /// Serializes the two library-wide sweeps, the 12h refresh and the
 /// manual rebuild. Same `try_lock` shape as `RSS_SYNC_LOCK`: a rebuild
@@ -286,30 +312,50 @@ async fn build_episode_cache(
     detail: &anilist::AnimeDetail,
     force_kitsu_fallback: bool,
 ) -> Vec<local_metadata::CachedEpisodeMetadata> {
+    let mal_eps = fetch_mal_episodes(db, detail).await;
+    let split = mal_entry_split(db, cache_id, detail.id_mal).await;
+    merge_episode_cache(db, detail, force_kitsu_fallback, mal_eps, split).await
+}
+
+/// The MAL entry's episode list (Jikan's episode cache, else Tenrai),
+/// in the MAL entry's numbering. Not asked for a one-episode movie,
+/// special, OVA or ONA.
+async fn fetch_mal_episodes(
+    db: &SqlitePool,
+    detail: &anilist::AnimeDetail,
+) -> HashMap<i32, jikan::EpisodeInfo> {
+    let episodic_format = !matches!(detail.format.as_str(), "MOVIE" | "SPECIAL" | "OVA" | "ONA");
+    if episodic_format || detail.effective_episode_count() > 1 {
+        jikan::fetch_episode_titles_for_detail(db, detail).await
+    } else {
+        HashMap::new()
+    }
+}
+
+/// The rest of [`build_episode_cache`], from the MAL list `mal_eps`
+/// ([`fetch_mal_episodes`]) and the entry's [`mal_entry_split`]: the
+/// Kitsu backfill and one row per episode.
+async fn merge_episode_cache(
+    db: &SqlitePool,
+    detail: &anilist::AnimeDetail,
+    force_kitsu_fallback: bool,
+    mal_eps: HashMap<i32, jikan::EpisodeInfo>,
+    split: i32,
+) -> Vec<local_metadata::CachedEpisodeMetadata> {
     // Use the effective count so airing series (episodes=null on AniList)
     // still get an episode cache built from `nextAiringEpisode - 1`. Without
     // this, shows like One Piece end up with zero rows in
     // `series_episode_metadata`, which in turn leaves `episode_monitor_state`
     // empty and breaks the monitoring UI.
     let ep_count = detail.effective_episode_count();
-    let episodic_format = !matches!(detail.format.as_str(), "MOVIE" | "SPECIAL" | "OVA" | "ONA");
-    let should_fetch_jikan = episodic_format || ep_count > 1;
 
     // #303 — Jikan and Kitsu list the MAL entry's episodes. When AniList
     // split that entry and this is a later part, AniList episode `e` is
     // the MAL entry's `e + split` (Steel Ball Run 2nd - 3rd STAGE's
     // episode 1 is MAL 61469's episode 2; read 1:1 it wore 1st STAGE's
     // title and air date).
-    let split = mal_entry_split(db, cache_id, detail.id_mal).await;
-    let mut jikan_eps = if should_fetch_jikan {
-        shift_mal_episodes(
-            jikan::fetch_episode_titles_for_detail(db, detail).await,
-            split,
-            |e: &mut jikan::EpisodeInfo| &mut e.title,
-        )
-    } else {
-        HashMap::new()
-    };
+    let mut jikan_eps =
+        shift_mal_episodes(mal_eps, split, |e: &mut jikan::EpisodeInfo| &mut e.title);
 
     let should_try_kitsu = ep_count > 1
         && (force_kitsu_fallback
@@ -591,19 +637,102 @@ async fn cache_provider_detail(
         return Ok(());
     }
 
-    metadata_cache::upsert_provider(db, cache_provider_id, detail.id_mal, detail)
-        .await
-        .map_err(|e| e.to_string())?;
-    local_metadata::replace_relations_for_provider(db, cache_provider_id, detail)
-        .await
-        .map_err(|e| e.to_string())?;
+    cache_provider_entry(db, cache_provider_id, detail).await?;
     let merged = build_episode_cache(db, cache_provider_id, detail, force_kitsu_fallback).await;
     local_metadata::replace_episode_metadata_for_provider(db, cache_provider_id, &merged)
         .await
         .map_err(|e| e.to_string())?;
 
-    artwork::cache_provider_detail_artwork(db, cache_provider_id, detail.id_mal, detail).await;
+    // No artwork here: this runs for every entry of a relation tree, and
+    // downloading each one's cover and banner cost 21 MB for one large
+    // franchise. A library series' own art and its relation cards are
+    // cached by the refresh under `series-` keys; an entry outside the
+    // library gets its art when its page is viewed
+    // (`artwork::cache_provider_images_on_view`).
     Ok(())
+}
+
+/// `cache_provider_detail` less the episode list: the entry's detail
+/// and its relations. The refresh writes a series' own entry this way
+/// and its episode list once, with the series' own, before the
+/// relation walk.
+async fn cache_provider_entry(
+    db: &SqlitePool,
+    cache_provider_id: i64,
+    detail: &anilist::AnimeDetail,
+) -> Result<(), String> {
+    metadata_cache::upsert_provider(db, cache_provider_id, detail.id_mal, detail)
+        .await
+        .map_err(|e| e.to_string())?;
+    local_metadata::replace_relations_for_provider(db, cache_provider_id, detail)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The cached detail of relation entry `id` when the walk may use it
+/// in place of asking its provider and caching the entry's detail and
+/// episode list again: always
+/// for an entry this sweep cached (`sweep_cached`), and outside a
+/// rebuild for an entry whose cached copy
+/// - is the entry's own, not a fallback provider's answer stored
+///   under its id,
+/// - is younger than [`RELATION_FRESH_SECS`], or
+///   [`FINISHED_RELATION_FRESH_SECS`] once the entry has finished,
+/// - and was cached by a walk, as its episode list shows. A page view
+///   caches an entry's detail alone, without its relations or episode
+///   list, and the offset walks read those relations.
+async fn reusable_detail(
+    db: &SqlitePool,
+    id: i64,
+    rebuild: bool,
+    sweep_cached: &HashSet<i64>,
+) -> Option<anilist::AnimeDetail> {
+    let cached_this_sweep = sweep_cached.contains(&id);
+    if rebuild && !cached_this_sweep {
+        return None;
+    }
+    let row = metadata_cache::get_by_provider_id(db, id)
+        .await
+        .ok()
+        .flatten()?;
+    if row.detail.id != id {
+        return None;
+    }
+    if cached_this_sweep {
+        return Some(row.detail);
+    }
+    let max_age = if row.detail.is_finished() {
+        FINISHED_RELATION_FRESH_SECS
+    } else {
+        RELATION_FRESH_SECS
+    };
+    let fresh =
+        datetime::sqlite_age_secs(&row.cached_at).is_some_and(|age| (0..max_age).contains(&age));
+    if !fresh
+        || !metadata_cache::provider_has_episodes(db, id)
+            .await
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    Some(row.detail)
+}
+
+/// Whether entry `id`'s relation rows name a neighbor its cached `copy`
+/// does not. A neighbor's write puts the reverse of its relation into
+/// `id`'s rows (`replace_relations_for_provider`), so such a copy
+/// predates the neighbor (a sequel announced since, for one), and
+/// writing it would drop that edge: the walk asks again instead. A
+/// one-way relation looks the same and costs that entry one request a
+/// sweep, as before reuse. A new entry nothing has written yet is found
+/// only once the copy ages out (Future Seasons refreshes its chains
+/// daily, `future_seasons::refresh_chain`).
+async fn copy_misses_a_neighbor(db: &SqlitePool, id: i64, copy: &anilist::AnimeDetail) -> bool {
+    let Ok(rows) = local_metadata::get_relations_for_provider(db, id).await else {
+        return true;
+    };
+    rows.iter()
+        .any(|row| !copy.relations.iter().any(|rel| rel.id == row.id))
 }
 
 /// #206 — One `AniList` info line when a series takes its
@@ -800,12 +929,21 @@ pub async fn hydrate_rule_source(
     }
 }
 
+/// Walks and caches the relation tree under `root_provider_id`, whose
+/// own entry the caller has just cached. `sweep_cached` holds the
+/// entries the running sweep has cached (it gains each one cached
+/// here); those, and outside a `rebuild` fresh ones, are read from the
+/// cache instead (`reusable_detail`, `copy_misses_a_neighbor`). Their
+/// relations are walked and written all the same, so the walk reaches
+/// the same entries and leaves the same relation rows.
 async fn hydrate_relation_tree(
     db: &SqlitePool,
     root_provider_id: i64,
     root_detail: &anilist::AnimeDetail,
     force_mal_fallback: bool,
     force_kitsu_fallback: bool,
+    rebuild: bool,
+    sweep_cached: &mut HashSet<i64>,
 ) {
     // Trees stay strictly separate. AL mode walks AL's relation graph
     // (positive AL IDs only); MAL mode walks MAL's, where Jikan stamps
@@ -853,6 +991,9 @@ async fn hydrate_relation_tree(
         // a DETAIL_CACHE hit. (It used to run once before the round, when
         // the queue held only the root, so every relation cost a request.)
         let mut prefetched: HashSet<i64> = HashSet::new();
+        // Details of prefetched ids the walk reads from the cache
+        // (`reusable_detail`), taken out of the batch. At most one level.
+        let mut reusable: HashMap<i64, anilist::AnimeDetail> = HashMap::new();
 
         while let Some((provider_id, mal_id)) = queue.pop_front() {
             if processed >= MAX_RELATION_TREE_NODES {
@@ -879,7 +1020,16 @@ async fn hydrate_relation_tree(
                     .take(budget)
                     .collect();
                 prefetched.extend(level.iter().copied());
-                let pending_ids = anilist::ids_without_fresh_detail(&level).await;
+                let mut to_fetch = Vec::with_capacity(level.len());
+                for id in level {
+                    match reusable_detail(db, id, rebuild, sweep_cached).await {
+                        Some(detail) => {
+                            reusable.insert(id, detail);
+                        }
+                        None => to_fetch.push(id),
+                    }
+                }
+                let pending_ids = anilist::ids_without_fresh_detail(&to_fetch).await;
                 if !pending_ids.is_empty()
                     && let Err(e) = anilist::get_anime_details_batch(&pending_ids).await
                 {
@@ -895,8 +1045,27 @@ async fn hydrate_relation_tree(
                 }
             }
 
-            let detail = if provider_id == root_provider_id {
-                root_detail.clone()
+            // The root was cached by the caller. A reused entry's detail
+            // and episode list are not written again.
+            let mut reused = if provider_id == root_provider_id {
+                None
+            } else if prefetched.contains(&provider_id) {
+                reusable.remove(&provider_id)
+            } else {
+                reusable_detail(db, provider_id, rebuild, sweep_cached).await
+            };
+            // Checked here, not at the prefetch: an entry of this level
+            // written before it may have named it.
+            if let Some(copy) = &reused
+                && !sweep_cached.contains(&provider_id)
+                && copy_misses_a_neighbor(db, provider_id, copy).await
+            {
+                reused = None;
+            }
+            let (detail, fetched) = if provider_id == root_provider_id {
+                (Cow::Borrowed(root_detail), false)
+            } else if let Some(detail) = reused {
+                (Cow::Owned(detail), false)
             } else {
                 match fetch_live_detail_for_ids(
                     provider_id,
@@ -907,7 +1076,7 @@ async fn hydrate_relation_tree(
                 )
                 .await
                 {
-                    Ok(detail) => detail,
+                    Ok(detail) => (Cow::Owned(detail), true),
                     Err(err) => {
                         // Only AL rate-limits are worth retrying. MAL
                         // failures or genuine AL-down errors are already
@@ -921,7 +1090,23 @@ async fn hydrate_relation_tree(
             };
 
             processed += 1;
-            let _ = cache_provider_detail(db, provider_id, &detail, force_kitsu_fallback).await;
+            if fetched {
+                if cache_provider_detail(db, provider_id, &detail, force_kitsu_fallback)
+                    .await
+                    .is_ok()
+                    && detail.id == provider_id
+                {
+                    sweep_cached.insert(provider_id);
+                }
+            } else if provider_id != root_provider_id {
+                // Its relations are written all the same, in the walk's
+                // order: writing an entry's relations drops the reverse
+                // edges its neighbors wrote into its rows (a side story
+                // naming the root as its parent), and only the neighbor
+                // writing its own puts them back.
+                let _ =
+                    local_metadata::replace_relations_for_provider(db, provider_id, &detail).await;
+            }
 
             for related in &detail.relations {
                 let id_valid = if mal_mode {
@@ -979,11 +1164,14 @@ async fn hydrate_relation_tree(
     }
 }
 
+/// `sweep_cached`: the entries the running sweep has cached
+/// (`hydrate_relation_tree`); gains this series' own entry.
 async fn refresh_series_metadata_inner(
     db: &SqlitePool,
     tracked: &series::Series,
     force_mal_fallback: bool,
     allow_degraded_cache_rebuild: bool,
+    sweep_cached: &mut HashSet<i64>,
 ) -> Result<anilist::AnimeDetail, String> {
     let detail = fetch_live_detail(tracked, force_mal_fallback).await?;
     let authoritative_detail = is_authoritative_detail(tracked, &detail);
@@ -1107,13 +1295,36 @@ async fn refresh_series_metadata_inner(
             .await
             .map_err(|e| e.to_string())?;
 
-        cache_provider_detail(db, stored_anilist_id, &detail, force_kitsu_fallback).await?;
+        if stored_anilist_id != 0 {
+            cache_provider_entry(db, stored_anilist_id, &detail).await?;
+        }
+        // One build for the entry's list and the series' own, before
+        // the walk. The walk asks Tenrai for each relative it caches,
+        // and a 429 there arms the Jikan cooldown: a list asked after
+        // it came back empty for a series added a moment ago, whose
+        // titles then waited for the next refresh. Written now, the
+        // rows are what the series page reads while the walk runs.
+        let mal_eps = fetch_mal_episodes(db, &detail).await;
+        let split = mal_entry_split(db, stored_anilist_id, detail.id_mal).await;
+        let merged =
+            merge_episode_cache(db, &detail, force_kitsu_fallback, mal_eps.clone(), split).await;
+        write_own_episode_lists(
+            db,
+            tracked.id,
+            stored_anilist_id,
+            &detail,
+            &merged,
+            sweep_cached,
+        )
+        .await?;
         hydrate_relation_tree(
             db,
             stored_anilist_id,
             &detail,
             force_mal_fallback,
             force_kitsu_fallback,
+            allow_degraded_cache_rebuild,
+            sweep_cached,
         )
         .await;
 
@@ -1208,6 +1419,26 @@ async fn refresh_series_metadata_inner(
         )
         .await;
 
+        // #303 — The walk and the offset step can move the split the
+        // list was built at: a third part of a split MAL entry counts
+        // its first part only once the walk has cached the second
+        // part's relations. Renumbered from the MAL list in hand, with
+        // no request.
+        let split_now = mal_entry_split(db, stored_anilist_id, detail.id_mal).await;
+        if split_now != split {
+            let merged =
+                merge_episode_cache(db, &detail, force_kitsu_fallback, mal_eps, split_now).await;
+            write_own_episode_lists(
+                db,
+                tracked.id,
+                stored_anilist_id,
+                &detail,
+                &merged,
+                sweep_cached,
+            )
+            .await?;
+        }
+
         if !authoritative_detail {
             logger::info(
                 db,
@@ -1234,14 +1465,38 @@ async fn refresh_series_metadata_inner(
             ),
         )
         .await;
+        let merged =
+            build_episode_cache(db, stored_anilist_id, &detail, force_kitsu_fallback).await;
+        local_metadata::replace_episode_metadata(db, tracked.id, &merged)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
-    let merged = build_episode_cache(db, stored_anilist_id, &detail, force_kitsu_fallback).await;
-    local_metadata::replace_episode_metadata(db, tracked.id, &merged)
-        .await
-        .map_err(|e| e.to_string())?;
-
     Ok(detail)
+}
+
+/// Writes a series' episode list, and the same list under its entry
+/// (`stored_anilist_id`) unless that id is 0. The entry counts as
+/// cached this sweep when `detail` is its own.
+async fn write_own_episode_lists(
+    db: &SqlitePool,
+    series_id: i64,
+    stored_anilist_id: i64,
+    detail: &anilist::AnimeDetail,
+    merged: &[local_metadata::CachedEpisodeMetadata],
+    sweep_cached: &mut HashSet<i64>,
+) -> Result<(), String> {
+    if stored_anilist_id != 0 {
+        local_metadata::replace_episode_metadata_for_provider(db, stored_anilist_id, merged)
+            .await
+            .map_err(|e| e.to_string())?;
+        if detail.id == stored_anilist_id {
+            sweep_cached.insert(stored_anilist_id);
+        }
+    }
+    local_metadata::replace_episode_metadata(db, series_id, merged)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub async fn refresh_series_metadata(
@@ -1249,7 +1504,7 @@ pub async fn refresh_series_metadata(
     tracked: &series::Series,
     force_mal_fallback: bool,
 ) -> Result<anilist::AnimeDetail, String> {
-    refresh_series_metadata_inner(db, tracked, force_mal_fallback, false).await
+    refresh_series_metadata_inner(db, tracked, force_mal_fallback, false, &mut HashSet::new()).await
 }
 
 /// Shared sweep driver for the manual rebuild and the periodic refresh.
@@ -1333,6 +1588,10 @@ async fn run_metadata_sweep(
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut deferred: Vec<series::Series> = Vec::new();
+    // Entries cached so far in this sweep, so an entry several series'
+    // trees share is cached once (a sweep of a 49-series library made
+    // 1,118 visits to 688 entries).
+    let mut sweep_cached: HashSet<i64> = HashSet::new();
 
     let should_defer = |tracked: &series::Series| -> bool {
         anilist::anilist_cooldown_active() && tracked.anilist_id > 0 && !force_mal_fallback
@@ -1352,8 +1611,14 @@ async fn run_metadata_sweep(
             continue;
         }
 
-        match refresh_series_metadata_inner(db, &tracked, force_mal_fallback, rebuild_artifacts)
-            .await
+        match refresh_series_metadata_inner(
+            db,
+            &tracked,
+            force_mal_fallback,
+            rebuild_artifacts,
+            &mut sweep_cached,
+        )
+        .await
         {
             Ok(detail) => {
                 succeeded += 1;
@@ -1439,8 +1704,14 @@ async fn run_metadata_sweep(
         let to_retry = std::mem::take(&mut deferred);
         let total = to_retry.len();
         for (idx, tracked) in to_retry.into_iter().enumerate() {
-            match refresh_series_metadata_inner(db, &tracked, force_mal_fallback, rebuild_artifacts)
-                .await
+            match refresh_series_metadata_inner(
+                db,
+                &tracked,
+                force_mal_fallback,
+                rebuild_artifacts,
+                &mut sweep_cached,
+            )
+            .await
             {
                 Ok(detail) => {
                     succeeded += 1;

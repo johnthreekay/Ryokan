@@ -25,7 +25,7 @@ function updateEpisodeRow(epNum, state, group) {
                 if (!qualityCell.dataset.originalHtml) {
                     qualityCell.dataset.originalHtml = qualityCell.innerHTML;
                 }
-                qualityCell.innerHTML = '<div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:0%"></div></div><span class="dl-progress-text">0.0%</span></div>';
+                setQualityHtml(qualityCell, DL_PROGRESS_HTML_ZERO);
             }
         } else if (state === 'deleted') {
             // Strip both have/queued so a cancelled pending row doesn't
@@ -43,15 +43,10 @@ function updateEpisodeRow(epNum, state, group) {
             // server-side and kept fresh by syncEpisodeDataset).
             var wasUnaired = row.dataset.unaired === 'true';
             row.classList.add(wasUnaired ? 'ep-row-unaired' : 'ep-row-missing');
-            const statusCell = row.querySelector('.ep-col-status');
-            if (statusCell) {
-                statusCell.innerHTML = wasUnaired ? STATUS_ICON_UNAIRED : STATUS_ICON_MISSING;
-            }
+            setStatusCell(row.querySelector('.ep-col-status'), wasUnaired ? 'unaired' : 'missing');
             const qualityCell = row.querySelector('.ep-col-quality');
             if (qualityCell) {
-                qualityCell.innerHTML = wasUnaired
-                    ? '<span class="ep-unaired-label">Unaired</span>'
-                    : '<span class="ep-missing-label">Missing</span>';
+                setQualityLabel(qualityCell, wasUnaired, '');
                 // Drop the cached `originalHtml` stash so future
                 // showings of a progress bar on this row don't restore
                 // the stale queued HTML.
@@ -332,18 +327,67 @@ var dlPoll = (window.__ryokanSeriesDlPoll = window.__ryokanSeriesDlPoll || {
     lastByHash: {},
 });
 
-// Status-column and progress markup the live row updates write; the
-// same markup series.html renders on page load. 65b545e dropped these
-// while keeping their uses, so every in-place update (an import
-// landing, a grab starting, a file deleted) threw a ReferenceError and
-// left the row on "Importing…". tests/js_constants_audit.rs now fails
-// on an all-caps name used here but defined nowhere.
-// The status cell's icon as series.html renders it: the class picks a
-// mask in pages/series.css, so the span is empty.
-var STATUS_ICON_HAVE = '<span class="ep-status-icon ep-have" title="On disk"></span>';
-var STATUS_ICON_MISSING = '<span class="ep-status-icon ep-missing" title="Missing"></span>';
-var STATUS_ICON_UNAIRED = '<span class="ep-status-icon ep-unaired" title="Unaired"></span>';
+// Status and progress markup the live row updates write; the same
+// markup series.html renders on page load. 65b545e dropped these while
+// keeping their uses, so every in-place update (an import landing, a
+// grab starting, a file deleted) threw a ReferenceError and left the
+// row on "Importing…". tests/js_constants_audit.rs now fails on an
+// all-caps name used here but defined nowhere.
+// The status cell draws its icon itself, as series.html renders it: a
+// state class picks the mask and the color in pages/series.css, and
+// the cell's title names the state. Each state: its class and title.
+var EP_STATUS = {
+    have: ['ep-have', 'On disk'],
+    downloaded: ['ep-have', 'Downloaded, not imported'],
+    missing: ['ep-missing', 'Missing'],
+    unaired: ['ep-unaired', 'Unaired'],
+};
+var EP_STATUS_CLASSES = ['ep-have', 'ep-missing', 'ep-unaired'];
 var DL_PROGRESS_HTML_ZERO = '<div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:0%"></div></div><span class="dl-progress-text">0.0%</span></div>';
+var REVIEW_TAG_HTML = ' <span class="tag tag-needs-review" title="Low-confidence tag">⚠ review</span>';
+
+// Text as the browser writes it back out of `innerHTML`, so markup built
+// from it compares equal to what a cell already holds.
+function escCellText(value) {
+    return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\u00a0/g, '&nbsp;');
+}
+
+// The quality cell holds markup (a tag, a progress bar) or, with
+// neither, the label Missing or Unaired as its own text, styled by the
+// cell's class (`ep-q-missing` / `ep-q-unaired`), as series.html
+// renders it. A cell is written only where it holds something else: a
+// forced refresh runs after every grab, search and delete, and
+// rewriting 1,180 rows that had not changed cost One Piece's page over
+// 100 ms of main-thread work. `classList.toggle` with a second argument
+// changes nothing when the class is already as asked.
+function setQualityHtml(cell, html) {
+    cell.classList.toggle('ep-q-missing', false);
+    cell.classList.toggle('ep-q-unaired', false);
+    if (cell.innerHTML !== html) cell.innerHTML = html;
+}
+
+function setQualityLabel(cell, unaired, suffix) {
+    cell.classList.toggle('ep-q-missing', !unaired);
+    cell.classList.toggle('ep-q-unaired', unaired);
+    const html = (unaired ? 'Unaired' : 'Missing') + suffix;
+    if (cell.innerHTML !== html) cell.innerHTML = html;
+}
+
+// A row's state class, one of four; the others go. Unchanged, nothing
+// is written.
+var EP_ROW_STATES = ['ep-row-have', 'ep-row-queued', 'ep-row-unaired', 'ep-row-missing'];
+function setRowState(row, state) {
+    for (const cls of EP_ROW_STATES) row.classList.toggle(cls, cls === state);
+}
+
+// The status cell in one of the `EP_STATUS` states. Like `setRowState`,
+// a class or a title already as asked is not written again.
+function setStatusCell(cell, state) {
+    if (!cell) return;
+    const [cls, title] = EP_STATUS[state];
+    for (const c of EP_STATUS_CLASSES) cell.classList.toggle(c, c === cls);
+    if (cell.getAttribute('title') !== title) cell.setAttribute('title', title);
+}
 
 // What the download client says about an item, in the words the
 // Downloads page uses. `paused` covers a torrent the client stopped at
@@ -416,46 +460,72 @@ function refreshEpisodeRows(options) {
         });
 }
 
-// Sync the row's title-button dataset (size/filename/on-disk) with
-// the latest /api/series/<id>/episodes payload. Important because
-// `showEpisodeDetail` reads these from `btn.dataset.*` at modal-open
-// time; without this sync, every modal open after page load would
-// use the stale values captured by the server template at first
-// render. Symptom: episode finishes downloading mid-session, user
-// opens the modal, sees `—` for size because `dataset.size` was
-// empty at template time. Cheap and unconditional — happens on
-// every patch call regardless of force/showingProgress gating
-// because the dataset is read on demand, not on every poll tick.
+// Sync the row's file facts (size, file name, unaired marker) with the
+// latest /api/series/<id>/episodes payload. Important because
+// `showEpisodeDetail` reads the size and the file name from the row's
+// Size and File name cells at modal-open time; without this sync, every
+// modal open after page load would use the stale values the server
+// template rendered. Symptom: episode finishes downloading mid-session,
+// user opens the modal, sees `—` for size. Runs on every patch call
+// regardless of force/showingProgress gating, and writes only what
+// changed.
 function syncEpisodeDataset(row, ep) {
     // Keep the row's unaired marker fresh so optimistic patches
     // (updateEpisodeRow's 'deleted' flip) restore the right state.
     if (typeof ep.unaired === 'boolean') {
-        row.dataset.unaired = ep.unaired ? 'true' : 'false';
+        const unaired = ep.unaired ? 'true' : 'false';
+        if (row.dataset.unaired !== unaired) row.dataset.unaired = unaired;
     }
-    // The optional File name and Size columns (Table options) show the
-    // same two values the dialog reads from the title button.
+    // The optional File name and Size columns (Table options), which
+    // the dialog reads too.
     if (typeof ep.size_display === 'string') {
         const sizeCell = row.querySelector('.ep-col-size');
-        if (sizeCell) sizeCell.textContent = ep.size_display;
+        if (sizeCell && sizeCell.textContent !== ep.size_display) sizeCell.textContent = ep.size_display;
     }
     if (typeof ep.filename === 'string') {
         const fileCell = row.querySelector('.ep-col-file');
-        if (fileCell) {
-            // The name sits in a block inside the cell (it carries the
-            // width limit and the ellipsis).
-            (fileCell.querySelector('.ep-file-name') || fileCell).textContent = ep.filename;
-            fileCell.title = ep.filename;
+        if (fileCell) syncFileCell(fileCell, ep.filename);
+    }
+    // The override button's prefill, `data-class` as series.html renders
+    // it (absent with no tag), and its pinned mark, which an import or
+    // a classify pass can change.
+    const override = row.querySelector('.btn-episode-override');
+    if (override && typeof ep.class_source === 'string') {
+        const cls = ep.class_source
+            ? [ep.class_source, ep.class_resolution, ep.class_is_remux, ep.class_is_bdmv, ep.class_web_kind].join('|')
+            : null;
+        if (override.getAttribute('data-class') !== cls) {
+            if (cls === null) override.removeAttribute('data-class');
+            else override.setAttribute('data-class', cls);
+        }
+        const pinned = !!ep.manual_override;
+        if (override.classList.contains('is-manual-override') !== pinned) {
+            override.classList.toggle('is-manual-override', pinned);
+            override.title = pinned ? 'Edit pinned tag' : 'Override tag';
+            override.setAttribute('aria-label', (pinned ? 'Edit pinned' : 'Override') + ' source/resolution tag for episode ' + ep.number);
         }
     }
-    const titleBtn = row.querySelector('.ep-title-btn');
-    if (!titleBtn) return;
-    if (typeof ep.size_display === 'string') {
-        titleBtn.dataset.size = ep.size_display;
+}
+
+// The File name cell as series.html renders it: the name in a block
+// that carries the width limit and the ellipsis, and again as the
+// cell's tooltip; for a row with no file, empty and with no tooltip.
+function syncFileCell(cell, filename) {
+    let name = cell.querySelector('.ep-file-name');
+    if (filename) {
+        if (!name) {
+            name = document.createElement('span');
+            name.className = 'ep-file-name';
+            name.textContent = filename;
+            cell.appendChild(name);
+        } else if (name.textContent !== filename) {
+            name.textContent = filename;
+        }
+        if (cell.getAttribute('title') !== filename) cell.setAttribute('title', filename);
+    } else {
+        if (name) name.remove();
+        if (cell.hasAttribute('title')) cell.removeAttribute('title');
     }
-    if (typeof ep.filename === 'string') {
-        titleBtn.dataset.filename = ep.filename;
-    }
-    titleBtn.dataset.onDisk = ep.on_disk ? 'true' : 'false';
 }
 
 // If the episode dialog is open on this episode, bring its facts up
@@ -502,25 +572,28 @@ function patchEpisodeRows(episodes, force) {
         if (!force && !showingProgress) continue;
 
         const statusCell = row.querySelector('.ep-col-status');
+        // The low-confidence tag series.html draws after the quality.
+        const review = ep.needs_review && !ep.manual_override ? REVIEW_TAG_HTML : '';
 
+        // Each write below skips a class or a cell that already holds
+        // what it would write (`setRowState`, `setStatusCell`,
+        // `setQualityHtml`, `setQualityLabel`).
         if (ep.on_disk) {
-            row.classList.remove('ep-row-missing', 'ep-row-unaired', 'ep-row-queued');
-            row.classList.add('ep-row-have');
-            if (statusCell) statusCell.innerHTML = STATUS_ICON_HAVE;
+            setRowState(row, 'ep-row-have');
+            setStatusCell(statusCell, 'have');
             const quality = ep.quality || 'UNKNOWN';
-            qualityCell.innerHTML = `<span class="tag tag-quality">${escHtml(quality)}</span>`;
+            setQualityHtml(qualityCell, `<span class="tag tag-quality">${escCellText(quality)}</span>` + review);
             delete qualityCell.dataset.originalHtml;
         } else if (ep.quality_state === 'grabbed') {
             // Episode was just grabbed (or is still queued). Show a 0%
             // progress bar — the poller will update it once the
             // download client reports real progress.
-            row.classList.remove('ep-row-have', 'ep-row-missing', 'ep-row-unaired');
-            row.classList.add('ep-row-queued');
+            setRowState(row, 'ep-row-queued');
             if (!showingProgress) {
                 if (!qualityCell.dataset.originalHtml) {
                     qualityCell.dataset.originalHtml = qualityCell.innerHTML;
                 }
-                qualityCell.innerHTML = DL_PROGRESS_HTML_ZERO;
+                setQualityHtml(qualityCell, DL_PROGRESS_HTML_ZERO + review);
             }
         } else if (ep.quality_state === 'completed') {
             // Post-processing-off: torrent finished and the lightweight
@@ -531,18 +604,16 @@ function patchEpisodeRows(episodes, force) {
             // even though on_disk is false. Without this branch, a
             // completed row falls through to the missing fallback below
             // and flashes back to "Missing" mid-poll.
-            row.classList.remove('ep-row-missing', 'ep-row-unaired', 'ep-row-queued');
-            row.classList.add('ep-row-have');
-            if (statusCell) statusCell.innerHTML = STATUS_ICON_HAVE;
-            qualityCell.innerHTML = `<span class="tag tag-quality">${escHtml(ep.quality || 'UNKNOWN')}</span>`;
+            setRowState(row, 'ep-row-have');
+            setStatusCell(statusCell, 'downloaded');
+            setQualityHtml(qualityCell, `<span class="tag tag-quality">${escCellText(ep.quality || 'UNKNOWN')}</span>` + review);
             delete qualityCell.dataset.originalHtml;
         } else if (ep.quality_state === 'failed') {
             // Failed stays red even on an unaired episode — a grab
             // existed for it, so there's something to act on.
-            row.classList.remove('ep-row-queued', 'ep-row-have', 'ep-row-unaired');
-            row.classList.add('ep-row-missing');
-            if (statusCell) statusCell.innerHTML = STATUS_ICON_MISSING;
-            qualityCell.innerHTML = `<span class="tag tag-quality-failed">${escHtml(ep.quality || '')} ✗</span>`;
+            setRowState(row, 'ep-row-missing');
+            setStatusCell(statusCell, 'missing');
+            setQualityHtml(qualityCell, `<span class="tag tag-quality-failed">${escCellText(ep.quality || '')} ✗</span>` + review);
             delete qualityCell.dataset.originalHtml;
         } else {
             // Neither on disk, grabbed, completed, nor failed — missing.
@@ -555,21 +626,12 @@ function patchEpisodeRows(episodes, force) {
             // ep-row-missing class until the next page refresh, which
             // is the bug the user reports as "stays at 0% after
             // deleting in qBit / on the downloads page."
-            row.classList.remove('ep-row-have', 'ep-row-queued');
             // Unaired-vs-missing split mirrors the server template:
             // neutral state for episodes that haven't aired yet, red
             // Missing for aired-but-absent.
-            if (ep.unaired) {
-                row.classList.remove('ep-row-missing');
-                row.classList.add('ep-row-unaired');
-                if (statusCell) statusCell.innerHTML = STATUS_ICON_UNAIRED;
-                qualityCell.innerHTML = '<span class="ep-unaired-label">Unaired</span>';
-            } else {
-                row.classList.remove('ep-row-unaired');
-                row.classList.add('ep-row-missing');
-                if (statusCell) statusCell.innerHTML = STATUS_ICON_MISSING;
-                qualityCell.innerHTML = '<span class="ep-missing-label">Missing</span>';
-            }
+            setRowState(row, ep.unaired ? 'ep-row-unaired' : 'ep-row-missing');
+            setStatusCell(statusCell, ep.unaired ? 'unaired' : 'missing');
+            setQualityLabel(qualityCell, !!ep.unaired, review);
             delete qualityCell.dataset.originalHtml;
         }
     }
@@ -601,18 +663,12 @@ function updateSeasonSummary(episodes) {
     const total = episodes.length;
     const badge = document.querySelector('.season-header-left .season-badge');
     if (badge) {
-        if (total > 0) {
-            badge.textContent = `${onDisk} / ${total}`;
-        } else {
-            badge.textContent = `${onDisk} files`;
-        }
-        badge.classList.remove('season-badge-complete', 'season-badge-partial', 'season-badge-missing');
-        if (total > 0 && onDisk >= total) {
-            badge.classList.add('season-badge-complete');
-        } else if (onDisk > 0) {
-            badge.classList.add('season-badge-partial');
-        } else {
-            badge.classList.add('season-badge-missing');
+        const text = total > 0 ? `${onDisk} / ${total}` : `${onDisk} files`;
+        if (badge.textContent !== text) badge.textContent = text;
+        const tone = total > 0 && onDisk >= total ? 'season-badge-complete'
+            : onDisk > 0 ? 'season-badge-partial' : 'season-badge-missing';
+        for (const cls of ['season-badge-complete', 'season-badge-partial', 'season-badge-missing']) {
+            badge.classList.toggle(cls, cls === tone);
         }
     }
 
@@ -627,7 +683,8 @@ function updateSeasonSummary(episodes) {
                 totalBytes += ep.size_bytes;
             }
         }
-        sizeSpan.textContent = formatSeasonSize(totalBytes);
+        const size = formatSeasonSize(totalBytes);
+        if (sizeSpan.textContent !== size) sizeSpan.textContent = size;
     }
 }
 
@@ -711,7 +768,7 @@ function pollDownloadProgress() {
                             // the release into the library yet. Show a full bar with
                             // an "Importing..." label so the user isn't staring at a
                             // stale 0.0% until the next post-processing tick.
-                            qualityCell.innerHTML = '<div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:100%"></div></div><span class="dl-progress-text">Importing…</span></div>';
+                            setQualityHtml(qualityCell, '<div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:100%"></div></div><span class="dl-progress-text">Importing…</span></div>');
                         } else {
                             // Post-processing is off — there is no import step to
                             // wait on. The lightweight post-proc sweep
@@ -728,7 +785,7 @@ function pollDownloadProgress() {
                         // as the torrent sat paused in the client.
                         const paused = kind === 'paused';
                         const text = paused ? 'Paused at ' + pct + '%' : pct + '%';
-                        qualityCell.innerHTML = `<div class="dl-progress-wrap${paused ? ' dl-progress-paused' : ''}"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:${pct}%"></div></div><span class="dl-progress-text">${text}</span></div>`;
+                        setQualityHtml(qualityCell, `<div class="dl-progress-wrap${paused ? ' dl-progress-paused' : ''}"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:${pct}%"></div></div><span class="dl-progress-text">${text}</span></div>`);
                     }
                 } else if (showingProgress) {
                     // Row was showing a progress bar but the download is no

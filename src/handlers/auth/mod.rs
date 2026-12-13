@@ -8,8 +8,9 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasher, RandomState};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,8 +40,152 @@ pub(crate) const LOGIN_MAX_FAILURES: usize = 5;
 /// faint timing side channel than burn 50 ms of CPU per attempt forever.
 pub(crate) const LOGIN_HARD_CAP: usize = 20;
 
-static LOGIN_FAILURES: LazyLock<Mutex<HashMap<String, Vec<Instant>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Most API-key buckets (`key:`) the map holds.
+pub(crate) const MAX_API_KEY_BUCKETS: usize = 10_000;
+/// Most login buckets (`ip:`, `u:`, `d:`) the map holds.
+pub(crate) const MAX_LOGIN_BUCKETS: usize = 10_000;
+/// How many buckets a class at its cap evicts at once, so one pass over
+/// the class pays for this many new buckets.
+const EVICTION_BATCH: usize = 512;
+/// The prefix that puts a bucket in the API-key class.
+const API_KEY_BUCKET_PREFIX: &str = "key:";
+
+static LOGIN_FAILURES: LazyLock<Mutex<FailureBuckets>> =
+    LazyLock::new(|| Mutex::new(FailureBuckets::default()));
+
+/// One class of buckets, by the hash of each bucket's key.
+type BucketMap = HashMap<u64, Vec<Instant>>;
+
+/// The failure buckets, one map per class, each with its own cap. Wrong
+/// API keys cost no bcrypt and can come from any number of addresses, so
+/// a flood of them fills its own class and can never evict the `u:`
+/// bucket that guards an account. A bucket is filed under its key's
+/// hash with this process's random seed: eight bytes in the table and no
+/// allocation of its own (a `String` key held about 0.7 MB more after a
+/// 200,000-key flood).
+#[derive(Default)]
+struct FailureBuckets {
+    seed: RandomState,
+    api_keys: BucketMap,
+    logins: BucketMap,
+}
+
+impl FailureBuckets {
+    /// The class `key` belongs to, that class's cap, and the key's hash.
+    fn class(&mut self, key: &str) -> (&mut BucketMap, usize, u64) {
+        let id = self.seed.hash_one(key);
+        if key.starts_with(API_KEY_BUCKET_PREFIX) {
+            (&mut self.api_keys, MAX_API_KEY_BUCKETS, id)
+        } else {
+            (&mut self.logins, MAX_LOGIN_BUCKETS, id)
+        }
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut Vec<Instant>> {
+        let (map, _, id) = self.class(key);
+        map.get_mut(&id)
+    }
+
+    fn remove(&mut self, key: &str) {
+        let (map, _, id) = self.class(key);
+        map.remove(&id);
+    }
+
+    /// The bucket for `key`, created when missing. A new bucket in a
+    /// class at its cap first makes room ([`make_room`]).
+    fn bucket(&mut self, key: &str, cutoff: Instant) -> &mut Vec<Instant> {
+        let (map, cap, id) = self.class(key);
+        if map.len() >= cap && !map.contains_key(&id) {
+            make_room(map, cap, cutoff);
+        }
+        // Most buckets only ever hold one failure.
+        map.entry(id).or_insert_with(|| Vec::with_capacity(1))
+    }
+
+    fn sweep(&mut self, cutoff: Instant) {
+        sweep_class(&mut self.api_keys, cutoff);
+        sweep_class(&mut self.logins, cutoff);
+    }
+
+    /// [`login_attempt`] at `now`.
+    fn attempt(&mut self, keys: &[String], now: Instant) -> Vec<LoginCheck> {
+        let cutoff = now - LOGIN_WINDOW;
+        let tiers: Vec<LoginCheck> = keys
+            .iter()
+            .map(|key| {
+                let count = self.get_mut(key).map_or(0, |times| {
+                    times.retain(|t| *t > cutoff);
+                    times.len()
+                });
+                classify_login_count(count)
+            })
+            .collect();
+        let allowed = tiers.iter().all(|tier| *tier == LoginCheck::Allow);
+        for key in keys {
+            let times = if allowed {
+                Some(self.bucket(key, cutoff))
+            } else {
+                self.get_mut(key)
+            };
+            if let Some(times) = times
+                && times.len() < LOGIN_HARD_CAP
+            {
+                times.push(now);
+            }
+        }
+        tiers
+    }
+
+    /// Count a failure against `key` at `now` ([`api_key_failed`]).
+    fn count_failure(&mut self, key: &str, now: Instant) {
+        let cutoff = now - LOGIN_WINDOW;
+        let times = self.bucket(key, cutoff);
+        times.retain(|t| *t > cutoff);
+        if times.len() < LOGIN_HARD_CAP {
+            times.push(now);
+        }
+    }
+}
+
+/// Drop expired failures, and the buckets they leave empty.
+fn sweep_class(map: &mut BucketMap, cutoff: Instant) {
+    map.retain(|_, times| {
+        times.retain(|t| *t > cutoff);
+        !times.is_empty()
+    });
+}
+
+/// Make room in a class at its cap: drop its expired buckets, and when
+/// none had expired, evict the [`EVICTION_BATCH`] whose newest failures
+/// are the oldest, passing over buckets that are throttling their client
+/// while any other is left (a hard-capped bucket stops taking failures,
+/// so it would otherwise look stale and go first). One pass over the
+/// class, which ranks the buckets it keeps in a heap of the batch's size,
+/// once per batch of new buckets while the class stays full.
+fn make_room(map: &mut BucketMap, cap: usize, cutoff: Instant) {
+    let mut stalest = BinaryHeap::with_capacity(EVICTION_BATCH);
+    map.retain(|id, times| {
+        times.retain(|t| *t > cutoff);
+        if times.is_empty() {
+            return false;
+        }
+        let rank = (times.len() >= LOGIN_MAX_FAILURES, times.last().copied());
+        if stalest.len() < EVICTION_BATCH {
+            stalest.push((rank, *id));
+        } else if let Some(mut freshest) = stalest.peek_mut()
+            && rank < freshest.0
+        {
+            *freshest = (rank, *id);
+        }
+        true
+    });
+    if map.len() < cap {
+        return;
+    }
+    for (_, id) in stalest {
+        map.remove(&id);
+    }
+}
 
 /// Outcome of a rate-limit check. Distinguishes the two throttle tiers
 /// so the login handler can choose between "equalize timing by running
@@ -64,12 +209,11 @@ pub(crate) enum LoginCheck {
 pub(crate) fn login_check(key: &str) -> LoginCheck {
     let mut guard = LOGIN_FAILURES.lock().unwrap();
     let cutoff = Instant::now() - LOGIN_WINDOW;
-    let (count, empty) = {
-        let entry = guard.entry(key.to_string()).or_default();
+    let count = guard.get_mut(key).map_or(0, |entry| {
         entry.retain(|t| *t > cutoff);
-        (entry.len(), entry.is_empty())
-    };
-    if empty {
+        entry.len()
+    });
+    if count == 0 {
         guard.remove(key);
     }
     classify_login_count(count)
@@ -90,32 +234,7 @@ pub(crate) fn login_check(key: &str) -> LoginCheck {
 /// hourly sweep.
 pub(crate) fn login_attempt(keys: &[String]) -> Vec<LoginCheck> {
     let mut guard = LOGIN_FAILURES.lock().unwrap();
-    let now = Instant::now();
-    let cutoff = now - LOGIN_WINDOW;
-    let tiers: Vec<LoginCheck> = keys
-        .iter()
-        .map(|key| {
-            let count = guard.get_mut(key.as_str()).map_or(0, |times| {
-                times.retain(|t| *t > cutoff);
-                times.len()
-            });
-            classify_login_count(count)
-        })
-        .collect();
-    let allowed = tiers.iter().all(|tier| *tier == LoginCheck::Allow);
-    for key in keys {
-        let times = if allowed {
-            Some(guard.entry(key.clone()).or_default())
-        } else {
-            guard.get_mut(key.as_str())
-        };
-        if let Some(times) = times
-            && times.len() < LOGIN_HARD_CAP
-        {
-            times.push(now);
-        }
-    }
-    tiers
+    guard.attempt(keys, Instant::now())
 }
 
 /// The tier for a bucket that already holds `count` attempts.
@@ -136,19 +255,15 @@ fn classify_login_count(count: usize) -> LoginCheck {
 /// only reaches buckets that are actively being touched.
 pub fn sweep_login_failures() {
     let mut guard = LOGIN_FAILURES.lock().unwrap();
-    let cutoff = Instant::now() - LOGIN_WINDOW;
-    guard.retain(|_, v| {
-        v.retain(|t| *t > cutoff);
-        !v.is_empty()
-    });
+    guard.sweep(Instant::now() - LOGIN_WINDOW);
 }
 
 /// Record a failed login attempt against `key`.
 #[cfg(test)]
 pub(crate) fn login_record_failure(key: &str) {
     let mut guard = LOGIN_FAILURES.lock().unwrap();
-    let entry = guard.entry(key.to_string()).or_default();
     let cutoff = Instant::now() - LOGIN_WINDOW;
+    let entry = guard.bucket(key, cutoff);
     entry.retain(|t| *t > cutoff);
     entry.push(Instant::now());
 }
@@ -164,10 +279,26 @@ fn api_key_bucket(req: &Request<Body>, scope: &str) -> String {
         .map(|info| info.0);
     let ip = client_ip_from_request(req.headers(), peer);
     format!(
-        "key:{}:{}",
+        "{API_KEY_BUCKET_PREFIX}{}:{}",
         scope.to_ascii_lowercase(),
-        ip.chars().take(64).collect::<String>()
+        ip_bucket(&ip)
     )
+}
+
+/// The address part of an `ip:` or `key:` bucket: the whole address, an
+/// IPv4-mapped IPv6 one as IPv4 and an IPv6 one in its canonical spelling.
+/// IPv6 is deliberately not grouped by /64, as in Sonarr (which keys its
+/// login lockout by the exact address): one Docker IPv6 network or one LAN
+/// is a single /64, so a widget polling with a stale API key, or five wrong
+/// passwords from one phone, throttled every other device on it.
+fn ip_bucket(ip: &str) -> String {
+    match ip.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => v6.to_string(),
+        },
+        _ => ip.to_string(),
+    }
 }
 
 /// Whether this client has sent too many wrong `scope` API keys lately
@@ -191,12 +322,7 @@ pub(crate) fn api_key_throttled(req: &Request<Body>, scope: &str) -> bool {
 pub(crate) fn api_key_failed(req: &Request<Body>, scope: &str) {
     let key = api_key_bucket(req, scope);
     let mut guard = LOGIN_FAILURES.lock().unwrap();
-    let cutoff = Instant::now() - LOGIN_WINDOW;
-    let times = guard.entry(key).or_default();
-    times.retain(|t| *t > cutoff);
-    if times.len() < LOGIN_HARD_CAP {
-        times.push(Instant::now());
-    }
+    guard.count_failure(&key, Instant::now());
 }
 
 /// Reset the counter for `key` after a successful login so a
@@ -229,9 +355,10 @@ pub(crate) static TRUST_PROXY_HEADERS: LazyLock<bool> = LazyLock::new(|| {
 /// Client IP extraction. When `RYOKAN_TRUSTED_PROXY` is set, prefers the
 /// leftmost `X-Forwarded-For` entry (the address the reverse proxy saw
 /// from the outside world), falling back to `X-Real-IP`, then to the TCP
-/// peer. When the flag is unset, ignores both headers and uses the TCP
-/// peer directly so a direct-exposure deploy can't be bypassed by a
-/// spoofed header.
+/// peer; a header counts only when it holds an IP address
+/// ([`forwarded_ip`]). When the flag is unset, ignores both headers and
+/// uses the TCP peer directly so a direct-exposure deploy can't be
+/// bypassed by a spoofed header.
 ///
 /// Thin wrapper around [`client_ip_from_request_with_trust`] that reads
 /// the `TRUST_PROXY_HEADERS` LazyLock. Split so tests can drive both
@@ -246,25 +373,35 @@ pub(crate) fn client_ip_from_request_with_trust(
     trust: bool,
 ) -> String {
     if trust {
-        if let Some(h) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(first) = h.split(',').next()
+        let forwarded = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|h| h.split(',').next());
+        let real_ip = headers.get("x-real-ip").and_then(|v| v.to_str().ok());
+        if let Some(ip) = forwarded
+            .and_then(forwarded_ip)
+            .or_else(|| real_ip.and_then(forwarded_ip))
         {
-            let trimmed = first.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-        if let Some(h) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
+            return ip.to_string();
         }
     }
     match peer {
         Some(addr) => addr.ip().to_string(),
         None => "unknown".to_string(),
     }
+}
+
+/// A forwarded client address, when the value is one. Anything else (a
+/// name, `unknown`, whatever a client put in front of a proxy that
+/// appends to `X-Forwarded-For`) would be a bucket key of the client's
+/// choosing. An `address:port` entry, which some proxies write, keeps its
+/// address.
+fn forwarded_ip(value: &str) -> Option<IpAddr> {
+    let value = value.trim();
+    value
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| value.parse::<SocketAddr>().ok().map(|addr| addr.ip()))
 }
 
 /// Strip control characters and cap length before embedding a piece of
@@ -1040,7 +1177,7 @@ pub async fn login_submit(
     // Resolve the bucket keys up front so we always rate-limit, even when
     // the incoming form has an empty username.
     let ip = client_ip_from_request(&headers, Some(peer_addr));
-    let ip_key = format!("ip:{}", ip.chars().take(64).collect::<String>());
+    let ip_key = format!("ip:{}", ip_bucket(&ip));
     let user_key = user_bucket_key(&form.username);
     let safe_username = sanitize_for_log(&form.username);
 
@@ -1217,15 +1354,15 @@ pub async fn logout(State(state): State<AppState>, req: Request<Body>) -> impl I
 #[cfg(test)]
 pub(crate) fn seed_login_failure_for_test(key: &str, at: Instant) {
     let mut guard = LOGIN_FAILURES.lock().unwrap();
-    guard.entry(key.to_string()).or_default().push(at);
+    guard.bucket(key, Instant::now() - LOGIN_WINDOW).push(at);
 }
 
 /// Read the recorded failure count for `key` — test-only inspection
 /// helper. Returns 0 when the key has no bucket.
 #[cfg(test)]
 pub(crate) fn login_failure_count_for_test(key: &str) -> usize {
-    let guard = LOGIN_FAILURES.lock().unwrap();
-    guard.get(key).map(|v| v.len()).unwrap_or(0)
+    let mut guard = LOGIN_FAILURES.lock().unwrap();
+    guard.get_mut(key).map(|v| v.len()).unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -13,14 +13,17 @@ pub struct ScheduledTaskStatus {
     pub last_detail: String,
 }
 
+/// Inserts or updates a task's definition row; returns rows written.
+/// An unchanged definition writes nothing: several loops call this every
+/// minute, and a write each time keeps an idle server's disk awake.
 pub async fn touch_definition(
     db: &SqlitePool,
     task_key: &str,
     display_name: &str,
     schedule_label: &str,
     enabled: bool,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
         r#"
         INSERT INTO scheduled_task_runs (task_key, display_name, schedule_label, enabled)
         VALUES (?, ?, ?, ?)
@@ -29,6 +32,9 @@ pub async fn touch_definition(
             schedule_label = excluded.schedule_label,
             enabled = excluded.enabled,
             updated_at = CURRENT_TIMESTAMP
+        WHERE scheduled_task_runs.display_name IS NOT excluded.display_name
+           OR scheduled_task_runs.schedule_label IS NOT excluded.schedule_label
+           OR scheduled_task_runs.enabled IS NOT excluded.enabled
         "#,
     )
     .bind(task_key)
@@ -37,7 +43,7 @@ pub async fn touch_definition(
     .bind(if enabled { 1_i64 } else { 0_i64 })
     .execute(db)
     .await?;
-    Ok(())
+    Ok(result.rows_affected())
 }
 
 pub async fn mark_started(
@@ -217,6 +223,48 @@ mod tests {
         assert_eq!(rows[0].display_name, "RSS Sync (renamed)");
         assert_eq!(rows[0].schedule_label, "every 30s");
         assert!(!rows[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn touch_definition_unchanged_writes_nothing() {
+        const OLD: &str = "2000-01-01 00:00:00";
+        async fn touch(db: &SqlitePool, name: &str, label: &str, enabled: bool) -> u64 {
+            touch_definition(db, "rss_sync", name, label, enabled)
+                .await
+                .unwrap()
+        }
+        async fn updated_at(db: &SqlitePool) -> String {
+            sqlx::query_scalar("SELECT updated_at FROM scheduled_task_runs")
+                .fetch_one(db)
+                .await
+                .unwrap()
+        }
+        async fn backdate(db: &SqlitePool) {
+            sqlx::query("UPDATE scheduled_task_runs SET updated_at = '2000-01-01 00:00:00'")
+                .execute(db)
+                .await
+                .unwrap();
+        }
+        let db = in_memory_pool().await;
+
+        assert_eq!(touch(&db, "RSS sync", "Every 1 minutes", true).await, 1);
+        backdate(&db).await;
+        // The per-minute loops repeat the same definition: no write.
+        assert_eq!(touch(&db, "RSS sync", "Every 1 minutes", true).await, 0);
+        assert_eq!(updated_at(&db).await, OLD);
+
+        // Each field still updates on its own.
+        assert_eq!(touch(&db, "RSS sync", "Every 5 minutes", true).await, 1);
+        assert_ne!(updated_at(&db).await, OLD);
+        backdate(&db).await;
+        assert_eq!(touch(&db, "RSS sync", "Every 5 minutes", false).await, 1);
+        assert_ne!(updated_at(&db).await, OLD);
+        assert_eq!(touch(&db, "RSS Sync", "Every 5 minutes", false).await, 1);
+        let rows = list(&db).await.unwrap();
+        assert_eq!(rows[0].display_name, "RSS Sync");
+        assert_eq!(rows[0].schedule_label, "Every 5 minutes");
+        assert!(!rows[0].enabled);
+        assert_eq!(touch(&db, "RSS Sync", "Every 5 minutes", false).await, 0);
     }
 
     #[tokio::test]

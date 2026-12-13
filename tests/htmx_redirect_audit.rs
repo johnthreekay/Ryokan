@@ -123,6 +123,54 @@ fn no_unaudited_redirect_callsites() {
     );
 }
 
+/// `base.html`'s htmx-config sets `prefix` to empty, which turns off
+/// htmx's second spelling of its attributes (the `data-` one), so its
+/// processing walk tests one attribute name and not two. An attribute
+/// spelled that way would be ignored without a word: none may appear.
+#[test]
+fn no_data_prefixed_htmx_attributes() {
+    fn scan(dir: &std::path::Path, needle: &str, hits: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                scan(&path, needle, hits);
+                continue;
+            }
+            // Markup and script only: the notes beside them may name it.
+            if !matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("html" | "js")
+            ) {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for (n, line) in text.lines().enumerate() {
+                    if line.contains(needle) {
+                        hits.push(format!("{}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let needle = "data-hx-";
+    let mut hits = Vec::new();
+    for dir in ["templates", "static/js"] {
+        let dir = root.join(dir);
+        assert!(dir.is_dir(), "{} is missing", dir.display());
+        scan(&dir, needle, &mut hits);
+    }
+    assert!(
+        hits.is_empty(),
+        "htmx's `{needle}` attribute spelling is off (base.html's htmx-config `prefix`); \
+         write these as hx-*:\n  {}",
+        hits.join("\n  ")
+    );
+}
+
 /// Recursive walker that counts `Redirect::to` / `Redirect::permanent`
 /// callsites per file. Skips `#[cfg(test)]` test modules so test-only
 /// uses (e.g., handler tests asserting the `Location` header on a 303

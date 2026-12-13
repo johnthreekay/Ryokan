@@ -20,7 +20,7 @@ When adding new release sources: add an `Indexer` impl. Don't refactor Nyaa.
 
 ## Failed searches
 
-`fan_out_search` is the one place a search reaches the indexers, and the collectors that call it keep only the hits. Each indexer whose search failed is therefore stamped in `LAST_SEARCH_FAILURES` (by id, with the time and the error), and `search_failures_since(started, indexers)` lists those of the given indexers that failed since. The interactive searches read it to tell an outage from an empty result and to keep the outage's empty list out of their cache (root `AGENTS.md`, "Process-wide global state"). A test that makes an indexer fail gives it an id of its own, as the cooldown tests do.
+`fan_out_search` is the one place a search reaches the indexers, and the collectors that call it keep only the hits. Each indexer whose search failed is therefore stamped in `LAST_SEARCH_FAILURES` (by id, with the time and the error), and `search_failures_since(started, indexers)` lists those of the given indexers that failed since. The interactive searches read it to tell an outage from an empty result and to keep the outage's empty list out of their cache (`src/services/auto_search/AGENTS.md`, "Search failures"). A test that makes an indexer fail gives it an id of its own, as the cooldown tests do.
 
 ## Constants
 
