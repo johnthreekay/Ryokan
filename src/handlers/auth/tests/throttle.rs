@@ -448,9 +448,9 @@ async fn a_throttled_username_logs_once_per_window_whatever_the_client() {
 }
 
 #[tokio::test]
-async fn an_ipv6_client_is_throttled_across_its_64() {
-    // One host commonly holds a whole /64, so a fresh address per
-    // attempt dodged the per-address bucket.
+async fn an_ipv6_client_is_throttled_by_its_own_address() {
+    // Keyed by the whole address, as Sonarr does: another device in the
+    // same /64 (one LAN, one Docker IPv6 network) is not locked out.
     let db = crate::test_support::in_memory_pool().await;
     let state = crate::test_support::build_test_app_state(db, None);
     let throttled = |response: axum::response::Response| async move {
@@ -460,29 +460,35 @@ async fn an_ipv6_client_is_throttled_across_its_64() {
         String::from_utf8_lossy(&body).contains("Too many failed attempts")
     };
     for i in 0..LOGIN_MAX_FAILURES {
-        let peer = format!("[2001:db8:64:1::{}]:5000", i + 1);
         let user = format!("v6-throttle-user-{i}");
-        let response = login(state.clone(), &user, &peer, None, "wrong").await;
+        let response = login(
+            state.clone(),
+            &user,
+            "[2001:db8:64:1::1]:5000",
+            None,
+            "wrong",
+        )
+        .await;
         assert!(!throttled(response).await, "attempt {i}");
     }
-    let same_64 = login(
+    let same_address = login(
         state.clone(),
         "v6-throttle-user-next",
+        "[2001:db8:64:1::1]:6000",
+        None,
+        "wrong",
+    )
+    .await;
+    assert!(throttled(same_address).await);
+    let same_64 = login(
+        state,
+        "v6-throttle-user-neighbor",
         "[2001:db8:64:1:ffff::9]:5000",
         None,
         "wrong",
     )
     .await;
-    assert!(throttled(same_64).await);
-    let other_64 = login(
-        state,
-        "v6-throttle-user-other",
-        "[2001:db8:64:2::1]:5000",
-        None,
-        "wrong",
-    )
-    .await;
-    assert!(!throttled(other_64).await);
+    assert!(!throttled(same_64).await);
 }
 
 #[tokio::test]

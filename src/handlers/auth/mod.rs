@@ -10,7 +10,7 @@ use axum::{
 use serde::Deserialize;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasher, RandomState};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -285,15 +285,17 @@ fn api_key_bucket(req: &Request<Body>, scope: &str) -> String {
     )
 }
 
-/// The address part of an `ip:` or `key:` bucket: an IPv4 address whole
-/// (an IPv4-mapped IPv6 one as IPv4), an IPv6 one by its /64, since one
-/// host commonly holds a whole /64 and could take a fresh address for
-/// every attempt.
+/// The address part of an `ip:` or `key:` bucket: the whole address, an
+/// IPv4-mapped IPv6 one as IPv4 and an IPv6 one in its canonical spelling.
+/// IPv6 is deliberately not grouped by /64, as in Sonarr (which keys its
+/// login lockout by the exact address): one Docker IPv6 network or one LAN
+/// is a single /64, so a widget polling with a stale API key, or five wrong
+/// passwords from one phone, throttled every other device on it.
 fn ip_bucket(ip: &str) -> String {
     match ip.parse::<IpAddr>() {
         Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
             Some(v4) => v4.to_string(),
-            None => format!("{}/64", Ipv6Addr::from((u128::from(v6) >> 64) << 64)),
+            None => v6.to_string(),
         },
         _ => ip.to_string(),
     }

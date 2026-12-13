@@ -192,19 +192,22 @@ fn key_bucket_for(peer_addr: &str) -> String {
 }
 
 #[test]
-fn ipv6_clients_in_one_64_share_a_bucket() {
-    assert_eq!(
+fn ipv6_clients_in_one_64_keep_their_own_buckets() {
+    // One Docker IPv6 network or one LAN is a single /64; its devices
+    // must not throttle each other (Sonarr keys by the exact address too).
+    assert_ne!(
         key_bucket_for("[2001:db8:1:2::a]:5000"),
         key_bucket_for("[2001:db8:1:2:ffff:ffff:ffff:1]:6000")
     );
-    assert_eq!(ip_bucket("2001:db8:1:2::a"), "2001:db8:1:2::/64");
+    assert_ne!(ip_bucket("fd00:db8:1:2::a"), ip_bucket("fd00:db8:1:2::b"));
 }
 
 #[test]
-fn ipv6_clients_in_different_64s_do_not() {
-    assert_ne!(
+fn an_ipv6_address_has_one_bucket_however_it_is_spelled() {
+    assert_eq!(ip_bucket("2001:DB8:1:2:0:0:0:A"), "2001:db8:1:2::a");
+    assert_eq!(
         key_bucket_for("[2001:db8:1:2::a]:5000"),
-        key_bucket_for("[2001:db8:1:3::a]:5000")
+        key_bucket_for("[2001:0db8:0001:0002:0000:0000:0000:000a]:6000")
     );
 }
 
@@ -215,8 +218,8 @@ fn ipv4_buckets_keep_the_whole_address() {
         key_bucket_for("203.0.113.1:5000"),
         key_bucket_for("203.0.113.2:5000")
     );
-    // A dual-stack listener sees IPv4 clients as IPv4-mapped addresses,
-    // which all fall in ::/64.
+    // A dual-stack listener sees IPv4 clients as IPv4-mapped addresses;
+    // each keeps the bucket its IPv4 address has.
     assert_eq!(ip_bucket("::ffff:203.0.113.1"), "203.0.113.1");
     assert_ne!(
         ip_bucket("::ffff:203.0.113.1"),
