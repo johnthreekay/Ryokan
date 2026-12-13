@@ -216,6 +216,39 @@ pub async fn get_all(db: &SqlitePool) -> Result<Vec<Series>, sqlx::Error> {
     Ok(rows.into_iter().map(map_series_row).collect())
 }
 
+/// Every series id in the order the upgrade search walks them, with
+/// its `upgrade_checked_at`: never checked first, then the one checked
+/// longest ago. A pass the time limit cuts short is followed by one
+/// that starts where it stopped.
+pub async fn upgrade_check_order(db: &SqlitePool) -> Result<Vec<(i64, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, upgrade_checked_at FROM series \
+         ORDER BY upgrade_checked_at IS NOT NULL, upgrade_checked_at ASC, added_at DESC",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// Mark a series as checked by the upgrade search now (unix seconds).
+pub async fn stamp_upgrade_checked(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    restore_upgrade_checked(db, id, Some(crate::services::datetime::now_unix())).await
+}
+
+/// Put back the `upgrade_checked_at` `upgrade_check_order` read, for a
+/// series whose check a stop interrupted: it keeps its turn.
+pub async fn restore_upgrade_checked(
+    db: &SqlitePool,
+    id: i64,
+    at: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE series SET upgrade_checked_at = ? WHERE id = ?")
+        .bind(at)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 pub async fn get_by_id(db: &SqlitePool, id: i64) -> Result<Option<Series>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE id = ?",
@@ -1129,6 +1162,59 @@ impl Series {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The upgrade search walks the never-checked series first (newest
+    /// added first, as before), then the one checked longest ago.
+    #[tokio::test]
+    async fn the_upgrade_search_starts_with_the_least_recently_checked_series() {
+        let db = crate::test_support::in_memory_pool().await;
+        let a = crate::test_support::seed_series(&db, 1, "A").await;
+        let b = crate::test_support::seed_series(&db, 2, "B").await;
+        for (id, added) in [(a, "2026-01-02 00:00:00"), (b, "2026-01-01 00:00:00")] {
+            sqlx::query("UPDATE series SET added_at = ? WHERE id = ?")
+                .bind(added)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let order = async || -> Vec<i64> {
+            let rows = upgrade_check_order(&db).await.unwrap();
+            rows.into_iter().map(|(id, _)| id).collect()
+        };
+        assert_eq!(order().await, [a, b]);
+
+        stamp_upgrade_checked(&db, a).await.unwrap();
+        assert_eq!(order().await, [b, a]);
+
+        // B checked a day after A: A, checked longest ago, comes first.
+        stamp_upgrade_checked(&db, b).await.unwrap();
+        sqlx::query(
+            "UPDATE series SET upgrade_checked_at = upgrade_checked_at + 86400 WHERE id = ?",
+        )
+        .bind(b)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(order().await, [a, b]);
+
+        // A series never checked comes before both.
+        let c = crate::test_support::seed_series(&db, 3, "C").await;
+        assert_eq!(order().await, [c, a, b]);
+        let rows = upgrade_check_order(&db).await.unwrap();
+        let stamped = rows[1].1;
+        let now = crate::services::datetime::now_unix();
+        assert!(
+            stamped.is_some_and(|t| (now - 60..=now).contains(&t)),
+            "{stamped:?}"
+        );
+
+        // A stamp put back: B's turn as it was before it was stamped.
+        restore_upgrade_checked(&db, b, None).await.unwrap();
+        assert_eq!(order().await, [c, b, a]);
+        restore_upgrade_checked(&db, b, rows[2].1).await.unwrap();
+        assert_eq!(upgrade_check_order(&db).await.unwrap(), rows);
+    }
 
     #[tokio::test]
     async fn a_series_sharing_another_ones_title_gets_its_own_folder() {

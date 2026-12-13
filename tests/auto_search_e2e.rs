@@ -2421,6 +2421,228 @@ async fn wanted_search_searches_the_listed_series_not_the_row_its_anilist_id_nam
     unset_nyaa_base();
 }
 
+// ─── Wanted search and a download client that cannot be reached ──
+
+/// A client that could not be reached: every add fails as qBittorrent's
+/// does with nothing listening. Its test answers the first
+/// `answered_tests` times, then fails the same way.
+struct UnreachableClient {
+    answered_tests: usize,
+    tests: std::sync::atomic::AtomicUsize,
+    adds: std::sync::atomic::AtomicUsize,
+}
+
+const UNREACHABLE: &str =
+    "qbit login failed: error sending request for url (http://127.0.0.1:9/api/v2/auth/login)";
+
+#[async_trait]
+impl DownloadClient for UnreachableClient {
+    async fn test(&self) -> Result<String, String> {
+        let n = self.tests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n < self.answered_tests {
+            return Ok("v5.1.4".into());
+        }
+        Err(UNREACHABLE.into())
+    }
+    async fn add_torrent(&self, _url: &str, _info_hash: &str) -> Result<AddOutcome, String> {
+        self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(UNREACHABLE.into())
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        _url: &str,
+        _hash: &str,
+        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(UNREACHABLE.into())
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        Ok(vec![])
+    }
+    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+        Ok(vec![])
+    }
+    async fn pause(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn resume(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+        Ok(())
+    }
+    async fn set_file_wanted(
+        &self,
+        _hash: &str,
+        _files: &[usize],
+        _wanted: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        "QBittorrent"
+    }
+}
+
+/// Alpha Show and Beta Show, every episode monitored and none on disk,
+/// behind a Nyaa page with episode 3 of each, and an unreachable client
+/// whose test answers `answered_tests` times. Returns the two series
+/// ids and the client; `expected_nyaa_requests` is checked on drop.
+async fn wanted_search_fixture(
+    answered_tests: usize,
+    expected_nyaa_requests: impl Into<wiremock::Times>,
+) -> (
+    MockServer,
+    AppState,
+    [i64; 2],
+    std::sync::Arc<UnreachableClient>,
+) {
+    let server = MockServer::start().await;
+    let page = nyaa_results_page(&format!(
+        "{}{}",
+        nyaa_row(
+            "dddddddddddddddddddddddddddddddddddddddd",
+            99401,
+            "[Grp] Alpha Show - 03 (1080p) [WEB].mkv",
+            "1.4 GiB",
+            50,
+        ),
+        nyaa_row(
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            99402,
+            "[Grp] Beta Show - 03 (1080p) [WEB].mkv",
+            "1.4 GiB",
+            50,
+        ),
+    ));
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(page))
+        .expect(expected_nyaa_requests)
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let state = build_state().await;
+    let mut ids = [0; 2];
+    for (slot, (anilist_id, title)) in ids
+        .iter_mut()
+        .zip([(9201, "Alpha Show"), (9202, "Beta Show")])
+    {
+        let id = seed_series_with_cache(&state, anilist_id, title).await;
+        sqlx::query("UPDATE series SET episodes = 12, monitor_mode = 'all' WHERE id = ?")
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let row = ryokan::models::series::get_by_id(&state.db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        ryokan::services::monitoring::ensure_series_monitoring_rows(&state.db, &row)
+            .await
+            .unwrap();
+        *slot = id;
+    }
+    let client = std::sync::Arc::new(UnreachableClient {
+        answered_tests,
+        tests: std::sync::atomic::AtomicUsize::new(0),
+        adds: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut clients: std::collections::HashMap<i64, std::sync::Arc<dyn DownloadClient>> =
+        std::collections::HashMap::new();
+    clients.insert(1, client.clone() as std::sync::Arc<dyn DownloadClient>);
+    *state.download_clients.write().await = std::sync::Arc::new(DownloadClientPool {
+        clients,
+        default_torrent_id: Some(1),
+        default_usenet_id: None,
+    });
+    (server, state, ids, client)
+}
+
+async fn start_wanted_search(state: &AppState, series_ids: [i64; 2]) {
+    let response = ryokan::handlers::wanted::search(
+        axum::extract::State(state.clone()),
+        axum::extract::Query(AutoSearchQuery::default()),
+        axum::Json(ryokan::handlers::wanted::WantedSearchRequest {
+            series_ids: series_ids.to_vec(),
+            tab: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn wanted_search_stops_at_the_first_series_the_client_could_not_take() {
+    // The client answered the check before the first series, then
+    // could not be reached. Before, every later series was searched
+    // in full and failed the same way.
+    let _gate = ENV_LOCK.lock().await;
+    let (server, state, ids, client) = wanted_search_fixture(1, 1..).await;
+    start_wanted_search(&state, ids).await;
+    assert_eq!(
+        wait_for_log_like(
+            &state.db,
+            "Searched 1 of 2 series, grabbed 0 releases, 1 failed. \
+             The search stopped because the download client could not be reached."
+        )
+        .await,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.adds.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let queries = received_queries(&server).await;
+    assert!(
+        queries.iter().any(|q| q.contains("Alpha Show")),
+        "{queries:?}"
+    );
+    assert!(
+        !queries.iter().any(|q| q.contains("Beta Show")),
+        "{queries:?}"
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn wanted_search_with_no_client_reachable_searches_nothing() {
+    let _gate = ENV_LOCK.lock().await;
+    let (server, state, ids, client) = wanted_search_fixture(0, 0).await;
+    start_wanted_search(&state, ids).await;
+    assert_eq!(
+        wait_for_log_like(
+            &state.db,
+            "Searched 0 of 2 series, grabbed 0 releases. \
+             The search stopped because the download client could not be reached."
+        )
+        .await,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.adds.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.verify().await;
+    unset_nyaa_base();
+}
+
+/// The `q` of every search Nyaa was sent, in order.
+async fn received_queries(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| {
+            r.url
+                .query_pairs()
+                .find(|(k, _)| k == "q")
+                .map(|(_, v)| v.into_owned())
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn an_untracked_series_page_searches_by_its_anilist_id() {
     // `/series/1?by=anilist` is Research Show's page while it is not in

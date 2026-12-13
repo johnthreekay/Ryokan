@@ -34,7 +34,7 @@ use crate::handlers::library::reconcile::populate_series_cover_urls;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, local_metadata, monitoring, series};
 use crate::services::source::{self, Resolution};
-use crate::services::{auto_search, logger, media, naming, progress};
+use crate::services::{auto_search, logger, media, naming, progress, upgrade};
 
 /// Most series ids one search request may carry; a library is the
 /// natural ceiling and the lookups run one per id.
@@ -606,7 +606,51 @@ pub async fn search(
             let handle = handle_for_loop;
             let mut grabbed = 0usize;
             let mut errors = 0usize;
+            let mut searched = 0usize;
+            // The clients a grab can go to, asked before the first
+            // series, and those not yet found down again when a series
+            // fails because a client could not be reached. With none
+            // reachable every later series would spend its searches
+            // and fail the same way. A client found down is not asked
+            // again: a refused qBittorrent login counts toward its ban.
+            let nyaa_enabled = config::get_config(&state.db)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .nyaa_enabled;
+            let routes = upgrade::grab_routes(&state, nyaa_enabled).await;
+            // The check can wait up to 15 s on a client that does not
+            // answer: say so rather than leave the toast blank.
+            if let Some(h) = &handle
+                && !routes.is_empty()
+            {
+                h.emit(
+                    "search",
+                    "info",
+                    "Checking the download client",
+                    None,
+                    false,
+                )
+                .await;
+            }
+            let mut down = upgrade::unreachable_routes(&state, &routes).await;
+            let mut stopped = upgrade::no_route_reachable(&routes, &down);
+            if stopped {
+                let why = down.values().cloned().collect::<Vec<_>>().join("; ");
+                logger::warn(
+                    &state.db,
+                    LogCategory::DownloadClient,
+                    "Wanted search: the download client could not be reached",
+                    &why,
+                )
+                .await;
+            }
             for (i, (series_id, title)) in targets.into_iter().enumerate() {
+                if stopped {
+                    break;
+                }
+                searched += 1;
                 if let Some(h) = &handle {
                     h.emit(
                         "search",
@@ -642,30 +686,23 @@ pub async fn search(
                             &e,
                         )
                         .await;
+                        if upgrade::client_unreachable(&e) {
+                            let rest: HashSet<i64> = routes
+                                .iter()
+                                .filter(|id| !down.contains_key(id))
+                                .copied()
+                                .collect();
+                            down.extend(upgrade::unreachable_routes(&state, &rest).await);
+                            stopped = upgrade::no_route_reachable(&routes, &down);
+                        }
                     }
                 }
             }
-            (grabbed, errors)
+            (grabbed, errors, searched, stopped)
         });
         let (summary, kind) = match loop_task.await {
-            Ok((grabbed, errors)) => {
-                let summary = format!(
-                    "Searched {total} series, grabbed {grabbed} release{}{}",
-                    if grabbed == 1 { "" } else { "s" },
-                    if errors > 0 {
-                        format!(", {errors} failed")
-                    } else {
-                        String::new()
-                    }
-                );
-                let kind = if errors == total {
-                    "error"
-                } else if errors == 0 {
-                    "success"
-                } else {
-                    "warn"
-                };
-                (summary, kind)
+            Ok((grabbed, errors, searched, stopped)) => {
+                search_all_summary(total, searched, grabbed, errors, stopped)
             }
             Err(join_error) => (
                 format!("Wanted search stopped early: {join_error}"),
@@ -686,6 +723,46 @@ pub async fn search(
         Json(serde_json::json!({"ok": true, "queued": queued})),
     )
         .into_response()
+}
+
+/// The wanted search's last toast and its kind. `stopped`: the search
+/// ended before `total` because no download client could be reached.
+/// A stop at the last series skipped nothing and reads as a full run.
+fn search_all_summary(
+    total: usize,
+    searched: usize,
+    grabbed: usize,
+    errors: usize,
+    stopped: bool,
+) -> (String, &'static str) {
+    let stopped = stopped && searched < total;
+    let mut summary = format!(
+        "Searched {}{total} series, grabbed {grabbed} release{}{}",
+        if stopped {
+            format!("{searched} of ")
+        } else {
+            String::new()
+        },
+        if grabbed == 1 { "" } else { "s" },
+        if errors > 0 {
+            format!(", {errors} failed")
+        } else {
+            String::new()
+        }
+    );
+    if stopped {
+        summary.push_str(". The search stopped because the download client could not be reached.");
+    }
+    let kind = if stopped {
+        if grabbed > 0 { "warn" } else { "error" }
+    } else if errors == total {
+        "error"
+    } else if errors == 0 {
+        "success"
+    } else {
+        "warn"
+    };
+    (summary, kind)
 }
 
 #[cfg(test)]
@@ -1135,6 +1212,41 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         drop(held);
+    }
+
+    #[test]
+    fn a_search_that_stopped_says_how_far_it_got_and_why() {
+        assert_eq!(
+            search_all_summary(3, 3, 1, 0, false),
+            (
+                "Searched 3 series, grabbed 1 release".to_string(),
+                "success"
+            )
+        );
+        assert_eq!(search_all_summary(3, 3, 0, 3, false).1, "error");
+        assert_eq!(
+            search_all_summary(5, 2, 0, 1, true),
+            (
+                "Searched 2 of 5 series, grabbed 0 releases, 1 failed. \
+                 The search stopped because the download client could not be reached."
+                    .to_string(),
+                "error"
+            )
+        );
+        assert_eq!(
+            search_all_summary(5, 0, 0, 0, true).0,
+            "Searched 0 of 5 series, grabbed 0 releases. \
+             The search stopped because the download client could not be reached."
+        );
+        assert_eq!(search_all_summary(5, 3, 2, 1, true).1, "warn");
+        // The last series was the one that found the client down.
+        assert_eq!(
+            search_all_summary(5, 5, 0, 1, true),
+            (
+                "Searched 5 series, grabbed 0 releases, 1 failed".to_string(),
+                "warn"
+            )
+        );
     }
 
     #[test]

@@ -3207,6 +3207,12 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // When the upgrade search last started on a series (unix seconds;
+    // NULL = never). Its pass starts with the least recently checked.
+    sqlx::query("ALTER TABLE series ADD COLUMN upgrade_checked_at INTEGER")
+        .execute(db)
+        .await
+        .ok();
     // The Search page's order when its address names none: a
     // `handlers::search::SearchSort` slug. `score` is what the page
     // always did.

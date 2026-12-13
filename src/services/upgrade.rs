@@ -25,8 +25,8 @@ pub struct UpgradeSummary {
 /// this release. Read off the five clients' error text: reqwest's
 /// transport error (refused, DNS, timeout) behind every client's
 /// prefix, a refused login, and a gateway answering for a client that
-/// is down.
-fn client_unreachable(err: &str) -> bool {
+/// is down. Also read off `DownloadClient::test`'s answers.
+pub(crate) fn client_unreachable(err: &str) -> bool {
     const SIGNS: &[&str] = &[
         "error sending request",
         "qbit login failed",
@@ -35,6 +35,7 @@ fn client_unreachable(err: &str) -> bool {
         "Transmission auth failed",
         "rtorrent auth failed",
         "SAB rejected addurl: API key",
+        "SAB API key missing or invalid",
         "HTTP 401",
         "HTTP 403",
         "HTTP 502",
@@ -42,6 +43,63 @@ fn client_unreachable(err: &str) -> bool {
         "HTTP 504",
     ];
     SIGNS.iter().any(|sign| err.contains(sign))
+}
+
+/// How long the check before searching waits for one client.
+const CLIENT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The clients an automatic grab can go to: Nyaa's (no indexer row)
+/// when Nyaa is searched, and each indexer's.
+pub(crate) async fn grab_routes(state: &AppState, nyaa_enabled: bool) -> HashSet<i64> {
+    let indexer_ids: Vec<i64> = state.indexers.read().await.iter().map(|i| i.id()).collect();
+    let mut routes: HashSet<i64> = HashSet::new();
+    if nyaa_enabled && let Some((_, id)) = state.client_for_indexer_with_id(None).await {
+        routes.insert(id);
+    }
+    for indexer_id in indexer_ids {
+        if let Some((_, id)) = state.client_for_indexer_with_id(Some(indexer_id)).await {
+            routes.insert(id);
+        }
+    }
+    routes
+}
+
+/// Ask each client in `routes` once (`DownloadClient::test`), all at
+/// the same time and each for at most 15 s, before anything is
+/// searched. Returns the ones whose answer says they could not be
+/// reached, with that answer. A client that is slow to answer is not
+/// counted: its adds decide. `test` is the Settings Test button's
+/// call, so each check also creates SABnzbd's category when it is
+/// missing and makes one qBittorrent login attempt.
+pub(crate) async fn unreachable_routes(
+    state: &AppState,
+    routes: &HashSet<i64>,
+) -> HashMap<i64, String> {
+    let pool = state.download_clients.read().await.clone();
+    let checks = routes.iter().filter_map(|id| {
+        let client = pool.clients.get(id)?.clone();
+        let id = *id;
+        Some(async move {
+            match tokio::time::timeout(CLIENT_CHECK_TIMEOUT, client.test()).await {
+                Ok(Err(err)) if client_unreachable(&err) => Some((id, err)),
+                _ => None,
+            }
+        })
+    });
+    futures_util::future::join_all(checks)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Whether the clients `unreachable_routes` found cover every route,
+/// so nothing a search finds could be grabbed.
+pub(crate) fn no_route_reachable(
+    routes: &HashSet<i64>,
+    unreachable: &HashMap<i64, String>,
+) -> bool {
+    !routes.is_empty() && routes.iter().all(|id| unreachable.contains_key(id))
 }
 
 /// The upgrade decision for one on-disk episode against a found
@@ -138,9 +196,20 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         });
     }
 
-    let tracked = series::get_all(&state.db)
+    let mut tracked = series::get_all(&state.db)
         .await
         .map_err(|e| e.to_string())?;
+    // The least recently checked series first, so a pass the 30-minute
+    // limit cuts short is followed by one that starts where it stopped.
+    // Each series' place and its stamp before this pass.
+    let order: HashMap<i64, (usize, Option<i64>)> = series::upgrade_check_order(&state.db)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .enumerate()
+        .map(|(i, (id, at))| (id, (i, at)))
+        .collect();
+    tracked.sort_by_key(|r| order.get(&r.id).map_or(usize::MAX, |(i, _)| *i));
 
     // Multi-client routing — resolved per-result inside the loop via
     // `client_for_indexer_with_id(result.indexer_id)`. We bail early
@@ -185,17 +254,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     // reached is not asked again this pass, and once that is all of
     // them, nothing the rest of the pass finds can be grabbed.
     let indexer_ids: Vec<i64> = state.indexers.read().await.iter().map(|i| i.id()).collect();
-    let mut routes: HashSet<i64> = HashSet::new();
-    if cfg.nyaa_enabled
-        && let Some((_, id)) = state.client_for_indexer_with_id(None).await
-    {
-        routes.insert(id);
-    }
-    for indexer_id in &indexer_ids {
-        if let Some((_, id)) = state.client_for_indexer_with_id(Some(*indexer_id)).await {
-            routes.insert(id);
-        }
-    }
+    let routes = grab_routes(state, cfg.nyaa_enabled).await;
     let mut unreachable_clients: HashSet<i64> = HashSet::new();
     // Why the pass ended early: its log category, message and detail.
     let mut stopped: Option<(LogCategory, &str, String)> = None;
@@ -208,6 +267,30 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     )
     .await;
 
+    // Each client is asked once before anything is searched: with none
+    // reachable the pass would spend its Nyaa and SeaDex requests on
+    // releases it cannot grab.
+    let down = unreachable_routes(state, &routes).await;
+    if no_route_reachable(&routes, &down) {
+        let why = down.into_values().collect::<Vec<_>>().join("; ");
+        stopped = Some((
+            LogCategory::DownloadClient,
+            "Upgrade search stopped: the download client could not be reached when checked before searching",
+            why,
+        ));
+    } else {
+        for (id, why) in down {
+            logger::warn(
+                &state.db,
+                LogCategory::DownloadClient,
+                "Upgrade search: a download client could not be reached. Its grabs are skipped this pass.",
+                &why,
+            )
+            .await;
+            unreachable_clients.insert(id);
+        }
+    }
+
     // SeaDex prewarm: collapses the typical "most series don't have a
     // SeaDex entry" tail of the per-series loop from N sequential
     // round-trips into ceil(N/50) batched OR-filter requests. Only
@@ -215,7 +298,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     // (config toggle OR a SeaDex-using Custom Format installed).
     let seadex_will_be_consulted =
         cfg.seadex_enabled || crate::services::custom_formats::has_seadex_cf(&cfs);
-    if seadex_will_be_consulted {
+    if seadex_will_be_consulted && stopped.is_none() {
         let anilist_ids: Vec<i64> = tracked
             .iter()
             .filter(|r| r.allow_upgrades && !r.folder_name.is_empty() && r.anilist_id > 0)
@@ -226,7 +309,17 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         }
     }
 
+    // Each series is stamped (`series::stamp_upgrade_checked`) as its
+    // turn starts, a skip included, so one the time limit cuts goes to
+    // the back of the next pass. A stop for a client or Nyaa puts the
+    // stamp back: that series was not checked and keeps its turn.
     'series: for row in &tracked {
+        // The check before searching found no client to grab with.
+        if stopped.is_some() {
+            break;
+        }
+        let checked_before = order.get(&row.id).and_then(|(_, at)| *at);
+        let _ = series::stamp_upgrade_checked(&state.db, row.id).await;
         // Skip series with no folder (not set up yet).
         if row.folder_name.is_empty() {
             continue;
@@ -366,6 +459,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     "Upgrade search stopped: Nyaa could not be searched",
                     why,
                 ));
+                let _ = series::restore_upgrade_checked(&state.db, row.id, checked_before).await;
                 break 'series;
             }
 
@@ -669,6 +763,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                                 "Upgrade search stopped: the download client could not be reached",
                                 err,
                             ));
+                            let _ =
+                                series::restore_upgrade_checked(&state.db, row.id, checked_before)
+                                    .await;
                             break 'series;
                         }
                     }
@@ -1080,14 +1177,19 @@ mod tests {
     // the serializer); the client is a stub whose every add fails.
 
     /// A client whose every add fails with `error`, counting the adds.
+    /// Its test answers `error` too, unless `answers_test`.
     struct FailingClient {
         error: &'static str,
+        answers_test: bool,
         adds: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
     impl DownloadClient for FailingClient {
         async fn test(&self) -> Result<String, String> {
+            if self.answers_test {
+                return Ok("v5.1.4".into());
+            }
             Err(self.error.into())
         }
         async fn add_torrent(&self, _u: &str, _h: &str) -> Result<AddOutcome, String> {
@@ -1189,18 +1291,22 @@ mod tests {
             .unwrap();
     }
 
-    /// The pass over `titles` against a Nyaa listing each one's pack,
-    /// with every add failing with `error`: the summary, the client,
-    /// the queries Nyaa was sent, and the logs.
-    async fn run_against_failing_client(
+    /// A library of `titles` against a Nyaa listing each one's pack,
+    /// with every add failing with `error`. `RYOKAN_NYAA_API_BASE` is
+    /// set until `run`.
+    struct Fixture {
+        server: wiremock::MockServer,
+        _media_root: tempfile::TempDir,
+        db: sqlx::SqlitePool,
+        state: crate::AppState,
+        client: Arc<FailingClient>,
+    }
+
+    async fn failing_client_fixture(
         titles: &[&str],
         error: &'static str,
-    ) -> (
-        UpgradeSummary,
-        Arc<FailingClient>,
-        Vec<String>,
-        sqlx::SqlitePool,
-    ) {
+        answers_test: bool,
+    ) -> Fixture {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1238,6 +1344,7 @@ mod tests {
         let state = build_test_app_state(db.clone(), None);
         let client = Arc::new(FailingClient {
             error,
+            answers_test,
             adds: std::sync::atomic::AtomicUsize::new(0),
         });
         let mut clients: HashMap<i64, Arc<dyn DownloadClient>> = HashMap::new();
@@ -1247,25 +1354,56 @@ mod tests {
             default_torrent_id: Some(1),
             default_usenet_id: None,
         });
-
-        let summary = run_once(&state).await.unwrap();
-        unsafe {
-            std::env::remove_var("RYOKAN_NYAA_API_BASE");
+        Fixture {
+            server,
+            _media_root: media_root,
+            db,
+            state,
+            client,
         }
-        let queries: Vec<String> = server
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .iter()
-            .filter(|r| r.url.path() == "/")
-            .filter_map(|r| {
-                r.url
-                    .query_pairs()
-                    .find(|(k, _)| k == "q")
-                    .map(|(_, v)| v.into_owned())
-            })
-            .collect();
-        (summary, client, queries, db)
+    }
+
+    impl Fixture {
+        /// One pass: its summary and the queries Nyaa was sent, in order.
+        async fn run(&self) -> (UpgradeSummary, Vec<String>) {
+            let summary = run_once(&self.state).await.unwrap();
+            unsafe {
+                std::env::remove_var("RYOKAN_NYAA_API_BASE");
+            }
+            let queries: Vec<String> = self
+                .server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r.url.path() == "/")
+                .filter_map(|r| {
+                    r.url
+                        .query_pairs()
+                        .find(|(k, _)| k == "q")
+                        .map(|(_, v)| v.into_owned())
+                })
+                .collect();
+            (summary, queries)
+        }
+    }
+
+    /// The pass over `titles` against a Nyaa listing each one's pack,
+    /// with every add failing with `error`: the summary, the client,
+    /// the queries Nyaa was sent, and the logs.
+    async fn run_against_failing_client(
+        titles: &[&str],
+        error: &'static str,
+        answers_test: bool,
+    ) -> (
+        UpgradeSummary,
+        Arc<FailingClient>,
+        Vec<String>,
+        sqlx::SqlitePool,
+    ) {
+        let fixture = failing_client_fixture(titles, error, answers_test).await;
+        let (summary, queries) = fixture.run().await;
+        (summary, fixture.client, queries, fixture.db)
     }
 
     /// Whether a Nyaa query asks for episode 2 or 3 by number.
@@ -1285,6 +1423,7 @@ mod tests {
         let (summary, client, queries, _db) = run_against_failing_client(
             &["Retry Show"],
             "qbit add rejected url=magnet:?xt=urn:btih:x: qBit returned 'Fails.'",
+            false,
         )
         .await;
         assert_eq!(
@@ -1303,13 +1442,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_client_ends_the_pass_at_its_first_add() {
-        // Nyaa's client cannot be reached and there is no indexer: no
-        // grab the rest of the pass finds can go anywhere.
+        // Nyaa's client answered the check before searching, then
+        // could not be reached, and there is no indexer: no grab the
+        // rest of the pass finds can go anywhere.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let titles = ["Reach Show", "Other Tale"];
         let (summary, client, queries, db) = run_against_failing_client(
             &titles,
             "qbit login failed: error sending request for url (http://127.0.0.1:9/api/v2/auth/login)",
+            true,
         )
         .await;
         assert_eq!(client.adds.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1345,6 +1486,296 @@ mod tests {
                 "Upgrade search stopped: the download client could not be reached".to_string()
             )]
         );
+        // The series the pass stopped in keeps its turn, and the other
+        // was never reached: the next pass starts with them.
+        let stamped: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM series WHERE upgrade_checked_at IS NOT NULL")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(stamped, 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_unreachable_before_searching_ends_the_pass_with_no_search() {
+        // Round 1 found out at the first add, after the searches for
+        // it (about 500 Nyaa searches and 2.3 MB on the scratch
+        // library). The check asks the client first.
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let fixture = failing_client_fixture(
+            &["Reach Show", "Other Tale"],
+            "qbit login failed: error sending request for url (http://127.0.0.1:9/api/v2/auth/login)",
+            false,
+        )
+        .await;
+        let (summary, _) = fixture.run().await;
+        let requests = fixture.server.received_requests().await.unwrap_or_default();
+        assert!(requests.is_empty(), "{requests:?}");
+        assert_eq!(
+            fixture
+                .client
+                .adds
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(summary.status, "warn");
+        assert_eq!(
+            summary.detail,
+            "Upgrade search stopped: the download client could not be reached when checked \
+             before searching. Checked 0 series, 0 episodes, grabbed 0 upgrades"
+        );
+        let warns: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT level, category, detail FROM logs WHERE message LIKE 'Upgrade search stopped%'",
+        )
+        .fetch_all(&fixture.db)
+        .await
+        .unwrap();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert_eq!(warns[0].0, "warn");
+        assert_eq!(warns[0].1, LogCategory::DownloadClient.as_str());
+        assert!(warns[0].2.contains("error sending request"), "{warns:?}");
+        // Nothing was checked, so nothing is stamped.
+        let stamped: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM series WHERE upgrade_checked_at IS NOT NULL")
+                .fetch_one(&fixture.db)
+                .await
+                .unwrap();
+        assert_eq!(stamped, 0);
+    }
+
+    #[tokio::test]
+    async fn a_pass_starts_with_the_series_the_last_one_did_not_reach() {
+        // The last pass checked Done Show and hit the time limit before
+        // Left Show. Ordered by when they were added, the newest first,
+        // every pass started with Done Show again and never reached
+        // Left Show on a library that needs more than 30 minutes.
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let fixture = failing_client_fixture(
+            &["Done Show", "Left Show", "Skip Show"],
+            "qbit add rejected url=magnet:?xt=urn:btih:x: qBit returned 'Fails.'",
+            true,
+        )
+        .await;
+        for (title, added, checked) in [
+            ("Done Show", "2026-01-03 00:00:00", Some(1_000)),
+            ("Left Show", "2026-01-01 00:00:00", None),
+            ("Skip Show", "2026-01-02 00:00:00", None),
+        ] {
+            sqlx::query("UPDATE series SET added_at = ?, upgrade_checked_at = ? WHERE title = ?")
+                .bind(added)
+                .bind(checked)
+                .bind(title)
+                .execute(&fixture.db)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE series SET allow_upgrades = 0 WHERE title = 'Skip Show'")
+            .execute(&fixture.db)
+            .await
+            .unwrap();
+
+        let (summary, queries) = fixture.run().await;
+        assert_eq!(summary.series_checked, 2, "{}", summary.detail);
+        let first = |t: &str| queries.iter().position(|q| q.contains(t));
+        assert!(
+            first("Left Show").unwrap() < first("Done Show").unwrap(),
+            "{queries:?}"
+        );
+        // Every series' check ended, the skip's too.
+        let stamped: Vec<(String, Option<i64>)> =
+            sqlx::query_as("SELECT title, upgrade_checked_at FROM series ORDER BY title")
+                .fetch_all(&fixture.db)
+                .await
+                .unwrap();
+        let now = crate::services::datetime::now_unix();
+        assert!(
+            stamped
+                .iter()
+                .all(|(_, at)| at.is_some_and(|t| (now - 600..=now).contains(&t))),
+            "{stamped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_series_the_time_limit_cuts_goes_to_the_back_of_the_next_pass() {
+        // main.rs drops a pass at 30 minutes. A series stamped only when
+        // its check ended was never stamped when that check alone took
+        // longer, so every pass started with it and was cut inside it,
+        // and the series after it were never checked again.
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let fixture = failing_client_fixture(
+            &["Long Show", "Next Show"],
+            "qbit add rejected url=magnet:?xt=urn:btih:x: qBit returned 'Fails.'",
+            true,
+        )
+        .await;
+        let mut ids = [0i64; 2];
+        for (slot, (title, added)) in ids.iter_mut().zip([
+            ("Long Show", "2026-01-02 00:00:00"),
+            ("Next Show", "2026-01-01 00:00:00"),
+        ]) {
+            sqlx::query("UPDATE series SET added_at = ? WHERE title = ?")
+                .bind(added)
+                .bind(title)
+                .execute(&fixture.db)
+                .await
+                .unwrap();
+            *slot = sqlx::query_scalar("SELECT id FROM series WHERE title = ?")
+                .bind(title)
+                .fetch_one(&fixture.db)
+                .await
+                .unwrap();
+        }
+        let [long, next] = ids;
+        let order = async || -> Vec<i64> {
+            let rows = series::upgrade_check_order(&fixture.db).await.unwrap();
+            rows.into_iter().map(|(id, _)| id).collect()
+        };
+        assert_eq!(order().await, [long, next]);
+
+        // The limit falls in the wait after Long Show's first add.
+        let first_add = async {
+            while fixture
+                .client
+                .adds
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            (summary, _) = fixture.run() => panic!("the pass was not cut: {}", summary.detail),
+            () = first_add => {}
+        }
+        unsafe {
+            std::env::remove_var("RYOKAN_NYAA_API_BASE");
+        }
+        assert_eq!(order().await, [next, long]);
+    }
+
+    /// An indexer whose grabs go to client `client`, finding nothing.
+    struct PinnedIndexer {
+        client: i64,
+    }
+
+    #[async_trait]
+    impl crate::services::indexers::Indexer for PinnedIndexer {
+        fn id(&self) -> i64 {
+            9
+        }
+        fn name(&self) -> &str {
+            "Pinned"
+        }
+        fn priority(&self) -> i32 {
+            25
+        }
+        fn is_private_tracker(&self) -> bool {
+            false
+        }
+        fn download_client_id(&self) -> Option<i64> {
+            Some(self.client)
+        }
+        async fn caps(&self) -> Result<crate::services::indexers::IndexerCaps, String> {
+            Ok(Default::default())
+        }
+        async fn search(
+            &self,
+            _q: &crate::services::indexers::SearchQuery,
+        ) -> Result<Vec<crate::services::indexers::Release>, String> {
+            Ok(vec![])
+        }
+    }
+
+    /// Client 2 answering, with an indexer whose grabs go to it.
+    async fn add_reachable_indexer_route(state: &crate::AppState) {
+        let pool = state.download_clients.read().await.clone();
+        let mut clients = pool.clients.clone();
+        clients.insert(2, Arc::new(StubClient));
+        *state.download_clients.write().await = Arc::new(crate::DownloadClientPool {
+            clients,
+            default_torrent_id: pool.default_torrent_id,
+            default_usenet_id: pool.default_usenet_id,
+        });
+        *state.indexers.write().await =
+            Arc::new(vec![Arc::new(PinnedIndexer { client: 2 })
+                as Arc<dyn crate::services::indexers::Indexer>]);
+    }
+
+    #[tokio::test]
+    async fn the_check_before_searching_stops_only_when_no_route_answers() {
+        let state = build_test_app_state(in_memory_pool().await, None);
+        let mut clients: HashMap<i64, Arc<dyn DownloadClient>> = HashMap::new();
+        clients.insert(
+            1,
+            Arc::new(FailingClient {
+                error: "qbit login failed: error sending request for url (http://127.0.0.1:9/)",
+                answers_test: false,
+                adds: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        );
+        *state.download_clients.write().await = Arc::new(crate::DownloadClientPool {
+            clients,
+            default_torrent_id: Some(1),
+            default_usenet_id: None,
+        });
+        // Nyaa's client alone: none answers.
+        let routes = grab_routes(&state, true).await;
+        assert_eq!(routes, HashSet::from([1]));
+        assert!(no_route_reachable(
+            &routes,
+            &unreachable_routes(&state, &routes).await
+        ));
+
+        add_reachable_indexer_route(&state).await;
+        let routes = grab_routes(&state, true).await;
+        assert_eq!(routes, HashSet::from([1, 2]));
+        let down = unreachable_routes(&state, &routes).await;
+        assert_eq!(down.keys().copied().collect::<Vec<_>>(), [1]);
+        assert!(!no_route_reachable(&routes, &down));
+        // Nyaa off: the indexer's client is the only route.
+        let routes = grab_routes(&state, false).await;
+        assert_eq!(routes, HashSet::from([2]));
+        assert!(!no_route_reachable(
+            &routes,
+            &unreachable_routes(&state, &routes).await
+        ));
+        // No route at all is not a client that could not be reached.
+        assert!(!no_route_reachable(&HashSet::new(), &HashMap::new()));
+    }
+
+    #[tokio::test]
+    async fn a_pass_with_one_reachable_route_still_searches() {
+        // Nyaa's client did not answer the check; the indexer's did.
+        // Nyaa is still searched (its finds are not sent to the client
+        // that could not be reached), and the pass is not stopped.
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let fixture = failing_client_fixture(
+            &["Reach Show"],
+            "qbit login failed: error sending request for url (http://127.0.0.1:9/api/v2/auth/login)",
+            false,
+        )
+        .await;
+        add_reachable_indexer_route(&fixture.state).await;
+        let (summary, queries) = fixture.run().await;
+        assert!(!queries.is_empty());
+        assert_eq!(
+            fixture
+                .client
+                .adds
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(summary.status, "ok", "{}", summary.detail);
+        assert_eq!(summary.series_checked, 1);
+        let warns: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM logs WHERE level = 'warn' \
+             AND message LIKE 'Upgrade search: a download client could not be reached%'",
+        )
+        .fetch_one(&fixture.db)
+        .await
+        .unwrap();
+        assert_eq!(warns, 1);
     }
 
     #[test]
@@ -1363,6 +1794,8 @@ mod tests {
             "SAB request failed: error sending request",
             "SAB add returned HTTP 403 Forbidden: API Key Incorrect",
             "SAB rejected addurl: API key missing or invalid. Use the full API Key",
+            "SAB API key missing or invalid: API Key Incorrect. Set the API Key field on the SABnzbd download-client row.",
+            "qBittorrent returned HTTP 502 Bad Gateway",
         ] {
             assert!(client_unreachable(err), "{err}");
         }
