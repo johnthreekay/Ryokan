@@ -1636,9 +1636,11 @@ async fn main() {
         .with_state(state.clone());
 
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8978".to_string());
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .expect("Failed to bind");
+    let listener = no_delay(
+        tokio::net::TcpListener::bind(&addr)
+            .await
+            .expect("Failed to bind"),
+    );
 
     tracing::info!("Ryokan listening on {}", addr);
 
@@ -2953,6 +2955,23 @@ async fn main() {
 /// How long requests in flight get to finish once a stop is asked for.
 const HTTP_DRAIN: Duration = Duration::from_secs(5);
 
+/// The listener with TCP_NODELAY set on every accepted connection.
+/// Without it a body written after its headers (every `/static` file)
+/// waited for the browser's delayed ACK, about 40 ms per file on a
+/// reused connection. The concrete type, not `impl Listener`, keeps
+/// `ConnectInfo<SocketAddr>` (the login throttle's peer IP) working.
+fn no_delay(
+    listener: tokio::net::TcpListener,
+) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
+    use axum::serve::ListenerExt;
+    fn set(tcp: &mut tokio::net::TcpStream) {
+        if let Err(e) = tcp.set_nodelay(true) {
+            tracing::trace!("TCP_NODELAY: {e}");
+        }
+    }
+    listener.tap_io(set as fn(&mut tokio::net::TcpStream))
+}
+
 /// SIGTERM and SIGINT, as streams. Having a handler at all is what lets
 /// either signal reach Ryokan when it is a container's first process:
 /// Linux does not deliver a signal to PID 1 that it has no handler for,
@@ -3056,6 +3075,20 @@ async fn shutdown_gently(db: &sqlx::SqlitePool) -> ! {
     }
     tracing::info!("Ryokan stopped");
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod no_delay_tests {
+    #[tokio::test]
+    async fn accepted_connections_have_tcp_nodelay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut listener = super::no_delay(listener);
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (stream, peer) = axum::serve::Listener::accept(&mut listener).await;
+        assert!(peer.ip().is_loopback());
+        assert!(stream.nodelay().unwrap());
+    }
 }
 
 #[cfg(test)]
