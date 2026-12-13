@@ -513,7 +513,9 @@
                            page's elements. The buttons in a row have no
                            `type` (the table is in no form) and no
                            `aria-label` that would repeat the title, which
-                           names a button with no content. No onclick
+                           names a button with no content (a search keeps
+                           the auto search's as its label before it
+                           rewrites the title). No onclick
                            either: one listener in
                            series_episode_actions.js takes their clicks,
                            and the override's prefill is its `data-class`

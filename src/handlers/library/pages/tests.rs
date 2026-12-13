@@ -1351,7 +1351,10 @@ async fn episode_rows_hold_no_whitespace_between_tags() {
 /// keeps no copy of the file's name, size or presence (the dialog
 /// reads the row's cells). The title is the button's own
 /// text, a cell with no tag says Missing or Unaired in its own text,
-/// and a row with no file has an empty File name cell.
+/// and a row with no file has an empty File name cell. The two search
+/// buttons are named by their titles, which name the episode; the
+/// script keeps the auto search's as its label before a search
+/// rewrites the title (tests/browser/series-rows.spec.js).
 #[tokio::test]
 async fn episode_rows_carry_no_redundant_attributes_or_elements() {
     let db = crate::test_support::in_memory_pool().await;
@@ -1420,6 +1423,12 @@ async fn episode_rows_carry_no_redundant_attributes_or_elements() {
         assert!(!rows.contains(gone), "{gone} in the rows: {rows}");
     }
     assert!(rows.contains("aria-label=\"Monitor episode 2\" title=\""));
+    assert!(rows.contains(
+        "<button class=\"icon-btn btn-episode-search\" title=\"Auto search episode 2\"></button>"
+    ));
+    assert!(rows.contains(
+        "<button class=\"icon-btn btn-episode-isearch\" title=\"Interactive search episode 2\"></button>"
+    ));
     assert!(rows.contains("<button class=\"ep-title-btn\">Title 2</button>"));
     assert!(
         rows.contains(

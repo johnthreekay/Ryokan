@@ -297,6 +297,10 @@ var EPISODE_BTN_REVERT_ERROR_MS = 4000;
 
 function setEpisodeButtonState(btn, state, title) {
     if (!btn) return;
+    // series.html names the button by its title alone (no aria-label in
+    // the row). The states below rewrite the title, so the first one
+    // keeps that name as the label, as the row used to carry it.
+    if (!btn.hasAttribute('aria-label') && btn.title) btn.setAttribute('aria-label', btn.title);
     // Cancel any pending auto-revert from a prior terminal state —
     // the new state takes over the button, and a leftover revert
     // would otherwise stomp it mid-display (e.g. user grabbed,

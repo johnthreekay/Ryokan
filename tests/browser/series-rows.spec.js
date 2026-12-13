@@ -341,10 +341,15 @@ test('row_buttons_act_through_one_listener', async ({ app, page }) => {
   await page.route('**/interactive-search/**', (route) =>
     route.fulfill({ status: 200, contentType: 'text/html', body: '<p id="isearch-stub">No results</p>' }),
   );
+  // The auto search button keeps its name while its title shows the
+  // search's outcome: the row names it by the title alone.
+  const autoButton = row(page, 3).locator('.btn-episode-search');
+  await expect(autoButton).toHaveAccessibleName('Auto search episode 3');
   const auto = page.waitForRequest((r) => r.url().includes('/auto-search/'));
-  await row(page, 3).locator('.btn-episode-search').click();
+  await autoButton.click();
   expect(new URL((await auto).url()).pathname).toMatch(/\/auto-search\/3$/);
-  await expect(row(page, 3).locator('.btn-episode-search')).toHaveAttribute('title', 'No matching release found');
+  await expect(autoButton).toHaveAttribute('title', 'No matching release found');
+  await expect(autoButton).toHaveAccessibleName('Auto search episode 3');
   const interactive = page.waitForRequest((r) => r.url().includes('/interactive-search/'));
   await row(page, 4).locator('.btn-episode-isearch').click();
   expect(new URL((await interactive).url()).pathname).toMatch(/\/interactive-search\/4$/);
