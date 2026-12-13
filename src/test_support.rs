@@ -592,9 +592,7 @@ window.addEventListener('DOMContentLoaded', function () {
 <table class="episode-table">
     <tbody>
         <tr class="ep-row-have" data-test-id="row-5">
-            <td class="ep-col-status">
-                <span class="ep-status-icon ep-have">on disk</span>
-            </td>
+            <td class="ep-col-status ep-status-icon ep-have" title="On disk"></td>
             <td class="ep-col-num">5</td>
             <td class="ep-col-quality">
                 <span class="tag tag-quality">WEB-1080p</span>

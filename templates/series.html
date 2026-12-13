@@ -366,8 +366,8 @@
                 {#- No whitespace between the rows' tags (the `-` markers):
                     the indentation, repeated over One Piece's 1,180 rows,
                     was a third of its page and some 25,000 text nodes. A
-                    space stays where it shows: between the action buttons
-                    and before the review tag. -#}
+                    space stays where it shows: before the review tag. The
+                    action buttons are spaced by their margin. -#}
                 {%- for ep in episodes -%}
                 {#- `downloaded` is true when the file is either in the
                    media_root library (on_disk) OR Ryokan has marked the
@@ -402,20 +402,21 @@
                         {%- endif -%}
                     </td>
                     {#- -#}
-                    <td class="ep-col-status">
-                        {%- if ep.on_disk -%}
-                        <span class="ep-status-icon ep-have" title="On disk"></span>
-                        {%- else if ep.downloaded -%}
-                        <span class="ep-status-icon ep-have" title="Downloaded, not imported"></span>
-                        {%- else if ep.unaired -%}
-                        {#- Clock icon, neutral color: nothing is wrong,
-                           the episode just hasn't aired yet. Red X is
-                           reserved for aired-but-absent (actionable). -#}
-                        <span class="ep-status-icon ep-unaired" title="Unaired"></span>
-                        {%- else -%}
-                        <span class="ep-status-icon ep-missing" title="Missing"></span>
-                        {%- endif -%}
-                    </td>
+                    {#- The cell draws the status icon itself (a mask on its
+                       `::before`, pages/series.css), with no span inside.
+                       Unaired is a clock in a neutral color: nothing is
+                       wrong, the episode just hasn't aired yet. The red X
+                       is for aired-but-absent (actionable). `setStatusCell`
+                       (series.js) writes the same. -#}
+                    {%- if ep.on_disk -%}
+                    <td class="ep-col-status ep-status-icon ep-have" title="On disk"></td>
+                    {%- else if ep.downloaded -%}
+                    <td class="ep-col-status ep-status-icon ep-have" title="Downloaded, not imported"></td>
+                    {%- else if ep.unaired -%}
+                    <td class="ep-col-status ep-status-icon ep-unaired" title="Unaired"></td>
+                    {%- else -%}
+                    <td class="ep-col-status ep-status-icon ep-missing" title="Missing"></td>
+                    {%- endif -%}
                     {#- -#}
                     <td class="ep-col-num">{{ ep.number }}</td>
                     {#- -#}
@@ -423,8 +424,10 @@
                         {%- if !ep.title.is_empty() -%}
                         {#- The title is the button's own text (no span of its
                            own): the dialog reads the file name, the size and
-                           whether the file is there from the row's cells. -#}
-                        <button class="ep-title-btn" onclick="showEpisodeDetail({{ ep.number }}, this)">
+                           whether the file is there from the row's cells.
+                           No row button has an onclick: one listener in
+                           series_episode_actions.js takes their clicks. -#}
+                        <button class="ep-title-btn">
                             {%- let picked = crate::services::library_link::pick_title(title_language.as_str(), ep.title_english.as_str(), ep.title_romaji.as_str(), ep.title_native.as_str()) -%}
                             {%- if !picked.is_empty() %}{{ picked }}{% else %}{{ ep.title }}{% endif -%}
                         </button>
@@ -451,7 +454,7 @@
                            `source="series"` placeholders). Always
                            rendering as a button avoids that whole class
                            of dead-click bug. -#}
-                        <button class="ep-title-btn ep-title-none" onclick="showEpisodeDetail({{ ep.number }}, this)">
+                        <button class="ep-title-btn ep-title-none">
                             {#- -#}
                             <span class="ep-missing-text">Episode {{ ep.number }}</span>
                             {#- -#}
@@ -510,12 +513,18 @@
                            page's elements. The buttons in a row have no
                            `type` (the table is in no form) and no
                            `aria-label` that would repeat the title, which
-                           names a button with no content. -#}
-                        <button class="icon-btn btn-episode-search" onclick="autoSearchEpisode({{ ep.number }}, this)" title="Auto search episode {{ ep.number }}"></button>
-                        {{- " " -}}
-                        <button class="icon-btn btn-episode-isearch" onclick="openInteractiveSearch({{ ep.number }}, this)" title="Interactive search episode {{ ep.number }}"></button>
-                        {{- " " -}}
-                        <button class="icon-btn btn-episode-override{% if ep.manual_override %} is-manual-override{% endif %}" onclick="openManualOverride({{ ep.number }}, '{{ ep.class_source }}', '{{ ep.class_resolution }}', {{ ep.class_is_remux }}, {{ ep.class_is_bdmv }}, '{{ ep.class_web_kind }}')" title="{% if ep.manual_override %}Edit pinned tag{% else %}Override tag{% endif %}" aria-label="{% if ep.manual_override %}Edit pinned source/resolution tag for episode {{ ep.number }}{% else %}Override source/resolution tag for episode {{ ep.number }}{% endif %}"></button>
+                           names a button with no content. No onclick
+                           either: one listener in
+                           series_episode_actions.js takes their clicks,
+                           and the override's prefill is its `data-class`
+                           (source|resolution|remux|bdmv|web kind, absent
+                           with no tag). Their margin spaces them, not a
+                           space between them. -#}
+                        <button class="icon-btn btn-episode-search" title="Auto search episode {{ ep.number }}"></button>
+                        {#- -#}
+                        <button class="icon-btn btn-episode-isearch" title="Interactive search episode {{ ep.number }}"></button>
+                        {#- -#}
+                        <button class="icon-btn btn-episode-override{% if ep.manual_override %} is-manual-override{% endif %}"{% if !ep.class_source.is_empty() %} data-class="{{ ep.class_source }}|{{ ep.class_resolution }}|{{ ep.class_is_remux }}|{{ ep.class_is_bdmv }}|{{ ep.class_web_kind }}"{% endif %} title="{% if ep.manual_override %}Edit pinned tag{% else %}Override tag{% endif %}" aria-label="{% if ep.manual_override %}Edit pinned source/resolution tag for episode {{ ep.number }}{% else %}Override source/resolution tag for episode {{ ep.number }}{% endif %}"></button>
                         {%- else -%}
                         <span class="ep-action-placeholder">—</span>
                         {%- endif -%}

@@ -110,7 +110,7 @@ test('ryokan_episode_deleted_event_flips_row_to_missing_state', async ({ page })
     `
     const row = document.querySelector('[data-test-id="row-5"]');
     return [
-        !!row.querySelector('.ep-col-status .ep-status-icon.ep-missing'),
+        !!row.querySelector('.ep-col-status.ep-status-icon.ep-missing'),
         row.querySelector('.ep-col-quality').textContent.trim(),
         (window.__ryokanFixtureErrors || []).join(' | '),
     ];

@@ -69,6 +69,37 @@ if (!window.__ryokanMonitorClick) {
     });
 }
 
+// The row's other buttons (the title, auto search, interactive search
+// and the tag override) carry no onclick either: on One Piece the four
+// handlers were 214 KB of the page. This listener reads the episode
+// number off the row, as the bookmark's does, and the override's
+// prefill off its `data-class` (source|resolution|remux|bdmv|web kind;
+// absent with no tag, which prefills as an empty classification). A
+// key that presses a button sends it a click too. Bound once per
+// document, for the same reason.
+if (!window.__ryokanEpisodeRowClick) {
+    window.__ryokanEpisodeRowClick = true;
+    document.addEventListener('click', function (ev) {
+        const btn = ev.target instanceof Element
+            ? ev.target.closest('.episode-table .ep-title-btn, .episode-table .btn-episode-search, .episode-table .btn-episode-isearch, .episode-table .btn-episode-override')
+            : null;
+        if (!btn || btn.disabled) return;
+        const numCell = btn.closest('tr') && btn.closest('tr').querySelector('.ep-col-num');
+        const epNum = numCell ? parseInt(numCell.textContent, 10) : NaN;
+        if (isNaN(epNum)) return;
+        if (btn.classList.contains('ep-title-btn')) {
+            showEpisodeDetail(epNum, btn);
+        } else if (btn.classList.contains('btn-episode-search')) {
+            autoSearchEpisode(epNum, btn);
+        } else if (btn.classList.contains('btn-episode-isearch')) {
+            openInteractiveSearch(epNum, btn);
+        } else {
+            const c = (btn.dataset.class || '').split('|');
+            openManualOverride(epNum, c[0] || '', c[1] || '', c[2] === 'true', c[3] === 'true', c[4] || '');
+        }
+    });
+}
+
 // Which mode the Episode monitoring menu shows as chosen. The menu
 // (`#monitor-mode`) keeps the value in `data-value`, and its rows carry
 // `data-monitor-mode`.

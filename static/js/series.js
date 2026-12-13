@@ -43,10 +43,7 @@ function updateEpisodeRow(epNum, state, group) {
             // server-side and kept fresh by syncEpisodeDataset).
             var wasUnaired = row.dataset.unaired === 'true';
             row.classList.add(wasUnaired ? 'ep-row-unaired' : 'ep-row-missing');
-            const statusCell = row.querySelector('.ep-col-status');
-            if (statusCell) {
-                statusCell.innerHTML = wasUnaired ? STATUS_ICON_UNAIRED : STATUS_ICON_MISSING;
-            }
+            setStatusCell(row.querySelector('.ep-col-status'), wasUnaired ? 'unaired' : 'missing');
             const qualityCell = row.querySelector('.ep-col-quality');
             if (qualityCell) {
                 setQualityLabel(qualityCell, wasUnaired, '');
@@ -330,18 +327,22 @@ var dlPoll = (window.__ryokanSeriesDlPoll = window.__ryokanSeriesDlPoll || {
     lastByHash: {},
 });
 
-// Status-column and progress markup the live row updates write; the
-// same markup series.html renders on page load. 65b545e dropped these
-// while keeping their uses, so every in-place update (an import
-// landing, a grab starting, a file deleted) threw a ReferenceError and
-// left the row on "Importing…". tests/js_constants_audit.rs now fails
-// on an all-caps name used here but defined nowhere.
-// The status cell's icon as series.html renders it: the class picks a
-// mask in pages/series.css, so the span is empty.
-var STATUS_ICON_HAVE = '<span class="ep-status-icon ep-have" title="On disk"></span>';
-var STATUS_ICON_DOWNLOADED = '<span class="ep-status-icon ep-have" title="Downloaded, not imported"></span>';
-var STATUS_ICON_MISSING = '<span class="ep-status-icon ep-missing" title="Missing"></span>';
-var STATUS_ICON_UNAIRED = '<span class="ep-status-icon ep-unaired" title="Unaired"></span>';
+// Status and progress markup the live row updates write; the same
+// markup series.html renders on page load. 65b545e dropped these while
+// keeping their uses, so every in-place update (an import landing, a
+// grab starting, a file deleted) threw a ReferenceError and left the
+// row on "Importing…". tests/js_constants_audit.rs now fails on an
+// all-caps name used here but defined nowhere.
+// The status cell draws its icon itself, as series.html renders it: a
+// state class picks the mask and the color in pages/series.css, and
+// the cell's title names the state. Each state: its class and title.
+var EP_STATUS = {
+    have: ['ep-have', 'On disk'],
+    downloaded: ['ep-have', 'Downloaded, not imported'],
+    missing: ['ep-missing', 'Missing'],
+    unaired: ['ep-unaired', 'Unaired'],
+};
+var EP_STATUS_CLASSES = ['ep-have', 'ep-missing', 'ep-unaired'];
 var DL_PROGRESS_HTML_ZERO = '<div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:0%"></div></div><span class="dl-progress-text">0.0%</span></div>';
 var REVIEW_TAG_HTML = ' <span class="tag tag-needs-review" title="Low-confidence tag">⚠ review</span>';
 
@@ -379,8 +380,13 @@ function setRowState(row, state) {
     for (const cls of EP_ROW_STATES) row.classList.toggle(cls, cls === state);
 }
 
-function setCellHtml(cell, html) {
-    if (cell && cell.innerHTML !== html) cell.innerHTML = html;
+// The status cell in one of the `EP_STATUS` states. Like `setRowState`,
+// a class or a title already as asked is not written again.
+function setStatusCell(cell, state) {
+    if (!cell) return;
+    const [cls, title] = EP_STATUS[state];
+    for (const c of EP_STATUS_CLASSES) cell.classList.toggle(c, c === cls);
+    if (cell.getAttribute('title') !== title) cell.setAttribute('title', title);
 }
 
 // What the download client says about an item, in the words the
@@ -480,6 +486,25 @@ function syncEpisodeDataset(row, ep) {
         const fileCell = row.querySelector('.ep-col-file');
         if (fileCell) syncFileCell(fileCell, ep.filename);
     }
+    // The override button's prefill, `data-class` as series.html renders
+    // it (absent with no tag), and its pinned mark, which an import or
+    // a classify pass can change.
+    const override = row.querySelector('.btn-episode-override');
+    if (override && typeof ep.class_source === 'string') {
+        const cls = ep.class_source
+            ? [ep.class_source, ep.class_resolution, ep.class_is_remux, ep.class_is_bdmv, ep.class_web_kind].join('|')
+            : null;
+        if (override.getAttribute('data-class') !== cls) {
+            if (cls === null) override.removeAttribute('data-class');
+            else override.setAttribute('data-class', cls);
+        }
+        const pinned = !!ep.manual_override;
+        if (override.classList.contains('is-manual-override') !== pinned) {
+            override.classList.toggle('is-manual-override', pinned);
+            override.title = pinned ? 'Edit pinned tag' : 'Override tag';
+            override.setAttribute('aria-label', (pinned ? 'Edit pinned' : 'Override') + ' source/resolution tag for episode ' + ep.number);
+        }
+    }
 }
 
 // The File name cell as series.html renders it: the name in a block
@@ -551,11 +576,11 @@ function patchEpisodeRows(episodes, force) {
         const review = ep.needs_review && !ep.manual_override ? REVIEW_TAG_HTML : '';
 
         // Each write below skips a class or a cell that already holds
-        // what it would write (`setRowState`, `setCellHtml`,
+        // what it would write (`setRowState`, `setStatusCell`,
         // `setQualityHtml`, `setQualityLabel`).
         if (ep.on_disk) {
             setRowState(row, 'ep-row-have');
-            setCellHtml(statusCell, STATUS_ICON_HAVE);
+            setStatusCell(statusCell, 'have');
             const quality = ep.quality || 'UNKNOWN';
             setQualityHtml(qualityCell, `<span class="tag tag-quality">${escCellText(quality)}</span>` + review);
             delete qualityCell.dataset.originalHtml;
@@ -580,14 +605,14 @@ function patchEpisodeRows(episodes, force) {
             // completed row falls through to the missing fallback below
             // and flashes back to "Missing" mid-poll.
             setRowState(row, 'ep-row-have');
-            setCellHtml(statusCell, STATUS_ICON_DOWNLOADED);
+            setStatusCell(statusCell, 'downloaded');
             setQualityHtml(qualityCell, `<span class="tag tag-quality">${escCellText(ep.quality || 'UNKNOWN')}</span>` + review);
             delete qualityCell.dataset.originalHtml;
         } else if (ep.quality_state === 'failed') {
             // Failed stays red even on an unaired episode — a grab
             // existed for it, so there's something to act on.
             setRowState(row, 'ep-row-missing');
-            setCellHtml(statusCell, STATUS_ICON_MISSING);
+            setStatusCell(statusCell, 'missing');
             setQualityHtml(qualityCell, `<span class="tag tag-quality-failed">${escCellText(ep.quality || '')} ✗</span>` + review);
             delete qualityCell.dataset.originalHtml;
         } else {
@@ -605,7 +630,7 @@ function patchEpisodeRows(episodes, force) {
             // neutral state for episodes that haven't aired yet, red
             // Missing for aired-but-absent.
             setRowState(row, ep.unaired ? 'ep-row-unaired' : 'ep-row-missing');
-            setCellHtml(statusCell, ep.unaired ? STATUS_ICON_UNAIRED : STATUS_ICON_MISSING);
+            setStatusCell(statusCell, ep.unaired ? 'unaired' : 'missing');
             setQualityLabel(qualityCell, !!ep.unaired, review);
             delete qualityCell.dataset.originalHtml;
         }

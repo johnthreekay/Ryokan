@@ -693,12 +693,12 @@ fn series_template_title_cell_is_always_clickable() {
     // button. The grab-history modal renders fine on empty data
     // (the JS at series.js:145 covers the missing bits).
     let template = include_str!("../../../../templates/series.html");
-    // Pin: the title-less span lives inside the click handler row of
-    // the title-cell button. The open tag ends on its `onclick`, so the
-    // very next line (after the comment that trims the whitespace
-    // between them) being our span proves the span is wrapped by a
-    // button.
-    let inside_button = "<button class=\"ep-title-btn ep-title-none\" onclick=\"showEpisodeDetail({{ ep.number }}, this)\">\n                            {#- -#}\n                            <span class=\"ep-missing-text\">Episode {{ ep.number }}</span>";
+    // Pin: the title-less span lives inside the title-cell button,
+    // whose clicks the row listener in series_episode_actions.js takes.
+    // The very next line after its open tag (after the comment that
+    // trims the whitespace between them) being our span proves the span
+    // is wrapped by a button.
+    let inside_button = "<button class=\"ep-title-btn ep-title-none\">\n                            {#- -#}\n                            <span class=\"ep-missing-text\">Episode {{ ep.number }}</span>";
     assert!(
         template.contains(inside_button),
         "series.html must keep the title-less row's `<span class=\"ep-missing-text\">Episode N</span>` immediately inside an `ep-title-btn` button so the row is clickable for grab history"
@@ -1176,7 +1176,7 @@ async fn episode_rows_and_cards_carry_one_title_in_the_saved_language() {
         )
         .await
         .0;
-        let rows = texts_after(&page, ", this)\">", "</button>");
+        let rows = texts_after(&page, "<button class=\"ep-title-btn\">", "</button>");
         // Newest episode first, as the table lists them.
         assert_eq!(rows, vec!["Stored 2", want_ep], "{lang}: episode rows");
 
@@ -1221,7 +1221,7 @@ async fn episode_rows_hold_no_svg() {
     assert_eq!(rows.matches("<tr ").count(), 3, "one row an episode");
     for hook in [
         "class=\"ep-mon-btn",
-        "class=\"ep-status-icon",
+        "ep-status-icon ep-",
         "btn-episode-search",
         "btn-episode-isearch",
         "btn-episode-override",
@@ -1237,9 +1237,10 @@ async fn episode_rows_hold_no_svg() {
 
 /// The episode rows carry no whitespace between their tags: the
 /// template's indentation, repeated over One Piece's 1,180 rows, was a
-/// third of the page and some 25,000 text nodes. The space that shows,
-/// between the three action buttons and before a review label, stays.
-/// A synopsis surely longer than its four lines draws its More button
+/// third of the page and some 25,000 text nodes. The space that shows
+/// before a review label stays; the three action buttons are spaced by
+/// their margin (pages/series.css), with no space between them. A
+/// synopsis surely longer than its four lines draws its More button
 /// shown.
 #[tokio::test]
 async fn episode_rows_hold_no_whitespace_between_tags() {
@@ -1262,7 +1263,8 @@ async fn episode_rows_hold_no_whitespace_between_tags() {
     };
     // Episode 3 has no title, so its row takes the fallback branch;
     // episode 2 is downloading (the progress bar) and episode 1's grab
-    // failed with a tag to review (two labels, a space between them).
+    // failed with a tag to review (two labels, a space between them)
+    // and a classification (the override button's prefill).
     crate::models::local_metadata::replace_episode_metadata(
         &db,
         series_id,
@@ -1271,8 +1273,8 @@ async fn episode_rows_hold_no_whitespace_between_tags() {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state, needs_review) \
-         VALUES (?, 1, 'BD 1080p', 'failed', 1), (?, 2, 'WEB 1080p', 'grabbed', 0)",
+        "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state, needs_review, source, resolution, is_remux) \
+         VALUES (?, 1, 'BD 1080p', 'failed', 1, 'BluRay', '1080p', 1), (?, 2, 'WEB 1080p', 'grabbed', 0, '', '', 0)",
     )
     .bind(series_id)
     .bind(series_id)
@@ -1308,16 +1310,27 @@ async fn episode_rows_hold_no_whitespace_between_tags() {
         "whitespace between tags: {gaps:?}"
     );
     assert_eq!(
-        rows.matches("</button> <button class=\"icon-btn").count(),
+        rows.matches("</button><button class=\"icon-btn").count(),
         6,
-        "one space between each row's three action buttons"
+        "no space between a row's three action buttons"
     );
     assert!(
         rows.contains("BD 1080p ✗</span> <span class=\"tag tag-needs-review\""),
         "one space between a row's two labels"
     );
-    assert_eq!(gaps.len(), 7, "no other space between tags");
-    assert!(rows.contains("onclick=\"showEpisodeDetail(1, this)\">First Title</button>"));
+    assert_eq!(gaps.len(), 1, "no other space between tags");
+    assert!(rows.contains("<button class=\"ep-title-btn\">First Title</button>"));
+    assert!(
+        rows.contains(
+            "btn-episode-override\" data-class=\"BluRay|1080p|true|false|\" title=\"Override tag\""
+        ),
+        "a classified episode's override button carries its prefill: {rows}"
+    );
+    assert_eq!(
+        rows.matches("data-class=").count(),
+        1,
+        "an unclassified one none"
+    );
     assert!(rows.contains("<span class=\"ep-missing-text\">Episode 3</span>"));
     assert!(rows.contains(
         "data-original-html=\"<span class='tag tag-quality-grabbed'>WEB 1080p</span>\"><div class=\"dl-progress-wrap\">"
@@ -1331,10 +1344,12 @@ async fn episode_rows_hold_no_whitespace_between_tags() {
 /// An episode row carries no attribute a script or the browser can do
 /// without: the bookmark has no hx-* attributes (one listener in
 /// series_episode_actions.js posts its clicks; htmx set up each of One
-/// Piece's 1,180 bookmarks on its own), no button has `type` (the table
-/// is in no form) or an `aria-label` that repeats its title, and the
-/// title button keeps no copy of the file's name, size or presence
-/// (the dialog reads the row's cells). The title is the button's own
+/// Piece's 1,180 bookmarks on its own), no button has an onclick (one
+/// listener takes the row's clicks), the status cell draws its icon
+/// with no span inside, no button has `type` (the table is in no form)
+/// or an `aria-label` that repeats its title, and the title button
+/// keeps no copy of the file's name, size or presence (the dialog
+/// reads the row's cells). The title is the button's own
 /// text, a cell with no tag says Missing or Unaired in its own text,
 /// and a row with no file has an empty File name cell.
 #[tokio::test]
@@ -1387,6 +1402,9 @@ async fn episode_rows_carry_no_redundant_attributes_or_elements() {
     );
     for gone in [
         "hx-",
+        "onclick",
+        "<span class=\"ep-status-icon",
+        "data-class",
         "type=\"button\"",
         "data-filename",
         "data-size",
@@ -1402,7 +1420,17 @@ async fn episode_rows_carry_no_redundant_attributes_or_elements() {
         assert!(!rows.contains(gone), "{gone} in the rows: {rows}");
     }
     assert!(rows.contains("aria-label=\"Monitor episode 2\" title=\""));
-    assert!(rows.contains("onclick=\"showEpisodeDetail(2, this)\">Title 2</button>"));
+    assert!(rows.contains("<button class=\"ep-title-btn\">Title 2</button>"));
+    assert!(
+        rows.contains(
+            "<td class=\"ep-col-status ep-status-icon ep-missing\" title=\"Missing\"></td>"
+        )
+    );
+    assert!(
+        rows.contains(
+            "<td class=\"ep-col-status ep-status-icon ep-unaired\" title=\"Unaired\"></td>"
+        )
+    );
     assert!(rows.contains("<td class=\"ep-col-file\"></td>"));
     assert!(rows.contains("<td class=\"ep-col-quality ep-q-missing\">Missing</td>"));
     assert!(rows.contains("<td class=\"ep-col-quality ep-q-unaired\">Unaired</td>"));

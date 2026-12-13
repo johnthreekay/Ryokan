@@ -646,7 +646,10 @@ html:not([data-ep-hide]) .ep-col-size {
     user-select: none;
 }
 
-.ep-status-icon { display: flex; align-items: center; justify-content: center; }
+/* The status cell draws its icon itself, on its own `::before`: a
+   block centered in the cell (a flex item, centered the same, in the
+   phone layout). */
+.ep-col-status.ep-status-icon::before { display: block; margin: 0 auto; }
 
 /* The episode row's icons are masks from the `--icon-*` tokens in
    base.css, drawn in the element's own color: a row holds no SVG, which
@@ -747,12 +750,14 @@ html:not([data-ep-hide]) .ep-col-size {
 
 .ep-have { color: var(--green); }
 
-.ep-missing { color: var(--red); opacity: 0.5; }
+/* Dimmed by the color's alpha, not `opacity`, which gave each icon a
+   layer of its own to blend. */
+.ep-missing { color: color-mix(in srgb, var(--red) 50%, transparent); }
 
 /* Unaired (no file, air date in the future or unknown on a still-
    airing series): deliberately neutral. Red is reserved for
    aired-but-absent episodes, where "go grab it" is a real action. */
-.ep-unaired { color: var(--text-dim); opacity: 0.5; }
+.ep-unaired { color: color-mix(in srgb, var(--text-dim) 50%, transparent); }
 
 .ep-row-have .ep-col-num { color: var(--text); }
 
@@ -777,13 +782,11 @@ html:not([data-ep-hide]) .ep-col-size {
 }
 
 .episode-table td.ep-q-missing {
-    color: var(--red);
-    opacity: 0.6;
+    color: color-mix(in srgb, var(--red) 60%, transparent);
 }
 
 .episode-table td.ep-q-unaired {
-    color: var(--text-dim);
-    opacity: 0.8;
+    color: color-mix(in srgb, var(--text-dim) 80%, transparent);
 }
 
 @media (max-width: 640px) {
@@ -1248,13 +1251,12 @@ html:not([data-ep-hide]) .ep-col-size {
 }
 
 .ep-mon-btn.ep-mon-no {
-    opacity: 0.6;
+    color: color-mix(in srgb, var(--text-dim) 60%, transparent);
 }
 
 .ep-mon-btn:hover:not(:disabled) {
     color: var(--accent);
     background: color-mix(in srgb, var(--accent) 12%, transparent);
-    opacity: 1;
 }
 
 .ep-mon-btn:disabled {
@@ -1344,10 +1346,19 @@ html:not([data-ep-hide]) .ep-col-size {
 }
 
 /* The gap after the two search buttons, at every width (it was an
-   inline style, which the phone rule's `margin: 0` did not reach). */
+   inline style, which the phone rule's `margin: 0` did not reach).
+   Wider, the 3px of a space between the buttons is in it too: the
+   template writes none (a phone's cell is flex, where it never showed). */
 .episode-table .ep-col-actions .btn-episode-search,
 .episode-table .ep-col-actions .btn-episode-isearch {
     margin-right: 4px;
+}
+
+@media (min-width: 641px) {
+    .episode-table .ep-col-actions .btn-episode-search,
+    .episode-table .ep-col-actions .btn-episode-isearch {
+        margin-right: 7px;
+    }
 }
 
 .tag-quality-failed {
