@@ -115,26 +115,54 @@ pub async fn classify_description(
                 );
                 return Vec::new();
             };
-            let fetched = match fetch_description(&page).await {
-                Ok(text) => text,
-                Err(err) => {
-                    // The page built from the link's id, not the link,
-                    // whose query string is the result's own.
-                    tracing::warn!(
-                        target: "ryokan::classify",
-                        url = %page,
-                        error = %err,
-                        "Nyaa description fetch failed"
-                    );
-                    return Vec::new();
-                }
+            let Some(fetched) =
+                fetch_and_cache(db, info_hash, &page, crate::services::nyaa::cooling_down()).await
+            else {
+                return Vec::new();
             };
-            nyaa_description_cache::upsert(db, info_hash, &fetched).await;
             fetched
         }
     };
 
     scan_description_for_signals(&description_text)
+}
+
+/// Fetch the listing `page` and cache its description under
+/// `info_hash`. `None`, with nothing cached, when Nyaa is cooling down
+/// after a throttle (`cooling`, [`crate::services::nyaa::cooling_down`])
+/// or the fetch failed: a throttle or error page used to be cached as a
+/// blank description for 90 days.
+async fn fetch_and_cache(
+    db: &SqlitePool,
+    info_hash: &str,
+    page: &str,
+    cooling: Option<String>,
+) -> Option<String> {
+    if let Some(reason) = cooling {
+        tracing::debug!(
+            target: "ryokan::classify",
+            reason = %reason,
+            "skipping Nyaa description fetch"
+        );
+        return None;
+    }
+    match fetch_description(page).await {
+        Ok(text) => {
+            nyaa_description_cache::upsert(db, info_hash, &text).await;
+            Some(text)
+        }
+        Err(err) => {
+            // The page built from the link's id, not the link,
+            // whose query string is the result's own.
+            tracing::warn!(
+                target: "ryokan::classify",
+                url = %page,
+                error = %err,
+                "Nyaa description fetch failed"
+            );
+            None
+        }
+    }
 }
 
 /// The Nyaa listing page to read for `link`; see
@@ -159,7 +187,9 @@ fn nyaa_view_url_on(base: &str, link: &str) -> Option<String> {
 
 /// Fetch `view_url`, parse the response as HTML, and return the plain-text
 /// rendering of the `#torrent-description` block. All live fetches pass
-/// through the global rate limiter.
+/// through the global rate limiter. A 404 or 410 (the torrent is gone)
+/// is an empty description; any other non-2xx answer, or a page with no
+/// description block (a challenge page), is an error.
 async fn fetch_description(view_url: &str) -> Result<String, String> {
     rate_limit().await;
 
@@ -168,9 +198,17 @@ async fn fetch_description(view_url: &str) -> Result<String, String> {
         .send()
         .await
         .map_err(|e| format!("request failed: {}", e))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+        return Ok(String::new());
+    }
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
     let body = crate::services::http_body::read_capped(resp, DESCRIPTION_BODY_CAP).await?;
 
-    Ok(extract_description_text(&String::from_utf8_lossy(&body)))
+    extract_description_text(&String::from_utf8_lossy(&body))
+        .ok_or_else(|| "no description block on the page".to_string())
 }
 
 /// Sleep until at least `MIN_FETCH_INTERVAL` has elapsed since the previous
@@ -190,15 +228,12 @@ async fn rate_limit() {
 
 /// Parse a Nyaa view-page HTML response and return the plain-text content
 /// of the description block. Nyaa renders submitted markdown into
-/// `<div id="torrent-description">`; everything else is chrome.
-fn extract_description_text(html: &str) -> String {
+/// `<div id="torrent-description">`; everything else is chrome. `None`
+/// when the page has no such block.
+fn extract_description_text(html: &str) -> Option<String> {
     let document = Html::parse_document(html);
-    let Ok(selector) = Selector::parse("#torrent-description") else {
-        return String::new();
-    };
-    let Some(node) = document.select(&selector).next() else {
-        return String::new();
-    };
+    let selector = Selector::parse("#torrent-description").ok()?;
+    let node = document.select(&selector).next()?;
     // `text()` yields the rendered text nodes in document order with
     // whitespace normalized to single-character gaps by the parser. We join
     // them with newlines so the line-oriented "Source:" matcher still sees
@@ -212,7 +247,7 @@ fn extract_description_text(html: &str) -> String {
         out.push_str(trimmed);
         out.push('\n');
     }
-    out
+    Some(out)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -656,7 +691,7 @@ Video: 1080p HEVC
 </body>
 </html>
 "#;
-        let text = extract_description_text(html);
+        let text = extract_description_text(html).expect("a description block");
         assert!(text.contains("BDMV"));
         assert!(!text.contains("chrome stuff"));
         assert!(!text.contains("footer"));
@@ -709,6 +744,78 @@ Video: 1080p HEVC
         ] {
             assert_eq!(nyaa_view_url_on("https://nyaa.si", link), None, "{link}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_about_the_torrent_is_cached() {
+        // A 429, a 503 or a challenge page used to be cached as a blank
+        // description for 90 days. Now only Nyaa's answer about the
+        // torrent is: its description, or "gone" (404 / 410) as blank.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let answers = [
+            (ResponseTemplate::new(429), None),
+            (ResponseTemplate::new(503), None),
+            (
+                ResponseTemplate::new(200)
+                    .set_body_string("<html><body>Checking your browser</body></html>"),
+                None,
+            ),
+            (ResponseTemplate::new(404), Some("")),
+            (
+                ResponseTemplate::new(200).set_body_string(
+                    r#"<html><body><div id="torrent-description">Source: BDMV</div></body></html>"#,
+                ),
+                Some("Source: BDMV\n"),
+            ),
+        ];
+        let db = crate::test_support::in_memory_pool().await;
+        for (n, (answer, expected)) in answers.into_iter().enumerate() {
+            Mock::given(method("GET"))
+                .and(path(format!("/view/{n}")))
+                .respond_with(answer)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let hash = format!("{n:040}");
+            let page = format!("{}/view/{n}", server.uri());
+            let got = fetch_and_cache(&db, &hash, &page, None).await;
+            assert_eq!(got.as_deref(), expected, "answer {n}");
+            assert_eq!(
+                nyaa_description_cache::get(&db, &hash).await.as_deref(),
+                expected,
+                "answer {n}"
+            );
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn nothing_is_fetched_or_cached_while_nyaa_cools_down() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"<div id="torrent-description">Source: BDMV</div>"#),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        let db = crate::test_support::in_memory_pool().await;
+        let hash = "c".repeat(40);
+        let got = fetch_and_cache(
+            &db,
+            &hash,
+            &format!("{}/view/1", server.uri()),
+            Some("Nyaa cooling down after HTTP 429, searches resume in 60 s".to_string()),
+        )
+        .await;
+        assert_eq!(got, None);
+        assert_eq!(nyaa_description_cache::get(&db, &hash).await, None);
+        server.verify().await;
     }
 
     #[test]
