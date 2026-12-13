@@ -3306,7 +3306,14 @@ pub async fn write_series_sidecars(state: &AppState, series_id: i64) -> Result<(
         .map(|c| c.detail);
 
     let series_root = Path::new(cfg.media_root.trim()).join(&series_row.folder_name);
-    let season_dir = series_root.join(format!("Season {:02}", 1_i32));
+    // The folder the files went into (`load_series_import_ctx`, Library
+    // Import's placement), not a fixed `Season 01` beside it.
+    let season_dir = series_root.join(naming::season_folder(
+        &cfg.season_folder_format,
+        &cfg.title_language,
+        &naming::SeriesNames::from_series(&series_row),
+        1,
+    ));
     {
         let season_dir = season_dir.clone();
         tokio::task::spawn_blocking(move || std::fs::create_dir_all(&season_dir))
@@ -3859,6 +3866,7 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                 // series_id + per-route episode numbers. Legacy grabs
                 // still get the same flip as before via the
                 // `routes.is_empty()` fallback there.
+                fail_grab_tags_not_on_disk(state, &cfg, grab).await;
             }
             Ok(ImportOutcome::PartiallyImported { failed_episodes }) => {
                 // Some files imported, some failed. Mark the grab
@@ -3891,6 +3899,11 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                     ),
                 )
                 .await;
+                // The episodes that failed never land from this grab
+                // (it is no longer pending), so their `grabbed` rows go
+                // the way `AllFailed`'s do; the ones that landed are
+                // `completed` already.
+                fail_grab_tags(state, grab).await;
             }
             Ok(ImportOutcome::AllFailed { failed_episodes }) => {
                 // Every video file we attempted failed. Mark the grab
@@ -3969,6 +3982,65 @@ async fn fail_grab_tags(state: &AppState, grab: &grabbed_torrents::GrabbedTorren
     let _ =
         episode_tags::mark_grab_failed_for_release(&state.db, grab.series_id, &grab.torrent_name)
             .await;
+}
+
+/// A grab that imported in full can still name episodes its download
+/// did not hold (a pack shorter than its list, a file skipped as a
+/// stranger). Their `grabbed` rows stayed for good, so Wanted and the
+/// upgrade sweep read those episodes as downloading. Fail the rows this
+/// release wrote for episodes no file in the series folder holds (every
+/// episode of a multi-episode file counts); an episode on disk keeps its
+/// row whatever it says. Parent series only, as [`fail_grab_tags`].
+async fn fail_grab_tags_not_on_disk(
+    state: &AppState,
+    cfg: &config::Config,
+    grab: &grabbed_torrents::GrabbedTorrent,
+) {
+    let Ok(claimed) =
+        episode_tags::grabbed_episodes_for_release(&state.db, grab.series_id, &grab.torrent_name)
+            .await
+    else {
+        return;
+    };
+    if claimed.is_empty() {
+        return;
+    }
+    let Ok(Some(series_row)) = series::get_by_id(&state.db, grab.series_id).await else {
+        return;
+    };
+    let files = media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await;
+    // An empty scan proves nothing missing: the read may have failed.
+    if files.is_empty() {
+        return;
+    }
+    let missing: Vec<i32> = claimed
+        .into_iter()
+        .filter(|ep| !files.iter().any(|f| f.holds(*ep)))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let _ = episode_tags::mark_grab_failed_for_episodes(
+        &state.db,
+        grab.series_id,
+        &grab.torrent_name,
+        &missing,
+    )
+    .await;
+    logger::warn(
+        &state.db,
+        LogCategory::PostProcess,
+        &format!(
+            "Imported '{}' without {} episode(s) the grab named",
+            grab.torrent_name,
+            missing.len()
+        ),
+        &format!(
+            "series_id={} missing_episodes={:?}; the download did not hold them",
+            grab.series_id, missing
+        ),
+    )
+    .await;
 }
 
 /// Import robustness (#205): give up on a grab the download client has
