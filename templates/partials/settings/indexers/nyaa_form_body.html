@@ -27,6 +27,12 @@
             </select>
         {% endcall %}
 
+        <div class="setting-rows">
+            {% call ui::setting_row("Skip Japanese, Chinese and Korean titles in automatic searches", "Sends fewer searches to Nyaa. Automatic searches then miss an English-translated release named only in those scripts.") %}
+                <input type="checkbox" name="skip_native_script_queries" {% if config.skip_native_script_queries %}checked{% endif %}>
+            {% endcall %}
+        </div>
+
         {% call ui::field("Download client", for_id = "nyaa-dc") %}
             <select id="nyaa-dc" name="download_client_id">
                 <option value="">Default</option>

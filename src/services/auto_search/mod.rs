@@ -1020,7 +1020,8 @@ pub async fn collect_scored_batches_for_target_with_diag(
         numbering: series_ctx.numbering,
         indexers,
         memo: None,
-        skip_native_script: require_verbatim
+        skip_native_script: config.skip_native_script_queries
+            && require_verbatim
             && !series_ctx
                 .alternate_titles
                 .iter()
@@ -1378,7 +1379,8 @@ async fn collect_scored_for_target(
         numbering: series_ctx.numbering,
         indexers,
         memo: None,
-        skip_native_script: require_verbatim
+        skip_native_script: config.skip_native_script_queries
+            && require_verbatim
             && !series_ctx
                 .alternate_titles
                 .iter()
@@ -1795,9 +1797,10 @@ struct AutoQueryCtx<'a> {
     /// The series' [`SearchMemo`], set on the BD probe pass only.
     memo: Option<&'a SearchMemo>,
     /// Send no `native_script_query` to Nyaa's English-translated
-    /// category. True on the automatic paths unless an alternate title
-    /// is in such a script (the user asked for that name); false for the
-    /// interactive batch list, which sends every query.
+    /// category. True on the automatic paths when
+    /// `config.skip_native_script_queries` is on, unless an alternate
+    /// title is in such a script (the user asked for that name); false
+    /// for the interactive batch list, which sends every query.
     skip_native_script: bool,
     /// Whether a person waits on the Nyaa searches (the interactive
     /// batch list, one episode's auto-search button, Mark failed's
@@ -1974,7 +1977,8 @@ impl SearchMemo {
 /// release named that way without its romaji or English title too (14
 /// of the 22,868 AnimeTosho corpus titles hold a series' CJK native
 /// title with an English-sub marker and neither of those, mostly
-/// Chinese donghua), so the automatic paths send no such query there.
+/// Chinese donghua), so the automatic paths can be told to send no such
+/// query there (`config.skip_native_script_queries`, off by default).
 /// A Greek letter in a romaji title (`Kidou Senshi Ζ Gundam`) does not
 /// count, and a query with no letters (`86 05`) is not one.
 fn native_script_query(query: &str) -> bool {

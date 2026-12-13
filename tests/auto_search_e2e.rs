@@ -4092,10 +4092,12 @@ async fn a_failed_probe_search_is_asked_again_by_the_next_target() {
 }
 
 #[tokio::test]
-async fn a_native_title_is_not_searched_in_the_english_category_but_still_matches() {
+async fn a_native_title_is_searched_in_the_english_category_unless_the_setting_skips_it() {
     // Nyaa's English-translated category almost never names a release by
-    // the native title alone, so the automatic paths do not search it
-    // there. The title stays an alias: a release named by it still wins.
+    // the native title alone, so the Nyaa card can tell the automatic
+    // paths not to search it there. Off by default: every title is
+    // searched. Either way the title stays an alias, so a release named
+    // by it still wins.
     let _gate = ENV_LOCK.lock().await;
     let title = "[Group] 進撃の巨人 - 05 (1080p).mkv";
     let server = MockServer::start().await;
@@ -4137,31 +4139,47 @@ async fn a_native_title_is_not_searched_in_the_english_category_but_still_matche
             .await
         }
     };
+    let skipping = || Config {
+        skip_native_script_queries: true,
+        ..default_config()
+    };
 
+    // The default sends the native title to the English category too.
     let best = search(default_config()).await;
     assert_eq!(best.map(|b| b.title).as_deref(), Some(title));
-    let english = received_searches(&server).await;
+    let by_default = received_searches(&server).await;
     assert!(
-        english
+        by_default
+            .iter()
+            .any(|(c, q)| c == "1_2" && q.contains("進撃")),
+        "the native title is searched in the English category: {by_default:?}"
+    );
+
+    // With the setting on, it is not.
+    let best = search(skipping()).await;
+    assert_eq!(best.map(|b| b.title).as_deref(), Some(title));
+    let skipped = received_searches(&server).await[by_default.len()..].to_vec();
+    assert!(
+        skipped
             .iter()
             .any(|(c, q)| c == "1_2" && q.contains("Titan")),
-        "{english:?}"
+        "{skipped:?}"
     );
     assert!(
-        english.iter().all(|(_, q)| !q.contains("進撃")),
-        "no native-title query in the English category: {english:?}"
+        skipped.iter().all(|(_, q)| !q.contains("進撃")),
+        "no native-title query in the English category: {skipped:?}"
     );
 
     // Anime - All (non-English allowed) is still asked for it.
     let best = search(Config {
         allow_non_english: true,
-        ..default_config()
+        ..skipping()
     })
     .await;
     assert_eq!(best.map(|b| b.title).as_deref(), Some(title));
     let all = received_searches(&server).await;
     assert!(
-        all[english.len()..]
+        all[by_default.len() + skipped.len()..]
             .iter()
             .any(|(c, q)| c == "1_0" && q.contains("進撃")),
         "{all:?}"

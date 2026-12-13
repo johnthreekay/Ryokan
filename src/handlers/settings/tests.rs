@@ -677,6 +677,8 @@ mod non_htmx_path {
             seadex_enabled: true,
             default_custom_query_tokens: "seed-tokens".to_string(),
             default_restrict_to_uploader: "seed-uploader".to_string(),
+            // Nyaa card seed (the card's own save is its one writer).
+            skip_native_script_queries: true,
             // General seeds.
             media_root: "/seed/media".to_string(),
             title_language: "native".to_string(),
@@ -763,6 +765,10 @@ mod non_htmx_path {
         assert!(saved.rss_enabled, "Nyaa-card fields are preserved");
         assert_eq!(saved.rss_interval_minutes, 45);
         assert!(!saved.disable_nyaa_rss, "Nyaa-card fields are preserved");
+        assert!(
+            saved.skip_native_script_queries,
+            "Nyaa-card fields are preserved"
+        );
         assert!(!saved.post_processing_enabled);
         assert_eq!(saved.post_processing_mode, "move");
         assert!(!saved.search_on_monitoring_change);
@@ -838,6 +844,10 @@ mod non_htmx_path {
         assert_eq!(saved.default_custom_query_tokens, "submit-tokens");
         assert_eq!(
             saved.default_restrict_to_uploader, "seed-uploader",
+            "Nyaa-card fields are preserved"
+        );
+        assert!(
+            saved.skip_native_script_queries,
             "Nyaa-card fields are preserved"
         );
         // Cross-tab fields (General + Integrations) stay at seed.
@@ -946,6 +956,10 @@ mod non_htmx_path {
         // Cross-tab fields stay at seed values.
         assert_eq!(saved.media_root, "/seed/media");
         assert_eq!(saved.preferred_resolution, "720");
+        assert!(
+            saved.skip_native_script_queries,
+            "Nyaa-card fields are preserved"
+        );
     }
 
     // ─── media_root accessibility-warning paths ──────────────────
@@ -2731,6 +2745,40 @@ async fn the_legacy_bulk_save_refuses_a_short_shim_key_too() {
     assert!(page.contains("at least"), "the refusal is shown");
     let saved = config::get_config(&db).await.unwrap().unwrap();
     assert_ne!(saved.sonarr_api_key, "seerr");
+}
+
+#[tokio::test]
+async fn the_legacy_bulk_save_keeps_the_nyaa_card_settings() {
+    // `POST /settings` writes a whole row; the Nyaa card's columns come
+    // from the saved row, since only the card's own save writes them.
+    use axum::extract::FromRequest;
+    let db = crate::test_support::in_memory_pool().await;
+    let seed = config::Config {
+        allow_non_english: true,
+        skip_native_script_queries: true,
+        ..Default::default()
+    };
+    config::save_config(&db, &seed).await.unwrap();
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/settings")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from(
+            "tab=general&sonarr_api_key=&radarr_api_key=\
+             &qbit_url=&qbit_user=&qbit_pass=&qbit_category=&qbit_download_path=\
+             &jellyfin_url=&jellyfin_api_key=&preferred_groups=&blocked_groups=\
+             &preferred_source=&preferred_resolution=&cutoff_source=&cutoff_resolution=\
+             &finished_series_quality=&media_root=&title_language=romaji\
+             &rss_interval_minutes=20&post_processing_mode=hardlink&prefer_subs=",
+        ))
+        .unwrap();
+    let form = Form::<SettingsForm>::from_request(req, &()).await.unwrap();
+    let _ = settings_submit(State(state), form).await;
+    let saved = config::get_config(&db).await.unwrap().unwrap();
+    assert_eq!(saved.rss_interval_minutes, 20, "the save went through");
+    assert!(saved.allow_non_english);
+    assert!(saved.skip_native_script_queries);
 }
 
 #[tokio::test]

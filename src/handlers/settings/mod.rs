@@ -1496,8 +1496,9 @@ pub async fn settings_submit(
         },
         force_mal_fallback: current_force_mal_fallback,
         // Nyaa-card fields (rss_enabled, disable_nyaa_rss, allow_non_english,
-        // default_restrict_to_uploader, nyaa_enabled, nyaa_download_client_id)
-        // are owned by `/settings/indexers/nyaa`; every tab save preserves them.
+        // skip_native_script_queries, default_restrict_to_uploader,
+        // nyaa_enabled, nyaa_download_client_id) are owned by
+        // `/settings/indexers/nyaa`; every tab save preserves them.
         rss_enabled: existing_cfg
             .as_ref()
             .map(|c| c.rss_enabled)
@@ -1572,6 +1573,10 @@ pub async fn settings_submit(
         allow_non_english: existing_cfg
             .as_ref()
             .map(|c| c.allow_non_english)
+            .unwrap_or(false),
+        skip_native_script_queries: existing_cfg
+            .as_ref()
+            .map(|c| c.skip_native_script_queries)
             .unwrap_or(false),
         sonarr_enabled: if form.tab.as_deref() == Some("integrations") || form.tab.is_none() {
             form.sonarr_enabled.is_some()

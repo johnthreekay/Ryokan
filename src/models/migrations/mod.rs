@@ -3244,6 +3244,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // The Nyaa card's "Skip Japanese, Chinese and Korean titles in
+    // automatic searches" (`auto_search::native_script_query`). Off by
+    // default: every title is searched in every category.
+    sqlx::query(
+        "ALTER TABLE config ADD COLUMN skip_native_script_queries INTEGER NOT NULL DEFAULT 0",
+    )
+    .execute(db)
+    .await
+    .ok();
     // Before the switch, RSS refused every group off a non-empty
     // Preferred Group list. Turn the switch on once for an install that
     // has a list, so RSS goes on filtering; the other automatic paths
