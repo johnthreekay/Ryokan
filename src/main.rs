@@ -380,8 +380,91 @@ fn resolve_live_db_path() -> std::path::PathBuf {
     services::paths::live_db_path()
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    tune_malloc();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads(
+            std::env::var("TOKIO_WORKER_THREADS").ok().as_deref(),
+            std::thread::available_parallelism().ok().map(|n| n.get()),
+        ))
+        .enable_all()
+        .build()
+        .expect("Failed building the Runtime")
+        .block_on(async_main());
+}
+
+/// Tokio workers when `TOKIO_WORKER_THREADS` doesn't say: one per CPU, at
+/// most this many. Under glibc every thread that allocates gets an arena
+/// of its own, and an arena keeps its peak; one worker per CPU (16 here)
+/// left eight concurrent clients' peaks in 16 arenas, and spent 107 ms of
+/// CPU per brotli One Piece view among them against 69 ms with four.
+const MAX_DEFAULT_WORKERS: usize = 4;
+
+/// The worker count: `TOKIO_WORKER_THREADS` when it is a positive number,
+/// else one per CPU up to [`MAX_DEFAULT_WORKERS`] (that many when the CPU
+/// count is unknown). Read here because the builder ignores the variable
+/// once a count is set.
+fn worker_threads(env: Option<&str>, cpus: Option<usize>) -> usize {
+    env.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            cpus.unwrap_or(MAX_DEFAULT_WORKERS)
+                .clamp(1, MAX_DEFAULT_WORKERS)
+        })
+}
+
+/// Fixed glibc malloc thresholds, set before any other thread exists; a
+/// value the environment sets is left alone. A block of 1 MiB or more gets
+/// its own mmap, so it goes back to the OS when freed: brotli's window for
+/// each compressed response, a large JSON body. By default that threshold
+/// rises to the largest such block freed so far (up to 32 MiB), and from
+/// then on those buffers came out of the arenas and stayed there. Fixing it
+/// also stops glibc raising the trim threshold with it, and at its 128 KiB
+/// start every request shrank and regrew its arena (8% more CPU over the
+/// endpoint soak), hence 8 MiB; `release_free_memory` hands back the rest.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_malloc() {
+    use nix::libc::{M_MMAP_THRESHOLD, M_TRIM_THRESHOLD, mallopt};
+    let tunables = std::env::var("GLIBC_TUNABLES").unwrap_or_default();
+    for (param, value, env, tunable) in [
+        (
+            M_MMAP_THRESHOLD,
+            1 << 20,
+            "MALLOC_MMAP_THRESHOLD_",
+            "glibc.malloc.mmap_threshold",
+        ),
+        (
+            M_TRIM_THRESHOLD,
+            8 << 20,
+            "MALLOC_TRIM_THRESHOLD_",
+            "glibc.malloc.trim_threshold",
+        ),
+    ] {
+        if std::env::var_os(env).is_none() && !tunables.contains(tunable) {
+            // SAFETY: mallopt only sets a field of glibc's allocator,
+            // under its own lock.
+            unsafe { mallopt(param, value) };
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_malloc() {}
+
+/// Hands the memory glibc holds free in its arenas back to the OS. An
+/// arena keeps its peak otherwise: the anibridge parse at boot left about
+/// 170 MB of it, and every burst of requests its own. The first call after
+/// boot takes 15 to 35 ms, hence the blocking thread.
+async fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let _ = tokio::task::spawn_blocking(|| {
+        // SAFETY: malloc_trim takes each arena's lock itself.
+        unsafe { nix::libc::malloc_trim(0) }
+    })
+    .await;
+}
+
+async fn async_main() {
     // One-shot CLI modes run BEFORE tracing init so their output isn't
     // interleaved with startup log lines. Each mode exits the process
     // on completion; falling through means "boot the server normally."
@@ -1740,6 +1823,7 @@ async fn main() {
             if services::anibridge::ensure_loaded().await {
                 services::metadata_sync::apply_split_offsets(&db).await;
             }
+            release_free_memory().await;
         });
     }
 
@@ -2700,7 +2784,8 @@ async fn main() {
     // registry. Jobs are kept for 60s past their terminal event so a
     // frontend that's mid-poll still sees the final state on its next
     // tick, then dropped. The sweep itself is cheap (one mutex acquire,
-    // a HashMap retain) so a 30s tick is fine.
+    // a HashMap retain) so a 30s tick is fine. The same tick hands
+    // memory freed since the last one back to the OS.
     {
         let progress_state = state.clone();
         tokio::spawn(async move {
@@ -2712,6 +2797,7 @@ async fn main() {
                     loop {
                         interval.tick().await;
                         progress.sweep(std::time::Duration::from_secs(60)).await;
+                        release_free_memory().await;
                     }
                 }
             })
@@ -3075,6 +3161,68 @@ async fn shutdown_gently(db: &sqlx::SqlitePool) -> ! {
     }
     tracing::info!("Ryokan stopped");
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod worker_threads_tests {
+    use super::worker_threads;
+
+    #[test]
+    fn unset_is_one_per_cpu_up_to_four() {
+        assert_eq!(worker_threads(None, Some(16)), 4);
+        assert_eq!(worker_threads(None, Some(4)), 4);
+        assert_eq!(worker_threads(None, Some(2)), 2);
+        assert_eq!(worker_threads(None, Some(1)), 1);
+        assert_eq!(worker_threads(None, None), 4);
+    }
+
+    #[test]
+    fn a_positive_count_wins_either_way() {
+        assert_eq!(worker_threads(Some("2"), Some(16)), 2);
+        assert_eq!(worker_threads(Some("12"), Some(16)), 12);
+        assert_eq!(worker_threads(Some("12"), Some(2)), 12);
+    }
+
+    #[test]
+    fn anything_else_is_the_default() {
+        for bad in ["0", "", "x", "-3", "2.5"] {
+            assert_eq!(worker_threads(Some(bad), Some(16)), 4, "{bad:?}");
+            assert_eq!(worker_threads(Some(bad), Some(2)), 2, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod mmap_threshold_tests {
+    /// Whether glibc served a block of `size` with its own mmap: such a
+    /// block is whole pages, so it has most of a page to spare.
+    fn mmapped(size: usize) -> bool {
+        use nix::libc::{free, malloc, malloc_usable_size};
+        // SAFETY: the pointer comes from malloc, is checked, and is freed once.
+        unsafe {
+            let p = malloc(size);
+            assert!(!p.is_null());
+            let spare = malloc_usable_size(p) - size;
+            free(p);
+            spare >= 2048
+        }
+    }
+
+    #[test]
+    fn a_freed_big_block_does_not_raise_the_threshold() {
+        let tunables = std::env::var("GLIBC_TUNABLES").unwrap_or_default();
+        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_some()
+            || tunables.contains("glibc.malloc.mmap_threshold")
+        {
+            return;
+        }
+        super::tune_malloc();
+        // Freeing an mmapped 8 MiB block is what raised glibc's threshold
+        // past 8 MiB, so a 2 MiB block came from an arena next.
+        assert!(mmapped(8 << 20));
+        assert!(mmapped(2 << 20));
+        assert!(!mmapped(64 << 10));
+    }
 }
 
 #[cfg(test)]
