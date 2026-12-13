@@ -1615,7 +1615,7 @@
 </ul>
 <h3 id="display">Display<a class="headerlink" href="#display" title="Anchor link">&para;</a></h3>
 <ul>
-<li><strong>Preferred title language</strong>: <code>romaji</code>, <code>english</code> or <code>native</code>. This sets the title the UI shows and <code>{series.title}</code> uses. Searches match all three.</li>
+<li><strong>Preferred title language</strong>: <code>romaji</code>, <code>english</code> or <code>native</code>. This sets the title the UI shows and <code>{series.title}</code> uses. Searches match all three. If the <a href="#nyaa">Nyaa card</a>'s <strong>Skip Japanese, Chinese and Korean titles in automatic searches</strong> is on, automatic searches don't look for the native title in Nyaa's English-translated category.</li>
 </ul>
 <h3 id="backups">Backups<a class="headerlink" href="#backups" title="Anchor link">&para;</a></h3>
 <ul>
@@ -1668,6 +1668,7 @@
 <li>turn it off. Automatic and interactive searches then skip Nyaa and its RSS feed stops. The Search page keeps working.</li>
 <li>turn its RSS feed on or off</li>
 <li>choose between English-translated releases and all anime for automatic grabs</li>
+<li>skip Japanese, Chinese and Korean titles in automatic searches. It's off by default. When it's on, automatic searches don't look for a title written in those scripts (or mostly in other non-Latin letters, such as Thai or Cyrillic) in the English-translated category, which saves many requests to Nyaa. A release there named only in Japanese, Chinese or Korean is then missed by automatic searches. RSS sync still catches one when it's posted, and interactive search finds it. To have automatic searches look for such a name anyway, add it under <strong>Alternate titles</strong> in the series' <strong>Edit</strong> dialog.</li>
 <li>send its grabs to a specific torrent client</li>
 <li>restrict searches to one uploader. A series can set its own under <strong>Restrict to Nyaa uploader</strong> in its <strong>Edit</strong> dialog.</li>
 </ul>

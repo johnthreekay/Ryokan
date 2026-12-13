@@ -971,6 +971,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#nyaa-is-limiting-ryokan" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Nyaa is limiting Ryokan
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#an-adult-title-finds-nothing" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1273,6 +1284,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#nyaa-is-limiting-ryokan" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Nyaa is limiting Ryokan
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#an-adult-title-finds-nothing" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1464,6 +1486,11 @@
 <p>Automatic search only picks a release whose name contains one of the series' titles exactly. When it skips releases that came close, the toast says "looked close but none named the series exactly" and lists some of them. System → Logs has the full list.</p>
 <p>If one is right, open the series page, click <strong>Edit</strong> in the toolbar, add that name under <strong>Alternate titles</strong>, and click <strong>Save</strong>. Then search again. See <a href="../scoring/#what-automatic-search-will-and-will-not-grab">What automatic search will and will not grab</a>.</p>
 <p>When the toast says releases "came from a group the group filter leaves out", their groups aren't on your list. Check <strong>Only grab from groups</strong> on the series page (click <strong>Edit</strong> in the toolbar), or <strong>Preferred groups</strong> and <strong>Only grab from preferred groups</strong> under Settings → Quality &amp; Releases. See <a href="../scoring/#only-grabbing-from-certain-groups">Only grabbing from certain groups</a>.</p>
+<h3 id="nyaa-is-limiting-ryokan">Nyaa is limiting Ryokan<a class="headerlink" href="#nyaa-is-limiting-ryokan" title="Anchor link">&para;</a></h3>
+<p>When Nyaa says Ryokan is sending too many requests, or that it's too busy, Ryokan's automatic searches, and the larger searches you start yourself, leave Nyaa alone for a while. That's as long as Nyaa asks for, or a minute when it doesn't say, and longer each time it happens again, up to 15 minutes. While they wait, <strong>Search monitored episodes</strong> says Nyaa is cooling down and when searches resume. The others find nothing until then.</p>
+<p>Searches across a whole series or page wait, even when you start them: the daily upgrade search, searching when you add a series, requests from Seerr, <strong>Search monitored episodes</strong>, the magnifier on a season's header (<strong>Grab the best batch</strong>), and <strong>Search all</strong> and <strong>Auto search</strong> on the Wanted page.</p>
+<p>Searches for one episode, or for a list you pick from, still go through: the Search page, <strong>Interactive search</strong>, <strong>Auto search</strong> on a single episode, and the search for a replacement after <strong>Mark failed</strong>. If Nyaa turns one of them away too, the larger searches wait a bit longer.</p>
+<p>You don't need to do anything. Automatic searches pick up again on their own. If it keeps happening, check whether something else on your network searches Nyaa a lot, such as a second Ryokan or another app pointed at Nyaa.</p>
 <h3 id="an-adult-title-finds-nothing">An adult title finds nothing<a class="headerlink" href="#an-adult-title-finds-nothing" title="Anchor link">&para;</a></h3>
 <p>Nyaa keeps adult releases on sukebei, which Ryokan's built-in search doesn't cover. Add an indexer that carries them, such as sukebei through Prowlarr or Jackett.</p>
 <p>If a search still comes up empty, run it in Prowlarr or Jackett directly. If it finds releases there, check that the indexer is enabled in Ryokan and passes its test. You can also set the indexer's <strong>Categories</strong> field yourself under Settings → Indexers.</p>
