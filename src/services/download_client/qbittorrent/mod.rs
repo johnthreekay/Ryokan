@@ -55,6 +55,19 @@ const TORRENTS_CACHE_TTL: Duration = Duration::from_secs(2);
 /// and clippy stops flagging the nested generics.
 type TorrentsCacheSlot = Option<(Instant, Vec<DownloadItem>)>;
 
+/// How long a login qBittorrent refused is answered from memory
+/// (`login_failed`) before it is asked again. qBittorrent bans an
+/// address for an hour after five failed logins by default, and an
+/// open Activity tab polls every 5 s: logging in again on every call
+/// earned the ban 15 s after a wrong password, against a real
+/// qBittorrent in 2026-12. With the hold it took four minutes. Only a
+/// good login or a served ban clears qBittorrent's count, so this
+/// slows the ban rather than preventing it.
+const LOGIN_FAILURE_HOLD: Duration = Duration::from_secs(60);
+
+/// A refused login's error and when it came back.
+type LoginFailureSlot = Option<(Instant, String)>;
+
 /// qBittorrent Web API client with automatic re-authentication.
 pub struct QbitClient {
     base_url: String,
@@ -63,6 +76,13 @@ pub struct QbitClient {
     category: String,
     http: Client,
     logged_in: Arc<Mutex<bool>>,
+    /// The last login qBittorrent refused (`Fails.`, HTTP 401 or 403),
+    /// answered by `ensure_login` for [`LOGIN_FAILURE_HOLD`] without a
+    /// request. A transport error is not kept: nothing reached
+    /// qBittorrent to count against the address. A successful login
+    /// clears it, `test()` always asks, and a Settings save builds a
+    /// new client, so a corrected password works at once.
+    login_failed: Arc<Mutex<LoginFailureSlot>>,
     torrents_cache: Arc<Mutex<TorrentsCacheSlot>>,
     /// Single-flight election flag for the `/torrents/info` fetch.
     /// An `AtomicBool` rather than `Mutex<bool>` specifically so the
@@ -183,6 +203,7 @@ impl QbitClient {
             category: category.to_string(),
             http,
             logged_in: Arc::new(Mutex::new(false)),
+            login_failed: Arc::new(Mutex::new(None)),
             torrents_cache: Arc::new(Mutex::new(None)),
             torrents_fetch_in_flight: Arc::new(AtomicBool::new(false)),
             torrents_fetch_done: Arc::new(Notify::new()),
@@ -239,13 +260,20 @@ impl QbitClient {
             } else {
                 ""
             };
-            return Err(format!("qbit login failed: HTTP {status}{hint}"));
+            let err = format!("qbit login failed: HTTP {status}{hint}");
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                *self.login_failed.lock().await = Some((Instant::now(), err.clone()));
+            }
+            return Err(err);
         }
         let body = resp.text().await.unwrap_or_default();
         if body == "Fails." {
-            return Err("qbit auth failed: invalid credentials".into());
+            let err = "qbit auth failed: invalid credentials".to_string();
+            *self.login_failed.lock().await = Some((Instant::now(), err.clone()));
+            return Err(err);
         }
 
+        *self.login_failed.lock().await = None;
         *self.logged_in.lock().await = true;
         Ok(())
     }
@@ -253,6 +281,12 @@ impl QbitClient {
     async fn ensure_login(&self) -> Result<(), String> {
         let logged_in = *self.logged_in.lock().await;
         if !logged_in {
+            let refused = self.login_failed.lock().await.clone();
+            if let Some((at, err)) = refused
+                && at.elapsed() < LOGIN_FAILURE_HOLD
+            {
+                return Err(err);
+            }
             self.login().await?;
         }
         Ok(())
@@ -446,6 +480,10 @@ impl QbitClient {
 #[async_trait]
 impl DownloadClient for QbitClient {
     async fn test(&self) -> Result<String, String> {
+        // A test always asks qBittorrent: a remembered refusal would
+        // report a password fixed on qBittorrent's side, or a lifted
+        // ban, as still failing.
+        *self.login_failed.lock().await = None;
         let resp = self.do_get("/api/v2/app/version").await?;
         // The body of an error page is not a version. Returned as one,
         // a 500, a proxy's 401 or another web app at this URL showed
@@ -1741,6 +1779,183 @@ mod tests {
 /// pure-function tests above.
 #[cfg(test)]
 mod wiremock_tests;
+
+#[cfg(test)]
+mod login_failure_tests {
+    //! A refused login is remembered for `LOGIN_FAILURE_HOLD`, so a
+    //! poll doesn't log in again on every call. Here rather than in
+    //! `wiremock_tests/auth.rs` because they read and backdate the
+    //! private `login_failed` slot, which is the clock seam.
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn mount_login(server: &MockServer, answer: ResponseTemplate, times: u64) {
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(answer)
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_list(server: &MockServer, times: u64) {
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    fn client_for(server: &MockServer) -> QbitClient {
+        QbitClient::new(&server.uri(), "admin", "wrong-pass", "ryokan-test")
+    }
+
+    /// Move the stored refusal's time back past the hold, as if the
+    /// window had run out.
+    async fn expire_refusal(client: &QbitClient) {
+        let mut slot = client.login_failed.lock().await;
+        let (at, _) = slot.as_mut().expect("a refusal is stored");
+        *at = at
+            .checked_sub(LOGIN_FAILURE_HOLD + Duration::from_secs(1))
+            .expect("monotonic clock past the hold");
+    }
+
+    fn fails() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_string("Fails.")
+    }
+
+    fn ok() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_string("Ok.")
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_is_not_retried_by_the_next_call() {
+        let server = MockServer::start().await;
+        mount_login(&server, fails(), 1).await;
+        mount_list(&server, 0).await;
+        let client = client_for(&server);
+
+        for _ in 0..2 {
+            let err = client.list_scoped().await.expect_err("bad password");
+            assert_eq!(err, "qbit auth failed: invalid credentials");
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_login_is_tried_once_the_hold_runs_out() {
+        let server = MockServer::start().await;
+        mount_login(&server, fails(), 2).await;
+        let client = client_for(&server);
+
+        client.list_scoped().await.expect_err("bad password");
+        expire_refusal(&client).await;
+        client
+            .list_scoped()
+            .await
+            .expect_err("still a bad password");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_successful_login_clears_the_stored_refusal() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(fails())
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_login(&server, ok(), 1).await;
+        mount_list(&server, 1).await;
+        let client = client_for(&server);
+
+        client.list_scoped().await.expect_err("first login refused");
+        expire_refusal(&client).await;
+        client.list_scoped().await.expect("second login accepted");
+        assert!(client.login_failed.lock().await.is_none());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_401_or_403_login_is_stored() {
+        for status in [401, 403] {
+            let server = MockServer::start().await;
+            mount_login(&server, ResponseTemplate::new(status), 1).await;
+            mount_list(&server, 0).await;
+            let client = client_for(&server);
+
+            for _ in 0..2 {
+                let err = client.list_scoped().await.expect_err("refused");
+                assert!(err.contains(&format!("HTTP {status}")), "{status}: {err}");
+            }
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_error_on_login_is_not_stored() {
+        let server = MockServer::start().await;
+        mount_login(&server, ResponseTemplate::new(500), 2).await;
+        let client = client_for(&server);
+
+        for _ in 0..2 {
+            client.list_scoped().await.expect_err("500");
+        }
+        assert!(client.login_failed.lock().await.is_none());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_error_is_not_stored() {
+        // A port nothing listens on: the login never reaches a server.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let client = QbitClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "admin",
+            "pw",
+            "ryokan-test",
+        );
+
+        let err = client.list_scoped().await.expect_err("nothing listens");
+        assert!(err.starts_with("qbit login failed: "), "{err}");
+        assert!(client.login_failed.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_logs_in_even_with_a_refusal_stored() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(fails())
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        mount_login(&server, ok(), 1).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/app/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("v5.1.4"))
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+
+        client.list_scoped().await.expect_err("first login refused");
+        // Still refused: the Test button reports it at once, from a
+        // real login rather than the stored error.
+        let err = client.test().await.expect_err("second login refused");
+        assert_eq!(err, "qbit auth failed: invalid credentials");
+        // Fixed on qBittorrent's side within the hold: a test sees it.
+        assert_eq!(client.test().await.expect("third login accepted"), "v5.1.4");
+        server.verify().await;
+    }
+}
 
 #[cfg(test)]
 mod seeding_done_tests {
