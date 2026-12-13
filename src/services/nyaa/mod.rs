@@ -50,6 +50,17 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("building the Nyaa search reqwest client should not fail")
 });
 
+/// Nyaa's public tracker set, in the order Nyaa's own magnets list it.
+/// A magnet built for a SeaDex torrent or a search read from Nyaa's RSS
+/// carries these, so it is the magnet Nyaa's results page shows.
+pub(crate) const NYAA_TRACKER_SET: &[&str] = &[
+    "http://nyaa.tracker.wf:7777/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+];
+
 /// A Nyaa search results page is ~100 KB, a listing page ~50 KB.
 const SEARCH_BODY_CAP: usize = 4 << 20;
 const VIEW_BODY_CAP: usize = 2 << 20;
@@ -117,7 +128,7 @@ pub const NYAA_BUFFER: usize = NYAA_MAX_CONCURRENCY * 4;
 
 mod scraper;
 
-use scraper::{parse_listing, parse_view_page, sanitize_query_for_nyaa};
+use scraper::{parse_listing, parse_rss_listing, parse_view_page, sanitize_query_for_nyaa};
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SearchResult {
@@ -418,10 +429,36 @@ pub fn cooling_down() -> Option<String> {
     cooldown_error(&nyaa_base(), std::time::Instant::now())
 }
 
+/// The form of a results page a search reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageForm {
+    /// The HTML page: any page, and the total the Search page's pager
+    /// shows.
+    Html,
+    /// The RSS form of page 1 (`?page=rss`): the same rows in the same
+    /// order in about half the bytes (a fifteenth for an empty result),
+    /// with no total.
+    Rss,
+}
+
 /// Search Nyaa by scraping the HTML results page: the newest results,
 /// best score first.
 pub async fn search(opts: &SearchOptions, page: i32) -> Result<SearchResponse, String> {
     search_ordered(opts, page, ListingOrder::BEST_SCORE).await
+}
+
+/// [`search`]'s first page, read from Nyaa's RSS form of the same
+/// search. The automatic and interactive searches use it: they read
+/// page 1 only and never the total.
+pub async fn search_rss(opts: &SearchOptions) -> Result<SearchResponse, String> {
+    search_at(
+        &nyaa_base(),
+        opts,
+        1,
+        ListingOrder::BEST_SCORE,
+        PageForm::Rss,
+    )
+    .await
 }
 
 /// [`search`] with the order chosen: the Search page's Sort list.
@@ -430,7 +467,7 @@ pub async fn search_ordered(
     page: i32,
     order: ListingOrder,
 ) -> Result<SearchResponse, String> {
-    search_at(&nyaa_base(), opts, page, order).await
+    search_at(&nyaa_base(), opts, page, order, PageForm::Html).await
 }
 
 async fn search_at(
@@ -438,8 +475,9 @@ async fn search_at(
     opts: &SearchOptions,
     page: i32,
     order: ListingOrder,
+    form: PageForm,
 ) -> Result<SearchResponse, String> {
-    let outcome = search_inner(base, opts, page, order).await;
+    let outcome = search_inner(base, opts, page, order, form).await;
     if let Err(error) = &outcome {
         *LAST_SEARCH_FAILURE.lock().unwrap() = Some((std::time::Instant::now(), error.clone()));
     }
@@ -480,6 +518,27 @@ fn search_url(base: &str, opts: &SearchOptions, page: i32, order: ListingOrder) 
         "{base}{path}?f={}&c={}&q={query}&p={page}",
         opts.filter, opts.category
     );
+    push_order(&mut url, order);
+    url
+}
+
+/// The address of the RSS form of a search's first page. An uploader is
+/// named by `u=`, where the HTML page has the `/user/<name>` path.
+fn rss_search_url(base: &str, opts: &SearchOptions, order: ListingOrder) -> String {
+    let query = urlencoding::encode(&sanitize_query_for_nyaa(&opts.query)).into_owned();
+    let mut url = format!(
+        "{base}/?page=rss&f={}&c={}&q={query}",
+        opts.filter, opts.category
+    );
+    if !opts.user.is_empty() {
+        url.push_str(&format!("&u={}", urlencoding::encode(&opts.user)));
+    }
+    push_order(&mut url, order);
+    url
+}
+
+/// `s` and `o` for an order other than Nyaa's own (newest first).
+fn push_order(url: &mut String, order: ListingOrder) {
     if order.sort != ListingSort::Date || order.ascending {
         url.push_str(&format!(
             "&s={}&o={}",
@@ -487,7 +546,6 @@ fn search_url(base: &str, opts: &SearchOptions, page: i32, order: ListingOrder) 
             if order.ascending { "asc" } else { "desc" }
         ));
     }
-    url
 }
 
 async fn search_inner(
@@ -495,8 +553,12 @@ async fn search_inner(
     opts: &SearchOptions,
     page: i32,
     order: ListingOrder,
+    form: PageForm,
 ) -> Result<SearchResponse, String> {
-    let url = search_url(base, opts, page, order);
+    let url = match form {
+        PageForm::Html => search_url(base, opts, page, order),
+        PageForm::Rss => rss_search_url(base, opts, order),
+    };
 
     let _permit = NYAA_CONCURRENCY
         .acquire()
@@ -543,9 +605,12 @@ async fn search_inner(
         }
     }
     let body = crate::services::http_body::read_capped(resp, SEARCH_BODY_CAP).await?;
-    let html = String::from_utf8_lossy(&body);
+    let text = String::from_utf8_lossy(&body);
 
-    let mut listing = parse_listing(&html, opts);
+    let mut listing = match form {
+        PageForm::Html => parse_listing(&text, opts),
+        PageForm::Rss => parse_rss_listing(&text, opts),
+    };
     if order.by_score {
         listing.results.sort_by_key(|r| std::cmp::Reverse(r.score));
     }
@@ -784,6 +849,28 @@ mod order_tests {
             "https://nyaa.si/user/Subs%20Please?f=0&c=1_0&q=frieren&p=1&s=seeders&o=desc"
         );
     }
+
+    #[test]
+    fn the_rss_form_asks_for_the_same_search() {
+        let order = ListingOrder {
+            sort: ListingSort::Seeders,
+            ascending: false,
+            by_score: false,
+        };
+        assert_eq!(
+            rss_search_url(
+                "https://nyaa.si",
+                &opts("Show - 05", ""),
+                ListingOrder::BEST_SCORE
+            ),
+            "https://nyaa.si/?page=rss&f=0&c=1_0&q=Show%20%2005"
+        );
+        // An uploader is `u=`, and a chosen order is kept.
+        assert_eq!(
+            rss_search_url("https://nyaa.si", &opts("frieren", "Subs Please"), order),
+            "https://nyaa.si/?page=rss&f=0&c=1_0&q=frieren&u=Subs%20Please&s=seeders&o=desc"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -808,7 +895,7 @@ mod cooldown_tests {
     }
 
     async fn search_once(base: &str) -> Result<SearchResponse, String> {
-        search_at(base, &opts(), 1, ListingOrder::BEST_SCORE).await
+        search_at(base, &opts(), 1, ListingOrder::BEST_SCORE, PageForm::Html).await
     }
 
     /// The clock seam: the cooldown on `base` runs out now, as if its
@@ -847,8 +934,11 @@ mod cooldown_tests {
         assert!(err.contains("HTTP 429"), "{err}");
 
         let started = std::time::Instant::now();
-        for _ in 0..3 {
-            let err = search_once(&base).await.unwrap_err();
+        for form in [PageForm::Html, PageForm::Rss, PageForm::Html] {
+            // The RSS form of a search waits out the same cooldown.
+            let err = search_at(&base, &opts(), 1, ListingOrder::BEST_SCORE, form)
+                .await
+                .unwrap_err();
             assert!(
                 err.starts_with("Nyaa cooling down after HTTP 429, searches resume in "),
                 "{err}"

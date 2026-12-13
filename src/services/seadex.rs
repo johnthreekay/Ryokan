@@ -32,9 +32,12 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::services::http_body::CappedBody;
+use crate::services::nyaa::NYAA_TRACKER_SET;
 use serde::Deserialize;
 
-const SEADEX_API: &str = "https://releases.moe/api/collections/entries/records";
+/// SeaDex's API on its own host: `releases.moe` answers every call with
+/// a 301 to it, one more connection and round trip per lookup.
+const SEADEX_API: &str = "https://seadex.moe/api/collections/entries/records";
 
 /// Score bump applied at scoring time when a candidate's info hash
 /// matches a SeaDex "best" torrent for the series. Large enough to
@@ -569,18 +572,6 @@ pub fn pick_best(entry: &SeaDexEntry, prefer_subs: bool) -> Option<&SeaDexTorren
 // Magnet construction
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Canonical Nyaa public-tracker set, hardcoded so we don't have to
-/// scrape a magnet link out of the view page. DHT bootstrap alone works
-/// but is slow (tens of seconds to first peer); these five trackers are
-/// stable and shave the cold-start delay.
-const NYAA_TRACKER_SET: &[&str] = &[
-    "http://nyaa.tracker.wf:7777/announce",
-    "udp://open.stealth.si:80/announce",
-    "udp://tracker.opentrackr.org:1337/announce",
-    "udp://exodus.desync.com:6969/announce",
-    "udp://tracker.torrent.eu.org:451/announce",
-];
-
 /// Synthesize a magnet URI from a SeaDex torrent record. All public
 /// `isBest=true` Nyaa entries in SeaDex carry a valid 40-char hex
 /// `infoHash` (verified in the plan's 2595-entry audit), so this never
@@ -1073,6 +1064,15 @@ mod tests {
         for tr in NYAA_TRACKER_SET {
             assert!(uri.contains(&urlencoding::encode(tr).into_owned()));
         }
+    }
+
+    #[test]
+    fn lookups_go_to_seadex_s_own_host() {
+        // `releases.moe` answers with a 301 to this host.
+        assert_eq!(
+            SEADEX_API,
+            "https://seadex.moe/api/collections/entries/records"
+        );
     }
 
     #[test]

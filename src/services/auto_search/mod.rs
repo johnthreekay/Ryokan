@@ -1880,7 +1880,7 @@ impl SearchMemo {
         if let Some(results) = self.nyaa.lock().unwrap().get(&key) {
             return Ok(results.clone());
         }
-        let results = nyaa::search(opts, 1).await?.results;
+        let results = nyaa::search_rss(opts).await?.results;
         self.nyaa.lock().unwrap().insert(key, results.clone());
         Ok(results)
     }
@@ -2043,7 +2043,7 @@ async fn run_queries(
         .map(|opts| async move {
             match ctx.memo {
                 Some(memo) => memo.nyaa_search(&opts).await,
-                None => nyaa::search(&opts, 1).await.map(|r| r.results),
+                None => nyaa::search_rss(&opts).await.map(|r| r.results),
             }
         })
         .buffer_unordered(nyaa::NYAA_BUFFER)
@@ -2248,7 +2248,7 @@ async fn run_queries_interactive(
         .collect();
 
     let nyaa_half = stream::iter(opts_list)
-        .map(|opts| async move { nyaa::search(&opts, 1).await })
+        .map(|opts| async move { nyaa::search_rss(&opts).await })
         .buffer_unordered(nyaa::NYAA_BUFFER)
         .collect::<Vec<_>>();
 

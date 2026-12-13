@@ -1227,14 +1227,18 @@ mod tests {
         }
     }
 
-    /// One Nyaa results row: a BD pack of episodes 1-3 of `title`.
+    /// One item of a Nyaa search's RSS form: a BD pack of episodes 1-3
+    /// of `title`.
     fn pack_row(title: &str, view_id: u64) -> String {
         let hash = format!("{view_id:040x}");
         format!(
-            r#"<tr><td><a href="/c/1_2"></a></td>
-<td><a href="/view/{view_id}">[Group] {title} - 01-03 [BD 1080p]</a></td>
-<td><a href="/download/{view_id}.torrent"></a><a href="magnet:?xt=urn:btih:{hash}&amp;dn=x"></a></td>
-<td>6.0 GiB</td><td>2024-04-01 12:00</td><td>40</td><td>0</td><td>100</td></tr>"#
+            r#"<item><title>[Group] {title} - 01-03 [BD 1080p]</title>
+<link>https://nyaa.si/download/{view_id}.torrent</link>
+<guid isPermaLink="true">https://nyaa.si/view/{view_id}</guid>
+<pubDate>Mon, 01 Apr 2024 12:00:00 -0000</pubDate>
+<nyaa:seeders>40</nyaa:seeders><nyaa:leechers>0</nyaa:leechers><nyaa:downloads>100</nyaa:downloads>
+<nyaa:infoHash>{hash}</nyaa:infoHash><nyaa:size>6.0 GiB</nyaa:size>
+<nyaa:trusted>No</nyaa:trusted><nyaa:remake>No</nyaa:remake></item>"#
         )
     }
 
@@ -1307,7 +1311,7 @@ mod tests {
         error: &'static str,
         answers_test: bool,
     ) -> Fixture {
-        use wiremock::matchers::{method, path};
+        use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
@@ -1318,8 +1322,9 @@ mod tests {
             .collect();
         Mock::given(method("GET"))
             .and(path("/"))
+            .and(query_param("page", "rss"))
             .respond_with(ResponseTemplate::new(200).set_body_string(format!(
-                r#"<html><body><table class="torrent-list"><tbody>{rows}</tbody></table></body></html>"#
+                r#"<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0"><channel><title>Nyaa</title>{rows}</channel></rss>"#
             )))
             .mount(&server)
             .await;

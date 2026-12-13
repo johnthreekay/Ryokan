@@ -17,7 +17,7 @@
 //! database, an uploaded backup manifest).
 
 use time::format_description::StaticFormatDescription;
-use time::format_description::well_known::Rfc3339;
+use time::format_description::well_known::{Rfc2822, Rfc3339};
 use time::macros::format_description;
 use time::{Date, UtcDateTime};
 
@@ -39,6 +39,9 @@ const DATE_LENIENT: StaticFormatDescription =
 /// writes.
 const SQLITE: StaticFormatDescription =
     format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+
+/// `2026-08-05 09:03`, UTC. The upload time a Nyaa results row shows.
+const MINUTE: StaticFormatDescription = format_description!("[year]-[month]-[day] [hour]:[minute]");
 
 /// `2026-08-05 09:03 UTC`. Backup labels.
 const MINUTE_UTC: StaticFormatDescription =
@@ -125,6 +128,15 @@ pub fn sqlite_age_secs(text: &str) -> Option<i64> {
 /// no clock value reaches that.
 pub fn rfc3339(at: UtcDateTime) -> String {
     at.format(&Rfc3339).unwrap_or_default()
+}
+
+/// An RFC 2822 date (an RSS `pubDate`, `Wed, 05 Aug 2026 09:03:07
+/// -0000`) as `2026-08-05 09:03` in UTC: the upload time of a Nyaa
+/// search read from its RSS, written as the results page writes it.
+/// `None` when the text does not parse.
+pub fn rfc2822_minute(text: &str) -> Option<String> {
+    let at = time::OffsetDateTime::parse(text.trim(), &Rfc2822).ok()?;
+    at.to_utc().format(MINUTE).ok()
 }
 
 /// Stored seconds as `2026-08-05 09:03 UTC`.
@@ -285,6 +297,27 @@ mod tests {
         assert_eq!(ical_utc(secs).unwrap(), "20260805T090307Z");
         assert_eq!(ical_utc(0).unwrap(), "19700101T000000Z");
         assert_eq!(ical_date(AT.date()), "20260805");
+    }
+
+    #[test]
+    fn an_rss_pub_date_reads_as_a_nyaa_results_row_writes_it() {
+        // Nyaa's `pubDate`: `-0000` is UTC.
+        assert_eq!(
+            rfc2822_minute("Wed, 05 Aug 2026 09:03:07 -0000").as_deref(),
+            Some("2026-08-05 09:03")
+        );
+        // Another zone is turned to UTC, across midnight.
+        assert_eq!(
+            rfc2822_minute(" Tue, 04 Aug 2026 23:33:07 -0930 ").as_deref(),
+            Some("2026-08-05 09:03")
+        );
+        assert_eq!(
+            rfc2822_minute("Wed, 05 Aug 2026 09:03:07 GMT").as_deref(),
+            Some("2026-08-05 09:03")
+        );
+        for bad in ["", "2026-08-05 09:03", "Wed, 32 Aug 2026 09:03:07 -0000"] {
+            assert_eq!(rfc2822_minute(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
