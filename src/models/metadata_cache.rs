@@ -164,6 +164,19 @@ pub async fn freshness_by_provider_id(
     .await
 }
 
+/// Whether `provider_id` has an episode list in
+/// `provider_episode_metadata`, which only the metadata refresh writes,
+/// with the entry's relations. A provider row alone may be a page
+/// view's copy of the entry.
+pub async fn provider_has_episodes(db: &SqlitePool, provider_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM provider_episode_metadata WHERE provider_id = ?)",
+    )
+    .bind(provider_id)
+    .fetch_one(db)
+    .await
+}
+
 pub async fn upsert_provider(
     db: &SqlitePool,
     provider_id: i64,

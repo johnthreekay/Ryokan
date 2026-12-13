@@ -22,13 +22,15 @@
 //! AL so a thundering herd of iCal subscribers doesn't drain the
 //! budget.
 
+use std::sync::LazyLock;
+
 use serde_json::json;
 
 use super::rate_limit::{
     ANILIST_COOLDOWN_DEFAULT, extract_graphql_error, record_rate_limit_headers,
     set_anilist_cooldown, throttle_before_anilist_request,
 };
-use super::{HTTP_CLIENT, anilist_post};
+use super::{HTTP_CLIENT, anilist_post, compact_gql};
 use crate::services::http_body::CappedBody;
 
 /// One row of AL's `Page.airingSchedules` response. Exactly the
@@ -100,13 +102,9 @@ pub async fn fetch_airing_schedules(
     Ok(out)
 }
 
-async fn fetch_page(
-    ids: &[i32],
-    from: i64,
-    to: i64,
-    page: i32,
-) -> Result<(Vec<AiringSchedule>, bool), String> {
-    let query = r#"
+pub(super) static QUERY: LazyLock<String> = LazyLock::new(|| {
+    compact_gql(
+        r#"
         query ($ids: [Int], $from: Int, $to: Int, $page: Int, $perPage: Int) {
           Page(page: $page, perPage: $perPage) {
             pageInfo { hasNextPage }
@@ -121,9 +119,18 @@ async fn fetch_page(
             }
           }
         }
-    "#;
+    "#,
+    )
+});
+
+async fn fetch_page(
+    ids: &[i32],
+    from: i64,
+    to: i64,
+    page: i32,
+) -> Result<(Vec<AiringSchedule>, bool), String> {
     let gql = json!({
-        "query": query,
+        "query": &*QUERY,
         "variables": {
             "ids": ids,
             "from": from,
