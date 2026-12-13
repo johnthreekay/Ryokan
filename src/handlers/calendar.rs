@@ -69,6 +69,7 @@ use serde::{Deserialize, Serialize};
 use time::{Date, SignedDuration};
 
 use crate::AppState;
+use crate::handlers::library::reconcile::populate_series_cover_urls;
 use crate::models::config;
 use crate::services::calendar::{self, DEFAULT_FORWARD_DAYS, EpisodeState, UpcomingEpisode};
 use crate::services::datetime;
@@ -596,7 +597,7 @@ pub async fn page(
 
     let from = utc_midnight(span.first) - tz_secs;
     let to = from + span.days() * DAY;
-    let episodes = calendar::fetch_upcoming(&state.db, &cfg, from, to, monitored_only, now)
+    let mut episodes = calendar::fetch_upcoming(&state.db, &cfg, from, to, monitored_only, now)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -610,7 +611,16 @@ pub async fn page(
             state_label: e.state.label(),
             search_haystack: e.search_haystack,
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // The cached copy of each cover where there is one, as the library
+    // shows it, rather than AniList's image host.
+    populate_series_cover_urls(
+        &state.db,
+        &mut episodes,
+        |e| e.series_id,
+        |e, url| e.cover_url = url,
+    )
+    .await;
 
     let shown = Shown {
         monitored_only,
@@ -1762,5 +1772,88 @@ mod tests {
         assert_eq!(Layout::from_query(Some("grid")), Layout::Grid);
         assert_eq!(Layout::from_query(Some("columns")), Layout::Grid);
         assert_eq!(Layout::from_query(None), Layout::Grid);
+    }
+
+    /// A cover in the art cache is served from it, on the page and on
+    /// the grid the toolbar swaps in; a series with no cached cover
+    /// keeps its source URL.
+    #[tokio::test]
+    async fn covers_come_from_the_art_cache_when_it_has_them() {
+        use crate::models::artwork_cache;
+        use crate::models::episode_airings::{self, EpisodeAiring};
+        use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+        let db = in_memory_pool().await;
+        let cached = seed_series(&db, 1, "Cached").await;
+        let uncached = seed_series(&db, 2, "Uncached").await;
+        let now = datetime::now_unix();
+        for id in [cached, uncached] {
+            sqlx::query("UPDATE series SET cover_url = ? WHERE id = ?")
+                .bind(format!("https://s4.anilist.co/cover-{id}.png"))
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+            let airing = EpisodeAiring {
+                series_id: id,
+                episode: 1,
+                airing_at: now,
+                duration_minutes: 24,
+            };
+            episode_airings::upsert_for_series(&db, id, &[airing])
+                .await
+                .unwrap();
+        }
+        artwork_cache::upsert_blob(&db, "h", "/data/x.jpg", "image/jpeg", 1)
+            .await
+            .unwrap();
+        artwork_cache::upsert_ref(
+            &db,
+            artwork_cache::RefUpsert {
+                cache_key: &format!("series-{cached}-cover"),
+                parent_kind: "series",
+                parent_id: Some(cached),
+                image_kind: "cover",
+                source_url: &format!("https://s4.anilist.co/cover-{cached}.png"),
+                blob_hash: "h",
+                last_write: 7,
+                etag: "",
+                last_modified: "",
+                unasked_secs: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let state = build_test_app_state(db, None);
+        let query = || CalendarPageQuery {
+            view: None,
+            layout: None,
+            date: None,
+            monitored: None,
+            range: None,
+        };
+        for target in [None, Some("div#calendar-grid".to_string())] {
+            let html = page(
+                State(state.clone()),
+                HxTarget(target.clone()),
+                HeaderMap::new(),
+                Query(query()),
+            )
+            .await
+            .0;
+            assert!(
+                html.contains(&format!("src=\"/media/art/series-{cached}-cover?v=7\"")),
+                "{target:?}: {html}"
+            );
+            assert!(
+                html.contains(&format!(
+                    "src=\"https://s4.anilist.co/cover-{uncached}.png\""
+                )),
+                "{target:?}: {html}"
+            );
+            assert!(
+                !html.contains(&format!("cover-{cached}.png")),
+                "{target:?}: {html}"
+            );
+        }
     }
 }

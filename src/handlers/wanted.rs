@@ -30,6 +30,7 @@ use axum_htmx::{HxBoosted, HxRequest};
 use serde::Deserialize;
 
 use crate::AppState;
+use crate::handlers::library::reconcile::populate_series_cover_urls;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, local_metadata, monitoring, series};
 use crate::services::source::{self, Resolution};
@@ -475,7 +476,16 @@ pub async fn page(
         .unwrap_or_default();
     let library = series::get_all(&state.db).await.unwrap_or_default();
     let library_is_empty = library.is_empty();
-    let rows = rows_for(&state, &cfg, &library, &tab).await;
+    let mut rows = rows_for(&state, &cfg, &library, &tab).await;
+    // The cached copy of each cover where there is one, as the library
+    // shows it, rather than AniList's image host.
+    populate_series_cover_urls(
+        &state.db,
+        &mut rows,
+        |r| r.series_id,
+        |r, url| r.cover_url = url,
+    )
+    .await;
     if is_htmx && !is_boosted {
         let partial = WantedListPartial {
             tab,
@@ -930,6 +940,79 @@ mod tests {
         .await
         .0;
         assert!(cutoff.contains("Nothing is below the cutoff"), "{cutoff}");
+    }
+
+    /// A cover in the art cache is served from it, on the page and on
+    /// the tab swap; a series with no cached cover keeps its source URL.
+    #[tokio::test]
+    async fn covers_come_from_the_art_cache_when_it_has_them() {
+        use crate::models::artwork_cache;
+        use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+        let db = in_memory_pool().await;
+        let cached = seed_series(&db, 1, "Cached").await;
+        let uncached = seed_series(&db, 2, "Uncached").await;
+        for id in [cached, uncached] {
+            sqlx::query(
+                "UPDATE series SET monitor_mode = 'all', episodes = 1, cover_url = ? WHERE id = ?",
+            )
+            .bind(format!("https://s4.anilist.co/cover-{id}.png"))
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO episode_monitor_state (series_id, episode_number, monitored) VALUES (?, 1, 1)",
+            )
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        artwork_cache::upsert_blob(&db, "h", "/data/x.jpg", "image/jpeg", 1)
+            .await
+            .unwrap();
+        artwork_cache::upsert_ref(
+            &db,
+            artwork_cache::RefUpsert {
+                cache_key: &format!("series-{cached}-cover"),
+                parent_kind: "series",
+                parent_id: Some(cached),
+                image_kind: "cover",
+                source_url: &format!("https://s4.anilist.co/cover-{cached}.png"),
+                blob_hash: "h",
+                last_write: 7,
+                etag: "",
+                last_modified: "",
+                unasked_secs: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let state = build_test_app_state(db, None);
+        for is_htmx in [false, true] {
+            let html = page(
+                State(state.clone()),
+                HxRequest(is_htmx),
+                HxBoosted(false),
+                Query(WantedQuery::default()),
+            )
+            .await
+            .0;
+            assert!(
+                html.contains(&format!("src=\"/media/art/series-{cached}-cover?v=7\"")),
+                "htmx {is_htmx}: {html}"
+            );
+            assert!(
+                html.contains(&format!(
+                    "src=\"https://s4.anilist.co/cover-{uncached}.png\""
+                )),
+                "htmx {is_htmx}: {html}"
+            );
+            assert!(
+                !html.contains(&format!("cover-{cached}.png")),
+                "htmx {is_htmx}: {html}"
+            );
+        }
     }
 
     #[tokio::test]
