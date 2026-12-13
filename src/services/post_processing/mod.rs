@@ -758,10 +758,11 @@ fn resolves_to_file_inside(path: &Path, base: &Path) -> bool {
     }
 }
 
-/// The sources [`probe_sources`] probes ahead of the import loop: files
-/// with a slot in the batch plan that the grab claims by either
-/// numbering (`grab_claims_episode` on the raw and the resolved span,
-/// so never narrower than the loop's claim). A stranger from SAB's
+/// The sources [`probe_sources`] probes just before the import loop
+/// places its first file: files with a slot in the batch plan that the
+/// grab claims by either numbering (`grab_claims_episode` on the raw
+/// and the resolved span, so never narrower than the loop's claim).
+/// A stranger from SAB's
 /// shared complete folder, a special, a superseded version and a lone
 /// file (no plan) are left to the loop.
 pub(crate) fn planned_sources(
@@ -1736,19 +1737,19 @@ async fn import_torrent(
     // Layer 5's ffprobe for every video this pass may land, up to
     // `source_ffprobe::parallelism()` at once, instead of one by one
     // after each landing (a 12-file pack spent most of its import in 12
-    // probes in a row). Taken after the readiness checks and the batch
-    // plan, so a grab that waits or is refused probes nothing.
-    let mut source_probes = probe_sources(
-        &source_base,
-        planned_sources(
-            Path::new(&source_base),
-            &video_files,
-            &batch_episode_plan,
-            grab,
-            &routes_by_file,
-        ),
-    )
-    .await;
+    // probes in a row). Run once, just before the pass places its first
+    // file, so a grab that waits, is refused, or lands nothing probes
+    // nothing: one whose series context cannot load (an unwritable
+    // media root) comes back NotReady every tick, and probed its whole
+    // pack each time.
+    let mut unprobed_sources = Some(planned_sources(
+        Path::new(&source_base),
+        &video_files,
+        &batch_episode_plan,
+        grab,
+        &routes_by_file,
+    ));
+    let mut source_probes = HashMap::new();
     // Specials of a TV series imported into (or already in) the
     // Specials folder; they carry no episode rows, so they count apart
     // from `imported_count`. `specials_written` dedupes the S00 names
@@ -2429,6 +2430,9 @@ async fn import_torrent(
         } else {
             dest_video.clone()
         };
+        if let Some(candidates) = unprobed_sources.take() {
+            source_probes = probe_sources(&source_base, candidates).await;
+        }
         let placed = do_file_op_reporting(&cfg.post_processing_mode, &src, &landing).await;
 
         if placed.is_ok() && is_upgrade {

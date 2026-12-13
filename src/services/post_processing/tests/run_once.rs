@@ -2016,6 +2016,81 @@ async fn run_once_fails_the_tag_of_an_episode_the_pack_did_not_hold() {
     );
 }
 
+/// A stand-in ffprobe that logs each file it is run on to `runs.log`
+/// beside it and describes the file as holding no streams.
+fn counting_ffprobe(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-ffprobe");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor last; do :; done\necho \"$last\" >> '{}'\necho '{{\"streams\": []}}'\n",
+            dir.join("runs.log").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// The file names [`counting_ffprobe`] was run on, sorted.
+fn probed_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_to_string(dir.join("runs.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| std::path::Path::new(line).file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn run_once_probes_nothing_for_a_pack_it_cannot_land() {
+    use crate::services::source_ffprobe::with_test_program;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "[Group] Show Title - 01-02 (1080p)";
+    let files = ["Show Title - 01.mkv", "Show Title - 02.mkv"];
+    let fx = seed_import_fixture("stuckprobe", title, &[1, 2], true, &files).await;
+    write_sources(&fx, &files);
+    let tools = tempfile::TempDir::new().unwrap();
+    let ffprobe = counting_ffprobe(tools.path());
+    let set_media_root = |root: std::path::PathBuf| {
+        let db = fx.db.clone();
+        async move {
+            sqlx::query("UPDATE config SET media_root = ? WHERE id = 1")
+                .bind(root.to_string_lossy().to_string())
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    };
+
+    // The media root is a file, so no season folder can be made: the
+    // series context does not load, nothing lands, and every tick comes
+    // back NotReady. Those ticks used to probe the whole pack each time.
+    let blocked = fx.media_root.path().join("not-a-folder");
+    std::fs::write(&blocked, b"").unwrap();
+    set_media_root(blocked).await;
+    for _ in 0..2 {
+        with_test_program(&ffprobe, post_processing::run_once(&fx.state)).await;
+    }
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+    assert_eq!(
+        probed_names(tools.path()),
+        Vec::<String>::new(),
+        "a pass that lands nothing probes nothing"
+    );
+
+    // Once the folder can be made, the pass probes each source once
+    // before landing it, and the landed files are classified from
+    // those probes rather than probed again.
+    set_media_root(fx.media_root.path().to_path_buf()).await;
+    with_test_program(&ffprobe, post_processing::run_once(&fx.state)).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(probed_names(tools.path()), files);
+}
+
 #[tokio::test]
 async fn run_once_keeps_both_episodes_of_a_landed_multi_episode_file_completed() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

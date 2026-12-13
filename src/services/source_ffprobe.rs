@@ -243,7 +243,27 @@ const FFPROBE_STDERR_CAP: usize = 64 << 10;
 /// Probe `path` with the `ffprobe` on PATH, holding one of the
 /// [`FFPROBE_PERMITS`] for the whole run.
 async fn run_ffprobe(path: &Path) -> Option<String> {
+    #[cfg(test)]
+    if let Ok(program) = TEST_PROGRAM.try_with(Clone::clone) {
+        return run_ffprobe_program(&program, path).await;
+    }
     run_ffprobe_program(OsStr::new("ffprobe"), path).await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The ffprobe [`run_ffprobe`] runs inside [`with_test_program`].
+    static TEST_PROGRAM: std::ffi::OsString;
+}
+
+/// Run `fut` with `program` standing in for ffprobe wherever it probes
+/// without spawning a task (an import pass, not the classify sweep), so
+/// a test can count the runs without touching PATH.
+#[cfg(test)]
+pub(crate) async fn with_test_program<F: std::future::Future>(program: &Path, fut: F) -> F::Output {
+    TEST_PROGRAM
+        .scope(program.as_os_str().to_owned(), fut)
+        .await
 }
 
 /// [`run_ffprobe`] with the program named: the seam tests use to run a
