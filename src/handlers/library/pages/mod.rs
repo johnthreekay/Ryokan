@@ -867,6 +867,23 @@ pub async fn series_detail(
     let (metadata_refreshed_at, metadata_is_stale) = refresh_meta;
     let ((episodes, on_disk_count, downloaded_count, size_display, monitored_count), media_root) =
         episodes_out;
+    // An entry outside the library has its own art cached by its page
+    // views, not by every metadata refresh whose relation tree holds it.
+    // Every view starts the task, cached or not: `cache_image` asks the
+    // host only for a changed URL or once the image's unasked time is
+    // over, and its confirmation keeps a viewed entry's art from aging out.
+    if db_series.is_none()
+        && detail_id != 0
+        && !(detail.cover_url.trim().is_empty() && detail.banner_url.trim().is_empty())
+    {
+        artwork::cache_provider_images_on_view(
+            &state.db,
+            detail_id,
+            detail_mal_id,
+            detail.cover_url.clone(),
+            detail.banner_url.clone(),
+        );
+    }
     detail.cover_url = cover_url;
     detail.banner_url = banner_url;
 

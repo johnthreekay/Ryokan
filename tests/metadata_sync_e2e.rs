@@ -1657,13 +1657,37 @@ struct TreeResponder {
     tree: std::collections::HashMap<i64, Vec<i64>>,
     single: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     batch: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// When set, every node gets art on this host ([`with_art`]).
+    art_base: Option<String>,
+}
+
+/// Gives a [`tree_node`] a cover and a banner, and each of its relation
+/// edges a cover, at `<base>/img/<id>-<kind>.jpg`.
+fn with_art(mut node: serde_json::Value, base: &str) -> serde_json::Value {
+    let id = node["id"].as_i64().unwrap();
+    node["coverImage"] = json!({
+        "large": format!("{base}/img/{id}-large.jpg"),
+        "extraLarge": format!("{base}/img/{id}-xl.jpg")
+    });
+    node["bannerImage"] = json!(format!("{base}/img/{id}-banner.jpg"));
+    for edge in node["relations"]["edges"].as_array_mut().unwrap() {
+        let rid = edge["node"]["id"].as_i64().unwrap();
+        edge["node"]["coverImage"] = json!({ "large": format!("{base}/img/{rid}-edge.jpg") });
+    }
+    node
 }
 
 impl wiremock::Respond for TreeResponder {
     fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
         use std::sync::atomic::Ordering;
         let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-        let node = |id: i64| tree_node(id, self.tree.get(&id).map_or(&[][..], |v| v));
+        let node = |id: i64| {
+            let node = tree_node(id, self.tree.get(&id).map_or(&[][..], |v| v));
+            match &self.art_base {
+                Some(base) => with_art(node, base),
+                None => node,
+            }
+        };
         if let Some(ids) = body["variables"]["ids"].as_array() {
             self.batch.fetch_add(1, Ordering::SeqCst);
             let media: Vec<_> = ids.iter().filter_map(|v| v.as_i64()).map(node).collect();
@@ -1707,6 +1731,7 @@ async fn relation_tree_is_fetched_in_batches_not_one_request_per_entry() {
             tree,
             single: single.clone(),
             batch: batch.clone(),
+            art_base: None,
         })
         .mount(&mock)
         .await;
@@ -1743,4 +1768,107 @@ async fn relation_tree_is_fetched_in_batches_not_one_request_per_entry() {
             "entry {id} cached"
         );
     }
+}
+
+#[tokio::test]
+async fn a_refresh_caches_the_series_art_and_its_cards_but_no_relative_s_own_art() {
+    // Adding Attack on Titan downloaded 22.9 MB from AniList's image
+    // host: the relation tree walk cached every relative's cover and
+    // banner (and the series' own a second time, under its provider
+    // keys), which only the page of an entry outside the library reads.
+    // That page now caches them when it is viewed.
+    use sha2::{Digest, Sha256};
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+
+    const ROOT: i64 = 7_800_000;
+    let (a, b, c) = (ROOT + 1, ROOT + 2, ROOT + 3);
+    // The root names a and b; a names c, which has relations of its own.
+    let mut tree = std::collections::HashMap::new();
+    tree.insert(ROOT, vec![a, b]);
+    tree.insert(a, vec![c, ROOT]);
+    tree.insert(c, vec![a, ROOT + 4]);
+
+    let mock = MockServer::start().await;
+    let mut image = b"\xFF\xD8\xFF\xE0".to_vec();
+    image.extend_from_slice(format!("tree-art-{}", std::process::id()).as_bytes());
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(r"^/img/"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(image.clone()))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(TreeResponder {
+            tree,
+            single: Default::default(),
+            batch: Default::default(),
+            art_base: Some(mock.uri()),
+        })
+        .mount(&mock)
+        .await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series(&db, ROOT).await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let result = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    let _ = std::fs::remove_file(
+        ryokan::services::artwork::media_cache_dir()
+            .join("blobs")
+            .join(format!("{}.jpg", hex::encode(Sha256::digest(&image)))),
+    );
+    result.expect("refresh succeeds");
+    for id in [a, b, c, ROOT + 4] {
+        assert!(
+            metadata_cache::get_by_provider_id(&db, id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the walk still caches entry {id}"
+        );
+    }
+
+    let keys: Vec<String> =
+        sqlx::query_scalar("SELECT cache_key FROM image_refs ORDER BY cache_key")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    let mut want = vec![
+        format!("series-{series_id}-banner"),
+        format!("series-{series_id}-cover"),
+        format!("series-{series_id}-relation-al-{a}-cover"),
+        format!("series-{series_id}-relation-al-{b}-cover"),
+    ];
+    want.sort();
+    assert_eq!(keys, want, "no provider- keys");
+
+    let mut fetched: Vec<String> = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .filter(|p| p.starts_with("/img/"))
+        .collect();
+    fetched.sort();
+    let mut want = vec![
+        format!("/img/{ROOT}-xl.jpg"),
+        format!("/img/{ROOT}-banner.jpg"),
+        format!("/img/{a}-edge.jpg"),
+        format!("/img/{b}-edge.jpg"),
+    ];
+    want.sort();
+    assert_eq!(
+        fetched, want,
+        "the series' cover and banner and its direct relations' covers, once each"
+    );
+    anilist::reset_state_for_tests();
 }

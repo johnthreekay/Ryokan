@@ -1681,3 +1681,139 @@ async fn relation_cards_from_batched_reads_match_the_per_card_lookups() {
         assert!(card("Via MAL row").cover_url.ends_with("?v=4"));
     }
 }
+
+/// A JPEG-looking body unique to this test run, and the blob file it
+/// is cached in.
+fn on_view_jpeg(tag: &str) -> (Vec<u8>, std::path::PathBuf) {
+    use sha2::Digest;
+    let mut bytes = b"\xFF\xD8\xFF\xE0".to_vec();
+    bytes.extend_from_slice(format!("pages-on-view-{tag}-{}", std::process::id()).as_bytes());
+    let blob = artwork::media_cache_dir()
+        .join("blobs")
+        .join(format!("{}.jpg", hex::encode(sha2::Sha256::digest(&bytes))));
+    (bytes, blob)
+}
+
+/// The series page of provider entry `id`, which is outside the library.
+async fn view_outside_entry(state: &AppState, id: i64) -> String {
+    series_detail(
+        State(state.clone()),
+        Path(id),
+        Query(super::super::SeriesIdKind {
+            by: Some("anilist".to_string()),
+        }),
+    )
+    .await
+    .0
+}
+
+/// An entry outside the library gets its own cover and banner cached
+/// when its page is viewed, no longer by every metadata refresh whose
+/// relation tree holds it: the first view shows the source URLs, the
+/// next the cached copies, and a view inside the images' unasked time
+/// asks the host nothing.
+#[tokio::test]
+async fn an_entry_outside_the_library_serves_cached_art_from_its_second_view() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    const ID: i64 = 9_900_002;
+    let db = crate::test_support::in_memory_pool().await;
+    let server = MockServer::start().await;
+    let (bytes, blob) = on_view_jpeg("second-view");
+    // The cover and the banner, once each.
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let mut detail = empty_anime_detail(ID, "Outside", Some(1));
+    detail.cover_url = format!("{}/cover.jpg", server.uri());
+    detail.banner_url = format!("{}/banner.jpg", server.uri());
+    crate::models::metadata_cache::upsert_provider(&db, ID, None, &detail)
+        .await
+        .unwrap();
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+
+    let first = view_outside_entry(&state, ID).await;
+    assert!(first.contains(&format!("<img src=\"{}\"", detail.cover_url)));
+    assert!(first.contains(&format!("<img src=\"{}\"", detail.banner_url)));
+    artwork::on_view_settled(ID).await;
+
+    let second = view_outside_entry(&state, ID).await;
+    artwork::on_view_settled(ID).await;
+    server.verify().await;
+    let _ = std::fs::remove_file(blob);
+    for key in [
+        artwork::provider_cover_key(ID, None),
+        artwork::provider_banner_key(ID, None),
+    ] {
+        assert!(
+            second.contains(&format!("<img src=\"/media/art/{key}?v=")),
+            "second view serves {key} from the cache"
+        );
+    }
+}
+
+/// A cached image is not the end of it: AniList replaces a teaser cover
+/// or banner under a new URL, the metadata refresh writes that URL, and
+/// the next view of the page fetches it instead of serving the old copy
+/// until the age cleanup drops it.
+#[tokio::test]
+async fn a_view_fetches_an_outside_entry_s_art_again_once_its_url_changed() {
+    use crate::models::artwork_cache;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    const ID: i64 = 9_900_003;
+    let db = crate::test_support::in_memory_pool().await;
+    let server = MockServer::start().await;
+    let (old, old_blob) = on_view_jpeg("url-changed-old");
+    let (new, new_blob) = on_view_jpeg("url-changed-new");
+    // The unchanged cover is fetched once over three views.
+    for (route, body) in [
+        ("/cover.jpg", old.clone()),
+        ("/teaser.jpg", old),
+        ("/key-visual.jpg", new),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let mut detail = empty_anime_detail(ID, "Announced", Some(1));
+    detail.cover_url = format!("{}/cover.jpg", server.uri());
+    detail.banner_url = format!("{}/teaser.jpg", server.uri());
+    crate::models::metadata_cache::upsert_provider(&db, ID, None, &detail)
+        .await
+        .unwrap();
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+    view_outside_entry(&state, ID).await;
+    artwork::on_view_settled(ID).await;
+
+    detail.banner_url = format!("{}/key-visual.jpg", server.uri());
+    crate::models::metadata_cache::upsert_provider(&db, ID, None, &detail)
+        .await
+        .unwrap();
+    view_outside_entry(&state, ID).await;
+    artwork::on_view_settled(ID).await;
+    let banner = artwork_cache::get_ref_state(&db, &artwork::provider_banner_key(ID, None))
+        .await
+        .unwrap()
+        .expect("the banner is cached");
+    let third = view_outside_entry(&state, ID).await;
+    artwork::on_view_settled(ID).await;
+    server.verify().await;
+    let _ = std::fs::remove_file(old_blob);
+    let _ = std::fs::remove_file(new_blob);
+
+    assert_eq!(
+        banner.source_url, detail.banner_url,
+        "the new URL is cached"
+    );
+    assert!(third.contains(&format!(
+        "<img src=\"/media/art/{}?v={}\"",
+        artwork::provider_banner_key(ID, None),
+        banner.last_write
+    )));
+}

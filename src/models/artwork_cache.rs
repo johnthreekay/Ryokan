@@ -84,12 +84,11 @@ pub struct RefUpsert<'a> {
 pub const SERIES_PARENT_KINDS: [&str; 2] = ["series", "series_relation"];
 
 /// How long a provider's artwork is kept without being written or
-/// confirmed by its host. While a library series' relation tree names
-/// the entry, the metadata sweep does one or the other at least once
-/// in the longest time a host is not asked (a week,
-/// `services::artwork::FRESH_MAX_SECS`, which asserts the distance to
-/// this), so one this old is in no tree any more (the series was
-/// removed, or the relation went away).
+/// confirmed by its host. Every view of the page of an entry outside the
+/// library does one or the other once the image's unasked time is over
+/// (a week at most, `services::artwork::FRESH_MAX_SECS`, which asserts
+/// the distance to this; `services::artwork::cache_provider_images_on_view`),
+/// so one this old went unviewed for weeks, and a later view caches it again.
 pub const PROVIDER_REF_MAX_AGE_DAYS: i64 = 30;
 
 pub async fn upsert_ref(db: &SqlitePool, r: RefUpsert<'_>) -> Result<(), sqlx::Error> {

@@ -602,7 +602,12 @@ async fn cache_provider_detail(
         .await
         .map_err(|e| e.to_string())?;
 
-    artwork::cache_provider_detail_artwork(db, cache_provider_id, detail.id_mal, detail).await;
+    // No artwork here: this runs for every entry of a relation tree, and
+    // downloading each one's cover and banner cost 21 MB for one large
+    // franchise. A library series' own art and its relation cards are
+    // cached by the refresh under `series-` keys; an entry outside the
+    // library gets its art when its page is viewed
+    // (`artwork::cache_provider_images_on_view`).
     Ok(())
 }
 
