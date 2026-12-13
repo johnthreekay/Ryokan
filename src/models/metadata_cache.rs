@@ -141,6 +141,29 @@ pub async fn get_by_provider_id(
     }))
 }
 
+/// `get_by_provider_id`'s `cached_at` and `is_stale` alone, for the
+/// series page's refresh note: the detail is neither copied nor parsed.
+pub async fn freshness_by_provider_id(
+    db: &SqlitePool,
+    provider_id: i64,
+) -> Result<Option<(String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT cached_at,
+               CASE
+                   WHEN cached_at < datetime('now', ?) THEN 1
+                   ELSE 0
+               END AS is_stale
+        FROM provider_metadata_cache
+        WHERE provider_id = ?
+        "#,
+    )
+    .bind(format!("-{} days", METADATA_STALE_WARNING_DAYS))
+    .bind(provider_id)
+    .fetch_optional(db)
+    .await
+}
+
 pub async fn upsert_provider(
     db: &SqlitePool,
     provider_id: i64,
@@ -266,6 +289,26 @@ mod tests {
         let row = get_by_provider_id(&db, 1535).await.unwrap().unwrap();
         assert!(!row.is_fresh, "8 days: past the refresh window");
         assert!(row.is_stale, "8 days: past the warning window");
+    }
+
+    /// The series page's refresh note reads `cached_at` and `is_stale`
+    /// alone; both answer as the full read does on either side of the
+    /// warning window, and a missing row is `None` in both.
+    #[tokio::test]
+    async fn freshness_is_the_full_reads_cached_at_and_staleness() {
+        let db = in_memory_pool().await;
+        assert!(freshness_by_provider_id(&db, 21).await.unwrap().is_none());
+        upsert_provider(&db, 21, None, &detail(21))
+            .await
+            .expect("upsert");
+        for modifier in ["+0 hours", "-13 hours", "-6 days", "-8 days"] {
+            backdate(&db, "provider_metadata_cache", "provider_id", 21, modifier).await;
+            let full = get_by_provider_id(&db, 21).await.unwrap().unwrap();
+            let lean = freshness_by_provider_id(&db, 21).await.unwrap().unwrap();
+            assert_eq!(lean, (full.cached_at, full.is_stale), "{modifier}");
+        }
+        let (_, stale) = freshness_by_provider_id(&db, 21).await.unwrap().unwrap();
+        assert!(stale, "8 days: past the warning window");
     }
 
     #[tokio::test]

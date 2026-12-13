@@ -459,21 +459,38 @@ pub(super) async fn resolve_series_context_by(
     request_id: i64,
     by_anilist: bool,
 ) -> Result<(Option<series::Series>, i64, anilist::AnimeDetail), String> {
-    let (row, provider_id, detail) = resolve_series_context_raw(db, request_id, by_anilist).await?;
+    let force_fallback = force_mal_fallback_enabled(db).await;
+    let (row, provider_id, detail, _) =
+        resolve_series_context_with(db, request_id, by_anilist, force_fallback).await?;
+    Ok((row, provider_id, detail))
+}
+
+/// [`resolve_series_context_by`] for a caller that has read the config
+/// already and passes its `force_mal_fallback`. The last value says the
+/// detail is the series' `series_metadata_cache` row as stored (its
+/// alternate titles aside), so the caller need not read that row again.
+pub(super) async fn resolve_series_context_with(
+    db: &SqlitePool,
+    request_id: i64,
+    by_anilist: bool,
+    force_mal_fallback: bool,
+) -> Result<(Option<series::Series>, i64, anilist::AnimeDetail, bool), String> {
+    let (row, provider_id, detail, from_series_cache) =
+        resolve_series_context_raw(db, request_id, by_anilist, force_mal_fallback).await?;
     let alt = row
         .as_ref()
         .map(|s| s.alternate_titles.as_str())
         .unwrap_or("");
     let detail = crate::services::auto_search::with_alternate_titles(detail, alt);
-    Ok((row, provider_id, detail))
+    Ok((row, provider_id, detail, from_series_cache))
 }
 
 async fn resolve_series_context_raw(
     db: &SqlitePool,
     request_id: i64,
     by_anilist: bool,
-) -> Result<(Option<series::Series>, i64, anilist::AnimeDetail), String> {
-    let force_fallback = force_mal_fallback_enabled(db).await;
+    force_fallback: bool,
+) -> Result<(Option<series::Series>, i64, anilist::AnimeDetail, bool), String> {
     let (resolved_row, mut provider_id) = resolve_series_request(db, request_id, by_anilist)
         .await
         .map_err(|e| e.to_string())?;
@@ -484,26 +501,26 @@ async fn resolve_series_context_raw(
             if !cached.is_fresh {
                 spawn_stale_refresh(db, tracked, force_fallback);
             }
-            return Ok((db_series, cached.provider_id, cached.detail));
+            return Ok((db_series, cached.provider_id, cached.detail, true));
         }
         if tracked.anilist_id > 0 {
             if let Ok(Some(cached)) =
                 metadata_cache::get_by_provider_id(db, tracked.anilist_id).await
             {
-                return Ok((db_series, cached.provider_id, cached.detail));
+                return Ok((db_series, cached.provider_id, cached.detail, false));
             }
         } else if tracked.anilist_id < 0 {
             // MAL-sourced entry: check provider cache with the negative ID.
             if let Ok(Some(cached)) =
                 metadata_cache::get_by_provider_id(db, tracked.anilist_id).await
             {
-                return Ok((db_series, cached.provider_id, cached.detail));
+                return Ok((db_series, cached.provider_id, cached.detail, false));
             }
         }
     } else if provider_id != 0
         && let Ok(Some(cached)) = metadata_cache::get_by_provider_id(db, provider_id).await
     {
-        return Ok((db_series, cached.provider_id, cached.detail));
+        return Ok((db_series, cached.provider_id, cached.detail, false));
     }
 
     let mal_hint = db_series.as_ref().and_then(|s| s.mal_id);
@@ -542,7 +559,7 @@ async fn resolve_series_context_raw(
                             &format!("cached_at={}", cached.cached_at),
                         )
                         .await;
-                        return Ok((db_series, cached.provider_id, cached.detail));
+                        return Ok((db_series, cached.provider_id, cached.detail, true));
                     }
                     match jikan::get_anime_detail_cached(mid).await {
                         Ok(detail) => detail,
@@ -555,7 +572,7 @@ async fn resolve_series_context_raw(
                                     kitsu::get_anime_detail_by_mal_id(mid).await
                                 {
                                     logger::warn(db, LogCategory::AniList, "AniList and MAL detail failed; using Kitsu fallback (mapping)", &tracked.title).await;
-                                    return Ok((db_series, kitsu_detail.id, kitsu_detail));
+                                    return Ok((db_series, kitsu_detail.id, kitsu_detail, false));
                                 }
                                 let kitsu_titles = vec![
                                     tracked.title.clone(),
@@ -571,7 +588,7 @@ async fn resolve_series_context_raw(
                                 .await
                                 {
                                     logger::warn(db, LogCategory::AniList, "AniList and MAL detail failed; using Kitsu fallback (titles)", &tracked.title).await;
-                                    return Ok((db_series, kitsu_detail.id, kitsu_detail));
+                                    return Ok((db_series, kitsu_detail.id, kitsu_detail, false));
                                 }
                             }
                             return Err(format!("{} (Jikan fallback also failed: {})", e, je));
@@ -589,7 +606,7 @@ async fn resolve_series_context_raw(
                                 &format!("cached_at={}", cached.cached_at),
                             )
                             .await;
-                            return Ok((db_series, cached.provider_id, cached.detail));
+                            return Ok((db_series, cached.provider_id, cached.detail, true));
                         }
                         // Prefer Kitsu's MAL-mapping filter when a MAL id is
                         // available — single exact-match request rather than the
@@ -605,7 +622,7 @@ async fn resolve_series_context_raw(
                                 &tracked.title,
                             )
                             .await;
-                            return Ok((db_series, kitsu_detail.id, kitsu_detail));
+                            return Ok((db_series, kitsu_detail.id, kitsu_detail, false));
                         }
                         let kitsu_titles = vec![
                             tracked.title.clone(),
@@ -624,7 +641,7 @@ async fn resolve_series_context_raw(
                                 &tracked.title,
                             )
                             .await;
-                            return Ok((db_series, kitsu_detail.id, kitsu_detail));
+                            return Ok((db_series, kitsu_detail.id, kitsu_detail, false));
                         }
                     }
                     return Err(e);
@@ -672,7 +689,7 @@ async fn resolve_series_context_raw(
     // with the same (db, detail) arguments; calling it here too would double
     // the work on every page load (cache lookup + decode) for zero benefit.
 
-    Ok((db_series, provider_id, detail))
+    Ok((db_series, provider_id, detail, false))
 }
 
 fn should_persist_detail_cache(tracked_anilist_id: i64, detail: &anilist::AnimeDetail) -> bool {

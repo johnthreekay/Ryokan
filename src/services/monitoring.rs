@@ -42,7 +42,7 @@ pub async fn recompute_series_monitoring(
     };
 
     let mode = row.monitor_mode_enum();
-    let total = effective_episode_count(db, &row).await;
+    let total = effective_episode_count(db, &row, None).await;
     let episode_numbers: Vec<i32> = (1..=total).collect();
 
     if episode_numbers.is_empty() {
@@ -91,9 +91,20 @@ pub async fn ensure_series_monitoring_rows(
     db: &SqlitePool,
     tracked: &series::Series,
 ) -> Result<MonitoringSummary, String> {
-    let total = effective_episode_count(db, tracked).await;
-    let episode_numbers: Vec<i32> = (1..=total).collect();
-    let existing = monitoring::get_series_states(db, tracked.id)
+    ensure_series_monitoring_rows_with_detail(db, tracked, None).await
+}
+
+/// [`ensure_series_monitoring_rows`] for a caller that already holds the
+/// series' `series_metadata_cache` detail (the series page): the episode
+/// count is taken from it instead of reading and parsing the row again.
+pub async fn ensure_series_monitoring_rows_with_detail(
+    db: &SqlitePool,
+    tracked: &series::Series,
+    cached_detail: Option<&anilist::AnimeDetail>,
+) -> Result<MonitoringSummary, String> {
+    let total = effective_episode_count(db, tracked, cached_detail).await;
+    let total_count = total.max(0) as usize;
+    let (row_count, monitored) = monitoring::state_counts(db, tracked.id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -101,15 +112,14 @@ pub async fn ensure_series_monitoring_rows(
     // effective episode count. `recompute_series_monitoring` uses a single
     // transaction to DELETE + INSERT, which avoids the 1157-round-trip cost
     // that a naive insert loop would pay for something like One Piece.
-    if existing.len() != episode_numbers.len() {
+    if row_count != total_count as i64 {
         return recompute_series_monitoring(db, tracked.id).await;
     }
 
-    let monitored_count = existing.iter().filter(|s| s.monitored).count();
     Ok(MonitoringSummary {
         mode: tracked.monitor_mode_enum(),
-        monitored_count,
-        total_count: episode_numbers.len(),
+        monitored_count: monitored as usize,
+        total_count,
     })
 }
 
@@ -119,8 +129,13 @@ pub async fn ensure_series_monitoring_rows(
 /// matters for currently-airing long-runners like One Piece where AniList
 /// reports `episodes: null` — without the fallback, monitoring recomputes
 /// against zero episodes and the per-episode Monitor buttons have nothing
-/// to toggle.
-async fn effective_episode_count(db: &SqlitePool, row: &series::Series) -> i32 {
+/// to toggle. `cached_detail` is the series' `series_metadata_cache`
+/// detail when the caller has already read it.
+async fn effective_episode_count(
+    db: &SqlitePool,
+    row: &series::Series,
+    cached_detail: Option<&anilist::AnimeDetail>,
+) -> i32 {
     // Each source read through the provider bound: a row or blob
     // stored before it existed, or an airing schedule's episode number,
     // becomes the length of a `1..=n` vector below.
@@ -130,11 +145,15 @@ async fn effective_episode_count(db: &SqlitePool, row: &series::Series) -> i32 {
     {
         return n;
     }
-    if let Ok(Some(cached)) = metadata_cache::get_by_series_id(db, row.id).await {
-        let n = cached.detail.effective_episode_count();
-        if n > 0 {
-            return n;
-        }
+    let from_cache = match cached_detail {
+        Some(detail) => detail.effective_episode_count(),
+        None => match metadata_cache::get_by_series_id(db, row.id).await {
+            Ok(Some(cached)) => cached.detail.effective_episode_count(),
+            _ => 0,
+        },
+    };
+    if from_cache > 0 {
+        return from_cache;
     }
     if let Ok(map) = local_metadata::get_episode_map_for_series(db, row.id).await
         && let Some(max) = map
@@ -701,5 +720,137 @@ mod count_bound_tests {
             .unwrap();
         let summary = super::recompute_series_monitoring(&db, id).await.unwrap();
         assert_eq!(summary.total_count, 0);
+    }
+}
+
+#[cfg(test)]
+mod ensure_tests {
+    use super::*;
+    use crate::test_support::{in_memory_pool, seed_series};
+
+    fn detail(id: i64, next_airing_episode: Option<i32>) -> anilist::AnimeDetail {
+        anilist::AnimeDetail {
+            is_adult: false,
+            id,
+            id_mal: None,
+            title_romaji: "Long Runner".to_string(),
+            title_english: "Long Runner".to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            banner_url: String::new(),
+            format: "TV".to_string(),
+            status: "RELEASING".to_string(),
+            status_display: "Releasing".to_string(),
+            episodes: None,
+            duration: Some(24),
+            season: String::new(),
+            season_year: Some(1999),
+            end_year: None,
+            description: String::new(),
+            genres: Vec::new(),
+            average_score: None,
+            average_score_display: None,
+            score_is_ten_point: false,
+            score_class: String::new(),
+            next_airing_episode,
+            next_airing_at: None,
+            synonyms: Vec::new(),
+            streaming_episodes: Vec::new(),
+            relations: Vec::new(),
+        }
+    }
+
+    async fn set_series(db: &SqlitePool, id: i64, episodes: Option<i32>, mode: &str) {
+        sqlx::query("UPDATE series SET episodes = ?, monitor_mode = ? WHERE id = ?")
+            .bind(episodes)
+            .bind(mode)
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    async fn row(db: &SqlitePool, id: i64) -> series::Series {
+        series::get_by_id(db, id).await.unwrap().unwrap()
+    }
+
+    /// The rows are rebuilt only when their count is not the episode
+    /// count; otherwise the summary counts the monitored rows as they
+    /// stand.
+    #[tokio::test]
+    async fn ensure_recomputes_only_when_the_counts_differ() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 41, "Twelve").await;
+        set_series(&db, id, Some(12), "all").await;
+
+        let summary = ensure_series_monitoring_rows(&db, &row(&db, id).await)
+            .await
+            .unwrap();
+        assert_eq!((summary.total_count, summary.monitored_count), (12, 12));
+        assert_eq!(monitoring::state_counts(&db, id).await.unwrap(), (12, 12));
+
+        // Counts match: nothing is rebuilt, so the two unmonitored
+        // episodes stay unmonitored and are not counted.
+        monitoring::set_episode_monitored(&db, id, 3, false)
+            .await
+            .unwrap();
+        monitoring::set_episode_monitored(&db, id, 4, false)
+            .await
+            .unwrap();
+        let summary = ensure_series_monitoring_rows(&db, &row(&db, id).await)
+            .await
+            .unwrap();
+        assert_eq!((summary.total_count, summary.monitored_count), (12, 10));
+        assert_eq!(monitoring::state_counts(&db, id).await.unwrap(), (12, 10));
+
+        // Two more episodes: the counts differ and the rows are rebuilt.
+        set_series(&db, id, Some(14), "all").await;
+        let summary = ensure_series_monitoring_rows(&db, &row(&db, id).await)
+            .await
+            .unwrap();
+        assert_eq!((summary.total_count, summary.monitored_count), (14, 14));
+        assert_eq!(monitoring::state_counts(&db, id).await.unwrap(), (14, 14));
+    }
+
+    /// A series with no episode count of its own (One Piece) takes it
+    /// from its cached detail: handing that detail over gives the total
+    /// the cache read gives, and the detail handed over is what counts.
+    #[tokio::test]
+    async fn a_passed_detail_gives_the_cached_total() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 42, "Long Runner").await;
+        set_series(&db, id, None, "all").await;
+        let cached = detail(42, Some(9));
+        crate::models::metadata_cache::upsert(&db, id, 42, None, &cached)
+            .await
+            .unwrap();
+
+        let tracked = row(&db, id).await;
+        let read = ensure_series_monitoring_rows(&db, &tracked).await.unwrap();
+        let passed = ensure_series_monitoring_rows_with_detail(&db, &tracked, Some(&cached))
+            .await
+            .unwrap();
+        assert_eq!(read.total_count, 8);
+        assert_eq!(passed.total_count, read.total_count);
+        assert_eq!(passed.monitored_count, read.monitored_count);
+
+        // The cache is not read when a detail is handed over: ten rows
+        // match a detail saying ten episodes, where the cache's eight
+        // would have rebuilt them.
+        let ten: Vec<EpisodeMonitorState> = (1..=10)
+            .map(|n| EpisodeMonitorState {
+                episode_number: n,
+                monitored: true,
+            })
+            .collect();
+        monitoring::replace_series_states(&db, id, &ten)
+            .await
+            .unwrap();
+        let newer = detail(42, Some(11));
+        let passed = ensure_series_monitoring_rows_with_detail(&db, &tracked, Some(&newer))
+            .await
+            .unwrap();
+        assert_eq!((passed.total_count, passed.monitored_count), (10, 10));
+        assert_eq!(monitoring::state_counts(&db, id).await.unwrap(), (10, 10));
     }
 }

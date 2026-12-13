@@ -100,6 +100,7 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
         Some(series_id),
         "Owarimonogatari",
         media_root.to_str().expect("media root str"),
+        false,
     )
     .await;
 
@@ -168,6 +169,7 @@ async fn build_episodes_does_not_duplicate_rows_when_disk_matches_count() {
         Some(series_id),
         "Test Series",
         media_root.to_str().expect("media root str"),
+        false,
     )
     .await;
 
@@ -240,6 +242,7 @@ async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
         Some(series_id),
         "Owarimonogatari",
         media_root.to_str().expect("media root str"),
+        false,
     )
     .await;
 
@@ -802,6 +805,7 @@ async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() 
         Some(series_id),
         "Airing Show",
         media_root.to_str().expect("media root str"),
+        false,
     )
     .await;
     assert_eq!(unaired_of(&episodes), (7..=13).collect::<Vec<_>>());
@@ -809,14 +813,28 @@ async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() 
     // An untracked series has no schedule rows: the detail's next
     // airing episode answers instead.
     detail.next_airing_episode = Some(4);
-    let (episodes, ..) =
-        build_episodes(&db, &detail, None, "", media_root.to_str().expect("str")).await;
+    let (episodes, ..) = build_episodes(
+        &db,
+        &detail,
+        None,
+        "",
+        media_root.to_str().expect("str"),
+        false,
+    )
+    .await;
     assert_eq!(unaired_of(&episodes), (4..=13).collect::<Vec<_>>());
 
     // With neither, a releasing series' undated episodes stay unaired.
     detail.next_airing_episode = None;
-    let (episodes, ..) =
-        build_episodes(&db, &detail, None, "", media_root.to_str().expect("str")).await;
+    let (episodes, ..) = build_episodes(
+        &db,
+        &detail,
+        None,
+        "",
+        media_root.to_str().expect("str"),
+        false,
+    )
+    .await;
     assert_eq!(unaired_of(&episodes), (1..=13).collect::<Vec<_>>());
 
     std::fs::remove_dir_all(&media_root).ok();

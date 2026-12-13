@@ -164,6 +164,18 @@ pub async fn get_series_states(
         .collect())
 }
 
+/// How many monitor rows a series has, and how many of them are
+/// monitored: `get_series_states`' length and monitored count, without
+/// reading the rows.
+pub async fn state_counts(db: &SqlitePool, series_id: i64) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(monitored != 0), 0) FROM episode_monitor_state WHERE series_id = ?",
+    )
+    .bind(series_id)
+    .fetch_one(db)
+    .await
+}
+
 pub async fn set_episode_monitored(
     db: &SqlitePool,
     series_id: i64,
@@ -279,5 +291,49 @@ mod picker_tests {
                     .all(|c| c.disabled_reason.is_empty())
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod state_count_tests {
+    use super::*;
+    use crate::test_support::{in_memory_pool, seed_series};
+
+    #[tokio::test]
+    async fn state_counts_are_the_rows_and_the_monitored_ones() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 31, "Counted").await;
+        let other = seed_series(&db, 32, "Other").await;
+        assert_eq!(state_counts(&db, id).await.unwrap(), (0, 0));
+
+        let states: Vec<EpisodeMonitorState> = (1..=7)
+            .map(|n| EpisodeMonitorState {
+                episode_number: n,
+                monitored: n % 3 == 0,
+            })
+            .collect();
+        replace_series_states(&db, id, &states).await.unwrap();
+        replace_series_states(
+            &db,
+            other,
+            &[EpisodeMonitorState {
+                episode_number: 1,
+                monitored: true,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(state_counts(&db, id).await.unwrap(), (7, 2));
+
+        // Any non-zero value counts as monitored, as `get_series_states`
+        // reads it.
+        sqlx::query("UPDATE episode_monitor_state SET monitored = 5 WHERE series_id = ? AND episode_number = 1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(state_counts(&db, id).await.unwrap(), (7, 3));
+        let read = get_series_states(&db, id).await.unwrap();
+        assert_eq!(read.iter().filter(|s| s.monitored).count(), 3);
     }
 }
