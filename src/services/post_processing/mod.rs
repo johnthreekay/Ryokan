@@ -758,6 +758,69 @@ fn resolves_to_file_inside(path: &Path, base: &Path) -> bool {
     }
 }
 
+/// The sources [`probe_sources`] probes ahead of the import loop: files
+/// with a slot in the batch plan that the grab claims by either
+/// numbering (`grab_claims_episode` on the raw and the resolved span,
+/// so never narrower than the loop's claim). A stranger from SAB's
+/// shared complete folder, a special, a superseded version and a lone
+/// file (no plan) are left to the loop.
+pub(crate) fn planned_sources(
+    base: &Path,
+    video_files: &[(usize, &crate::services::download_client::DownloadFile)],
+    plan: &BatchPlan,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    routes_by_file: &HashMap<usize, (i64, i32)>,
+) -> Vec<(usize, PathBuf)> {
+    let claimed = |idx: usize, slot: &ResolvedEpisode| {
+        slot.raw_episodes().chain(slot.episodes()).any(|n| {
+            grab_claims_episode(
+                grab.is_batch,
+                routes_by_file.contains_key(&idx),
+                &grab.episode_numbers,
+                n,
+            )
+        })
+    };
+    video_files
+        .iter()
+        .filter(|(idx, _)| plan.slots.get(idx).is_some_and(|slot| claimed(*idx, slot)))
+        .map(|(idx, file)| (*idx, base.join(&file.name)))
+        .collect()
+}
+
+/// Probe `candidates` ([`planned_sources`]) where they sit, up to
+/// `source_ffprobe::parallelism()` at once, keyed by file index; only a
+/// source that is a file inside `source_base` (the loop refuses any
+/// other before touching it). Nothing is cached under the source path;
+/// the loop caches the probe under the landed file's.
+async fn probe_sources(
+    source_base: &str,
+    candidates: Vec<(usize, PathBuf)>,
+) -> HashMap<usize, crate::services::source_ffprobe::ProbeJson> {
+    use futures_util::{StreamExt, stream};
+
+    let base = PathBuf::from(source_base);
+    let candidates = tokio::task::spawn_blocking(move || {
+        candidates
+            .into_iter()
+            .filter(|(_, path)| resolves_to_file_inside(path, &base))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    stream::iter(candidates)
+        .map(|(idx, path)| async move {
+            (
+                idx,
+                crate::services::source_ffprobe::probe_uncached(&path).await,
+            )
+        })
+        .buffer_unordered(crate::services::source_ffprobe::parallelism())
+        .filter_map(|(idx, probe)| async move { probe.map(|p| (idx, p)) })
+        .collect()
+        .await
+}
+
 /// Sibling temp name an upgrade lands at before the swap (issue #202):
 /// `.<basename>.ryokan-new` in the same directory as `dest`, so the
 /// final step is an atomic rename. The leading dot matters: retiring
@@ -1670,6 +1733,22 @@ async fn import_torrent(
         BatchPlan::default()
     };
     let preflight_ran = requires_episode_map_preflight(grab.is_batch, video_files.len());
+    // Layer 5's ffprobe for every video this pass may land, up to
+    // `source_ffprobe::parallelism()` at once, instead of one by one
+    // after each landing (a 12-file pack spent most of its import in 12
+    // probes in a row). Taken after the readiness checks and the batch
+    // plan, so a grab that waits or is refused probes nothing.
+    let mut source_probes = probe_sources(
+        &source_base,
+        planned_sources(
+            Path::new(&source_base),
+            &video_files,
+            &batch_episode_plan,
+            grab,
+            &routes_by_file,
+        ),
+    )
+    .await;
     // Specials of a TV series imported into (or already in) the
     // Specials folder; they carry no episode rows, so they count apart
     // from `imported_count`. `specials_written` dedupes the S00 names
@@ -2744,8 +2823,11 @@ async fn import_torrent(
                 // artifacts, then upserts episode_quality_tags.
                 // Rows with manual_override = 1 are left alone by the DB
                 // helpers so user tags stick.
+                // The source's probe stands for the landed file: the same
+                // inode when linked or moved on one filesystem, the same
+                // bytes when copied. A file with none is probed here.
                 let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
-                let post = source::classify_post_download(
+                let post = source::classify_post_download_with_probe(
                     &state.db,
                     &dest_video,
                     Some(&series_root),
@@ -2756,6 +2838,7 @@ async fn import_torrent(
                         end_year: ctx.series.end_year,
                     }),
                     grab.is_batch,
+                    source_probes.remove(file_idx),
                 )
                 .await;
                 // Batch grabs often arrive here with no pre-existing tag

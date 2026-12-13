@@ -34,7 +34,7 @@ use sqlx::SqlitePool;
 
 use crate::services::source_description::classify_description;
 use crate::services::source_dir::classify_dir;
-use crate::services::source_ffprobe::classify_ffprobe;
+use crate::services::source_ffprobe::{ProbeJson, classify_ffprobe_with};
 use crate::services::source_filename::classify_filename;
 use crate::services::source_groups::classify_group;
 use crate::services::source_temporal::classify_temporal;
@@ -577,6 +577,31 @@ pub async fn classify_post_download(
     series: Option<SeriesContext<'_>>,
     is_batch: bool,
 ) -> ClassificationResult {
+    classify_post_download_with_probe(
+        db,
+        file_path,
+        series_root,
+        original_title,
+        series,
+        is_batch,
+        None,
+    )
+    .await
+}
+
+/// [`classify_post_download`] with Layer 5's ffprobe output already in
+/// hand: a probe of the download's source, the same bytes as
+/// `file_path` (see `source_ffprobe::classify_ffprobe_with`). `None`
+/// probes `file_path` as usual.
+pub async fn classify_post_download_with_probe(
+    db: &SqlitePool,
+    file_path: &std::path::Path,
+    series_root: Option<&std::path::Path>,
+    original_title: &str,
+    series: Option<SeriesContext<'_>>,
+    is_batch: bool,
+    probed: Option<ProbeJson>,
+) -> ClassificationResult {
     // L1 — filename tokens.
     let filename = classify_filename(original_title);
     let mut evidence = filename.evidence.clone();
@@ -610,7 +635,7 @@ pub async fn classify_post_download(
     // L5 — ffprobe stream analysis. Strongest post-download signal. Returns
     // an empty classification on any failure (missing binary, unreadable
     // file, malformed JSON) so we can always safely extend the evidence.
-    let ffprobe = classify_ffprobe(db, file_path).await;
+    let ffprobe = classify_ffprobe_with(db, file_path, probed).await;
     evidence.extend(ffprobe.evidence);
 
     // L6 — directory walk. Only runs when a series_root is supplied; for

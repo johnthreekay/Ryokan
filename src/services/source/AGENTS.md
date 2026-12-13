@@ -4,6 +4,8 @@ Multi-layer source classification pipeline. `source/mod.rs` is the aggregator an
 
 Sibling files `services/source_filename.rs`, `source_description.rs`, `source_temporal.rs`, `source_groups.rs`, `source_dir.rs`, `source_ffprobe.rs` are individual signal layers. Together they produce `(Source, Resolution, is_remux)` used by scoring and upgrade decisions.
 
+Layer 5 asks ffprobe only for the fields its scanner reads (`SHOW_ENTRIES`; a new rule reading another field adds it there) and gives mkv / mp4 / m4v / webm a 0.1 s analyze window, probing again with the default one when a real video stream comes back without width or pixel format. `FFPROBE_PERMITS` (min(cores, 4), `source_ffprobe::parallelism()`) caps live probes process-wide, and the classify sweep and a pack import probe that many files at once (a pack probes its sources before landing them, `post_processing::probe_sources`).
+
 ## Source ordering
 
 `Unknown < Tv < Hdtv < Dvd < Web < BluRay`

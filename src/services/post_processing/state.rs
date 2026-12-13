@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use futures_util::{StreamExt, stream};
+
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents, series};
@@ -364,40 +366,28 @@ async fn scan_for_unclassified(
 
     // Unlocked classification + persist phase. ffprobe shell-outs are the
     // slow part; doing them here instead of under the lock lets
-    // `process_completed_downloads` keep running in parallel.
-    for item in pending {
-        // Prefer the original torrent name from `grabbed_torrents`
-        // (carries full release tags like "[SubsPlease] Foo (01-12)
-        // [BD 1080p]"), fall back to the sanitized on-disk filename
-        // for externally-imported files that Ryokan never grabbed.
-        // This is the difference between L1 producing useful
-        // evidence and producing `rule=empty` on a release that
-        // landed via post-processing's rename step.
-        let classify_title: &str = if !item.original_torrent_name.is_empty() {
-            &item.original_torrent_name
-        } else {
-            &item.title
+    // `process_completed_downloads` keep running in parallel. Up to
+    // `source_ffprobe::parallelism()` files are classified at once
+    // (`buffered`, so results still arrive, persist and count in the
+    // list's order), each persisted as it arrives. Each classify is its
+    // own task, so one waiting its turn in the queue below still finishes
+    // and hands back its pool connection while a persist runs.
+    let mut classified = stream::iter(pending)
+        .map(|item| {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let (is_batch, result) = classify_pending(&state, &item).await;
+                (item, is_batch, result)
+            })
+        })
+        .buffered(crate::services::source_ffprobe::parallelism());
+    while let Some(joined) = classified.next().await {
+        let (item, is_batch, result) = match joined {
+            Ok(done) => done,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(_) => continue,
         };
-        let is_batch = crate::models::grabbed_torrents::get_is_batch_by_name(
-            &state.db,
-            item.series_id,
-            classify_title,
-        )
-        .await
-        .unwrap_or(false);
-        let result = source::classify_post_download(
-            &state.db,
-            &item.file_path,
-            Some(&item.series_root),
-            classify_title,
-            Some(SeriesContext {
-                status: &item.series_status,
-                season_year: item.series_season_year,
-                end_year: item.series_end_year,
-            }),
-            is_batch,
-        )
-        .await;
+        let classify_title = item.classify_title();
 
         // The row may not exist yet for externally-imported files, so
         // we can't rely on `update_classification` alone (it's an
@@ -507,6 +497,53 @@ async fn scan_for_unclassified(
     .await;
 
     report
+}
+
+impl PendingClassification {
+    /// Prefer the original torrent name from `grabbed_torrents`
+    /// (carries full release tags like "[SubsPlease] Foo (01-12)
+    /// [BD 1080p]"), fall back to the sanitized on-disk filename
+    /// for externally-imported files that Ryokan never grabbed.
+    /// This is the difference between L1 producing useful
+    /// evidence and producing `rule=empty` on a release that
+    /// landed via post-processing's rename step.
+    fn classify_title(&self) -> &str {
+        if !self.original_torrent_name.is_empty() {
+            &self.original_torrent_name
+        } else {
+            &self.title
+        }
+    }
+}
+
+/// The classify half of the sweep for one file: the grab's batch flag
+/// and the post-download verdict. Nothing here writes a tag row.
+async fn classify_pending(
+    state: &AppState,
+    item: &PendingClassification,
+) -> (bool, source::ClassificationResult) {
+    let classify_title = item.classify_title();
+    let is_batch = crate::models::grabbed_torrents::get_is_batch_by_name(
+        &state.db,
+        item.series_id,
+        classify_title,
+    )
+    .await
+    .unwrap_or(false);
+    let result = source::classify_post_download(
+        &state.db,
+        &item.file_path,
+        Some(&item.series_root),
+        classify_title,
+        Some(SeriesContext {
+            status: &item.series_status,
+            season_year: item.series_season_year,
+            end_year: item.series_end_year,
+        }),
+        is_batch,
+    )
+    .await;
+    (is_batch, result)
 }
 
 #[cfg(test)]
@@ -705,5 +742,73 @@ mod tests {
         let report = scan_for_unclassified(&state, None).await;
         assert_eq!(report.series_scanned, 0);
         assert_eq!(report.files_scanned, 0);
+    }
+
+    /// The sweep classifies several files at once, yet writes their rows
+    /// in the folder's order, each with its own file's verdict.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_classify_sweep_persists_in_file_order() {
+        let db = crate::test_support::in_memory_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let media_root = dir.path().to_string_lossy().into_owned();
+        sqlx::query(
+            "INSERT INTO config (id, media_root, post_processing_mode) VALUES (1, ?, 'hardlink')",
+        )
+        .bind(&media_root)
+        .execute(&db)
+        .await
+        .unwrap();
+        let series_id = crate::test_support::seed_series(&db, 1, "Show").await;
+        let season = dir.path().join("Show").join("Season 01");
+        std::fs::create_dir_all(&season).unwrap();
+        // Odd episodes probe as a 1080p web file, even ones as a 720p BD
+        // encode; the cached probe stands in for ffprobe.
+        let web = r#"{"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"pix_fmt":"yuv420p"},{"codec_type":"audio","codec_name":"aac"}]}"#;
+        let bd = r#"{"streams":[{"codec_type":"video","codec_name":"hevc","width":1280,"height":720,"pix_fmt":"yuv420p10le"},{"codec_type":"audio","codec_name":"flac"}]}"#;
+        for ep in 1..=12 {
+            let path = season.join(format!("Show - S01E{ep:02}.mkv"));
+            std::fs::write(&path, b"video").unwrap();
+            let meta = std::fs::metadata(&path).unwrap();
+            let mtime = meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let json = if ep % 2 == 1 { web } else { bd };
+            crate::models::media_probe_cache::upsert(
+                &db,
+                path.to_str().unwrap(),
+                mtime,
+                meta.len() as i64,
+                json,
+            )
+            .await;
+        }
+        let expected: Vec<i32> = media::scan_series_folder(&media_root, "Show")
+            .await
+            .iter()
+            .map(|f| f.episode_number)
+            .collect();
+        assert_eq!(expected.len(), 12);
+
+        let state = crate::test_support::build_test_app_state(db.clone(), None);
+        let report = scan_series_for_unclassified(&state, series_id).await;
+        assert_eq!(report.files_classified, 12);
+
+        let written: Vec<(i32, String)> = sqlx::query_as(
+            "SELECT episode_number, quality_tag FROM episode_grab_history \
+             WHERE series_id = ? ORDER BY id",
+        )
+        .bind(series_id)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        let order: Vec<i32> = written.iter().map(|(ep, _)| *ep).collect();
+        assert_eq!(order, expected);
+        for (ep, tag) in &written {
+            let want = if ep % 2 == 1 { "1080p" } else { "720p" };
+            assert!(tag.contains(want), "episode {ep} tagged {tag}");
+        }
     }
 }
