@@ -198,6 +198,10 @@ axum = { version = "0.8", features = ["macros"] }
 # `services/htmx_response.rs` for the project's helper conventions.
 axum-htmx = "0.8"
 tokio = { version = "1", features = ["full"] }
+# TCP keepalive on accepted connections (`main.rs`'s `no_delay`); tokio's
+# `TcpStream` has no setter. Already built, with `all`, for tokio and
+# hyper-util.
+socket2 = { version = "0.6", features = ["all"] }
 tower = "0.5"
 tower-http = { version = "0.7", features = ["fs", "trace", "compression-br", "compression-gzip", "set-header"] }
 

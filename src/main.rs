@@ -2788,19 +2788,24 @@ async fn async_main() {
     // registry. Jobs are kept for 60s past their terminal event so a
     // frontend that's mid-poll still sees the final state on its next
     // tick, then dropped. The sweep itself is cheap (one mutex acquire,
-    // a HashMap retain) so a 30s tick is fine. The same tick hands
-    // memory freed since the last one back to the OS.
+    // a HashMap retain) so a 30s tick is fine. The same tick drops stale
+    // interactive-search lists and idle Library Import sessions, then
+    // hands memory freed since the last one back to the OS.
     {
         let progress_state = state.clone();
         tokio::spawn(async move {
             let registry = progress_state.tasks.clone();
             supervise(&registry, "progress_sweep", move || {
                 let progress = progress_state.progress.clone();
+                let searches = progress_state.interactive_search_cache.clone();
+                let imports = progress_state.import_sessions.clone();
                 async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
                     loop {
                         interval.tick().await;
                         progress.sweep(std::time::Duration::from_secs(60)).await;
+                        services::interactive_search_cache::purge_expired(&searches);
+                        services::manual_import::session::sweep(&imports);
                         release_free_memory().await;
                     }
                 }
@@ -3045,11 +3050,15 @@ async fn async_main() {
 /// How long requests in flight get to finish once a stop is asked for.
 const HTTP_DRAIN: Duration = Duration::from_secs(5);
 
-/// The listener with TCP_NODELAY set on every accepted connection.
-/// Without it a body written after its headers (every `/static` file)
-/// waited for the browser's delayed ACK, about 40 ms per file on a
-/// reused connection. The concrete type, not `impl Listener`, keeps
-/// `ConnectInfo<SocketAddr>` (the login throttle's peer IP) working.
+/// The listener with TCP_NODELAY and TCP keepalive set on every accepted
+/// connection. Without TCP_NODELAY a body written after its headers
+/// (every `/static` file) waited for the browser's delayed ACK, about
+/// 40 ms per file on a reused connection. Without keepalive a client that
+/// vanished with no FIN (a laptop asleep, a phone that changed networks)
+/// held its socket and buffers for good; [`TCP_KEEPALIVE`] closes it about
+/// two minutes after it went silent. The concrete type, not
+/// `impl Listener`, keeps `ConnectInfo<SocketAddr>` (the login throttle's
+/// peer IP) working.
 fn no_delay(
     listener: tokio::net::TcpListener,
 ) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
@@ -3058,9 +3067,19 @@ fn no_delay(
         if let Err(e) = tcp.set_nodelay(true) {
             tracing::trace!("TCP_NODELAY: {e}");
         }
+        if let Err(e) = socket2::SockRef::from(&*tcp).set_tcp_keepalive(&TCP_KEEPALIVE) {
+            tracing::trace!("TCP keepalive: {e}");
+        }
     }
     listener.tap_io(set as fn(&mut tokio::net::TcpStream))
 }
+
+/// First probe after 60 s idle, then every 10 s; the sixth unanswered
+/// one closes the connection.
+const TCP_KEEPALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new()
+    .with_time(Duration::from_secs(60))
+    .with_interval(Duration::from_secs(10))
+    .with_retries(6);
 
 /// SIGTERM and SIGINT, as streams. Having a handler at all is what lets
 /// either signal reach Ryokan when it is a container's first process:
@@ -3240,6 +3259,11 @@ mod no_delay_tests {
         let (stream, peer) = axum::serve::Listener::accept(&mut listener).await;
         assert!(peer.ip().is_loopback());
         assert!(stream.nodelay().unwrap());
+        let sock = socket2::SockRef::from(&stream);
+        assert!(sock.keepalive().unwrap());
+        assert_eq!(sock.tcp_keepalive_time().unwrap().as_secs(), 60);
+        assert_eq!(sock.tcp_keepalive_interval().unwrap().as_secs(), 10);
+        assert_eq!(sock.tcp_keepalive_retries().unwrap(), 6);
     }
 }
 

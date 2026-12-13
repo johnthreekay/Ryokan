@@ -118,6 +118,13 @@ pub fn list(store: &ImportSessionStore) -> Vec<ImportSession> {
     all
 }
 
+/// Evict idle sessions past [`SESSION_TTL`] (and past the cap) with no
+/// page asking: the 30 s `progress_sweep` tick calls it, so a finished
+/// import's walk results go once it has sat idle that long.
+pub fn sweep(store: &ImportSessionStore) {
+    evict(&mut store.lock().unwrap());
+}
+
 pub fn remove(store: &ImportSessionStore, id: &str) -> bool {
     let mut map = store.lock().unwrap();
     map.remove(id).is_some()
@@ -204,6 +211,28 @@ mod tests {
             "the cap evicts idle sessions, not running ones"
         );
         assert!(!exists(&store, "s0"));
+    }
+
+    #[test]
+    fn sweep_drops_idle_sessions_past_the_ttl_and_keeps_running_ones() {
+        let store = new_store();
+        let mut running = blank("running");
+        running.status = SessionStatus::Scanning;
+        insert(&store, running);
+        insert(&store, blank("idle"));
+        insert(&store, blank("fresh"));
+        {
+            let mut map = store.lock().unwrap();
+            for id in ["running", "idle"] {
+                map.get_mut(id).unwrap().last_touched =
+                    Instant::now() - SESSION_TTL - Duration::from_secs(1);
+            }
+        }
+        sweep(&store);
+        let map = store.lock().unwrap();
+        assert!(map.contains_key("running"));
+        assert!(map.contains_key("fresh"));
+        assert!(!map.contains_key("idle"));
     }
 
     #[test]

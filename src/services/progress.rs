@@ -46,11 +46,19 @@ pub struct ProgressEvent {
     pub terminal: bool,
 }
 
-#[derive(Default)]
 struct ProgressJob {
     events: Vec<ProgressEvent>,
     finished_at: Option<Instant>,
+    /// When the job was registered or last got an event.
+    last_activity: Instant,
 }
+
+/// How long an unfinished job is kept with no event. A handler that
+/// registers the client's id and then returns early on an error leaves
+/// one that never gets an event; a running job (an import, a bulk
+/// refresh, a Wanted search) emits at every file or series, so it is
+/// never swept however long it runs.
+pub const MAX_UNFINISHED: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Snapshot of a job's buffered events past the caller's cursor.
 #[derive(Serialize, utoipa::ToSchema)]
@@ -83,7 +91,11 @@ impl ProgressRegistry {
     /// can't corrupt an in-flight job's history.
     pub async fn register(&self, id: JobId) -> ProgressHandle {
         let mut jobs = self.jobs.lock().await;
-        jobs.entry(id.clone()).or_default();
+        jobs.entry(id.clone()).or_insert_with(|| ProgressJob {
+            events: Vec::new(),
+            finished_at: None,
+            last_activity: Instant::now(),
+        });
         ProgressHandle {
             id,
             registry: self.clone(),
@@ -96,6 +108,7 @@ impl ProgressRegistry {
     async fn emit(&self, id: &str, event: ProgressEvent) {
         let mut jobs = self.jobs.lock().await;
         if let Some(job) = jobs.get_mut(id) {
+            job.last_activity = Instant::now();
             let terminal = event.terminal;
             job.events.push(event);
             if terminal && job.finished_at.is_none() {
@@ -119,14 +132,15 @@ impl ProgressRegistry {
         })
     }
 
-    /// Drop jobs whose terminal event landed more than `grace` ago.
+    /// Drop jobs whose terminal event landed more than `grace` ago, and
+    /// unfinished ones with no event for [`MAX_UNFINISHED`].
     /// Drives the background cleanup task in `main.rs`.
     pub async fn sweep(&self, grace: Duration) {
         let now = Instant::now();
         let mut jobs = self.jobs.lock().await;
         jobs.retain(|_, job| match job.finished_at {
             Some(t) => now.duration_since(t) < grace,
-            None => true,
+            None => now.duration_since(job.last_activity) < MAX_UNFINISHED,
         });
     }
 }
@@ -270,6 +284,27 @@ mod tests {
         // Zero grace → finished job evicted immediately.
         registry.sweep(Duration::from_secs(0)).await;
         assert!(registry.poll("job-2", 0).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn sweep_drops_unfinished_jobs_with_no_event_for_max_unfinished() {
+        let registry = ProgressRegistry::new();
+        registry.register("orphan".into()).await;
+        registry.register("fresh".into()).await;
+        let running = registry.register("running".into()).await;
+        {
+            let mut jobs = registry.jobs.lock().await;
+            for id in ["orphan", "running"] {
+                jobs.get_mut(id).unwrap().last_activity =
+                    Instant::now() - MAX_UNFINISHED - Duration::from_secs(60);
+            }
+        }
+        // A job registered long ago that still emits is not an orphan.
+        running.emit("search", "info", "step", None, false).await;
+        registry.sweep(Duration::from_secs(60)).await;
+        assert!(registry.poll("orphan", 0).await.is_none());
+        assert!(registry.poll("fresh", 0).await.is_some());
+        assert!(registry.poll("running", 0).await.is_some());
     }
 
     #[tokio::test]
