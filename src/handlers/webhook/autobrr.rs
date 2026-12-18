@@ -452,14 +452,32 @@ pub async fn webhook_autobrr(
     // .torrent is skipped rather than handed to the torrent client.
     let derived_hash = info_hash_lc.is_empty() && client.protocol() == "torrent";
     if derived_hash {
-        match crate::services::torrent_file::fetch_torrent_info_hash(payload.torrent_url.trim())
-            .await
-        {
-            Some(hash) => info_hash_lc = hash,
-            None if unmatched && !magnet => {
+        use crate::services::torrent_file::{ReleaseLink, read_release_link};
+        match read_release_link(payload.torrent_url.trim()).await {
+            ReleaseLink::Torrent(hash) => info_hash_lc = hash,
+            _ if unmatched && !magnet => {
                 return skip_not_a_torrent(&state, &safe_indexer, &safe_release).await;
             }
-            None => {
+            // Read whole, and no torrent: not sent, as in the RSS sync.
+            // The client answers Ok and adds nothing, and autobrr was
+            // told the release was grabbed. With a magnet the client is
+            // given that, so the link doesn't matter.
+            link @ (ReleaseLink::NoRelease | ReleaseLink::Nzb) if !magnet => {
+                let why = if link == ReleaseLink::Nzb {
+                    "the link is an NZB, and its download client takes torrents"
+                } else {
+                    "the link is a web page, not a torrent"
+                };
+                logger::warn(
+                    &state.db,
+                    LogCategory::Grab,
+                    &format!("autobrr: skipping {safe_release}: {why}"),
+                    &safe_indexer,
+                )
+                .await;
+                return skipped(why);
+            }
+            _ => {
                 logger::warn(
                     &state.db,
                     LogCategory::Grab,

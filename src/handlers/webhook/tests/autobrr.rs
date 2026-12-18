@@ -660,6 +660,67 @@ async fn an_unknown_indexer_push_goes_to_the_torrent_client_only_as_a_torrent() 
 }
 
 #[tokio::test]
+async fn a_link_that_holds_no_torrent_is_not_sent_from_a_known_indexer() {
+    // The client takes such a link, answers Ok and adds nothing. A link
+    // that could not be read at all still goes to it: the client may
+    // reach what Ryokan can't.
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let site = MockServer::start().await;
+    for (at, answer) in [
+        (
+            "/login",
+            ResponseTemplate::new(200).set_body_string("<!DOCTYPE html><title>Log in</title>"),
+        ),
+        (
+            "/nzb",
+            ResponseTemplate::new(200).set_body_string("<?xml version=\"1.0\"?><nzb/>"),
+        ),
+        ("/down", ResponseTemplate::new(503)),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(answer)
+            .mount(&site)
+            .await;
+    }
+
+    let db = in_memory_pool().await;
+    seed_autobrr_enabled(&db, KEY).await;
+    seed_series(&db).await;
+    seed_indexer(&db, "animebytes").await;
+    let client = AcceptingClient::default();
+    let adds = client.adds.clone();
+    let state = build_test_app_state(db.clone(), Some(std::sync::Arc::new(client)));
+    rebuild_indexer_cache(&state).await;
+    let app = autobrr_webhook_router(state);
+
+    // "nyaa" is the built-in indexer, "animebytes" a row.
+    for (indexer, at, says, sent) in [
+        ("animebytes", "/login", "a web page", 0),
+        ("nyaa", "/login", "a web page", 0),
+        ("animebytes", "/nzb", "an NZB", 0),
+        ("animebytes", "/down", "grabbed", 1),
+    ] {
+        let body = serde_json::json!({
+            "torrent_name": "Test Show - 05 [1080p]",
+            "torrent_url": format!("{}{at}", site.uri()),
+            "indexer": indexer,
+        })
+        .to_string();
+        let (status, body) = post_payload(app.clone(), &body).await;
+        assert_eq!(status, StatusCode::OK, "{indexer} {at}: {body}");
+        assert!(body.contains(says), "{indexer} {at}: {body}");
+        assert_eq!(
+            adds.load(std::sync::atomic::Ordering::SeqCst),
+            sent,
+            "{indexer} {at}"
+        );
+        assert_eq!(grab_rows(&db).await.len(), sent, "{indexer} {at}");
+    }
+}
+
+#[tokio::test]
 async fn an_unknown_indexer_push_on_a_usenet_only_install_is_skipped() {
     // No torrent client to take it: skipped (200) rather than a 503
     // autobrr retries forever, and the NZB is never fetched.
