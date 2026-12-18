@@ -182,6 +182,9 @@ pub(crate) struct UpgradeContext {
     /// upgrade target's find from an indexer marked as a private
     /// tracker is skipped, as the daily upgrade search skips it.
     pub allow_pt_upgrades: bool,
+    /// The series' Upgrades switch. Off, a release that covers an
+    /// episode on disk is passed over (`upgrade::judge_release_coverage`).
+    pub allow_upgrades: bool,
 }
 
 /// Optional `?progress_id=<opaque>` query string the frontend appends to
@@ -192,10 +195,10 @@ pub(crate) struct UpgradeContext {
 pub struct AutoSearchQuery {
     pub progress_id: Option<String>,
     /// Build the upgrade targets from every episode on disk rather
-    /// than the monitored ones. The Wanted page's cutoff tab lists
-    /// files the daily sweep would upgrade regardless of monitoring,
-    /// so its Search has to reach them under the default `future`
-    /// mode, where an on-disk episode is never monitored.
+    /// than the monitored ones: under the default `future` mode an
+    /// on-disk episode is never monitored. The Wanted page's cutoff
+    /// search passed this and now names its row's episodes instead
+    /// (`SearchScope::WantedCutoff`).
     #[serde(default)]
     pub include_disk_upgrades: bool,
     /// `?by=anilist`: the path id is an AniList id (the page of a series
@@ -331,27 +334,31 @@ async fn run_auto_search_targets_with_upgrades(
     upgrades: UpgradeContext,
     asked: nyaa::Asked,
 ) -> Result<auto_search::AutoSearchReport, (axum::http::StatusCode, String)> {
-    // Up-front configuration check — fail fast if NO client is
-    // configured at all. The per-release dispatch below resolves the
-    // *correct* client (torrent vs usenet) based on
-    // `result.indexer_id` so an NZB grab from a SAB-pinned indexer
-    // dispatches to SAB, not to qBit. A function-scope binding to
-    // `default_download_client()` here would hard-route every grab
-    // through the torrent default and silently mis-route NZBs into
-    // qBit's `add_torrent` (which reports success on the URL fetch
-    // but never produces an infohash → grab row lands with `hash=""`
-    // → reconcile loop marks it removed after 30s).
-    if state.default_download_client().await.is_none() {
+    let cfg = config::get_config(&state.db)
+        .await
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .unwrap_or_default();
+    // Up-front configuration check — fail fast when nothing a search
+    // finds could be sent anywhere (`upgrade::grab_routes`: the Nyaa
+    // card's client and each indexer's). It asked for a torrent default,
+    // which refused every search of a setup with SABnzbd alone. The
+    // per-release dispatch below resolves the *correct* client (torrent
+    // vs usenet) based on `result.indexer_id` so an NZB grab from a
+    // SAB-pinned indexer dispatches to SAB, not to qBit. A
+    // function-scope binding to `default_download_client()` here would
+    // hard-route every grab through the torrent default and silently
+    // mis-route NZBs into qBit's `add_torrent` (which reports success
+    // on the URL fetch but never produces an infohash → grab row lands
+    // with `hash=""` → reconcile loop marks it removed after 30s).
+    if crate::services::upgrade::grab_routes(state, &cfg)
+        .await
+        .is_empty()
+    {
         return Err((
             axum::http::StatusCode::BAD_REQUEST,
             "Download client not configured".to_string(),
         ));
     }
-
-    let cfg = config::get_config(&state.db)
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .unwrap_or_default();
     let upgrade_policy = crate::services::source::UpgradePolicy::from_config(&cfg);
     // The private trackers' ids, for the upgrade targets of a series
     // that does not take upgrades from them. The daily upgrade search
@@ -359,8 +366,8 @@ async fn run_auto_search_targets_with_upgrades(
     // and the Wanted page's, which reach the same on-disk episodes)
     // replaced a file from a private tracker whatever the series said.
     // A missing episode's first grab is not an upgrade and is not
-    // asked about.
-    let private_trackers = if upgrades.classifications.is_empty() || upgrades.allow_pt_upgrades {
+    // asked about, unless the release also covers an episode on disk.
+    let private_trackers = if upgrades.disk_files.is_empty() || upgrades.allow_pt_upgrades {
         std::collections::HashSet::new()
     } else {
         crate::services::indexers::private_tracker_ids(&state.indexers).await
@@ -455,6 +462,9 @@ async fn run_auto_search_targets_with_upgrades(
     // before an episode that is missing outright.
     let mut covered_by_pack: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut pack_covered_skips = 0usize;
+    // The releases this search has sent to a client (info hash, else
+    // title). One is never sent twice, whatever its episode list says.
+    let mut queued_releases: std::collections::HashSet<String> = std::collections::HashSet::new();
     // The BD probe's answers, shared by this request's targets (one series).
     let memo = auto_search::SearchMemo::default();
     for (idx, target) in targets.into_iter().enumerate() {
@@ -497,21 +507,32 @@ async fn run_auto_search_targets_with_upgrades(
                 cancelled: true,
             });
         }
-        let label = auto_search::target_label(&target);
+        let is_upgrade = matches!(&target, auto_search::SearchTarget::Episode(n) if upgrades.classifications.contains_key(n));
+        // An upgrade target names the episode whose file it would
+        // replace, and the file is judged under that number below. The
+        // search takes the shape the entry's releases have: a film's or
+        // a one-episode special's carry no episode number, and searched
+        // as "episode 1" none of them ever passed the gate.
+        let search_target = match &target {
+            auto_search::SearchTarget::Episode(n) if is_upgrade => {
+                auto_search::SearchTarget::for_episode(&detail, *n)
+            }
+            other => other.clone(),
+        };
+        let label = auto_search::target_label(&search_target);
         if let auto_search::SearchTarget::Episode(n) = &target
             && covered_by_pack.contains(n)
         {
             logger::debug(
                 &state.db,
                 LogCategory::AutoSearch,
-                &format!("{}: covered by a queued pack; not searched", label),
+                &format!("{}: covered by a queued release; not searched", label),
                 "",
             )
             .await;
             pack_covered_skips += 1;
             continue;
         }
-        let is_upgrade = matches!(&target, auto_search::SearchTarget::Episode(n) if upgrades.classifications.contains_key(n));
         progress::emit(
             "search",
             "info",
@@ -534,11 +555,11 @@ async fn run_auto_search_targets_with_upgrades(
             },
             nyaa::Asked::Automatically => nyaa::Asked::Automatically,
         };
-        let (best_pick, fuzzy_only) = auto_search::find_best_for_target_with_diag(
+        let (ranked, fuzzy_only) = auto_search::find_ranked_for_target_with_diag(
             &state.db,
             &detail,
             &cfg,
-            &target,
+            &search_target,
             allow_batch,
             is_upgrade,
             &cfs,
@@ -547,27 +568,150 @@ async fn run_auto_search_targets_with_upgrades(
             asked,
         )
         .await;
-        match best_pick {
-            Some(result) => {
-                // Classify up front so both upgrade-verification and log labels
-                // read the same result.
-                let incoming_classification = crate::services::source::classify_release(
+        // The best release that may be grabbed for everything it covers.
+        // The import replaces the file of every episode on the grab's
+        // list, so a pack found for one episode is judged against each
+        // on-disk episode it holds, as RSS judges a batch
+        // (`upgrade::judge_release_coverage`). A release that fails
+        // gives way to the next one, so a refused pack does not hide
+        // the single-episode release ranked behind it.
+        let grab_for = match &search_target {
+            auto_search::SearchTarget::Episode(n) => GrabFor::Episode(*n),
+            auto_search::SearchTarget::Single => GrabFor::Single,
+        };
+        let grab_series = match series_id {
+            Some(sid) => Some(
+                GrabSeries::load(&state.db, sid)
+                    .await
+                    .with_episode_count(detail.episodes),
+            ),
+            None => None,
+        };
+        // The target's own episode is judged below, as an upgrade target.
+        let judged = match &target {
+            auto_search::SearchTarget::Episode(n) if is_upgrade => Some(*n),
+            _ => None,
+        };
+        // The reason the first release was passed over, reported when
+        // none is taken.
+        let mut passed_over: Option<String> = None;
+        let mut best_pick = None;
+        for result in ranked {
+            let release_key = if result.info_hash.is_empty() {
+                result.title.to_lowercase()
+            } else {
+                result.info_hash.to_lowercase()
+            };
+            if queued_releases.contains(&release_key) {
+                passed_over
+                    .get_or_insert("its release is already queued for another episode".to_string());
+                break;
+            }
+            // Per-release client routing: the indexer the release came
+            // from carries a `download_client_id` pin in multi-client
+            // setups, and a Nyaa result goes to the Nyaa card's client
+            // (`client_for_release_with_id`), so a torznab indexer
+            // pinned to qBit dispatches to qBit and a newznab indexer
+            // pinned to SAB dispatches to SAB. A release with no client
+            // to go to (a torrent where only SABnzbd is set up) is
+            // passed over for the next one. Returns the resolved client
+            // + the persisted dispatch id so the grab row can stamp
+            // `download_client_id` for delete-routing later.
+            let Some((qbit, dispatch_client_id)) = state
+                .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
+                .await
+            else {
+                logger::debug(
                     &state.db,
+                    LogCategory::AutoSearch,
+                    &format!("{}: no download client for this release's source", label),
                     &result.title,
-                    Some(&result.resolution),
-                    Some(crate::services::source::NyaaContext {
-                        info_hash: &result.info_hash,
-                        view_url: &result.link,
-                        is_batch: result.is_batch,
-                    }),
-                    Some(crate::services::source::SeriesContext {
-                        status: &detail.status,
-                        season_year: detail.season_year,
-                        end_year: detail.end_year,
-                    }),
                 )
                 .await;
-
+                passed_over.get_or_insert("no download client for its source".to_string());
+                continue;
+            };
+            // Classify up front so both upgrade-verification and log labels
+            // read the same result.
+            let incoming_classification = crate::services::source::classify_release(
+                &state.db,
+                &result.title,
+                Some(&result.resolution),
+                Some(crate::services::source::NyaaContext {
+                    info_hash: &result.info_hash,
+                    view_url: &result.link,
+                    is_batch: result.is_batch,
+                }),
+                Some(crate::services::source::SeriesContext {
+                    status: &detail.status,
+                    season_year: detail.season_year,
+                    end_year: detail.end_year,
+                }),
+            )
+            .await;
+            // Series-relative, every episode a batch or a
+            // multi-episode release covers.
+            let ep_nums = match &grab_series {
+                Some(grab_series) => {
+                    grab_episode_list(&result.title, grab_series, grab_for, result.is_batch)
+                }
+                None => Vec::new(),
+            };
+            let coverage = crate::services::upgrade::CoverageContext {
+                policy: &upgrade_policy,
+                cfs: &cfs,
+                quality_tags: &upgrades.quality_tags,
+                disk_files: &upgrades.disk_files,
+                series_allows_upgrades: upgrades.allow_upgrades,
+                private_tracker_blocked: result
+                    .indexer_id
+                    .is_some_and(|id| private_trackers.contains(&id)),
+            };
+            match crate::services::upgrade::judge_release_coverage(
+                &coverage,
+                &ep_nums,
+                judged,
+                &incoming_classification,
+                &result,
+            ) {
+                Ok(()) => {
+                    best_pick = Some((
+                        result,
+                        incoming_classification,
+                        ep_nums,
+                        release_key,
+                        qbit,
+                        dispatch_client_id,
+                    ));
+                    break;
+                }
+                Err(refusal) => {
+                    logger::debug(
+                        &state.db,
+                        LogCategory::AutoSearch,
+                        &format!(
+                            "{}: passed over a release that would replace episode {}: {}",
+                            label, refusal.episode, refusal.rejection
+                        ),
+                        &result.title,
+                    )
+                    .await;
+                    passed_over.get_or_insert(format!(
+                        "skipped a release that would also replace episode {} ({})",
+                        refusal.episode, refusal.rejection
+                    ));
+                }
+            }
+        }
+        match best_pick {
+            Some((
+                result,
+                incoming_classification,
+                ep_nums,
+                release_key,
+                qbit,
+                dispatch_client_id,
+            )) => {
                 // For upgrade targets, verify the found release is
                 // actually an upgrade over what's on disk: the same
                 // decision as the daily sweep and RSS
@@ -644,36 +788,6 @@ async fn run_auto_search_targets_with_upgrades(
                 } else {
                     result.torrent.clone()
                 };
-                // Per-release client routing: the indexer the release
-                // came from carries a `download_client_id` pin in
-                // multi-client setups. Resolve through
-                // `client_for_indexer_with_id` so a torznab indexer
-                // pinned to qBit dispatches to qBit and a newznab
-                // indexer pinned to SAB dispatches to SAB. Without
-                // this, NZB grabs from a SAB-pinned indexer routed
-                // through `default_download_client()` (the *torrent*
-                // default) and silently mis-fired into qBit. Returns
-                // the resolved client + the persisted dispatch id so
-                // the grab row can stamp `download_client_id` for
-                // delete-routing later.
-                let (qbit, dispatch_client_id) =
-                    match state.client_for_indexer_with_id(result.indexer_id).await {
-                        Some(pair) => pair,
-                        None => {
-                            logger::warn(
-                            &state.db,
-                            LogCategory::AutoSearch,
-                            &format!(
-                                "{}: indexer pin resolved to no client (or no client configured)",
-                                label
-                            ),
-                            &result.title,
-                        )
-                        .await;
-                            skipped.push(format!("{}: no download client for indexer", label));
-                            continue;
-                        }
-                    };
                 if url.is_empty() {
                     logger::warn(
                         &state.db,
@@ -813,20 +927,8 @@ async fn run_auto_search_targets_with_upgrades(
                         .await;
                         // Record for post-processing and episode quality tags.
                         if let Some(sid) = series_id {
-                            // Series-relative, every episode a batch or a
-                            // multi-episode release covers gets a grab tag.
-                            let grab_for = match &target {
-                                auto_search::SearchTarget::Episode(n) => GrabFor::Episode(*n),
-                                auto_search::SearchTarget::Single => GrabFor::Single,
-                            };
-                            let ep_nums = grab_episode_list(
-                                &result.title,
-                                &GrabSeries::load(&state.db, sid)
-                                    .await
-                                    .with_episode_count(detail.episodes),
-                                grab_for,
-                                result.is_batch,
-                            );
+                            // Every episode a batch or a multi-episode
+                            // release covers gets a grab tag.
                             queued_episodes = ep_nums.clone();
                             // `record_grab` returns `None` on the
                             // empty-hash + FK-violation anomaly path
@@ -855,8 +957,9 @@ async fn run_auto_search_targets_with_upgrades(
                                 // A search nobody picked an episode for is
                                 // Ryokan's own pick, and the import replaces
                                 // a file with it only as an upgrade. One
-                                // episode's own search button and Mark
-                                // failed's replacement stay a person's.
+                                // episode's own search button stays a
+                                // person's. Mark failed marks its own
+                                // replacement.
                                 if asked == nyaa::Asked::Automatically {
                                     let _ = crate::models::grabbed_torrents::mark_automatic(
                                         &state.db, gid,
@@ -1006,6 +1109,7 @@ async fn run_auto_search_targets_with_upgrades(
                     }
                 }
                 let queued_batch = result.is_batch;
+                queued_releases.insert(release_key);
                 grabbed.push(auto_search::AutoSearchHit {
                     target_label: label.clone(),
                     release_title: result.title,
@@ -1039,9 +1143,20 @@ async fn run_auto_search_targets_with_upgrades(
                     )
                     .await;
                     covered_by_pack.extend(queued_episodes);
+                } else if queued_episodes.len() > 1 {
+                    // One file holding several episodes (`- 01-02`,
+                    // #246) covers them like a pack. Only a batch was
+                    // counted, so the next target found the same file
+                    // and it was sent to the client again.
+                    covered_by_pack.extend(queued_episodes);
                 }
             }
             None => {
+                // Releases were found, and none could be taken.
+                if let Some(reason) = passed_over {
+                    skipped.push(format!("{label}: {reason}"));
+                    continue;
+                }
                 logger::debug(
                     &state.db,
                     LogCategory::AutoSearch,
@@ -1097,7 +1212,7 @@ async fn run_auto_search_targets_with_upgrades(
 
     if pack_covered_skips > 0 {
         skipped.push(format!(
-            "Season pack queued; skipped {} episode search{} it covers",
+            "Skipped {} episode search{} that a queued release already covers",
             pack_covered_skips,
             if pack_covered_skips == 1 { "" } else { "es" }
         ));
@@ -1126,8 +1241,10 @@ async fn run_auto_search_targets_with_upgrades(
 
 /// The on-disk episodes an auto-search may look for upgrades of: none
 /// when the series' Upgrades switch is off (the daily sweep and RSS
-/// honor the same switch), every file on disk for the Wanted page's
-/// cutoff search, else the monitored ones.
+/// honor the same switch), the given `existing_eps` when the caller
+/// asks for them whatever is monitored (`include_disk_upgrades`: every
+/// file on disk, or the Wanted page's cutoff row), else the monitored
+/// ones.
 fn upgrade_candidate_episodes<'a>(
     tracked: Option<&series::Series>,
     include_disk_upgrades: bool,
@@ -1161,6 +1278,57 @@ pub async fn auto_search_series(
     State(state): State<AppState>,
     Path(request_id): Path<i64>,
     Query(q): Query<AutoSearchQuery>,
+) -> Result<Json<auto_search::AutoSearchReport>, (axum::http::StatusCode, String)> {
+    search_series(state, request_id, q, SearchScope::Monitored).await
+}
+
+/// What a series search looks for.
+pub(crate) enum SearchScope {
+    /// Every monitored episode that is missing, has aired and is not
+    /// already downloading, plus the upgrade targets.
+    Monitored,
+    /// The Wanted page's Missing row for the series: these episodes and
+    /// nothing else. The page has already applied its own rule (the
+    /// library card's have-set, the aired bound, the tag states), and
+    /// its search used to run the whole series search instead, which
+    /// went by a different one.
+    WantedMissing(Vec<i32>),
+    /// The Wanted page's cutoff row: an upgrade of each of these on-disk
+    /// episodes and nothing else.
+    WantedCutoff(Vec<i32>),
+}
+
+/// How many of a library series' episodes a search may look for: the
+/// Wanted page's bound (`local_metadata::aired_bound`), with the
+/// detail's count standing in when the row has none. With no count and
+/// no air date at all there is nothing to go by, and the search is not
+/// bounded.
+async fn aired_bound_for_search(
+    db: &SqlitePool,
+    tracked: &series::Series,
+    detail: &anilist::AnimeDetail,
+) -> i64 {
+    let total = i64::from(
+        tracked
+            .episodes
+            .unwrap_or(0)
+            .max(detail.effective_episode_count()),
+    );
+    let aired = crate::models::local_metadata::aired_episode_count(db, tracked.id)
+        .await
+        .unwrap_or(0);
+    if total <= 0 && aired <= 0 && tracked.status != "NOT_YET_RELEASED" {
+        return i64::MAX;
+    }
+    crate::models::local_metadata::aired_bound(&tracked.status, total, Some(aired))
+}
+
+/// [`auto_search_series`] for a given [`SearchScope`].
+pub(crate) async fn search_series(
+    state: AppState,
+    request_id: i64,
+    q: AutoSearchQuery,
+    scope: SearchScope,
 ) -> Result<Json<auto_search::AutoSearchReport>, (axum::http::StatusCode, String)> {
     let progress_handle = match progress::sanitize_progress_id(q.progress_id.as_deref()) {
         Some(id) => Some(state.progress.register(id).await),
@@ -1213,16 +1381,6 @@ pub async fn auto_search_series(
         Vec::new()
     };
 
-    let mut targets = if tracked.is_some() {
-        auto_search::build_monitored_targets(&detail, &existing_eps, &monitored_eps)
-    } else {
-        auto_search::build_missing_targets(&detail, &existing_eps)
-    };
-
-    // Also include upgrade targets: episodes on disk below the quality cutoff.
-    let (cutoff_source, cutoff_is_remux, cutoff_is_bdmv) =
-        crate::services::source::parse_cutoff_source(&cfg.cutoff_source);
-    let cutoff_resolution = crate::services::source::Resolution::from_str(&cfg.cutoff_resolution);
     let quality_tags = if let Some(ref t) = tracked {
         episode_tags::get_for_series(&state.db, t.id)
             .await
@@ -1230,12 +1388,45 @@ pub async fn auto_search_series(
     } else {
         std::collections::HashMap::new()
     };
-    let upgrade_candidates = upgrade_candidate_episodes(
-        tracked.as_ref(),
-        q.include_disk_upgrades,
-        &existing_eps,
-        &monitored_eps,
-    );
+    let mut targets = match (&scope, &tracked) {
+        (SearchScope::WantedMissing(episodes), _) => {
+            auto_search::build_monitored_targets(&detail, &[], episodes)
+        }
+        (SearchScope::WantedCutoff(_), _) => Vec::new(),
+        (SearchScope::Monitored, Some(tracked_series)) => {
+            // Aired, and not already on its way: a `grabbed` tag row is
+            // a download in progress, as the upgrade targets and the
+            // Wanted page read it.
+            let downloading: std::collections::HashSet<i32> = quality_tags
+                .values()
+                .filter(|t| t.state == "grabbed")
+                .map(|t| t.episode_number)
+                .collect();
+            let bound = aired_bound_for_search(&state.db, tracked_series, &detail).await;
+            let wanted = auto_search::searchable_episodes(&monitored_eps, bound, &downloading);
+            auto_search::build_monitored_targets(&detail, &existing_eps, &wanted)
+        }
+        (SearchScope::Monitored, None) => {
+            auto_search::build_missing_targets(&detail, &existing_eps)
+        }
+    };
+
+    // Also include upgrade targets: episodes on disk below the quality cutoff.
+    let (cutoff_source, cutoff_is_remux, cutoff_is_bdmv) =
+        crate::services::source::parse_cutoff_source(&cfg.cutoff_source);
+    let cutoff_resolution = crate::services::source::Resolution::from_str(&cfg.cutoff_resolution);
+    let upgrade_candidates = match &scope {
+        SearchScope::Monitored => upgrade_candidate_episodes(
+            tracked.as_ref(),
+            q.include_disk_upgrades,
+            &existing_eps,
+            &monitored_eps,
+        ),
+        SearchScope::WantedMissing(_) => &[],
+        SearchScope::WantedCutoff(episodes) => {
+            upgrade_candidate_episodes(tracked.as_ref(), true, episodes, &[])
+        }
+    };
     let upgrade_targets = auto_search::build_upgrade_targets(
         &existing_files,
         upgrade_candidates,
@@ -1304,6 +1495,7 @@ pub async fn auto_search_series(
         quality_tags,
         disk_files: existing_files,
         allow_pt_upgrades: tracked.as_ref().is_some_and(|s| s.allow_pt_upgrades),
+        allow_upgrades: tracked.as_ref().is_none_or(|s| s.allow_upgrades),
     };
     // Spawn as an independent task so the grab completes even if the client
     // disconnects. The spawned future is wrapped in `progress::scope` when a

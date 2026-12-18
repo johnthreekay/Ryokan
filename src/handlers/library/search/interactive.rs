@@ -736,11 +736,17 @@ pub async fn search_batch_releases(
     )
     .await;
 
-    // Up-front "any client configured?" check. The per-release client
-    // resolution lives below in the `Some(result)` arm so a newznab
-    // (NZB) result from a SAB-pinned indexer routes to SAB instead of
-    // the torrent default — see `auto_search.rs` for the same fix.
-    if state.default_download_client().await.is_none() {
+    // Up-front "any client configured?" check: is there a client any
+    // result could be sent to (`upgrade::grab_routes`; a torrent default
+    // alone used to be asked for, which refused a setup with SABnzbd
+    // only). The per-release client resolution lives below in the
+    // `Some(result)` arm so a newznab (NZB) result from a SAB-pinned
+    // indexer routes to SAB instead of the torrent default — see
+    // `auto_search.rs` for the same fix.
+    if crate::services::upgrade::grab_routes(&state, &cfg)
+        .await
+        .is_empty()
+    {
         if let Some(h) = &progress_handle {
             let h = h.clone();
             tokio::spawn(async move {
@@ -777,32 +783,35 @@ pub async fn search_batch_releases(
         Some(result) => {
             // Per-release client routing: resolve through the indexer
             // pin so an NZB result from a newznab (SAB-pinned)
-            // indexer dispatches to SAB, not to the torrent default.
+            // indexer dispatches to SAB, not to the torrent default,
+            // and a Nyaa result goes to the Nyaa card's client.
             // Mirrors `run_auto_search_targets_with_upgrades` and the
             // manual-grab handler in `grab.rs`.
-            let (qbit, dispatch_client_id) =
-                match state.client_for_indexer_with_id(result.indexer_id).await {
-                    Some(pair) => pair,
-                    None => {
-                        if let Some(h) = &progress_handle {
-                            let h = h.clone();
-                            tokio::spawn(async move {
-                                h.emit(
-                                    "error",
-                                    "error",
-                                    "No download client configured for this indexer",
-                                    None,
-                                    true,
-                                )
-                                .await;
-                            });
-                        }
-                        return Err((
-                            axum::http::StatusCode::BAD_REQUEST,
-                            "No download client configured for this indexer".to_string(),
-                        ));
+            let (qbit, dispatch_client_id) = match state
+                .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
+                .await
+            {
+                Some(pair) => pair,
+                None => {
+                    if let Some(h) = &progress_handle {
+                        let h = h.clone();
+                        tokio::spawn(async move {
+                            h.emit(
+                                "error",
+                                "error",
+                                "No download client configured for this indexer",
+                                None,
+                                true,
+                            )
+                            .await;
+                        });
                     }
-                };
+                    return Err((
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "No download client configured for this indexer".to_string(),
+                    ));
+                }
+            };
             let url = if !result.magnet.is_empty() {
                 result.magnet.clone()
             } else {
@@ -854,7 +863,16 @@ pub async fn search_batch_releases(
                 }
                 None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
             };
-            if let Err(e) = qbit.add_torrent(&url, &result.info_hash).await {
+            // The id the client knows the download by: the info hash for
+            // a torrent, SABnzbd's `nzo_id` for an NZB (which has no
+            // hash). `add_torrent` drops it, and a Usenet batch was
+            // recorded under an empty id and marked removed.
+            let added = qbit.add_torrent_returning_id(&url, &result.info_hash).await;
+            let effective_hash = match &added {
+                Ok((_, id)) => id.clone(),
+                Err(_) => String::new(),
+            };
+            if let Err(e) = added {
                 ahead.refused().await;
                 if let Some(h) = &progress_handle {
                     let h = h.clone();
@@ -926,7 +944,7 @@ pub async fn search_batch_releases(
                 );
                 let grab_id = ahead
                     .sent(
-                        &result.info_hash,
+                        &effective_hash,
                         &result.title,
                         sid,
                         &ep_nums,
@@ -957,7 +975,7 @@ pub async fn search_batch_releases(
                         &state.db,
                         &*qbit,
                         gid,
-                        &result.info_hash,
+                        &effective_hash,
                         result.indexer_id,
                     )
                     .await;

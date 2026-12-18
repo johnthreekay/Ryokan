@@ -125,7 +125,12 @@ function grabRelease(url, btn) {
             // the listing's flag instead of a file-count proxy (which
             // mis-flags .mkv+.ass+.srt single-episode releases).
             isBatch: isBatch,
-            onConfirm: function () {
+            onConfirm: function (data) {
+                // The picker's grab is linked to its series (or the
+                // series added) by the server, as a direct grab is.
+                if (data && data.link_status) {
+                    grabLinkToast(data.link_status, data.series_title, null, false);
+                }
                 if (!cancelHashFromRow) return;
                 // A result is on the page twice, as a table row and as
                 // a card for a narrow window, each with its own button.
@@ -200,57 +205,7 @@ function grabRelease(url, btn) {
             btn.textContent = 'Sent';
             btn.classList.add('btn-success');
         }
-        if (!window.ryokanToast) return;
-        if (link_status === 'linked' && series_title) {
-            window.ryokanToast({
-                kind: 'success',
-                title: 'Grabbed',
-                body: 'Linked to ' + series_title,
-                category: 'grab',
-            });
-        } else if (link_status === 'added' && series_title) {
-            window.ryokanToast({
-                kind: 'success',
-                title: 'Grabbed and added to library',
-                body: series_title,
-                category: 'grab',
-            });
-        } else if (link_status === 'auto_add_disabled') {
-            window.ryokanToast({
-                kind: 'warn',
-                title: 'Grabbed (no library link)',
-                body: detail || 'Auto-add toggle is off in Settings.',
-                category: 'grab',
-            });
-        } else if (link_status === 'ambiguous') {
-            window.ryokanToast({
-                kind: 'warn',
-                title: 'Grabbed (no library link)',
-                body: detail || 'AniList match was ambiguous.',
-                category: 'grab',
-            });
-        } else if (link_status === 'detail_fetch_failed') {
-            window.ryokanToast({
-                kind: 'warn',
-                title: 'Grabbed (link pending)',
-                body: detail || 'AniList match found but detail fetch failed; will retry on next sync.',
-                category: 'grab',
-            });
-        } else if (link_status === 'no_match') {
-            window.ryokanToast({
-                kind: 'warn',
-                title: 'Grabbed (no library link)',
-                body: detail || 'No library or AniList match.',
-                category: 'grab',
-            });
-        } else {
-            // 'not_attempted' (no title/hash on the form) — bare grab.
-            window.ryokanToast({
-                kind: 'success',
-                title: 'Grabbed',
-                category: 'grab',
-            });
-        }
+        grabLinkToast(link_status, series_title, detail, true);
     })
     .catch(() => {
         btn.disabled = false;
@@ -265,6 +220,65 @@ function grabRelease(url, btn) {
             });
         }
     });
+}
+
+// What became of a grab in the library, as a toast. `link_status` is
+// the `LibraryLinkOutcome::tag()` from `services::library_link.rs`; new
+// tags there MUST be added here too. `bare` shows the plain "Grabbed"
+// for a grab with no link status; the file picker has said as much
+// itself and passes false.
+function grabLinkToast(link_status, series_title, detail, bare) {
+    if (!window.ryokanToast) return;
+    if (link_status === 'linked' && series_title) {
+        window.ryokanToast({
+            kind: 'success',
+            title: 'Grabbed',
+            body: 'Linked to ' + series_title,
+            category: 'grab',
+        });
+    } else if (link_status === 'added' && series_title) {
+        window.ryokanToast({
+            kind: 'success',
+            title: 'Grabbed and added to library',
+            body: series_title,
+            category: 'grab',
+        });
+    } else if (link_status === 'auto_add_disabled') {
+        window.ryokanToast({
+            kind: 'warn',
+            title: 'Grabbed (no library link)',
+            body: detail || 'Auto-add toggle is off in Settings.',
+            category: 'grab',
+        });
+    } else if (link_status === 'ambiguous') {
+        window.ryokanToast({
+            kind: 'warn',
+            title: 'Grabbed (no library link)',
+            body: detail || 'AniList match was ambiguous.',
+            category: 'grab',
+        });
+    } else if (link_status === 'detail_fetch_failed') {
+        window.ryokanToast({
+            kind: 'warn',
+            title: 'Grabbed (link pending)',
+            body: detail || 'AniList match found but detail fetch failed; will retry on next sync.',
+            category: 'grab',
+        });
+    } else if (link_status === 'no_match') {
+        window.ryokanToast({
+            kind: 'warn',
+            title: 'Grabbed (no library link)',
+            body: detail || 'No library or AniList match.',
+            category: 'grab',
+        });
+    } else if (bare) {
+        // 'not_attempted' (no title/hash on the form) — bare grab.
+        window.ryokanToast({
+            kind: 'success',
+            title: 'Grabbed',
+            category: 'grab',
+        });
+    }
 }
 
 // Every Grab button of one release: the pressed one, and its twin in

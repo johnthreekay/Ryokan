@@ -9,12 +9,13 @@
 //! target (`auto_search::build_upgrade_targets`). Both are computed on
 //! request from the disk scan and the tag table; nothing is cached.
 //!
-//! The search runs the series' own auto-search (missing episodes plus
-//! upgrade targets, batch probing included) one series at a time in a
-//! detached task under `WANTED_SEARCH_LOCK`, reporting through the
-//! sticky progress toast. Sonarr groups the same way: a season search
-//! when several episodes of one season are missing, an episode search
-//! otherwise; here the per-series auto-search makes that choice.
+//! The search runs the series' own auto-search over exactly the
+//! episodes the tab's row lists for it (`SearchScope::WantedMissing` /
+//! `WantedCutoff`), one series at a time in a detached task under
+//! `WANTED_SEARCH_LOCK`, reporting through the sticky progress toast.
+//! Sonarr groups the same way: a season search when several episodes of
+//! one season are missing, an episode search otherwise; here the
+//! per-series auto-search makes that choice.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -22,7 +23,7 @@ use std::sync::LazyLock;
 use askama::Template;
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Response},
 };
@@ -509,17 +510,16 @@ pub async fn page(
 pub struct WantedSearchRequest {
     /// Library series ids (`series.id`), searched in the order given.
     pub series_ids: Vec<i64>,
-    /// `missing` (default) or `cutoff`. The cutoff tab's search builds
-    /// its upgrade targets from every file on disk, not only the
-    /// monitored episodes, so it can reach what the tab lists.
+    /// `missing` (default) or `cutoff`: which tab's row of each series
+    /// is searched.
     #[serde(default)]
     pub tab: Option<String>,
 }
 
 /// `POST /api/wanted/search?progress_id=<id>`: run each series' own
-/// auto-search (missing monitored episodes plus upgrade targets), one
-/// series at a time, in a detached task. Returns as soon as the task
-/// is queued; progress arrives on the sticky toast.
+/// auto-search for the episodes the tab lists for it, one series at a
+/// time, in a detached task. Returns as soon as the task is queued;
+/// progress arrives on the sticky toast.
 #[utoipa::path(
     post,
     path = "/api/wanted/search",
@@ -564,7 +564,7 @@ pub async fn search(
         Some(id) => Some(state.progress.register(id).await),
         None => None,
     };
-    let include_disk_upgrades = req.tab.as_deref() == Some("cutoff");
+    let tab = tab_name(req.tab.as_deref());
     let mut seen: HashSet<i64> = HashSet::new();
     let mut targets: Vec<(i64, String)> = Vec::new();
     for id in req.series_ids {
@@ -613,13 +613,12 @@ pub async fn search(
             // reachable every later series would spend its searches
             // and fail the same way. A client found down is not asked
             // again: a refused qBittorrent login counts toward its ban.
-            let nyaa_enabled = config::get_config(&state.db)
+            let cfg = config::get_config(&state.db)
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or_default()
-                .nyaa_enabled;
-            let routes = upgrade::grab_routes(&state, nyaa_enabled).await;
+                .unwrap_or_default();
+            let routes = upgrade::grab_routes(&state, &cfg).await;
             // The check can wait up to 15 s on a client that does not
             // answer: say so rather than leave the toast blank.
             if let Some(h) = &handle
@@ -661,18 +660,39 @@ pub async fn search(
                     )
                     .await;
                 }
+                // What the tab lists for the series now, and nothing
+                // else: the row is computed again here, since a
+                // download may have started or an episode landed since
+                // the page was drawn. The series search has a rule of
+                // its own (monitored and not on disk, plus upgrades),
+                // and run as it was it searched episodes the row left
+                // out: one already downloading, the unaired ones, and
+                // the other tab's.
+                let Ok(Some(row)) = series::get_by_id(&state.db, series_id).await else {
+                    continue;
+                };
+                let Some(wanted) = rows_for_series(&state, &cfg, &row, &tab)
+                    .await
+                    .into_iter()
+                    .next()
+                else {
+                    continue;
+                };
+                let episodes: Vec<i32> = wanted.slots.iter().map(|s| s.episode).collect();
+                let scope = if tab == "cutoff" {
+                    crate::handlers::library::search::SearchScope::WantedCutoff(episodes)
+                } else {
+                    crate::handlers::library::search::SearchScope::WantedMissing(episodes)
+                };
                 // Not wrapped in `progress::scope` on purpose: the
                 // series search's own `progress::emit` calls (its
                 // terminal "done" included) are no-ops here, so only
                 // this task writes to the toast.
-                let result = crate::handlers::library::search::auto_search_series(
-                    State(state.clone()),
-                    Path(series_id),
-                    Query(crate::handlers::library::search::AutoSearchQuery {
-                        progress_id: None,
-                        include_disk_upgrades,
-                        by: None,
-                    }),
+                let result = crate::handlers::library::search::search_series(
+                    state.clone(),
+                    series_id,
+                    crate::handlers::library::search::AutoSearchQuery::default(),
+                    scope,
                 )
                 .await;
                 match result {

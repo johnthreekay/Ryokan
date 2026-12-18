@@ -131,12 +131,25 @@ fn parse_item_block(
         })
         .and_then(|s| s.parse::<i32>().ok())
         .unwrap_or(0);
+    let magnet = attr("magneturl").unwrap_or_default();
     // Only a real hash is kept; see `download_client::normalize_info_hash`
-    // for what an indexer-supplied `all` used to do.
+    // for what an indexer-supplied `all` used to do. The `infohash`
+    // attribute is optional: without it the hash is read from the item's
+    // magnet, wherever it is (the `magneturl` attribute, the enclosure
+    // or the link). Read from the attribute alone, a magnet-only result
+    // was grabbed with an empty hash, so it could not be found in the
+    // client again by anything but its title, and neither the dedup nor
+    // the blocklist knew it.
     let info_hash = attr("infohash")
         .and_then(|s| crate::services::download_client::normalize_info_hash(&s))
+        .or_else(|| {
+            [magnet.as_str(), enclosure.url.as_str(), link.as_str()]
+                .into_iter()
+                .filter(|url| url.starts_with("magnet:"))
+                .map(crate::services::nyaa::extract_hash)
+                .find(|hash| !hash.is_empty())
+        })
         .unwrap_or_default();
-    let magnet = attr("magneturl").unwrap_or_default();
 
     // PR #107 review fix #2: use the multi-value extractor so a
     // release marked with BOTH `5070` and `5999` (the AnimeTosho-

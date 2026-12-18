@@ -56,6 +56,7 @@ pub use seadex_lookup::{prewarm_seadex_negative, seadex_warm_cache_from_db};
 pub(crate) use seadex_lookup::{seadex_gates, seadex_hashes_for_rss};
 pub use search_target::{
     SearchTarget, build_missing_targets, build_monitored_targets, build_upgrade_targets,
+    searchable_episodes,
 };
 
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
@@ -356,7 +357,7 @@ async fn find_all_for_target_with_probes(
         display_title(detail),
         &preferred_groups,
         &preferred_res,
-        true,
+        config.prefer_subs,
     )
     .await;
     let seadex_hashes = seadex_payload.hashes;
@@ -408,6 +409,7 @@ async fn find_all_for_target_with_probes(
         seadex_hashes: &seadex_hashes,
         restrict_user: &series_ctx.restrict_user,
         prefer_revisions: series_ctx.prefer_revisions,
+        prefer_subs: config.prefer_subs,
         numbering: series_ctx.numbering,
         categories: &categories,
         indexers: indexer_slice,
@@ -663,7 +665,7 @@ pub async fn find_best_for_target_with_diag(
     memo: Option<&SearchMemo>,
     asked: nyaa::Asked,
 ) -> (Option<SearchResult>, GateDiagnostics) {
-    let (scored, fuzzy_only) = collect_scored_for_target(
+    let (scored, fuzzy_only) = find_ranked_for_target_with_diag(
         db,
         detail,
         config,
@@ -677,6 +679,38 @@ pub async fn find_best_for_target_with_diag(
     )
     .await;
     (scored.into_iter().next(), fuzzy_only)
+}
+
+/// Every release `find_best_for_target_with_diag` chose from, best
+/// first. For a caller that may have to pass over the best one: a pack
+/// that would replace an episode it must not
+/// (`upgrade::judge_release_coverage`) gives way to the next release.
+#[allow(clippy::too_many_arguments)]
+pub async fn find_ranked_for_target_with_diag(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+    config: &Config,
+    target: &SearchTarget,
+    allow_batch: bool,
+    batch_episode_match: bool,
+    cfs: &[CompiledCustomFormat],
+    indexers_cache: &crate::IndexerCache,
+    memo: Option<&SearchMemo>,
+    asked: nyaa::Asked,
+) -> (Vec<SearchResult>, GateDiagnostics) {
+    collect_scored_for_target(
+        db,
+        detail,
+        config,
+        target,
+        allow_batch,
+        batch_episode_match,
+        cfs,
+        indexers_cache,
+        memo,
+        asked,
+    )
+    .await
 }
 
 /// One hit of the episode-set interactive search: the release plus the
@@ -955,7 +989,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
         display_title(detail),
         &preferred_groups,
         &preferred_res,
-        true,
+        config.prefer_subs,
     )
     .await;
     let seadex_hashes = seadex_payload.hashes;
@@ -1016,6 +1050,8 @@ pub async fn collect_scored_batches_for_target_with_diag(
         seadex_hashes: &seadex_hashes,
         restrict_user: &series_ctx.restrict_user,
         prefer_revisions: series_ctx.prefer_revisions,
+        prefer_subs: config.prefer_subs,
+        episode_count: detail.effective_episode_count(),
         reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
         indexers,
@@ -1301,7 +1337,7 @@ async fn collect_scored_for_target(
         display_title(detail),
         &preferred_groups,
         &preferred_res,
-        true,
+        config.prefer_subs,
     )
     .await;
     let seadex_hashes = seadex_payload.hashes;
@@ -1340,6 +1376,16 @@ async fn collect_scored_for_target(
         if !allow_batch && result.is_batch {
             continue;
         }
+        // Curated for the series, not for this episode.
+        if seadex_pick_is_another_episode(
+            &result.title,
+            gate.anchors(),
+            target,
+            series_ctx.numbering,
+            detail.effective_episode_count(),
+        ) {
+            continue;
+        }
         let dedupe_key = if !result.info_hash.is_empty() {
             result.info_hash.clone()
         } else {
@@ -1375,6 +1421,8 @@ async fn collect_scored_for_target(
         seadex_hashes: &seadex_hashes,
         restrict_user: &series_ctx.restrict_user,
         prefer_revisions: series_ctx.prefer_revisions,
+        prefer_subs: config.prefer_subs,
+        episode_count: detail.effective_episode_count(),
         reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
         indexers,
@@ -1645,7 +1693,17 @@ impl AutoQueryCtx<'_> {
     /// report names is noted once; the same release comes back from
     /// every query and category of a sweep.
     fn gate(&self, result: &SearchResult) -> Option<MatchProvenance> {
-        if is_seadex_match(&result.info_hash, self.seadex_hashes) {
+        // A pick that plainly holds other episodes than the target is
+        // read by the ordinary gate below, which turns it away.
+        if is_seadex_match(&result.info_hash, self.seadex_hashes)
+            && !seadex_pick_is_another_episode(
+                &result.title,
+                self.gate.anchors(),
+                self.target,
+                self.numbering,
+                self.episode_count,
+            )
+        {
             tracing::debug!(
                 "seadex: bypassing heuristic filters for SeaDex-best release title={:?} hash={}",
                 result.title,
@@ -1771,6 +1829,13 @@ struct AutoQueryCtx<'a> {
     /// under the `do_not_prefer` proper policy. Goes straight into
     /// `SearchOptions.prefer_revisions`.
     prefer_revisions: bool,
+    /// `config.prefer_subs`, for the base score: a dub or dual-audio
+    /// release loses 15 when on and gains 15 when off. Every series
+    /// search passed `true` whatever was saved.
+    prefer_subs: bool,
+    /// The series' own episode count (0 when unknown), for
+    /// [`seadex_pick_is_another_episode`].
+    episode_count: i32,
     /// Drop releases that name a special (`OVA 01`, `- SP1`): true for
     /// the automatic passes over a TV-format target, whose specials
     /// are never the episode being searched for. The interactive
@@ -1858,6 +1923,8 @@ struct InteractiveQueryCtx<'a> {
     restrict_user: &'a str,
     /// See `AutoQueryCtx::prefer_revisions`.
     prefer_revisions: bool,
+    /// See `AutoQueryCtx::prefer_subs`.
+    prefer_subs: bool,
     /// #30 / #303 — see `AutoQueryCtx::numbering`.
     numbering: Numbering,
     /// A person's search (`nyaa::Asked::by_person`), begun when the
@@ -2075,7 +2142,7 @@ async fn run_queries(
                     user: ctx.restrict_user.to_string(),
                     preferred_groups: ctx.preferred_groups.to_vec(),
                     preferred_resolution: ctx.preferred_resolution.to_string(),
-                    prefer_subs: true,
+                    prefer_subs: ctx.prefer_subs,
                     prefer_revisions: ctx.prefer_revisions,
                 })
         })
@@ -2169,9 +2236,15 @@ async fn run_queries(
     // Nyaa's results first, then the indexers'.
     let (responses, indexer_releases): (Vec<_>, Vec<crate::services::indexers::Release>) =
         tokio::join!(nyaa_half, indexer_half);
+    let indexer_opts = indexer_score_options(
+        ctx.preferred_groups,
+        ctx.preferred_resolution,
+        ctx.prefer_subs,
+        ctx.prefer_revisions,
+    );
     let indexer_responses: Vec<crate::services::nyaa::SearchResult> = indexer_releases
         .into_iter()
-        .map(|r| r.into_search_result())
+        .map(|r| scored_indexer_result(r, &indexer_opts, ctx.indexers))
         .collect();
 
     // Releases the gate turned away in this call. They stay out of
@@ -2212,6 +2285,14 @@ async fn run_queries(
             if !ctx.allow_batch && result.is_batch {
                 continue;
             }
+            if ctx.require_verbatim && release_parse::names_a_non_video_file(&result.title) {
+                tracing::debug!(
+                    "auto-search: skipping a release that is no video {:?}",
+                    result.title
+                );
+                rejected_here.insert(dedupe_key);
+                continue;
+            }
             if ctx.reject_specials
                 && release_title::parse(&result.title).is_special_for(ctx.gate.anchors())
             {
@@ -2247,6 +2328,14 @@ async fn run_queries(
             continue;
         }
         if !ctx.allow_batch && result.is_batch {
+            continue;
+        }
+        if ctx.require_verbatim && release_parse::names_a_non_video_file(&result.title) {
+            tracing::debug!(
+                "auto-search: skipping a release that is no video {:?}",
+                result.title
+            );
+            rejected_here.insert(dedupe_key);
             continue;
         }
         if ctx.reject_specials
@@ -2291,7 +2380,7 @@ async fn run_queries_interactive(
                 user: ctx.restrict_user.to_string(),
                 preferred_groups: ctx.preferred_groups.to_vec(),
                 preferred_resolution: ctx.preferred_resolution.to_string(),
-                prefer_subs: true,
+                prefer_subs: ctx.prefer_subs,
                 prefer_revisions: ctx.prefer_revisions,
             })
         })
@@ -2330,9 +2419,101 @@ async fn run_queries_interactive(
     // (same infohash returned by both Nyaa and a torznab Prowlarr
     // mirror) takes the first-seen — Nyaa wins because its results are
     // merged first above, which is fine: per-component scoring is identical.
-    for result in indexer_responses {
+    let indexer_opts = indexer_score_options(
+        ctx.preferred_groups,
+        ctx.preferred_resolution,
+        ctx.prefer_subs,
+        ctx.prefer_revisions,
+    );
+    for mut result in indexer_responses {
+        let usenet = is_usenet_indexer(ctx.indexers, result.indexer_id);
+        let (score, breakdown) =
+            crate::services::scoring::score_indexer_result(&result, &indexer_opts, !usenet);
+        result.score = score;
+        result.score_breakdown = breakdown;
         apply_interactive_filter_and_push(result, &ctx, seen, candidates);
     }
+}
+
+/// The options an indexer's results are scored with: the ones a Nyaa
+/// search's rows are (`run_queries`), minus the search itself.
+fn indexer_score_options(
+    preferred_groups: &[String],
+    preferred_resolution: &str,
+    prefer_subs: bool,
+    prefer_revisions: bool,
+) -> SearchOptions {
+    SearchOptions {
+        preferred_groups: preferred_groups.to_vec(),
+        preferred_resolution: preferred_resolution.to_string(),
+        prefer_subs,
+        prefer_revisions,
+        ..SearchOptions::default()
+    }
+}
+
+/// Whether `indexer_id` is a newznab (Usenet) indexer of `indexers`.
+fn is_usenet_indexer(
+    indexers: &[std::sync::Arc<dyn crate::services::indexers::Indexer>],
+    indexer_id: Option<i64>,
+) -> bool {
+    indexer_id.is_some_and(|id| {
+        indexers
+            .iter()
+            .any(|i| i.id() == id && i.kind() == crate::models::indexers::KIND_NEWZNAB)
+    })
+}
+
+/// A torznab / newznab release as a search result carrying the base
+/// score a Nyaa row gets from its scraper (seeders, preferred group and
+/// resolution, revision, audio: `scoring::score_indexer_result`). The
+/// conversion alone leaves the score at zero with no breakdown, and both
+/// collectors built on that: an indexer's `v1` tied with its `v2`, and a
+/// result of the preferred resolution scored like any other.
+fn scored_indexer_result(
+    release: crate::services::indexers::Release,
+    opts: &SearchOptions,
+    indexers: &[std::sync::Arc<dyn crate::services::indexers::Indexer>],
+) -> SearchResult {
+    let mut result = release.into_search_result();
+    let usenet = is_usenet_indexer(indexers, result.indexer_id);
+    let (score, breakdown) = crate::services::scoring::score_indexer_result(&result, opts, !usenet);
+    result.score = score;
+    result.score_breakdown = breakdown;
+    result
+}
+
+/// Whether a SeaDex pick plainly holds other episodes than the one
+/// searched for. SeaDex vouches for the series, which is why a pick
+/// skips the title gate (its Nyaa title may name the series as no alias
+/// does), but not for the episode: a pick titled `- 01` was grabbed for
+/// episode 2 over the episode 2 on offer, and recorded as it. Only
+/// numbers that are the series' own are judged. A run past its episode
+/// count counts on from an earlier season in a way this cannot place (a
+/// megapack, an absolute-numbered cour), and such a pick stays the
+/// curated release it was, as does one that names no episode.
+fn seadex_pick_is_another_episode(
+    title: &str,
+    anchors: &SeriesAnchors,
+    target: &SearchTarget,
+    numbering: Numbering,
+    episode_count: i32,
+) -> bool {
+    let SearchTarget::Episode(target_ep) = target else {
+        return false;
+    };
+    let release = release_title::parse(title);
+    let parsed = release.for_series(anchors).episodes;
+    if parsed.is_empty() || parsed.iter().any(|n| *n < 1 || *n > episode_count) {
+        return false;
+    }
+    let reading = numbering.for_tag(numbering::season_tag(&release));
+    let holds_target = if parsed.len() > 2 && release.is_batch() {
+        pack_episode_match(&parsed, *target_ep, reading)
+    } else {
+        episode_match(&parsed, *target_ep, reading)
+    };
+    !holds_target
 }
 
 /// Fan out interactive-search queries to configured torznab/newznab
@@ -3251,6 +3432,7 @@ mod tests {
             seadex_hashes: &seadex_hashes,
             restrict_user: "",
             prefer_revisions: true,
+            prefer_subs: true,
             numbering: Numbering::relative(),
             categories: &categories,
             indexers: &[],
@@ -3335,6 +3517,7 @@ mod tests {
             seadex_hashes: &seadex_hashes,
             restrict_user: "",
             prefer_revisions: true,
+            prefer_subs: true,
             numbering: Numbering::relative(),
             categories: &categories,
             indexers: &[],
@@ -4640,6 +4823,7 @@ mod tests {
             seadex_hashes: &seadex_hashes,
             restrict_user: "",
             prefer_revisions: true,
+            prefer_subs: true,
             numbering: Numbering::relative(),
             categories: &categories,
             indexers: &[],

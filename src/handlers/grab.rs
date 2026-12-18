@@ -320,6 +320,50 @@ pub struct GrabConfirmResult {
     /// fails the confirm with 502 and nothing commits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_priority_errors: Vec<String>,
+    /// For a grab made with no series (the Search page's picker): how
+    /// it was linked to the library, in the direct Search-page grab's
+    /// words (`LibraryLinkOutcome::tag`: `linked`, `added`, or why it
+    /// was not). Absent for a grab made from a series.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_status: Option<String>,
+    /// The linked or added series' title, or the title of the match
+    /// that was not linked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_title: Option<String>,
+}
+
+/// `link_status` and `series_title` for a link outcome, as the direct
+/// Search-page grab reports them: a library series by its title in the
+/// user's title language, a match that was not linked by the
+/// provider's.
+async fn link_report(
+    db: &sqlx::SqlitePool,
+    outcome: &crate::services::library_link::LibraryLinkOutcome,
+) -> (String, Option<String>) {
+    use crate::services::library_link::{self, LibraryLinkOutcome};
+    let title = match outcome {
+        LibraryLinkOutcome::LinkedExisting { series, .. }
+        | LibraryLinkOutcome::LinkedByAnilist { series, .. }
+        | LibraryLinkOutcome::AutoAdded { series, .. } => {
+            let language = library_link::title_language(db).await;
+            let picked = library_link::pick_title(
+                &language,
+                &series.title_english,
+                &series.title_romaji,
+                &series.title_native,
+            );
+            Some(if picked.is_empty() {
+                series.title.clone()
+            } else {
+                picked.to_string()
+            })
+        }
+        LibraryLinkOutcome::AmbiguousMatch { al_title, .. }
+        | LibraryLinkOutcome::AutoAddDisabled { al_title, .. }
+        | LibraryLinkOutcome::DetailFetchFailed { al_title, .. } => Some(al_title.clone()),
+        LibraryLinkOutcome::NoMatch { .. } => None,
+    };
+    (outcome.tag().to_string(), title)
 }
 
 /// POST body for `/api/grab/cancel`: the preview by its id, or, for a
@@ -1013,14 +1057,30 @@ pub async fn grab_confirm(
         .iter()
         .filter_map(|&i| files.get(i).map(|f| f.name.clone()))
         .collect();
-    let new_grab_id = grab_commit::commit_grab_and_expand(
-        &state,
-        &row,
-        selected_filenames,
-        &release_title,
-        is_batch,
-    )
-    .await;
+    // A grab from the Search page names no series. Its series is
+    // looked up here, as the commit would, so the answer can say what
+    // it was linked to, or that it was not.
+    let mut row = row;
+    let mut link = None;
+    if row.series_id.is_none() && release_title != row.info_hash {
+        let (series_id, outcome) = grab_commit::link_series(&state, &release_title, is_batch).await;
+        row.series_id = series_id;
+        link = outcome;
+    }
+    let new_grab_id = match (row.series_id, &link) {
+        // Looked up just now, and there is no series to record it for.
+        (None, Some(_)) => None,
+        _ => {
+            grab_commit::commit_grab_and_expand(
+                &state,
+                &row,
+                selected_filenames,
+                &release_title,
+                is_batch,
+            )
+            .await
+        }
+    };
 
     // Inline unblock (plan decision #12). When the user clicked
     // "Unblock and continue" on the blocklisted-release warning,
@@ -1057,9 +1117,18 @@ pub async fn grab_confirm(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
+    let (link_status, series_title) = match &link {
+        Some(outcome) => {
+            let (status, title) = link_report(&state.db, outcome).await;
+            (Some(status), title)
+        }
+        None => (None, None),
+    };
     Ok(Json(GrabConfirmResult {
         ok: file_priority_errors.is_empty(),
         file_priority_errors,
+        link_status,
+        series_title,
     }))
 }
 
@@ -1991,6 +2060,54 @@ mod tests {
             .unwrap();
         let preview = pending_grabs::get(db, preview_id).await.unwrap().is_some();
         (grabs, tags, preview)
+    }
+
+    #[tokio::test]
+    async fn confirm_links_a_search_page_pack_to_its_library_series() {
+        // The Search page's picker posts no series. The commit then
+        // wrote no grab row, so the batch downloaded and was never
+        // imported, while the same grab without the picker (`/api/grab`)
+        // matched the library series and recorded it.
+        let db = in_memory_pool().await;
+        let series_id = seed_pack_preview(&db, "pid-search").await;
+        sqlx::query("UPDATE pending_grabs SET series_id = NULL WHERE preview_id = 'pid-search'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), Some(std::sync::Arc::new(NoopClient)));
+        let res = grab_confirm(
+            State(state),
+            Json(GrabConfirmForm {
+                preview_id: "pid-search".into(),
+                wanted_indices: vec![0, 1, 2],
+                unblock: false,
+            }),
+        )
+        .await;
+        let Json(result) = res.expect("confirm");
+        assert_eq!(result.link_status.as_deref(), Some("linked"));
+        assert_eq!(result.series_title.as_deref(), Some("Pack Series"));
+
+        let row: Option<(i64, String, String)> = sqlx::query_as(
+            "SELECT series_id, episode_numbers, state FROM grabbed_torrents WHERE hash = ?",
+        )
+        .bind(VALID_HASH)
+        .fetch_optional(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            Some((series_id, "[1,2,3]".to_string(), "pending".to_string())),
+            "the grab is recorded against the series its title names"
+        );
+        let grabbed_tags: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ? AND state = 'grabbed'",
+        )
+        .bind(series_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(grabbed_tags, 3);
     }
 
     #[tokio::test]

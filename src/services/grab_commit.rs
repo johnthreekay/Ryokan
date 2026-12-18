@@ -65,21 +65,44 @@ pub async fn commit_grab_and_expand(
     release_title: &str,
     is_batch: bool,
 ) -> Option<i64> {
-    // Bare-magnet grab from the global search page with no series
-    // context — we can't attribute the download to a library row, so
-    // skip the write. The torrent still downloads (the caller already
-    // issued the resume); it just won't show up in any series's
-    // grabbed list. Post-processing will ignore it for the same
-    // reason — no `grabbed_torrents` row to key off.
-    let Some(series_id) = row.series_id else {
-        logger::debug(
-            &state.db,
-            LogCategory::Grab,
-            "skipping grab-row write — no series_id on pending grab",
-            &row.info_hash,
-        )
-        .await;
-        return None;
+    // A grab from the Search page carries no series: the library series
+    // its title names is found, or added when the Search page's auto-add
+    // is on, the way the same grab without the picker is linked
+    // (`handlers::search::grab_release`). It used to be skipped here, so
+    // a batch picked on the Search page downloaded with no grab row and
+    // was never imported. `grab_confirm` resolves it first, to report
+    // the outcome; the walkaway auto-commit arrives here with none.
+    let series_id = match row.series_id {
+        Some(id) => id,
+        // The callers pass the info hash for a release with no title,
+        // which names no series to look up.
+        None if release_title == row.info_hash => {
+            logger::debug(
+                &state.db,
+                LogCategory::Grab,
+                "skipping grab-row write — no series_id on pending grab and no title",
+                &row.info_hash,
+            )
+            .await;
+            return None;
+        }
+        None => match link_series(state, release_title, is_batch).await.0 {
+            Some(id) => id,
+            None => {
+                // No library series and none added: the torrent still
+                // downloads (the caller already issued the resume), and
+                // post-processing has no `grabbed_torrents` row to key
+                // off.
+                logger::info(
+                    &state.db,
+                    LogCategory::Grab,
+                    "Grab not linked to a series: no grab row written",
+                    &format!("{} ({})", release_title, row.info_hash),
+                )
+                .await;
+                return None;
+            }
+        },
     };
 
     if release_title.trim().is_empty() {
@@ -267,6 +290,41 @@ pub async fn commit_grab_and_expand(
     }
 
     Some(grab_id)
+}
+
+/// The library series a release grabbed with no series belongs to
+/// (`library_link::resolve_or_add_series_for_grab`: the library match,
+/// else the AniList match, added when the Search page's auto-add is
+/// on), with the outcome for the caller's report. `None` when it names
+/// no series Ryokan may link it to, or has no title to go by.
+pub async fn link_series(
+    state: &AppState,
+    release_title: &str,
+    is_batch: bool,
+) -> (
+    Option<i64>,
+    Option<crate::services::library_link::LibraryLinkOutcome>,
+) {
+    use crate::services::library_link::LibraryLinkOutcome;
+    if release_title.trim().is_empty() {
+        return (None, None);
+    }
+    let outcome = crate::services::library_link::resolve_or_add_series_for_grab(
+        state,
+        release_title,
+        is_batch,
+    )
+    .await;
+    let series_id = match &outcome {
+        LibraryLinkOutcome::LinkedExisting { series, .. }
+        | LibraryLinkOutcome::LinkedByAnilist { series, .. }
+        | LibraryLinkOutcome::AutoAdded { series, .. } => Some(series.id),
+        LibraryLinkOutcome::AmbiguousMatch { .. }
+        | LibraryLinkOutcome::AutoAddDisabled { .. }
+        | LibraryLinkOutcome::DetailFetchFailed { .. }
+        | LibraryLinkOutcome::NoMatch { .. } => None,
+    };
+    (series_id, Some(outcome))
 }
 
 /// The episodes a confirmed grab is for: the selected files' own
@@ -732,14 +790,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commit_returns_none_when_pending_grab_has_no_series_id() {
+    async fn commit_returns_none_when_pending_grab_has_no_series_id_and_no_title() {
         // Bare-magnet grab from the global search page (no series
-        // attribution). The handler still issues the resume — this
-        // helper just bails on the library-attribution write.
+        // attribution) with nothing to look a series up by: the callers
+        // pass the info hash for a release with no title. The handler
+        // still issues the resume — this helper just bails on the
+        // library-attribution write.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db.clone(), None);
         let row = pending_grab_for(None, "deadbeef");
-        let result = commit_grab_and_expand(&state, &row, vec![], "[Group] Show 01", false).await;
+        let result = commit_grab_and_expand(&state, &row, vec![], "deadbeef", false).await;
         assert!(result.is_none());
         // Nothing was written.
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents")
@@ -747,6 +807,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn commit_links_a_grab_with_no_series_to_the_series_its_title_names() {
+        // The Search page's picker (and the walkaway commit of one)
+        // carries no series. It wrote no row, so the download was never
+        // imported.
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 4242, "Linked Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        let row = pending_grab_for(None, "deadbeef");
+        let filenames = vec![
+            "[Group] Linked Show - 01 [1080p].mkv".to_string(),
+            "[Group] Linked Show - 02 [1080p].mkv".to_string(),
+        ];
+        let grab_id = commit_grab_and_expand(
+            &state,
+            &row,
+            filenames,
+            "[Group] Linked Show - 01-02 [1080p]",
+            true,
+        )
+        .await
+        .expect("a grab row");
+        let recorded: (i64, String) =
+            sqlx::query_as("SELECT series_id, episode_numbers FROM grabbed_torrents WHERE id = ?")
+                .bind(grab_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(recorded, (series_id, "[1,2]".to_string()));
     }
 
     #[tokio::test]

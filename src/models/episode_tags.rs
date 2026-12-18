@@ -1228,6 +1228,20 @@ pub async fn mark_file_history_removed(
     Ok(())
 }
 
+/// Whether an episode's tag row describes a file that landed
+/// (`completed`), rather than a grab under way or one that failed.
+pub async fn is_completed(db: &SqlitePool, series_id: i64, episode_number: i32) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM episode_quality_tags \
+         WHERE series_id = ? AND episode_number = ? AND state = 'completed'",
+    )
+    .bind(series_id)
+    .bind(episode_number)
+    .fetch_one(db)
+    .await
+    .is_ok_and(|n| n > 0)
+}
+
 /// One history row as (series, episode, release title, state).
 pub async fn history_row(
     db: &SqlitePool,

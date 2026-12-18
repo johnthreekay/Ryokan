@@ -2692,18 +2692,25 @@ async fn import_torrent(
                 &refused,
             )
             .await;
+            // A row the failure above gave back (`completed`, with the
+            // release the file came from) is the file's own and stays:
+            // a rebuild can only guess at it.
+            let mut rebuild = false;
             for ep in &refused {
                 let pinned = ctx.existing_tags.get(ep).is_some_and(|t| t.manual_override);
-                if !pinned {
+                if !pinned && !episode_tags::is_completed(&state.db, target_series_id, *ep).await {
                     let _ = episode_tags::clear_episode_tag(&state.db, target_series_id, *ep).await;
+                    rebuild = true;
                 }
             }
-            let _ = crate::handlers::library::crud::reclassify_on_disk_episode(
-                state,
-                target_series_id,
-                ep_num,
-            )
-            .await;
+            if rebuild {
+                let _ = crate::handlers::library::crud::reclassify_on_disk_episode(
+                    state,
+                    target_series_id,
+                    ep_num,
+                )
+                .await;
+            }
             failed_episodes.extend(resolved.episodes());
             continue;
         }
@@ -2786,7 +2793,10 @@ async fn import_torrent(
                         && t.state != "completed"
                         && t.release_title == grab.torrent_name
                 });
-                if taken_over {
+                // Given back by the failure above, the row is the file's
+                // own again; only one with nothing to give back is rebuilt.
+                if taken_over && !episode_tags::is_completed(&state.db, target_series_id, *ep).await
+                {
                     let _ = episode_tags::clear_episode_tag(&state.db, target_series_id, *ep).await;
                     let _ = crate::handlers::library::crud::reclassify_on_disk_episode(
                         state,

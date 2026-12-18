@@ -1305,6 +1305,16 @@ pub fn classify_match_detailed(
         if !matched {
             return MatchOutcome::NoMatch;
         }
+    } else {
+        // A film or one-episode entry is searched as one release. Its
+        // PV, a trailer or its creditless ending names the entry and is
+        // not it. An episode target turns these away by reading no
+        // episode from them; nothing asked here, and each was grabbed
+        // as the film.
+        let parsed_title = release.insert(release_title::parse(title));
+        if parsed_title.extra || parsed_title.half_episode {
+            return MatchOutcome::NoMatch;
+        }
     }
 
     let Some(franchise) = &gate.franchise else {
@@ -2408,6 +2418,37 @@ mod tests {
             .expect("relaxed policy accepts 2 of 4 distinctive tokens");
         assert_eq!(relaxed.kind, MatchKind::Fuzzy);
         assert!((relaxed.ratio - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn a_single_target_refuses_an_extras_release() {
+        // A film is searched as one release, and every structural check
+        // sat on the episode path: its PV, a trailer and its creditless
+        // ending each named the film and were grabbed as it.
+        let aliases = vec![
+            "Made in Abyss: Fukaki Tamashii no Reimei".to_string(),
+            "Made in Abyss: Dawn of the Deep Soul".to_string(),
+        ];
+        let gate = GatePrecompute::build(&aliases).with_series_format("MOVIE");
+        for title in [
+            "[Asenshi-MTBB] Made in Abyss - Dawn of the Deep Soul - PV",
+            "[Group] Made in Abyss - Dawn of the Deep Soul - Trailer 2 [1080p].mkv",
+            "[Group] Made in Abyss - Dawn of the Deep Soul - NCED [BD 1080p].mkv",
+        ] {
+            assert!(
+                !matches_target(title, &aliases, &gate, &SearchTarget::Single, 1, false, 0),
+                "{title}"
+            );
+        }
+        assert!(matches_target(
+            "[Vodes] Made in Abyss - Dawn of the Deep Soul [BD 1080p HEVC Opus]",
+            &aliases,
+            &gate,
+            &SearchTarget::Single,
+            1,
+            false,
+            0
+        ));
     }
 
     #[test]

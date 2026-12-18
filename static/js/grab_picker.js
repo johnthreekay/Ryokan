@@ -937,7 +937,8 @@
 
     // Open the picker for a given release. `ctx` is optional metadata
     // that feeds the header — `title`, `size` (human string),
-    // `seeders`, `group`, `infoHash`. When `infoHash` is omitted we
+    // `seeders`, `group`, `infoHash`, and `indexerId` for a result that
+    // came from an indexer. When `infoHash` is omitted we
     // derive it from the magnet URL; a `.torrent` HTTP URL without a
     // hash in the ctx is rejected — the caller must pre-compute it
     // (search results carry `info_hash` in their row data).
@@ -983,6 +984,11 @@
             },
         };
         if (ctx.seriesId) body.series_id = Number(ctx.seriesId);
+        // The indexer the result came from, so the preview goes to that
+        // indexer's download client and the grab gets its seed rules.
+        // Left out, every picker grab was routed and recorded as a
+        // Nyaa one.
+        if (ctx.indexerId != null && ctx.indexerId !== '') body.indexer_id = Number(ctx.indexerId);
 
         fetch('/api/grab/preview', {
             method: 'POST',

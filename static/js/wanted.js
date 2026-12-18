@@ -397,6 +397,7 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
                 seeders: Number(result.seeders) || 0,
                 group: result.group || '',
                 infoHash: result.info_hash || '',
+                indexerId: result.indexer_id != null ? result.indexer_id : null,
                 seriesId: isearch.seriesId,
                 isBatch: true,
                 // Only the files for the current pick start checked:

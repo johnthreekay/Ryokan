@@ -779,6 +779,44 @@ async fn an_automatic_grab_does_not_replace_a_better_file() {
     assert_eq!(warned, 1);
 }
 
+/// The refused grab had taken the episode's tag row over when it was
+/// grabbed. Failing it gives the file its row back, and the import used
+/// to delete that row and guess a new one from the file name.
+#[tokio::test]
+async fn a_refused_grab_leaves_the_tag_it_gave_back_alone() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, _old) = worse_release_over_a_better_file("autotag", true).await;
+    sqlx::query("UPDATE episode_quality_tags SET classification_confidence = 0.123")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let web = crate::services::source::classify_release_sync(WEB_480_TITLE, None);
+    crate::models::episode_tags::record_grab(
+        &fx.db,
+        fx.series_id,
+        1,
+        &web,
+        WEB_480_TITLE,
+        "New",
+        13,
+        false,
+    )
+    .await
+    .unwrap();
+
+    run_recording_deletes(&fx, "autotag", &["[New] Show Title - 01 (480p WEB-DL).mkv"]).await;
+
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY]);
+    let (state, _, release) = tag_of_episode_1(&fx).await;
+    assert_eq!((state.as_str(), release.as_str()), ("completed", BD_TITLE));
+    let confidence: f64 =
+        sqlx::query_scalar("SELECT classification_confidence FROM episode_quality_tags")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert!((confidence - 0.123).abs() < 1e-6, "{confidence}");
+}
+
 /// A release a person picked from a list is their decision, lower
 /// quality or not: it lands as it always did.
 #[tokio::test]

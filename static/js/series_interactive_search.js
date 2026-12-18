@@ -98,6 +98,7 @@ function grabInteractiveResult(epNum, btn) {
             seeders: Number(result.seeders) || 0,
             group: result.group || '',
             infoHash: result.info_hash || '',
+            indexerId: result.indexer_id != null ? result.indexer_id : null,
             seriesId: SD.dbId || null,
             isBatch: true,
             onConfirm: function () {
@@ -214,6 +215,7 @@ function grabInteractiveBatchResult(btn) {
             seeders: Number(result.seeders) || 0,
             group: result.group || '',
             infoHash: result.info_hash || '',
+            indexerId: result.indexer_id != null ? result.indexer_id : null,
             seriesId: SD.dbId || null,
             isBatch: true,
             onConfirm: function () {

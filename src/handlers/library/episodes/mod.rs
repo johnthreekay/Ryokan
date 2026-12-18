@@ -1220,6 +1220,14 @@ pub async fn mark_episode_failed(
             crate::services::nyaa::Asked::by_person(),
         )
         .await;
+        if let Ok(report) = &report {
+            let titles: Vec<&str> = report
+                .grabbed
+                .iter()
+                .map(|h| h.release_title.as_str())
+                .collect();
+            mark_replacement_automatic(&state_clone.db, series_id, episode_number, &titles).await;
+        }
         settle_failed_grab(&state_clone.db, &failed, blocklist).await;
         report
     });
@@ -1325,6 +1333,26 @@ async fn fail_chosen_grab(
             .map_err(internal)?;
     }
     Ok(FailedGrab { grab_ids })
+}
+
+/// The person asked for another release, but which one is Ryokan's pick:
+/// when the failed grab was an upgrade, the import may replace the file
+/// on disk with it only as an upgrade (`grabbed_torrents::is_automatic`).
+async fn mark_replacement_automatic(
+    db: &sqlx::SqlitePool,
+    series_id: i64,
+    episode_number: i32,
+    titles: &[&str],
+) {
+    let pending = grabbed_torrents::find_pending_for_episode(db, series_id, episode_number)
+        .await
+        .unwrap_or_default();
+    for grab in pending
+        .iter()
+        .filter(|g| titles.contains(&g.torrent_name.as_str()))
+    {
+        let _ = grabbed_torrents::mark_automatic(db, grab.id).await;
+    }
 }
 
 /// Mark failed, the part after the search: with the blocklist box left

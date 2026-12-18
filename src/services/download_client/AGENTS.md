@@ -22,6 +22,7 @@ Resolution helpers on `AppState`:
 
 - `client_for_indexer(indexer_id)` — indexer's `download_client_id` pin → per-protocol default → None.
 - `client_for_nyaa(nyaa_pin)` — `config.nyaa_download_client_id` → torrent default. **Always falls back to torrent** (Nyaa items are magnets / .torrent URLs).
+- `client_for_release_with_id(indexer_id, nyaa_pin)` — the one a search result goes through: its indexer's client, or the Nyaa card's for a result with no indexer row. The automatic paths (series search, upgrade sweep, batch auto-grab) passed `None` to the indexer resolver for a Nyaa result, which reads no pin, so they sent it to the torrent default whatever the card said.
 - `default_download_client()` — returns the **torrent** default. Every internal default-only call site is torrent-flavored; usenet routing always goes through an indexer pin or its protocol default.
 - `client_by_id(id)` — direct lookup; returns None if the row was deleted from the pool mid-request.
 - `resolve_grab_client(download_client_id, hash)` — used by post-processing's per-grab routing. Three-layer fallback: stamped id → SAB hash-shape heuristic (`hash.starts_with("SABnzbd_nzo_")` routes to ANY usenet client in the pool) → torrent default. **The hash-shape heuristic is load-bearing** for grabs predating the `download_client_id` stamp migration: without it, a NULL-stamped SAB nzo_id falls through to qBit's `delete` endpoint, qBit silently 200s on unknown hashes, and the symptom is "delete-from-disk leaves the SAB job alive forever."
@@ -184,7 +185,7 @@ The same ground as "Multi-client routing pool" above, as the root notes had it, 
 
 `client_for_nyaa` reads `config.nyaa_download_client_id` then **always falls back to torrent default** (Nyaa items are magnets / .torrent URLs; usenet fallback would just trip the protocol guard at add-time).
 
-`default_download_client` returns the **torrent** default — every internal default-only call site is torrent-flavored (manual grabs, library re-grab, RSS / upgrade "is anything configured" gates). Usenet routing always goes through an indexer pin or its protocol default.
+`default_download_client` returns the **torrent** default — every internal default-only call site is torrent-flavored (manual grabs, library re-grab, RSS's "is anything configured" gate). Usenet routing always goes through an indexer pin or its protocol default. **A search's "is anything configured" check is `upgrade::grab_routes(state, &cfg)`**, the clients a grab could go to (the Nyaa card's while Nyaa is searched, and each indexer's): asking for the torrent default refused every auto-search and upgrade pass of a setup with SABnzbd alone. A found release with no client to go to (a Nyaa torrent in that setup) is passed over for the next one.
 
 **`resolve_grab_client(download_client_id, hash)`** — used by post-processing's per-grab routing. Three-layer fallback:
 1. The stamped client id, if it still exists in the pool.
