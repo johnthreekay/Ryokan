@@ -124,16 +124,13 @@ pub async fn bulk_monitor(
     let failed_ids: Vec<i64> = failed.iter().map(|f| f.series_id).collect();
     // Log the canonical mode so the trail matches per-row's
     // `set_monitoring` log line — that handler logs
-    // `MonitorMode::from_str(...).as_str()` (lowercase known value).
+    // `MonitorMode::known(...).as_str()` (lowercase known value).
     // Without this both `mode=ALL` and `mode=all` could land in the
     // log depending on which path the user took, which makes the
-    // System → Logs filter brittle. Sentinel passes through verbatim
-    // because `MonitorMode::from_str` would coerce it to `future`.
-    let canonical_mode: &str = if req.mode == super::crud::MONITOR_MODE_SYNC_SENTINEL {
-        super::crud::MONITOR_MODE_SYNC_SENTINEL
-    } else {
-        crate::models::monitoring::MonitorMode::from_str(&req.mode).as_str()
-    };
+    // System → Logs filter brittle. The sentinel, and a mode that was
+    // refused as unknown, pass through verbatim.
+    let canonical_mode: &str = crate::models::monitoring::MonitorMode::known(&req.mode)
+        .map_or(req.mode.as_str(), |mode| mode.as_str());
     logger::info(
         &state.db,
         LogCategory::Library,

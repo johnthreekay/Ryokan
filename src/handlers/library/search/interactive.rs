@@ -191,14 +191,14 @@ fn build_interactive_search_partial(
 
 /// A search source, Nyaa or a configured indexer, that failed a query
 /// while an interactive search ran.
-struct FailedSource {
+pub(super) struct FailedSource {
     /// `Nyaa` or the indexer's name.
     name: String,
     error: String,
 }
 
 /// The sources that failed while a search ran.
-struct SearchFailures {
+pub(super) struct SearchFailures {
     failed: Vec<FailedSource>,
     /// Another source answered every query, so the empty list is that
     /// source's answer and only the failed ones are unknown.
@@ -206,25 +206,23 @@ struct SearchFailures {
 }
 
 /// The sources this search asked that failed at or after `started`:
-/// Nyaa (`nyaa::search_failure_since_for`, a person's search, when the
+/// Nyaa (`nyaa::search_failure_since_for` the search's `asked`, when the
 /// built-in search is on)
 /// and every configured indexer (`indexers::search_failures_since`).
 /// The collectors keep only the hits, so this is where a failed query
 /// shows.
-async fn search_failures(
+pub(super) async fn search_failures(
     state: &AppState,
     cfg: &config::Config,
     started: std::time::Instant,
+    asked: crate::services::nyaa::Asked,
 ) -> SearchFailures {
     let indexers = state.indexers.read().await.clone();
     let mut failed = Vec::new();
     // With the Nyaa card off no collector asks Nyaa, and a failure on
     // record is the Search page's.
     if cfg.nyaa_enabled
-        && let Some(error) = crate::services::nyaa::search_failure_since_for(
-            started,
-            crate::services::nyaa::Asked::by_person(),
-        )
+        && let Some(error) = crate::services::nyaa::search_failure_since_for(started, asked)
     {
         failed.push(FailedSource {
             name: "Nyaa".to_string(),
@@ -266,7 +264,8 @@ async fn search_failure_response(
     if !found_nothing {
         return None;
     }
-    let failures = search_failures(state, cfg, started).await;
+    let asked = crate::services::nyaa::Asked::by_person();
+    let failures = search_failures(state, cfg, started, asked).await;
     if failures.failed.is_empty() {
         return None;
     }
@@ -328,6 +327,27 @@ fn failure_detail(failed: &[FailedSource]) -> String {
             })
             .collect::<Vec<_>>()
             .join(". "),
+    }
+}
+
+/// What an automatic search reports when it found nothing: `nothing`
+/// ("no matching release found"), unless a source failed. With no source
+/// left that answered, only that failure is known.
+pub(super) fn nothing_found(nothing: &str, failures: &SearchFailures) -> String {
+    let failed = &failures.failed;
+    if failed.is_empty() {
+        return nothing.to_string();
+    }
+    let names: Vec<&str> = failed.iter().map(|f| f.name.as_str()).collect();
+    let failed = format!(
+        "{} could not be searched ({})",
+        source_list(&names),
+        failure_detail(failed)
+    );
+    if failures.others_answered {
+        format!("{nothing}, and {failed}")
+    } else {
+        failed
     }
 }
 
@@ -728,6 +748,7 @@ pub async fn search_batch_releases(
     // post-filtered, which returned None whenever the top-scored result
     // was a single-episode weekly release (i.e. almost every popular show
     // with active weekly seeders).
+    let search_started = std::time::Instant::now();
     let (best, looked_close) = auto_search::find_best_batch_for_target_with_diag(
         &state.db,
         &detail,
@@ -774,9 +795,14 @@ pub async fn search_batch_releases(
             // gate turned away is worth telling the user about (an
             // alternate title on the series page admits a loose name; a
             // batch that fit another entry better is named as such).
-            let message = looked_close
-                .describe("batch release")
-                .unwrap_or_else(|| "No batch release found".to_string());
+            let message = match looked_close.describe("batch release") {
+                Some(message) => message,
+                None => {
+                    let asked = crate::services::nyaa::Asked::Automatically;
+                    let failures = search_failures(&state, &cfg, search_started, asked).await;
+                    nothing_found("No batch release found", &failures)
+                }
+            };
             if let Some(h) = &progress_handle {
                 h.emit("done", "warn", &message, None, true).await;
             }

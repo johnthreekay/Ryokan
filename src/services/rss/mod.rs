@@ -12,14 +12,15 @@ use crate::{
     models::{config, episode_tags, mal_entry_titles, monitoring, rss, series},
     services::group_filter::GroupFilter,
     services::source::{self, ClassificationResult, Resolution, Source},
+    services::upgrade::GrabsSeen,
     services::{
-        auto_search, identify, logger, media, monitoring as monitoring_service, numbering, quality,
-        release_title,
+        auto_search, identify, logger, media, monitoring as monitoring_service, numbering,
+        own_season, quality, release_title,
     },
 };
 
 pub mod feed;
-use feed::{build_item_key, fetch_feeds};
+use feed::{build_item_key, fetch_feeds, hashless_item_key};
 
 /// multi-rss commit F — flatten an `RssSource` to the
 /// `(source_str, source_id_opt)` pair `rss_seen.source` +
@@ -87,11 +88,11 @@ async fn resolve_dispatch_for_item(
     }
 }
 
-/// What a feed item's download is, read off its links the way the
-/// feed's Test button reads the first item
-/// (`handlers::settings::direct_rss_feeds`): a magnet or a `.torrent` is
-/// a torrent, a `.nzb` is Usenet. `None` when the links don't say.
-fn item_protocol(item: &RssItem) -> Option<&'static str> {
+/// What a feed item's download is, read off its links: a magnet or a
+/// `.torrent` is a torrent, a `.nzb` is Usenet. `None` when the links
+/// don't say. The feed's Test button reads the first item with it, and
+/// the client pin is checked against its answer.
+pub fn item_protocol(item: &RssItem) -> Option<&'static str> {
     if !item.magnet.is_empty() {
         return Some("torrent");
     }
@@ -111,8 +112,15 @@ fn item_protocol(item: &RssItem) -> Option<&'static str> {
     None
 }
 
-static RSS_SYNC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+pub(crate) static RSS_SYNC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Whether a sync is running right now. The Sync now handler and the
+/// scheduled loop ask before they mark a run started, so a refused run
+/// does not write over the row of the one still going.
+pub fn is_running() -> bool {
+    RSS_SYNC_LOCK.try_lock().is_err()
+}
 
 // ── Pre-compiled regexes ───────────────────────────────────────────────────
 // Core-title normalisation
@@ -401,7 +409,7 @@ impl SeriesMeta {
             .find_map(|alias| release_title::season_marker(alias));
         let named_season = own_aliases
             .iter()
-            .find_map(|alias| named_season_marker(alias));
+            .find_map(|alias| release_title::named_season(alias));
         alias_input.extend(extra_aliases.iter().cloned());
         let aliases = auto_search::dedupe_strings(alias_input);
 
@@ -900,17 +908,16 @@ async fn fetch_all_sources(
     //    want indexer-RSS / direct-RSS feeds polled). Master flag
     //    has already been honored at the sync_once_inner top.
     if nyaa_rss_enabled(cfg) {
-        match fetch_feeds(cfg.allow_non_english, has_music_series).await {
-            Ok(nyaa_items) => items.extend(nyaa_items),
-            Err(err) => {
-                logger::warn(
-                    &state.db,
-                    LogCategory::Rss,
-                    "Nyaa RSS fetch failed; skipping",
-                    &err,
-                )
-                .await;
-            }
+        let (nyaa_items, failed) = fetch_feeds(cfg.allow_non_english, has_music_series).await;
+        items.extend(nyaa_items);
+        if !failed.is_empty() {
+            logger::warn(
+                &state.db,
+                LogCategory::Rss,
+                "Nyaa RSS fetch failed; skipping",
+                &failed.join(". "),
+            )
+            .await;
         }
     }
 
@@ -1113,12 +1120,24 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     let already_grabbed = rss::grabbed_item_keys_scoped(&state.db)
         .await
         .map_err(|e| e.to_string())?;
+    // A hash is one torrent whichever feed lists it, so it is the one
+    // key that counts across sources.
+    let grabbed_hashes: HashSet<&str> = already_grabbed
+        .iter()
+        .map(|(key, _, _)| key.as_str())
+        .filter(|key| key.starts_with("hash:"))
+        .collect();
 
     for item in items {
         items_seen += 1;
         let item_key = build_item_key(&item);
         let (src_str, src_id) = source_dedup_key(&item.source);
-        if already_grabbed.contains(&(item_key.clone(), src_str.to_string(), src_id)) {
+        // `hashless_item_key` is `item_key` again for an item with no
+        // hash, and for one that has a hash the key its grab was stored
+        // under before the hash was read out of the magnet.
+        if grabbed_hashes.contains(item_key.as_str())
+            || already_grabbed.contains(&(hashless_item_key(&item), src_str.to_string(), src_id))
+        {
             // Counted, never recorded: the `grabbed` row is this
             // check's own tombstone and the log's record of the grab.
             // Writing "skipped" over it dropped the item from
@@ -1547,13 +1566,52 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         // torrent named after its file never matches, and it was marked
         // removed while it downloaded. Torrent clients only: fetching an
         // NZB can count against an indexer's daily grab limit. A link
-        // that can't be read goes on without a hash, as before.
-        if info_hash.is_empty()
-            && client.protocol() == "torrent"
-            && let Some(hash) =
-                crate::services::torrent_file::fetch_torrent_info_hash(&grab_url).await
-        {
-            info_hash = hash;
+        // that can't be read goes on without a hash, as before. One that
+        // was read and holds no torrent is not sent: the client answers
+        // Ok, adds nothing, and the item was recorded as grabbed and
+        // never tried again.
+        if info_hash.is_empty() && client.protocol() == "torrent" {
+            use crate::services::torrent_file::ReleaseLink;
+            let no_torrent = match crate::services::torrent_file::read_release_link(&grab_url).await
+            {
+                ReleaseLink::Torrent(hash) => {
+                    info_hash = hash;
+                    None
+                }
+                ReleaseLink::Unread => None,
+                ReleaseLink::NoRelease => {
+                    Some("The link is a web page, neither a torrent nor an NZB")
+                }
+                ReleaseLink::Nzb => {
+                    Some("The link is an NZB, and its download client takes torrents")
+                }
+            };
+            if let Some(why) = no_torrent {
+                skipped += 1;
+                let reason = format!(
+                    "{} | {}",
+                    why,
+                    build_match_diag(&cand.item, Some(&cand.found), cand.score)
+                );
+                let _ = rss::record_decision(
+                    &state.db,
+                    rss::DecisionRecord {
+                        item_key: &cand.item_key,
+                        title: &cand.item.title,
+                        link: &cand.item.link,
+                        series_id: Some(cand.found.series.id),
+                        series_title: &cand.found.series.title,
+                        group_name: &cand.item.group,
+                        is_batch: cand.item.is_batch,
+                        decision: "rejected",
+                        reason: &reason,
+                        source: cand_src_str,
+                        source_id: cand_src_id,
+                    },
+                )
+                .await;
+                continue;
+            }
         }
         // use the returning-id variant so SAB grabs persist
         // their `nzo_id` instead of the pre-computed BT-style hash.
@@ -1595,6 +1653,39 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .await;
             continue;
         }
+        // A pack that is another library series' download: nothing could
+        // be recorded for this one.
+        if crate::services::upgrade::downloading_for_another_series(
+            &state.db,
+            &info_hash,
+            cand.found.series.id,
+        )
+        .await
+        {
+            skipped += 1;
+            let reason = format!(
+                "Already downloading for another series | {}",
+                build_match_diag(&cand.item, Some(&cand.found), cand.score)
+            );
+            let _ = rss::record_decision(
+                &state.db,
+                rss::DecisionRecord {
+                    item_key: &cand.item_key,
+                    title: &cand.item.title,
+                    link: &cand.item.link,
+                    series_id: Some(cand.found.series.id),
+                    series_title: &cand.found.series.title,
+                    group_name: &cand.item.group,
+                    is_batch: cand.item.is_batch,
+                    decision: "rejected",
+                    reason: &reason,
+                    source: cand_src_str,
+                    source_id: cand_src_id,
+                },
+            )
+            .await;
+            continue;
+        }
         if let Some(err) = unreachable.get(&dispatch_client_id) {
             skipped += 1;
             let reason = format!(
@@ -1613,6 +1704,39 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     group_name: &cand.item.group,
                     is_batch: cand.item.is_batch,
                     decision: "error",
+                    reason: &reason,
+                    source: cand_src_str,
+                    source_id: cand_src_id,
+                },
+            )
+            .await;
+            continue;
+        }
+        // What is downloading was read when the sync started. The
+        // upgrade search, Wanted's or a person may have grabbed the
+        // episode since.
+        let covered: Vec<i32> = cand.found.resolved_eps.iter().copied().collect();
+        if let Some(other) = gates
+            .grabs_seen
+            .taken_since(&state.db, cand.found.series.id, &covered)
+            .await
+        {
+            skipped += 1;
+            let reason = format!(
+                "Grabbed by another search while the sync ran ({other}) | {}",
+                build_match_diag(&cand.item, Some(&cand.found), cand.score)
+            );
+            let _ = rss::record_decision(
+                &state.db,
+                rss::DecisionRecord {
+                    item_key: &cand.item_key,
+                    title: &cand.item.title,
+                    link: &cand.item.link,
+                    series_id: Some(cand.found.series.id),
+                    series_title: &cand.found.series.title,
+                    group_name: &cand.item.group,
+                    is_batch: cand.item.is_batch,
+                    decision: "rejected",
                     reason: &reason,
                     source: cand_src_str,
                     source_id: cand_src_id,
@@ -1695,6 +1819,20 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     .await
                     .ok()
                     .flatten();
+                gates.grabs_seen.add_own(grab_id);
+                // Tag rows only with a grab behind them: this one's own
+                // row, or the pending grab of this series the release
+                // already is.
+                let recorded = grab_id.is_some()
+                    || crate::models::grabbed_torrents::join_pending_grab(
+                        &state.db,
+                        &canonical_id,
+                        cand.found.series.id,
+                        &ep_list,
+                        false,
+                    )
+                    .await
+                    .is_some();
                 // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
                 if let Some(gid) = grab_id {
                     let _ =
@@ -1756,7 +1894,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 // candidate). Saves a second DB + potential HTTP round
                 // trip per grabbed item.
                 let classification = &cand.classification;
-                for ep_num in &ep_list {
+                for ep_num in ep_list.iter().filter(|_| recorded) {
                     // RSS items don't carry size info in the feed — the
                     // grab history row starts at 0 and post-processing
                     // fills it in with the actual imported file size at
@@ -1924,12 +2062,15 @@ struct Gates<'a> {
     private_trackers: HashSet<i64>,
     /// Anchors the revision window.
     now_secs: i64,
+    /// The grabs that were there when the rest of this was read, for the
+    /// look right before each grab.
+    grabs_seen: GrabsSeen,
     bd_only: bool,
     all_meta: Vec<SeriesMeta>,
     history: CanonicalHistory,
-    /// On-disk episode scans per folder, tag rows and monitored
-    /// episodes per series: read once each.
-    disk_cache: HashMap<String, Vec<media::EpisodeFile>>,
+    /// Each series' files with the episodes only a file of an unclear
+    /// season holds, its tag rows and monitored episodes: read once each.
+    disk_cache: HashMap<i64, (Vec<media::EpisodeFile>, HashSet<i32>)>,
     monitored_cache: HashMap<i64, HashSet<i32>>,
     quality_tags_cache: HashMap<i64, HashMap<i32, crate::models::episode_tags::EpisodeQualityTag>>,
 }
@@ -1958,6 +2099,7 @@ impl<'a> Gates<'a> {
             .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
             .await
             .map(|(client, _)| client);
+        let grabs_seen = GrabsSeen::read(&state.db, None).await;
         let all_meta = series_metas(&state.db, tracked).await;
         let history = load_canonical_history(&state.db, queue_client.as_deref(), &all_meta).await;
         Gates {
@@ -1967,6 +2109,7 @@ impl<'a> Gates<'a> {
             policy: source::UpgradePolicy::from_config(cfg),
             private_trackers: crate::services::indexers::private_tracker_ids(&state.indexers).await,
             now_secs: crate::services::datetime::now_unix(),
+            grabs_seen,
             bd_only: quality::FinishedSeriesMode::from_str(&cfg.finished_series_quality)
                 == quality::FinishedSeriesMode::BdOnly,
             all_meta,
@@ -2020,14 +2163,19 @@ impl<'a> Gates<'a> {
             .filter(|ep| monitored_eps.contains(ep))
             .collect();
 
-        let disk_files = if let Some(cached) = self.disk_cache.get(&found.series.folder_name) {
+        let (disk_files, unclear) = if let Some(cached) = self.disk_cache.get(&found.series.id) {
             cached
         } else {
-            let files =
-                media::scan_series_folder(&self.cfg.media_root, &found.series.folder_name).await;
+            let files = own_season::read_files(
+                db,
+                found.series.id,
+                i64::from(found.series.episodes.unwrap_or(0)),
+                media::scan_series_folder(&self.cfg.media_root, &found.series.folder_name).await,
+            )
+            .await;
             self.disk_cache
-                .entry(found.series.folder_name.clone())
-                .or_insert(files)
+                .entry(found.series.id)
+                .or_insert((files.present(), files.unclear_episodes()))
         };
         let qtags = if let Some(cached) = self.quality_tags_cache.get(&found.series.id) {
             cached
@@ -2105,6 +2253,7 @@ impl<'a> Gates<'a> {
             incoming_group: &item.group,
             incoming_cf_score,
             series_monitors_episodes: !monitored_eps.is_empty(),
+            unclear,
         };
         let decision = evaluate_candidate(
             &found.series,
@@ -2781,6 +2930,9 @@ pub(crate) struct UpgradeGate<'a> {
     /// is taken for a finished series with an empty folder only then:
     /// nothing monitored is nothing wanted.
     pub series_monitors_episodes: bool,
+    /// The episodes only a file of an unclear season holds
+    /// (`own_season::SeriesFiles::unclear_episodes`).
+    pub unclear: &'a HashSet<i32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3028,6 +3180,9 @@ fn episode_is_upgradeable(
         // practice; "unclassified" is the conservative one.
         return Err(source::UpgradeRejection::ExistingUnclassified);
     };
+    if gate.unclear.contains(ep) {
+        return Err(source::UpgradeRejection::SeasonUnclear);
+    }
     if !gate.series_allows_upgrades {
         return Err(source::UpgradeRejection::SeriesUpgradesOff);
     }
@@ -3623,18 +3778,6 @@ fn normalize_core_title(value: &str) -> String {
         .filter(|token| !matches!(*token, "season" | "part" | "cour"))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// `release_title::season_marker`, except a season read only from a
-/// `Part N` / `Cour N` (`seasons.hint_only`): "Made in Abyss: Mezameru
-/// Shinpi Part 2" is a movie's second part, not season 2.
-fn named_season_marker(name: &str) -> Option<i32> {
-    let parsed = release_title::parse(name);
-    match parsed.season_hint().filter(|s| *s > 0) {
-        Some(_) if parsed.seasons.hint_only => None,
-        Some(season) => Some(season),
-        None => release_title::season_marker(name),
-    }
 }
 
 fn collapse_alias(value: &str) -> String {

@@ -46,7 +46,7 @@ use sqlx::Row;
 use sqlx::SqlitePool;
 
 use crate::models::config::Config;
-use crate::services::media;
+use crate::services::{media, own_season};
 
 /// What an episode on the calendar is: Sonarr's calendar key, in its
 /// words and its order of precedence. A file settles it, then a
@@ -248,14 +248,12 @@ pub async fn fetch_upcoming(
         totals.insert(series_id, total.unwrap_or(0));
         folders.push((series_id, r.try_get("folder_name").unwrap_or_default()));
     }
+    let scans = media::scan_series_folders_batch(&config.media_root, folders).await;
     let on_disk: HashMap<i64, HashSet<i32>> =
-        media::scan_series_folders_batch(&config.media_root, folders)
+        own_season::read_batch(db, scans, |id| totals.get(&id).copied().unwrap_or(0))
             .await
             .into_iter()
-            .map(|(id, files)| {
-                let total = totals.get(&id).copied().unwrap_or(0);
-                (id, media::main_list_episodes(&files, total))
-            })
+            .map(|(id, files)| (id, files.shown_episodes()))
             .collect();
 
     let mut out: Vec<UpcomingEpisode> = Vec::with_capacity(rows.len());

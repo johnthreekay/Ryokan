@@ -1259,6 +1259,7 @@ pub async fn api_logs_client(
     description = "Manually trigger an RSS feed sync to check for new episodes.",
     responses(
         (status = 200, description = "Sync completed", body = serde_json::Value),
+        (status = 409, description = "A sync is already running"),
         (status = 500, description = "Sync failed"),
     ),
 )]
@@ -1266,6 +1267,19 @@ pub async fn api_rss_sync(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     detached_task(async move {
+        // Asked before the row is touched, as the upgrade search's Run
+        // now does: a Sync now during the scheduled sync marked the task
+        // started and then wrote `error` over the running sync's row.
+        if rss_service::is_running() {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                serde_json::json!({
+                    "ok": false,
+                    "message": "RSS sync is already running",
+                })
+                .to_string(),
+            ));
+        }
         let _ =
             scheduled_tasks::mark_started(&state.db, "rss_sync", "Manual RSS sync started").await;
         match rss_service::sync_once(&state, "manual").await {

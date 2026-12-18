@@ -68,7 +68,9 @@ pub async fn series_lookup(
             &r.title_romaji
         };
 
-        sonarr_results.push(build_sonarr_series_from_search(&r, title, ids, db_series, &cfg).await);
+        sonarr_results.push(
+            build_sonarr_series_from_search(&state.db, &r, title, ids, db_series, &cfg).await,
+        );
     }
 
     Ok(Json(sonarr_results))
@@ -106,7 +108,8 @@ pub async fn list_series(
             continue;
         }
         let detail = cached_detail_for(&state.db, s.id).await;
-        results.push(build_sonarr_series_from_tracked(s, detail.as_ref(), ids, &cfg).await);
+        results
+            .push(build_sonarr_series_from_tracked(&state.db, s, detail.as_ref(), ids, &cfg).await);
     }
 
     Ok(Json(results))
@@ -132,7 +135,7 @@ pub async fn get_series(
     let ids = shim_ids(stored, s.anilist_id, s.mal_id).await;
     let detail = cached_detail_for(&state.db, s.id).await;
     Ok(Json(
-        build_sonarr_series_from_tracked(&s, detail.as_ref(), ids, &cfg).await,
+        build_sonarr_series_from_tracked(&state.db, &s, detail.as_ref(), ids, &cfg).await,
     ))
 }
 
@@ -727,7 +730,7 @@ pub async fn add_series(
     let stored = series::tvdb_ids(&state.db, primary.id).await.ok().flatten();
     let ids = shim_ids(stored, primary.anilist_id, primary.mal_id).await;
     Ok(Json(
-        build_sonarr_series_from_tracked(primary, detail.as_ref(), ids, &cfg).await,
+        build_sonarr_series_from_tracked(&state.db, primary, detail.as_ref(), ids, &cfg).await,
     ))
 }
 
@@ -767,7 +770,7 @@ pub async fn update_series(
     let ids = shim_ids(stored, s.anilist_id, s.mal_id).await;
     let detail = cached_detail_for(&state.db, s.id).await;
     Ok(Json(
-        build_sonarr_series_from_tracked(&s, detail.as_ref(), ids, &cfg).await,
+        build_sonarr_series_from_tracked(&state.db, &s, detail.as_ref(), ids, &cfg).await,
     ))
 }
 

@@ -32,6 +32,7 @@ use sqlx::SqlitePool;
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::models::episode_airings::{self, EpisodeAiring};
+use crate::models::metadata_cache;
 use crate::services::anilist::airing_schedules;
 
 /// Default forward window the refresh stamps. 90 days matches the
@@ -256,10 +257,10 @@ struct Answered {
 /// the calendar on a day nothing aired and counted as aired once its
 /// old time had passed. A stretch whose fetch failed is not in
 /// `answered`, so nothing in it is touched, and an answer with no slot
-/// for any series is taken for a short one, since every airing show of
-/// a library losing its schedule at once is less likely than a bad
-/// answer. (So the refresh of one series never removes its last slots;
-/// the sweep of the whole library does.)
+/// for any series may be a short one, so it removes only what the
+/// series' own entry bears out ([`remove_unlisted_by_entry`]): the last
+/// slots of the one series being refreshed, or of a library's one show
+/// that had any.
 async fn store(
     db: &SqlitePool,
     series: &[SeriesRef],
@@ -307,8 +308,12 @@ async fn store(
     // After the upserts, so a slot that moved has its new time and is
     // judged where it now sits. An episode listed in any stretch of
     // this refresh is kept in all of them.
-    for window in answered.iter().filter(|w| !w.schedules.is_empty()) {
+    for window in answered {
         for s in series {
+            if window.schedules.is_empty() {
+                summary.airings_pruned += remove_unlisted_by_entry(db, s, window).await;
+                continue;
+            }
             let listed: Vec<i32> = by_anilist_id
                 .get(&s.anilist_id)
                 .map(|rows| rows.iter().map(|r| r.episode).collect())
@@ -322,6 +327,54 @@ async fn store(
                     s.id
                 ),
             }
+        }
+    }
+}
+
+/// Remove a series' slots in a stretch AniList answered with nothing at
+/// all, when its entry says the same: AniList's own copy, read since the
+/// slots were stamped, names no next airing episode, so a slot that was
+/// still ahead then is no slot anymore. An entry not yet released has
+/// aired nothing, so a slot behind it goes too. An entry that does name a
+/// next episode contradicts the empty answer, and every slot stays.
+async fn remove_unlisted_by_entry(db: &SqlitePool, series: &SeriesRef, window: &Answered) -> u64 {
+    if !matches!(
+        episode_airings::has_slot_within(db, series.id, window.from, window.to).await,
+        Ok(true)
+    ) {
+        return 0;
+    }
+    let Ok(Some(cached)) = metadata_cache::get_by_series_id(db, series.id).await else {
+        return 0;
+    };
+    // Another provider's entry never names a next episode.
+    if cached.detail.id != i64::from(series.anilist_id)
+        || cached.detail.next_airing_episode.is_some()
+    {
+        return 0;
+    }
+    let Some(read_at) = crate::services::datetime::parse_sqlite(&cached.cached_at) else {
+        return 0;
+    };
+    let nothing_aired = cached.detail.status == "NOT_YET_RELEASED";
+    match episode_airings::delete_ahead_of(
+        db,
+        series.id,
+        window.from,
+        window.to,
+        read_at.unix_timestamp(),
+        nothing_aired,
+    )
+    .await
+    {
+        Ok(removed) => removed,
+        Err(e) => {
+            tracing::warn!(
+                target: "ryokan::airing_refresh",
+                "removing unlisted slots failed for series_id={}: {e}",
+                series.id
+            );
+            0
         }
     }
 }
@@ -495,6 +548,145 @@ mod tests {
         for s in &series {
             assert_eq!(stamped(&pool, s.id).await, [(9, now + DAY)]);
         }
+        assert_eq!(summary.airings_pruned, 0);
+    }
+
+    /// AniList's cached entry for a series, read `age` seconds ago.
+    async fn cache_entry(
+        pool: &SqlitePool,
+        series: SeriesRef,
+        detail: serde_json::Value,
+        age: i64,
+    ) {
+        let mut blob = serde_json::json!({
+            "id": series.anilist_id, "id_mal": null, "title_romaji": "Show",
+            "title_english": "", "title_native": "", "cover_url": "", "banner_url": "",
+            "format": "TV", "status": "RELEASING", "status_display": "", "episodes": 12,
+            "duration": null, "season": "", "season_year": null, "description": "",
+            "genres": [], "average_score": null, "average_score_display": null,
+            "score_is_ten_point": false, "score_class": "", "next_airing_episode": null,
+            "next_airing_at": null, "synonyms": [], "streaming_episodes": [], "relations": [],
+        });
+        for (key, value) in detail.as_object().unwrap() {
+            blob[key] = value.clone();
+        }
+        sqlx::query(
+            "INSERT OR REPLACE INTO series_metadata_cache \
+             (series_id, provider_id, detail_json, cached_at) \
+             VALUES (?, ?, ?, datetime('now', '-' || ? || ' seconds'))",
+        )
+        .bind(series.id)
+        .bind(i64::from(series.anilist_id))
+        .bind(blob.to_string())
+        .bind(age)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The usual window's answer with nothing in it, around now.
+    fn nothing_listed(now: i64) -> Answered {
+        Answered {
+            from: now - DAY,
+            to: now + 90 * DAY,
+            schedules: Vec::new(),
+        }
+    }
+
+    /// Slots of `series` at `offsets` days from now, stamped an hour ago.
+    async fn stamp(pool: &SqlitePool, series: SeriesRef, now: i64, offsets: &[(i32, i64)]) {
+        let rows: Vec<EpisodeAiring> = offsets
+            .iter()
+            .map(|(episode, days)| EpisodeAiring {
+                series_id: series.id,
+                episode: *episode,
+                airing_at: now + days * DAY,
+                duration_minutes: 24,
+            })
+            .collect();
+        episode_airings::upsert_for_series(pool, series.id, &rows)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE episode_airings SET refreshed_at = ? WHERE series_id = ?")
+            .bind(now - 3_600)
+            .bind(series.id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// o07: the rest of a season is pulled with no new dates. Nothing is
+    /// left to list, so the answer is empty, which alone could be a bad
+    /// answer. AniList's entry, read since the slots were stamped, names
+    /// no next episode either, and the slots go. The ones that have aired
+    /// stay.
+    #[tokio::test]
+    async fn the_last_slots_of_a_series_go_when_its_entry_names_no_next_episode() {
+        let pool = pool().await;
+        let show = two_series(&pool).await[0];
+        let now = crate::services::datetime::now_unix();
+        stamp(&pool, show, now, &[(5, -7), (6, 3), (7, 10)]).await;
+        cache_entry(&pool, show, serde_json::json!({}), 60).await;
+        let mut summary = RefreshSummary::default();
+        store(&pool, &[show], &[nothing_listed(now)], &mut summary).await;
+        assert_eq!(stamped(&pool, show.id).await, [(5, now - 7 * DAY)]);
+        assert_eq!(summary.airings_pruned, 2);
+    }
+
+    /// An announced first episode whose date was pulled, and has passed
+    /// since: nothing of the series has aired.
+    #[tokio::test]
+    async fn a_first_episode_that_never_aired_loses_its_slot() {
+        let pool = pool().await;
+        let show = two_series(&pool).await[0];
+        let now = crate::services::datetime::now_unix();
+        stamp(&pool, show, now, &[(1, 0)]).await;
+        sqlx::query("UPDATE episode_airings SET airing_at = ?")
+            .bind(now - 7_200)
+            .execute(&pool)
+            .await
+            .unwrap();
+        cache_entry(
+            &pool,
+            show,
+            serde_json::json!({ "status": "NOT_YET_RELEASED" }),
+            60,
+        )
+        .await;
+        let mut summary = RefreshSummary::default();
+        store(&pool, &[show], &[nothing_listed(now)], &mut summary).await;
+        assert!(stamped(&pool, show.id).await.is_empty());
+    }
+
+    /// An empty answer on its own wipes nothing: the entry still names a
+    /// next episode (the answer came back short), was read before the
+    /// slots were stamped, is another provider's (which never names
+    /// one), or is not cached at all.
+    #[tokio::test]
+    async fn an_empty_answer_the_entry_does_not_bear_out_removes_nothing() {
+        let pool = pool().await;
+        let show = two_series(&pool).await[0];
+        let now = crate::services::datetime::now_unix();
+        let slots = [(6, now + 3 * DAY), (7, now + 10 * DAY)];
+        let mut summary = RefreshSummary::default();
+        let entries = [
+            None,
+            Some((serde_json::json!({ "next_airing_episode": 6 }), 60)),
+            Some((serde_json::json!({}), 7_200)),
+            Some((serde_json::json!({ "id": -99 }), 60)),
+        ];
+        for entry in entries {
+            stamp(&pool, show, now, &[(6, 3), (7, 10)]).await;
+            if let Some((detail, age)) = entry.clone() {
+                cache_entry(&pool, show, detail, age).await;
+            }
+            store(&pool, &[show], &[nothing_listed(now)], &mut summary).await;
+            assert_eq!(stamped(&pool, show.id).await, slots, "{entry:?}");
+        }
+        // A window whose fetch failed is not in the answer.
+        cache_entry(&pool, show, serde_json::json!({}), 60).await;
+        store(&pool, &[show], &[], &mut summary).await;
+        assert_eq!(stamped(&pool, show.id).await, slots);
         assert_eq!(summary.airings_pruned, 0);
     }
 

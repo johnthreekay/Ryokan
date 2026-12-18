@@ -1171,6 +1171,93 @@ async fn an_ended_series_card_counts_every_episode_dated_or_not() {
     );
 }
 
+/// f25: a file numbered past the series' count (a bundled `S01E13` OVA)
+/// counted as one of its twelve, so eleven episodes and the extra read
+/// as complete.
+#[tokio::test]
+async fn a_card_counts_the_series_own_episodes_only() {
+    let db = crate::test_support::in_memory_pool().await;
+    let root = tempfile::tempdir().unwrap();
+    crate::models::config::save_config(
+        &db,
+        &crate::models::config::Config {
+            media_root: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let id = seed_counted(&db, 1, "Extra Show", Some(12), "FINISHED", &[]).await;
+    let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id = ?")
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let folder = root.path().join(folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    for ep in (1..=11).chain([13]) {
+        std::fs::write(folder.join(format!("Extra Show - S01E{ep:02}.mkv")), b"x").unwrap();
+    }
+    let state = crate::test_support::build_test_app_state(db, None);
+    let page = library_filtered(&state, "").await;
+    assert!(page.contains("11 of 12 aired episodes"), "{page}");
+}
+
+/// A sequel kept under its own season, by the page and by its card: its
+/// `S02Exx` files are its episodes. One whose season nothing gives keeps
+/// reading as missing on the page, and its card does not say that
+/// anything wanted is: Wanted lists nothing for it.
+#[tokio::test]
+async fn a_sequel_s_own_season_files_are_its_episodes_on_the_page_and_the_card() {
+    let db = crate::test_support::in_memory_pool().await;
+    let root = tempfile::tempdir().unwrap();
+    crate::models::config::save_config(
+        &db,
+        &crate::models::config::Config {
+            media_root: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut on_disk = Vec::new();
+    for (anilist_id, title) in [(71, "Kept Show Season 2"), (72, "Kept Show: Farmland")] {
+        let id = seed_counted(&db, anilist_id, title, Some(3), "FINISHED", &[1, 2, 3]).await;
+        let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id = ?")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let season = root.path().join(&folder).join("Season 02");
+        std::fs::create_dir_all(&season).unwrap();
+        for ep in 1..=3 {
+            std::fs::write(season.join(format!("Kept Show - S02E{ep:02}.mkv")), b"x").unwrap();
+        }
+        let detail = empty_anime_detail(anilist_id, title, Some(3));
+        let (episodes, count, _, _, _) = build_episodes(
+            &db,
+            &detail,
+            Some(id),
+            &folder,
+            root.path().to_str().unwrap(),
+            false,
+        )
+        .await;
+        assert_eq!(episodes.len(), 3, "{title}: no second row for a file");
+        on_disk.push(count);
+    }
+    assert_eq!(on_disk, [3, 0]);
+
+    let state = crate::test_support::build_test_app_state(db, None);
+    let page = library_filtered(&state, "").await;
+    assert!(page.contains("Ended: all 3 episodes downloaded"), "{page}");
+    assert!(
+        page.contains("Missing episodes, not monitored: 0 of 3 aired episodes"),
+        "{page}"
+    );
+    assert!(!page.contains("Missing episodes, monitored"), "{page}");
+}
+
 /// A finished series no provider has given an episode count for has
 /// nothing to count against. The bar said "Ended: all 0 episodes
 /// downloaded", in green, with nothing on disk.
@@ -1576,6 +1663,11 @@ fn disk_lookup_keeps_the_first_holder_in_scan_order() {
         disk_file("E13.mkv", 13, 13, None),
     ];
     let ep_count = 12;
+    let files: Vec<_> = crate::services::own_season::OwnSeason::first()
+        .read(files, i64::from(ep_count))
+        .shown()
+        .cloned()
+        .collect();
     let lookup = disk_files_by_episode(&files, ep_count);
     let name = |ep: i32| lookup.get(&ep).map(|f| f.filename.as_str());
     assert_eq!(name(1), Some("E01 first.mkv"));

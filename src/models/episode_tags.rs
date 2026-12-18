@@ -1803,6 +1803,53 @@ pub async fn repair_tags_of_ended_grabs(db: &SqlitePool) -> Result<(), sqlx::Err
     tx.commit().await
 }
 
+/// One-time repair (`schema_migrations` id `grabbed_tags_with_no_grab_v1`,
+/// run from `migrations`) of `grabbed` tag rows with no grab behind them.
+/// The daily upgrade search and RSS wrote them for a pack that was
+/// already downloading for another series: nothing was recorded for this
+/// one, nothing cleared the rows, and every search skips a `grabbed`
+/// episode. They are cleared as a cancelled grab's are.
+///
+/// A row is left alone while something may stand behind it: a grab of its
+/// release, under way or imported, for the series or routed to it; or any
+/// grab under way for the series that names the episode, or names none.
+pub async fn repair_tags_with_no_grab(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    use crate::models::group_source_map::{
+        ensure_schema_migrations_table, mark_migration_applied, migration_already_applied,
+    };
+    const ID: &str = "grabbed_tags_with_no_grab_v1";
+    ensure_schema_migrations_table(db).await?;
+    if migration_already_applied(db, ID).await? {
+        return Ok(());
+    }
+    let stuck: Vec<(i64, String, i32)> = sqlx::query_as(
+        "SELECT t.series_id, t.release_title, t.episode_number
+         FROM episode_quality_tags t
+         WHERE t.state = 'grabbed'
+           AND NOT EXISTS (
+             SELECT 1 FROM grabbed_torrents g
+             WHERE g.state IN ('pending', 'imported')
+               AND (g.series_id = t.series_id
+                    OR EXISTS (SELECT 1 FROM grabbed_torrent_series r
+                                WHERE r.grab_id = g.id AND r.series_id = t.series_id))
+               AND (g.torrent_name = t.release_title
+                    OR (g.state = 'pending'
+                        AND CASE WHEN json_valid(g.episode_numbers)
+                                 THEN json_array_length(g.episode_numbers) = 0
+                                      OR EXISTS (SELECT 1 FROM json_each(g.episode_numbers) e
+                                                  WHERE e.value = t.episode_number)
+                                 ELSE 1 END)))",
+    )
+    .fetch_all(db)
+    .await?;
+    for (series_id, release_title, episode) in stuck {
+        clear_grab_rows_for_removal(db, series_id, &release_title, Some(&[episode])).await?;
+    }
+    let mut tx = db.begin().await?;
+    mark_migration_applied(&mut tx, ID).await?;
+    tx.commit().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2740,5 +2787,99 @@ mod grab_history_state_tests {
             .unwrap();
         repair_tags_of_ended_grabs(&db).await.unwrap();
         assert_eq!(tag_of(&db, sid, 1).await.unwrap().0, "failed");
+    }
+
+    /// Review bug 5: a pack downloading for one library series left its
+    /// other series' episodes `grabbed` with no grab behind them, and
+    /// every search skips such an episode.
+    #[tokio::test]
+    async fn the_one_time_repair_clears_grabbed_rows_with_no_grab() {
+        let db = in_memory_pool().await;
+        let first = seed_series(&db, 1, "Show").await;
+        let second = seed_series(&db, 2, "Show 2nd Season").await;
+        let bd = quality(source::Source::BluRay, source::Resolution::R1080p);
+        let pack = "[G] Show S1+S2 [BD]";
+        record_grab(&db, first, 1, &bd, pack, "G", 1, true)
+            .await
+            .unwrap();
+        grab_row(&db, first, pack, "imported").await;
+        // The second series: episode 1 with nothing on disk, episode 2
+        // with a file under the row.
+        record_grab(&db, second, 1, &bd, pack, "G", 1, true)
+            .await
+            .unwrap();
+        let web = quality(source::Source::Web, source::Resolution::R720p);
+        record_grab(
+            &db,
+            second,
+            2,
+            &web,
+            "[W] Show 2nd Season - 02",
+            "W",
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        mark_completed(&db, second, &[2]).await.unwrap();
+        record_grab(&db, second, 2, &bd, pack, "G", 1, true)
+            .await
+            .unwrap();
+        // Episode 3 is really downloading, under a name of its own.
+        record_grab(&db, second, 3, &bd, "[L] Live", "L", 1, false)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO grabbed_torrents (hash, torrent_name, series_id, episode_numbers, state) \
+             VALUES ('live', '[L] Live, renamed', ?, '[3]', 'pending')",
+        )
+        .bind(second)
+        .execute(&db)
+        .await
+        .unwrap();
+        // Episode 4 is in a pack routed here from the first series.
+        record_grab(&db, second, 4, &bd, "[R] Routed", "R", 1, true)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO grabbed_torrents (id, hash, torrent_name, series_id, episode_numbers, state) \
+             VALUES (900, 'routed', '[R] Routed', ?, '[9]', 'pending')",
+        )
+        .bind(first)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO grabbed_torrent_series (grab_id, series_id, file_indices, episode_numbers, matched_subtitle, episode_offset) \
+             VALUES (900, ?, '[]', '[4]', '', 0)",
+        )
+        .bind(second)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        sqlx::query("DELETE FROM schema_migrations WHERE id = 'grabbed_tags_with_no_grab_v1'")
+            .execute(&db)
+            .await
+            .unwrap();
+        repair_tags_with_no_grab(&db).await.unwrap();
+
+        assert_eq!(tag_of(&db, second, 1).await, None);
+        assert_eq!(
+            history_of(&db, second, 1).await,
+            vec![(pack.to_string(), "removed".to_string())]
+        );
+        let file = tag_of(&db, second, 2).await.unwrap();
+        assert_eq!(
+            (file.0.as_str(), file.3.as_str()),
+            ("completed", "[W] Show 2nd Season - 02")
+        );
+        for (series, episode) in [(first, 1), (second, 3), (second, 4)] {
+            assert_eq!(
+                tag_of(&db, series, episode).await.unwrap().0,
+                "grabbed",
+                "series {series} episode {episode}"
+            );
+        }
     }
 }

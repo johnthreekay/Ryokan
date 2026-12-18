@@ -879,7 +879,7 @@ fn a_season_the_series_names_lets_an_alias_hold_its_number() {
 #[test]
 fn a_part_is_no_season_the_series_names_and_a_split_season_tag_is() {
     assert_eq!(
-        named_season_marker("Made in Abyss: Mezameru Shinpi Part 2"),
+        release_title::named_season("Made in Abyss: Mezameru Shinpi Part 2"),
         None
     );
     assert_eq!(
@@ -887,11 +887,11 @@ fn a_part_is_no_season_the_series_names_and_a_split_season_tag_is() {
         Some(2)
     );
     assert_eq!(
-        named_season_marker("JUJUTSU KAISEN Season 3: The Culling Game Part 1"),
+        release_title::named_season("JUJUTSU KAISEN Season 3: The Culling Game Part 1"),
         Some(3)
     );
     assert_eq!(
-        named_season_marker(
+        release_title::named_season(
             "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka V: Houjou no Megami-hen"
         ),
         Some(5)

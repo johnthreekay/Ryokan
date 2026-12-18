@@ -3341,6 +3341,9 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     crate::models::episode_tags::repair_tags_of_ended_grabs(db)
         .await
         .ok();
+    crate::models::episode_tags::repair_tags_with_no_grab(db)
+        .await
+        .ok();
 
     Ok(())
 }

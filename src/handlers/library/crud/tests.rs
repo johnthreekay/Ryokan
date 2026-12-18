@@ -251,27 +251,43 @@ mod crud_ci {
         assert_eq!(body["monitored_count"], 0);
     }
 
+    /// A misspelled mode was saved as Future Episodes, with the pin, and
+    /// answered as a success.
     #[tokio::test]
-    async fn set_monitoring_unknown_mode_falls_back_to_future() {
-        // MonitorMode::from_str on unrecognized input defaults to
-        // the `future` bucket (the safest default — monitors
-        // upcoming episodes but doesn't spam back-fill for a
-        // long-finished series). A refactor that changes the
-        // fallback to `all` would silently start mass-grabbing
-        // old releases for every typo in the API body.
+    async fn set_monitoring_refuses_an_unknown_mode_and_writes_nothing() {
         let db = in_memory_pool().await;
-        let series_id = seed_series(&db, 22, "Typo Show").await;
-        let state = build_test_app_state(db, None);
-        let form = super::super::SetMonitoringForm {
-            series_id,
-            monitor_mode: "definitely-not-a-mode".to_string(),
-            auto_grab: None,
-        };
-        let resp = set_monitoring(State(state), axum_htmx::HxRequest(false), axum::Form(form))
+        let series_id = seed_series(&db, 1, "Show").await;
+        sqlx::query("UPDATE series SET monitor_mode = 'all' WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
             .await
-            .expect("non-HTMX call returns Ok");
-        let body = response_json(resp).await;
-        assert_eq!(body["monitor_mode"], "future");
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        for mode in ["gibberish", ""] {
+            let (status, message) = set_monitoring(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(SetMonitoringForm {
+                    series_id,
+                    monitor_mode: mode.into(),
+                    auto_grab: None,
+                }),
+            )
+            .await
+            .expect_err("unknown mode");
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(message, "Unknown monitor mode.");
+            let err = apply_monitor_mode(&db, series_id, mode).await.unwrap_err();
+            assert_eq!(err, "Unknown monitor mode.", "the bulk dialog's write");
+        }
+        let stored: (String, bool) = sqlx::query_as(
+            "SELECT monitor_mode, monitor_mode_manual_override FROM series WHERE id = ?",
+        )
+        .bind(series_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(stored, ("all".to_string(), false));
     }
 
     #[tokio::test]

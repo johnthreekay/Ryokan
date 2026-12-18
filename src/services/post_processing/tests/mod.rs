@@ -30,6 +30,7 @@ mod hashless;
 mod import_guards;
 mod import_places;
 mod lock;
+mod own_season;
 mod run_once;
 mod walk_video_files;
 

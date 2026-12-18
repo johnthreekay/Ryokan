@@ -98,12 +98,22 @@ pub fn build_missing_targets(detail: &AnimeDetail, existing_episodes: &[i32]) ->
     targets
 }
 
+/// `known_total` is how many episodes monitoring knows the series to
+/// have (`monitoring::known_episode_count`, 0 for none). The detail has
+/// neither a count nor a next episode for a long-runner on a break, and
+/// an episode the Wanted page listed for it was never searched.
 pub fn build_monitored_targets(
     detail: &AnimeDetail,
     existing_episodes: &[i32],
     monitored_episodes: &[i32],
+    known_total: i32,
 ) -> Vec<SearchTarget> {
-    if is_single_entry(detail) || detail.effective_episode_count() <= 0 {
+    let known = detail.effective_episode_count().max(known_total);
+    // One episode known of an OVA with no count may be all of it, and
+    // then its release carries no number.
+    let only_one_known =
+        known == 1 && detail.episodes.is_none() && !media::is_tv_format(&detail.format);
+    if is_single_entry(detail) || known <= 0 || only_one_known {
         // The one release is wanted the way an episode is: monitored
         // and not on disk. An empty monitored list used to read as
         // "monitoring was never computed, search the whole entry", which
@@ -392,7 +402,12 @@ mod tests {
         let d = detail_with("ONA", Some(11));
         let monitored: Vec<i32> = (1..=11).collect();
         assert_eq!(
-            episodes(&build_monitored_targets(&d, &[1, 2, 3, 4, 5], &monitored)),
+            episodes(&build_monitored_targets(
+                &d,
+                &[1, 2, 3, 4, 5],
+                &monitored,
+                0
+            )),
             [6, 7, 8, 9, 10, 11]
         );
         let ova = detail_with("OVA", Some(6));
@@ -413,7 +428,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    build_monitored_targets(&d, &[], &[1]).as_slice(),
+                    build_monitored_targets(&d, &[], &[1], 0).as_slice(),
                     [SearchTarget::Single]
                 ),
                 "{} {:?}",
@@ -432,7 +447,7 @@ mod tests {
         // The Wind Rises on disk was searched (and replaced) by every
         // series search: this branch never looked at what was on disk.
         for d in [detail_with("MOVIE", Some(1)), detail_with("OVA", Some(1))] {
-            assert!(build_monitored_targets(&d, &[1], &[1]).is_empty());
+            assert!(build_monitored_targets(&d, &[1], &[1], 0).is_empty());
             assert!(build_missing_targets(&d, &[1]).is_empty());
         }
     }
@@ -449,7 +464,7 @@ mod tests {
             detail_with("TV", None),
         ] {
             assert!(
-                build_monitored_targets(&d, &[], &[]).is_empty(),
+                build_monitored_targets(&d, &[], &[], 0).is_empty(),
                 "{} {:?}",
                 d.format,
                 d.episodes
@@ -465,13 +480,43 @@ mod tests {
         d.next_airing_episode = Some(8);
         let monitored: Vec<i32> = (1..=7).collect();
         assert_eq!(
-            episodes(&build_monitored_targets(&d, &[1, 2, 3, 4, 5], &monitored)),
+            episodes(&build_monitored_targets(
+                &d,
+                &[1, 2, 3, 4, 5],
+                &monitored,
+                0
+            )),
             [6, 7]
         );
         assert_eq!(
             episodes(&build_missing_targets(&d, &[1, 2, 3, 4, 5])),
             [6, 7]
         );
+    }
+
+    #[test]
+    fn a_series_with_no_count_goes_by_the_episodes_monitoring_knows() {
+        // Review bug 7: a long-runner on a break. AniList gives neither
+        // a count nor a next episode, and the schedule and the cached
+        // list know 20. Wanted listed episode 20, and the search built
+        // no target for it.
+        let d = detail_with("TV", None);
+        let here: Vec<i32> = (1..=19).collect();
+        assert_eq!(
+            episodes(&build_monitored_targets(&d, &here, &[20], 20)),
+            [20]
+        );
+        // With episode 1 missing the whole show was searched as one
+        // release.
+        assert_eq!(
+            episodes(&build_monitored_targets(&d, &here[1..], &[1, 20], 20)),
+            [1, 20]
+        );
+        // One episode known of an OVA is still one release.
+        assert!(matches!(
+            build_monitored_targets(&detail_with("OVA", None), &[], &[1], 1).as_slice(),
+            [SearchTarget::Single]
+        ));
     }
 
     #[test]
@@ -492,7 +537,7 @@ mod tests {
         // library) takes the entry as one release.
         let d = detail_with("ONA", None);
         assert!(matches!(
-            build_monitored_targets(&d, &[], &[1]).as_slice(),
+            build_monitored_targets(&d, &[], &[1], 0).as_slice(),
             [SearchTarget::Single]
         ));
         assert!(matches!(

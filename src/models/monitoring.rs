@@ -28,14 +28,22 @@ impl MonitorMode {
         }
     }
 
+    /// A stored mode, an unknown one reading as Future Episodes. What a
+    /// request asks for goes through [`MonitorMode::known`].
     pub fn from_str(value: &str) -> Self {
+        Self::known(value).unwrap_or(MonitorMode::Future)
+    }
+
+    /// The mode a slug names, `None` when it names none.
+    pub fn known(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "all" => MonitorMode::All,
-            "missing" => MonitorMode::Missing,
-            "existing" => MonitorMode::Existing,
-            "future_seasons" => MonitorMode::FutureSeasons,
-            "none" => MonitorMode::None,
-            _ => MonitorMode::Future,
+            "all" => Some(MonitorMode::All),
+            "future" => Some(MonitorMode::Future),
+            "missing" => Some(MonitorMode::Missing),
+            "existing" => Some(MonitorMode::Existing),
+            "future_seasons" => Some(MonitorMode::FutureSeasons),
+            "none" => Some(MonitorMode::None),
+            _ => None,
         }
     }
 
@@ -254,6 +262,23 @@ pub async fn get_monitored_all_series(
         out.entry(sid).or_default().insert(ep);
     }
     Ok(out)
+}
+
+/// Each series' number of monitor rows and its highest episode with one,
+/// for `services::monitoring::ensure_rows_for_aired`.
+pub async fn row_extent_all_series(
+    db: &SqlitePool,
+) -> Result<std::collections::HashMap<i64, (i64, i64)>, sqlx::Error> {
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT series_id, COUNT(*), MAX(episode_number) FROM episode_monitor_state \
+         WHERE episode_number >= 1 GROUP BY series_id",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, count, last)| (id, (count, last)))
+        .collect())
 }
 
 pub async fn get_monitored_episode_numbers(

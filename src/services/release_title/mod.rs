@@ -261,6 +261,18 @@ pub fn season_marker(name: &str) -> Option<i32> {
         .or_else(|| rules::roman_before_colon(name).map(|n| n as i32))
 }
 
+/// [`season_marker`], except a season read only from a `Part N` / `Cour N`
+/// (`seasons.hint_only`): "Made in Abyss: Mezameru Shinpi Part 2" is a
+/// movie's second part, not season 2.
+pub fn named_season(name: &str) -> Option<i32> {
+    let parsed = parse(name);
+    match parsed.season_hint().filter(|s| *s > 0) {
+        Some(_) if parsed.seasons.hint_only => None,
+        Some(season) => Some(season),
+        None => season_marker(name),
+    }
+}
+
 impl ParsedTitle {
     /// A multi-episode pack: a batch keyword, a claim spanning several
     /// episodes (unless the title names one file), a season or volume

@@ -346,3 +346,48 @@ fn unnumbered_packs() {
     assert!(!pack("[Group] Show OVA [BD 1080p]", "Show"));
     assert!(!pack("[Group] Show [BD 1080p].mkv", "Show"));
 }
+
+/// A title written only in brackets: a number that ends the show's name
+/// is the name's when the episode has a bracket of its own. `[Mob Psycho
+/// 100][07]` read as the show "Mob Psycho".
+#[test]
+fn a_bracketed_name_keeps_the_number_it_ends_in() {
+    let series = |title: &str| parse(title).series_title.unwrap_or_default();
+    for (title, name, episode) in [
+        ("[Group][Mob Psycho 100][07]", "Mob Psycho 100", 7),
+        ("[Group][Mob Psycho 100][07][1080p]", "Mob Psycho 100", 7),
+        ("[Group][Chihayafuru 2][S02E07][1080p]", "Chihayafuru 2", 7),
+        (
+            "[Group][Sousou no Frieren][05][1080p]",
+            "Sousou no Frieren",
+            5,
+        ),
+    ] {
+        assert_eq!(series(title), name, "{title}");
+        assert_eq!(episodes(title), [episode], "{title}");
+    }
+    // With no other bracket for the episode the number may be it, and the
+    // name is read without it, as everywhere else.
+    assert_eq!(
+        series("[Group][Dark Gathering 24][1080p]"),
+        "Dark Gathering"
+    );
+    assert_eq!(series("[Group] Mob Psycho 100 (BD)"), "Mob Psycho");
+}
+
+/// A bracket that opens with a number and goes on in Chinese or Japanese
+/// is a marked episode (`[12 完]`) only after the show's name. The 86
+/// disc set opens with its name, and read as episode 86.
+#[test]
+fn a_bracketed_name_that_opens_with_its_number_is_no_episode() {
+    let set = "[BDMV][2021][86 不存在的战区][86 -Eighty Six-][86―エイティシックス―][1080P][Vol.1-8 Fin][H264][外挂结构简中字幕][JP]";
+    let parsed = parse(set);
+    assert!(episodes(set).is_empty(), "{:?}", parsed.episodes);
+    assert!(parsed.is_batch());
+    assert_eq!(parsed.series_title.as_deref(), Some("86 Eighty Six"));
+    // A weekly of the same show is the episode its own bracket gives.
+    assert_eq!(episodes("[Group][86 不存在的战区][07][1080p]"), [7]);
+    // After a name the marked number is the episode, as before.
+    assert_eq!(episodes("[Group][葬送的芙莉莲][12 完][1080p]"), [12]);
+    assert_eq!(episodes("[Group] Sousou no Frieren [12 完][1080p]"), [12]);
+}

@@ -320,15 +320,19 @@ pub async fn delete_episode_file(
         None => return json_err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "No config"),
     };
 
-    let files = media::scan_series_folder(&cfg.media_root, &tracked.folder_name).await;
     // `holds`: a multi-episode file (issue #246) is the file for every
     // episode in its span, and deleting it clears all of them.
-    // The own-season file first, so a merged folder's `S02E05` is not
-    // taken for episode 5 while `S01E05` is on disk.
-    let target = files
-        .iter()
-        .find(|f| f.holds(episode_number) && f.is_own_season())
-        .or_else(|| files.iter().find(|f| f.holds(episode_number)));
+    // The series' own file first, then one whose season is unclear, never
+    // another season's: `S02E05` in a merged folder is not episode 5.
+    let files = crate::services::own_season::read_files(
+        &state.db,
+        tracked.id,
+        i64::from(tracked.episodes.unwrap_or(0)),
+        media::scan_series_folder(&cfg.media_root, &tracked.folder_name).await,
+    )
+    .await
+    .present();
+    let target = files.iter().find(|f| f.holds(episode_number));
 
     match target {
         None => json_err(

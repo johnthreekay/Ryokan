@@ -21,6 +21,7 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents, monitoring, series};
 use crate::services::{
     future_seasons, library_add, logger, media, metadata_sync, monitoring as monitoring_service,
+    own_season,
 };
 
 /// Per-episode monitor button — used as both an in-loop include in
@@ -111,7 +112,7 @@ pub async fn add_series(
         {
             return Err((
                 axum::http::StatusCode::BAD_REQUEST,
-                "Unknown monitor mode.".to_string(),
+                UNKNOWN_MONITOR_MODE.to_string(),
             ));
         }
         if choice == MONITOR_MODE_SYNC_SENTINEL
@@ -777,6 +778,10 @@ pub(super) async fn refresh_one_series(
 /// been fetched.
 pub(crate) const MONITOR_MODE_SYNC_SENTINEL: &str = monitoring::SYNC_CHOICE;
 
+/// The answer to a monitor choice that is none of the pickers'. It used
+/// to be saved as Future Episodes, pinned.
+const UNKNOWN_MONITOR_MODE: &str = "Unknown monitor mode.";
+
 /// Where a monitor choice came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChoiceOrigin {
@@ -882,7 +887,9 @@ pub(crate) async fn apply_monitor_choice(
         });
     }
 
-    let mode = monitoring::MonitorMode::from_str(choice);
+    let Some(mode) = monitoring::MonitorMode::known(choice) else {
+        return Err((StatusCode::BAD_REQUEST, UNKNOWN_MONITOR_MODE.to_string()));
+    };
     // The mode, the pin and the rows in one step: two choices made at
     // once used to leave one's mode over the other's rows.
     let summary = monitoring_service::set_mode(&state.db, series_id, mode, Some(true))
@@ -1032,7 +1039,8 @@ pub(crate) async fn apply_monitor_mode(
             .await
             .map_err(|e| format!("Failed to clear monitor override: {e}"))?;
     } else {
-        let mode = monitoring::MonitorMode::from_str(mode_str);
+        let mode = monitoring::MonitorMode::known(mode_str)
+            .ok_or_else(|| UNKNOWN_MONITOR_MODE.to_string())?;
         monitoring_service::set_mode(db, series_id, mode, Some(true))
             .await
             .map_err(|e| format!("Failed to set monitor mode: {e}"))?;
@@ -1049,6 +1057,7 @@ pub(crate) async fn apply_monitor_mode(
     request_body = SetMonitoringForm,
     responses(
         (status = 200, description = "Monitoring updated", body = serde_json::Value),
+        (status = 400, description = "Unknown monitoring mode"),
         (status = 500, description = "Database error"),
     ),
 )]
@@ -1630,10 +1639,12 @@ async fn require_something_to_tag(
         .unwrap_or_default();
     let on_disk = match series_row {
         Some(row) if !row.folder_name.is_empty() && !media_root.is_empty() => {
-            media::scan_series_folder(&media_root, &row.folder_name)
+            let files = media::scan_series_folder(&media_root, &row.folder_name).await;
+            let total = i64::from(row.episodes.unwrap_or(0));
+            own_season::read_files(&state.db, row.id, total, files)
                 .await
-                .iter()
-                .any(|f| f.season_number.is_none_or(|s| s == 1) && f.holds(episode_number))
+                .shown()
+                .any(|f| f.holds(episode_number))
         }
         _ => false,
     };
@@ -1841,25 +1852,21 @@ pub(crate) async fn reclassify_on_disk_episode(
         ));
     }
 
-    let disk_files = media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await;
-    let file = disk_files
-        .iter()
-        .find(|f| {
-            // Same season filter as `build_episodes`'s main pass —
-            // season 1 or unseasoned only.
-            let season_ok = match f.season_number {
-                Some(s) => s == 1,
-                None => true,
-            };
-            season_ok && f.holds(episode_number)
-        })
-        .ok_or((
-            axum::http::StatusCode::NOT_FOUND,
-            format!(
-                "No file on disk for episode {}. Import or download it first.",
-                episode_number
-            ),
-        ))?;
+    // The file the series page shows for the episode.
+    let files = own_season::read_files(
+        &state.db,
+        series_row.id,
+        i64::from(series_row.episodes.unwrap_or(0)),
+        media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await,
+    )
+    .await;
+    let file = files.shown().find(|f| f.holds(episode_number)).ok_or((
+        axum::http::StatusCode::NOT_FOUND,
+        format!(
+            "No file on disk for episode {}. Import or download it first.",
+            episode_number
+        ),
+    ))?;
 
     let series_root = Path::new(&cfg.media_root).join(&series_row.folder_name);
     let file_path = series_root.join(&file.filename);

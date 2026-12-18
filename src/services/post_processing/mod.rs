@@ -2987,26 +2987,30 @@ async fn import_torrent(
         // and a lone `S01E06` retires `S01E05-E06`, since either would
         // leave two files claiming the same episode. Specials, extras
         // and another season's files are not this episode's (the scan
-        // drops the first two, `is_own_season` the third); the `.nfo`
+        // drops the first two, `own_season` the third, with a file whose
+        // season is unclear: only what is known to be the series' is
+        // replaced); the `.nfo`
         // and subtitles named after a file go with it through the
         // recycle bin's companion sweep, never as entries of their own;
         // a `.strm` stub (issue #287) is the episode's file to the
         // scanner, so the upgrade retires it too.
         let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> = {
             let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
-            media::scan_series_folders_batch(
+            let files = media::scan_series_folders_batch(
                 &cfg.media_root,
                 vec![(ctx.series.id, ctx.folder_name.clone())],
             )
             .await
             .remove(&ctx.series.id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|f| {
-                f.is_own_season() && f.episode_number <= ep_last && f.episode_last >= ep_num
-            })
-            .map(|f| (series_root.join(&f.filename), f.span()))
-            .collect()
+            .unwrap_or_default();
+            let total = i64::from(ctx.series.episodes.unwrap_or(0));
+            crate::services::own_season::read_files(&state.db, ctx.series.id, total, files)
+                .await
+                .own
+                .into_iter()
+                .filter(|f| f.episode_number <= ep_last && f.episode_last >= ep_num)
+                .map(|f| (series_root.join(&f.filename), f.span()))
+                .collect()
         };
 
         // The file is in the library already: the same inode (a hard

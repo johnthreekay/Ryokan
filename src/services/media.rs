@@ -73,15 +73,6 @@ pub struct EpisodeFile {
 }
 
 impl EpisodeFile {
-    /// Whether the file is in Ryokan's own numbering: no season in its
-    /// name, or season 1 (every import names files `S01Exx`). A merged
-    /// Sonarr-style folder can also hold `Season 02/Show - S02E05.mkv`,
-    /// which reads as episode 5 too; a delete or replace of episode 5
-    /// picks the own-season file when there is one.
-    pub fn is_own_season(&self) -> bool {
-        self.season_number.is_none_or(|n| n == 1)
-    }
-
     /// Every episode number the file holds, first to last.
     pub fn episodes(&self) -> std::ops::RangeInclusive<i32> {
         self.episode_number..=self.episode_last
@@ -124,29 +115,6 @@ pub async fn scan_series_folder(media_root: &str, folder_name: &str) -> Vec<Epis
     tokio::task::spawn_blocking(move || scan_series_folder_blocking(&media_root, &folder_name))
         .await
         .unwrap_or_default()
-}
-
-/// The episodes of a series' main list that `files` hold: the have-set
-/// the library card, the Wanted page and the calendar count from a
-/// folder scan. A file numbered 0 or below holds none, and once the
-/// series' episode count is known (`known_total > 0`) a file of a
-/// season other than the first is another list's. Every episode of a
-/// multi-episode file counts (#246).
-pub fn main_list_episodes(
-    files: &[EpisodeFile],
-    known_total: i64,
-) -> std::collections::HashSet<i32> {
-    let mut have = std::collections::HashSet::new();
-    for f in files {
-        if f.episode_number <= 0 {
-            continue;
-        }
-        if known_total > 0 && matches!(f.season_number, Some(n) if n != 1) {
-            continue;
-        }
-        have.extend(f.episodes());
-    }
-    have
 }
 
 /// Batch variant of `scan_series_folder` for the library index's

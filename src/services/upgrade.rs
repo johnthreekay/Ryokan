@@ -5,7 +5,7 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, metadata_cache, series};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::source::{self, ClassificationResult, Resolution};
-use crate::services::{auto_search, logger, media};
+use crate::services::{auto_search, logger, media, own_season};
 
 static UPGRADE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
@@ -199,6 +199,9 @@ pub struct CoverageContext<'a> {
     pub cfs: &'a [crate::services::custom_formats::CompiledCustomFormat],
     pub quality_tags: &'a HashMap<i32, crate::models::episode_tags::EpisodeQualityTag>,
     pub disk_files: &'a [media::EpisodeFile],
+    /// The episodes only a file of an unclear season holds
+    /// (`own_season::SeriesFiles::unclear_episodes`).
+    pub unclear: &'a HashSet<i32>,
     /// The series' Upgrades switch.
     pub series_allows_upgrades: bool,
     /// The release is from a private tracker and the series takes no
@@ -237,6 +240,9 @@ pub fn judge_release_coverage(
             continue;
         };
         let refuse = |rejection| Err(CoverageRefusal { episode, rejection });
+        if ctx.unclear.contains(&episode) {
+            return refuse(source::UpgradeRejection::SeasonUnclear);
+        }
         if !ctx.series_allows_upgrades {
             return refuse(source::UpgradeRejection::SeriesUpgradesOff);
         }
@@ -264,6 +270,108 @@ pub fn judge_release_coverage(
         }
     }
     Ok(())
+}
+
+/// The grabs that were under way or imported when an automatic path
+/// read a library it was about to search for, by id and state. The
+/// daily sweep, the series and Wanted searches and RSS run side by side
+/// under locks of their own, and minutes can pass between reading what
+/// an episode has and sending a release for it, so each looks again
+/// right before it sends ([`GrabsSeen::taken_since`]). Without that two
+/// of them each took an upgrade of the same episode.
+pub(crate) struct GrabsSeen(Option<HashSet<(i64, String)>>);
+
+impl GrabsSeen {
+    /// Read before the tag rows and files the search goes by, so a grab
+    /// made between the two reads counts as made since. One series'
+    /// grabs, or with `None` everyone's.
+    pub(crate) async fn read(db: &sqlx::SqlitePool, series_id: Option<i64>) -> Self {
+        // A failed read is no reason to grab nothing.
+        Self(
+            sqlx::query_as::<_, (i64, String)>(
+                "SELECT id, state FROM grabbed_torrents \
+                 WHERE state IN ('pending', 'imported') AND (?1 IS NULL OR series_id = ?1)",
+            )
+            .bind(series_id)
+            .fetch_all(db)
+            .await
+            .ok()
+            .map(|rows| rows.into_iter().collect()),
+        )
+    }
+
+    /// This path's own grab is nobody else's.
+    pub(crate) fn add_own(&mut self, grab_id: Option<i64>) {
+        if let (Some(seen), Some(id)) = (&mut self.0, grab_id) {
+            seen.insert((id, "pending".to_string()));
+        }
+    }
+
+    /// The title of a grab another path made since, for one of the
+    /// `covered` episodes (series-relative; none named is the whole
+    /// series). A grab seen downloading and imported since counts too:
+    /// the file the release was judged against is gone. One whose client
+    /// has not answered yet has no episode list, and is read by its
+    /// title; a title that names no episode may hold any.
+    pub(crate) async fn taken_since(
+        &self,
+        db: &sqlx::SqlitePool,
+        series_id: i64,
+        covered: &[i32],
+    ) -> Option<String> {
+        let seen = self.0.as_ref()?;
+        let rows: Vec<(i64, String, String, String, bool)> = sqlx::query_as(
+            "SELECT id, state, torrent_name, episode_numbers, COALESCE(is_batch, 0) \
+             FROM grabbed_torrents \
+             WHERE series_id = ? AND state IN ('pending', 'imported') \
+               AND COALESCE(verification, '') != 'misgrab'",
+        )
+        .bind(series_id)
+        .fetch_all(db)
+        .await
+        .ok()?;
+        let mut grab_series: Option<GrabSeries> = None;
+        for (id, state, title, episodes, is_batch) in rows {
+            if seen.contains(&(id, state)) {
+                continue;
+            }
+            let mut holds: Vec<i32> = serde_json::from_str(&episodes).unwrap_or_default();
+            if holds.is_empty() {
+                if grab_series.is_none() {
+                    grab_series = Some(GrabSeries::load(db, series_id).await);
+                }
+                holds = grab_series
+                    .as_ref()
+                    .map(|series| grab_episode_list(&title, series, GrabFor::Whole, is_batch))
+                    .unwrap_or_default();
+            }
+            if covered.is_empty() || holds.is_empty() || holds.iter().any(|e| covered.contains(e)) {
+                return Some(title);
+            }
+        }
+        None
+    }
+}
+
+/// Whether a release is downloading for another library series. A
+/// download has one grab row, so a pack covering two series is the one's
+/// it was grabbed for: nothing would be recorded for the other, and its
+/// episodes are not to be marked as downloading.
+pub(crate) async fn downloading_for_another_series(
+    db: &sqlx::SqlitePool,
+    info_hash: &str,
+    series_id: i64,
+) -> bool {
+    !info_hash.is_empty()
+        && sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM grabbed_torrents \
+             WHERE hash = ? AND series_id != ? AND state = 'pending'",
+        )
+        .bind(info_hash.to_lowercase())
+        .bind(series_id)
+        .fetch_optional(db)
+        .await
+        .is_ok_and(|row| row.is_some())
 }
 
 pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
@@ -434,10 +542,22 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             continue;
         }
 
-        let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
-        if disk_files.is_empty() {
+        let mut grabs_seen = GrabsSeen::read(&state.db, Some(row.id)).await;
+        let files = own_season::read_files(
+            &state.db,
+            row.id,
+            i64::from(row.episodes.unwrap_or(0)),
+            media::scan_series_folder(&cfg.media_root, &row.folder_name).await,
+        )
+        .await;
+        // Only the series' own files are upgraded. One that may be another
+        // season's stays where it is, so a release for it would be taken
+        // again by the next pass.
+        if files.own.is_empty() {
             continue;
         }
+        let disk_files = files.present();
+        let unclear = files.unclear_episodes();
 
         let quality_tags = episode_tags::get_for_series(&state.db, row.id)
             .await
@@ -446,10 +566,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         // Check all on-disk episodes for upgrades. The monitoring system governs
         // what to *acquire* (missing/future), not what to *upgrade*, so we use
         // disk presence directly rather than monitor state.
-        let on_disk_eps: Vec<i32> = disk_files.iter().flat_map(|f| f.episodes()).collect();
+        let on_disk_eps: Vec<i32> = files.own.iter().flat_map(|f| f.episodes()).collect();
 
         let upgrade_targets = auto_search::build_upgrade_targets(
-            &disk_files,
+            &files.own,
             &on_disk_eps,
             cutoff_source,
             cutoff_resolution,
@@ -595,6 +715,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 cfs: &cfs,
                 quality_tags: &quality_tags,
                 disk_files: &disk_files,
+                unclear: &unclear,
                 // A series with upgrades off is skipped above, and a
                 // private tracker's release below.
                 series_allows_upgrades: true,
@@ -767,6 +888,18 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     .await;
                     continue;
                 }
+                if downloading_for_another_series(&state.db, &result.info_hash, row.id).await {
+                    logger::debug(
+                        &state.db,
+                        LogCategory::AutoSearch,
+                        &format!(
+                            "Upgrade: {title} {label} passed over a release that is downloading for another series"
+                        ),
+                        &result.title,
+                    )
+                    .await;
+                    continue;
+                }
                 picked = Some((
                     result,
                     incoming_classification,
@@ -792,6 +925,18 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             else {
                 continue;
             };
+            if let Some(other) = grabs_seen.taken_since(&state.db, row.id, &ep_nums).await {
+                logger::debug(
+                    &state.db,
+                    LogCategory::AutoSearch,
+                    &format!(
+                        "Upgrade: {title} {label} skipped; another search or RSS grabbed it in the meantime"
+                    ),
+                    &other,
+                )
+                .await;
+                continue;
+            }
             if let Some((kind, existing_label)) = upgrade {
                 logger::info(
                     &state.db,
@@ -839,6 +984,33 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 .await
             {
                 Ok((_outcome, canonical_id)) => {
+                    let grab_id = ahead
+                        .sent(
+                            &canonical_id,
+                            &result.title,
+                            row.id,
+                            &ep_nums,
+                            result.is_batch,
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                    // Tag rows only with a grab behind them: this one's
+                    // own row, or the pending grab of this series the
+                    // release already is.
+                    if grab_id.is_none()
+                        && crate::models::grabbed_torrents::join_pending_grab(
+                            &state.db,
+                            &canonical_id,
+                            row.id,
+                            &ep_nums,
+                            false,
+                        )
+                        .await
+                        .is_none()
+                    {
+                        continue;
+                    }
                     total_upgrades_grabbed += 1;
                     logger::info(
                         &state.db,
@@ -857,17 +1029,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     )
                     .await;
 
-                    let grab_id = ahead
-                        .sent(
-                            &canonical_id,
-                            &result.title,
-                            row.id,
-                            &ep_nums,
-                            result.is_batch,
-                        )
-                        .await
-                        .ok()
-                        .flatten();
+                    grabs_seen.add_own(grab_id);
                     // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
                     if let Some(gid) = grab_id {
                         let _ =

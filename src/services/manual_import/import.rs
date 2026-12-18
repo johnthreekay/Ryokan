@@ -169,22 +169,34 @@ pub async fn start_import(
 /// found by any of its episodes), each with the span it holds. Uses the
 /// library scanner rather than a `SxxExx` stem match so an externally
 /// named file (`Show - 07.mkv`) is found too.
+/// Another season's file numbered the same is not the episode's
+/// (`services::own_season`); one whose season is unclear is only when the
+/// series has none of its own for it.
 async fn existing_files_for_episode(
+    db: &sqlx::SqlitePool,
     media_root: &str,
-    folder: &str,
+    row: &series::Series,
     episode: i32,
     count: i32,
 ) -> Vec<(PathBuf, media::EpisodeSpan)> {
+    let folder = row.folder_name.as_str();
     let last = episode + count.max(1) - 1;
-    let mut matching: Vec<media::EpisodeFile> = media::scan_series_folder(media_root, folder)
-        .await
-        .into_iter()
-        .filter(|f| f.episode_number <= last && f.episode_last >= episode)
-        .collect();
-    // Another season's file numbered the same is not this episode's
-    // old file when this season has one (see `is_own_season`).
-    if matching.iter().any(|f| f.is_own_season()) {
-        matching.retain(|f| f.is_own_season());
+    let files = crate::services::own_season::read_files(
+        db,
+        row.id,
+        i64::from(row.episodes.unwrap_or(0)),
+        media::scan_series_folder(media_root, folder).await,
+    )
+    .await;
+    let holding = |files: Vec<media::EpisodeFile>| -> Vec<media::EpisodeFile> {
+        files
+            .into_iter()
+            .filter(|f| f.episode_number <= last && f.episode_last >= episode)
+            .collect()
+    };
+    let mut matching = holding(files.own);
+    if matching.is_empty() {
+        matching = holding(files.unclear);
     }
     matching
         .into_iter()
@@ -638,8 +650,9 @@ pub async fn run_import(
                 // when one is configured. A refused recycle must not
                 // become an overwrite: skip the file, keep the reason.
                 let old = existing_files_for_episode(
+                    &state.db,
                     &media_root,
-                    &row.folder_name,
+                    &row,
                     ep,
                     file.episode_count,
                 )
@@ -718,7 +731,7 @@ pub async fn run_import(
             // file may have arrived since the scan. Never a second file
             // for an episode.
             if !replacing
-                && existing_files_for_episode(&media_root, &row.folder_name, ep, file.episode_count)
+                && existing_files_for_episode(&state.db, &media_root, &row, ep, file.episode_count)
                     .await
                     .iter()
                     .any(|(path, _)| !post_processing::files_share_inode(&file.path, path))
@@ -997,18 +1010,34 @@ mod tests {
         std::fs::write(s1.join("Show - S01E05.mkv"), b"x").unwrap();
         std::fs::write(s2.join("Show - S02E05.mkv"), b"x").unwrap();
         let root_s = root.to_str().unwrap();
-        let found = existing_files_for_episode(root_s, "Show", 5, 1).await;
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 7_200_001, "Show").await;
+        sqlx::query("UPDATE series SET folder_name = 'Show', episodes = 12 WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let found = existing_files_for_episode(&db, root_s, &row, 5, 1).await;
         let names: Vec<_> = found
             .iter()
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         assert_eq!(names, vec!["Show - S01E05.mkv"]);
 
-        // With no season-1 file, the other season's still counts, as it
-        // does on the series page.
+        // With no season-1 file, the other one may be the series': nothing
+        // says which season this is.
         std::fs::remove_file(s1.join("Show - S01E05.mkv")).unwrap();
-        let found = existing_files_for_episode(root_s, "Show", 5, 1).await;
+        let found = existing_files_for_episode(&db, root_s, &row, 5, 1).await;
         assert_eq!(found.len(), 1);
+        // Once it is known to be a first season, it is not.
+        sqlx::query("UPDATE series SET cumulative_offset_known = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let found = existing_files_for_episode(&db, root_s, &row, 5, 1).await;
+        assert!(found.is_empty(), "{found:?}");
     }
 
     fn entry(id: i64, english: &str) -> AnimeEntry {

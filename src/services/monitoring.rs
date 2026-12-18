@@ -19,7 +19,7 @@
 //! "Aired" is `local_metadata::aired_through`, the answer the Wanted
 //! page, the library cards and the series page give.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use sqlx::SqlitePool;
@@ -30,7 +30,7 @@ use crate::{
         monitoring::{self, EpisodeMonitorState, MonitorMode},
         series,
     },
-    services::{anilist, media},
+    services::{anilist, media, own_season},
 };
 
 /// Held across "write the mode, then the rows computed from it", and
@@ -272,6 +272,61 @@ pub async fn ensure_series_monitoring_rows_with_detail(
     })
 }
 
+/// Give every episode that has aired since its series' rows were last
+/// looked at the row its mode says, and return how many series gained
+/// one. For the pages that read the rows of the whole library (Wanted,
+/// the library cards): an RSS sync or a view of the series' page gives
+/// an episode its row, and with RSS off neither happened, so a newly
+/// aired episode was on Wanted only once somebody opened its series.
+///
+/// One query over the rows for the library. A series is opened only when
+/// an aired episode has no row, which is once an episode. `aired` is
+/// `local_metadata::aired_episode_counts`' answer.
+pub async fn ensure_rows_for_aired(
+    db: &SqlitePool,
+    library: &[series::Series],
+    aired: &HashMap<i64, i64>,
+) -> usize {
+    let Ok(rows) = monitoring::row_extent_all_series(db).await else {
+        return 0;
+    };
+    let mut gained = 0;
+    for s in library {
+        if !s.monitor_mode_enum().monitors_own_episodes() {
+            continue;
+        }
+        let total = i64::from(s.episodes.unwrap_or(0));
+        let bound = local_metadata::aired_bound(&s.status, total, aired.get(&s.id).copied());
+        let due = if total > 0 { bound.min(total) } else { bound };
+        let (count, last) = rows.get(&s.id).copied().unwrap_or((0, 0));
+        if count >= due && count == last {
+            continue;
+        }
+        // Rows with a gap between them (an episode ahead set by hand).
+        if count != last {
+            let due = due.clamp(0, i64::from(i32::MAX)) as i32;
+            match monitoring::rows_within(db, s.id, due).await {
+                Ok((have, _)) if have < i64::from(due) => {}
+                _ => continue,
+            }
+        }
+        if ensure_series_monitoring_rows(db, s).await.is_ok() {
+            gained += 1;
+        }
+    }
+    gained
+}
+
+/// How many episodes a series is known to have ([`known_episodes`]), for
+/// the searches. `detail` is its cached detail when the caller has it.
+pub async fn known_episode_count(
+    db: &SqlitePool,
+    row: &series::Series,
+    detail: Option<&anilist::AnimeDetail>,
+) -> i32 {
+    known_episodes(db, row, detail).await.total.max(0)
+}
+
 /// A series' monitored and total episode counts as its rows stand, for
 /// a caller that changed one row by hand and must not have the mode
 /// applied over it.
@@ -440,7 +495,14 @@ impl Facts {
             mode,
             ended: has_ended(&row.status),
             aired: aired_through(db, row, known).await,
-            on_disk: disk_files.iter().flat_map(|f| f.episodes()).collect(),
+            on_disk: own_season::read_files(
+                db,
+                row.id,
+                i64::from(row.episodes.unwrap_or(0)),
+                disk_files,
+            )
+            .await
+            .present_episodes(),
         }
     }
 
@@ -966,6 +1028,116 @@ mod row_tests {
         assert_eq!(monitored(&db, id).await, [1, 3, 4]);
         assert_eq!(summary.total_count, 6);
         assert_eq!(summary.monitored_count, 3);
+    }
+
+    /// f25: in a folder merged the Sonarr way, `Season 02/... S02E03` is
+    /// the sequel's third episode. The page, the card and Wanted called
+    /// episode 3 missing, and Missing Episodes left it unmonitored
+    /// because it "exists".
+    #[tokio::test]
+    async fn another_seasons_file_is_not_this_series_episode() {
+        let db = in_memory_pool().await;
+        let root = tempfile::tempdir().unwrap();
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: root.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let id = airing_series(&db, 40, Some(4)).await;
+        // Refreshed, with nothing before it: a first season.
+        sqlx::query(
+            "UPDATE series SET status = 'FINISHED', cumulative_offset_known = 1 WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let folder = root.path().join(row.folder_name);
+        std::fs::create_dir_all(folder.join("Season 02")).unwrap();
+        std::fs::write(folder.join("Show 40 - S01E01.mkv"), b"x").unwrap();
+        std::fs::write(folder.join("Season 02/Show 40 - S02E03.mkv"), b"x").unwrap();
+        choose(&db, id, MonitorMode::Missing).await;
+        assert_eq!(monitored(&db, id).await, [2, 3, 4]);
+        choose(&db, id, MonitorMode::Existing).await;
+        assert_eq!(monitored(&db, id).await, [1]);
+    }
+
+    /// A sequel kept under its own season has its episodes, and so does
+    /// one whose season nothing gives: Missing Episodes must not turn
+    /// them on.
+    #[tokio::test]
+    async fn a_sequel_s_own_season_files_are_not_missing() {
+        let db = in_memory_pool().await;
+        let root = tempfile::tempdir().unwrap();
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: root.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for (anilist_id, title) in [(43, "Kept Show Season 2"), (44, "Kept Show: Farmland")] {
+            let id = seed_series(&db, anilist_id, title).await;
+            sqlx::query("UPDATE series SET episodes = 4, status = 'FINISHED' WHERE id = ?")
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+            let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+            let folder = root.path().join(row.folder_name).join("Season 02");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("Kept Show - S02E03.mkv"), b"x").unwrap();
+            choose(&db, id, MonitorMode::Missing).await;
+            assert_eq!(monitored(&db, id).await, [1, 2, 4], "{title}");
+        }
+    }
+
+    /// An episode that has aired since its series' rows were written
+    /// gets its row from one look at the library, and only its series is
+    /// opened for it.
+    #[tokio::test]
+    async fn a_newly_aired_episode_gets_its_row_from_a_look_at_the_library() {
+        let db = in_memory_pool().await;
+        let airing = airing_series(&db, 41, Some(6)).await;
+        for ep in 1..=6 {
+            slot(&db, airing, ep, i64::from(ep - 3) * 7 * DAY - DAY).await;
+        }
+        choose(&db, airing, MonitorMode::Missing).await;
+        let off = airing_series(&db, 42, Some(6)).await;
+        for ep in 1..=6 {
+            slot(&db, off, ep, -DAY).await;
+        }
+        choose(&db, off, MonitorMode::None).await;
+        monitoring::replace_series_states(&db, off, &[])
+            .await
+            .unwrap();
+        let library = series::get_all(&db).await.unwrap();
+        let look = || async {
+            let aired = local_metadata::aired_episode_counts(&db).await.unwrap();
+            ensure_rows_for_aired(&db, &library, &aired).await
+        };
+        assert_eq!(look().await, 0, "nothing has aired since");
+
+        for ep in 1..=6 {
+            slot(&db, airing, ep, i64::from(ep - 4) * 7 * DAY - DAY).await;
+        }
+        assert_eq!(look().await, 1);
+        assert_eq!(monitored(&db, airing).await, [1, 2, 3, 4]);
+        assert_eq!(look().await, 0, "and only once");
+        assert!(
+            monitoring::get_series_states(&db, off)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a series set to None wants nothing"
+        );
     }
 
     /// A finished series under Future Episodes has nothing ahead of it,

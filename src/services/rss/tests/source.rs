@@ -1,4 +1,6 @@
-use super::super::{RssItem, RssSource, resolve_dispatch_for_item, source_dedup_key};
+use super::super::{
+    RssItem, RssSource, item_protocol, resolve_dispatch_for_item, source_dedup_key,
+};
 
 #[test]
 fn nyaa_source_labels_as_nyaa() {
@@ -30,6 +32,47 @@ fn indexer_label_uses_kind_prefix() {
     };
     assert_eq!(t.label(), "torznab:Animebytes");
     assert_eq!(n.label(), "newznab:NZBgeek");
+}
+
+/// The one reading of what an item's download is: the sync routes by
+/// it, and the feed's Test button stores it for the pin check. The two
+/// used to be copies, and the button's missed an enclosure's `.nzb?...`.
+#[test]
+fn an_items_protocol_is_read_off_its_links() {
+    let mk = |magnet: &str, link: &str, torrent: &str| RssItem {
+        title: "x".into(),
+        link: link.into(),
+        guid: String::new(),
+        torrent: torrent.into(),
+        magnet: magnet.into(),
+        info_hash: String::new(),
+        group: String::new(),
+        resolution: String::new(),
+        is_batch: false,
+        source: RssSource::Nyaa,
+    };
+    for (item, expected) in [
+        (mk("magnet:?xt=urn:btih:abc", "", ""), Some("torrent")),
+        (mk("", "https://x/file.torrent", ""), Some("torrent")),
+        (
+            mk("", "https://x/view/1", "https://x/1.torrent?k=1"),
+            Some("torrent"),
+        ),
+        (mk("", "https://x/file.nzb", ""), Some("usenet")),
+        (
+            mk("", "https://x/view/1", "https://x/1.NZB?apikey=k"),
+            Some("usenet"),
+        ),
+        (mk("", "https://x/comments", ""), None),
+    ] {
+        assert_eq!(
+            item_protocol(&item),
+            expected,
+            "{} {}",
+            item.link,
+            item.torrent
+        );
+    }
 }
 
 // ─── Cross-source dedup-key + dispatch pinning ─────────────

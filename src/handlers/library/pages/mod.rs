@@ -20,8 +20,9 @@ use crate::AppState;
 use crate::models::local_metadata::relation_identity_key;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, local_metadata, monitoring, series};
+use crate::services::own_season::SeriesFiles;
 use crate::services::{
-    anilist, artwork, jikan, kitsu, logger, media, monitoring as monitoring_service,
+    anilist, artwork, jikan, kitsu, logger, media, monitoring as monitoring_service, own_season,
 };
 
 use super::reconcile::{populate_series_cover_urls, resolve_series_context_with};
@@ -283,8 +284,23 @@ pub async fn index(
         episode_tags::active_states_all_series(&state.db),
         monitoring::get_monitored_all_series(&state.db),
     );
+    let totals: HashMap<i64, i64> = library
+        .iter()
+        .map(|s| (s.id, i64::from(s.episodes.unwrap_or(0))))
+        .collect();
+    let disk_map = own_season::read_batch(&state.db, disk_map, |id| {
+        totals.get(&id).copied().unwrap_or(0)
+    })
+    .await;
     let aired_map = aired_map.unwrap_or_default();
-    let monitored_map = monitored_map.unwrap_or_default();
+    let mut monitored_map = monitored_map.unwrap_or_default();
+    // An episode that has just aired has no row yet, and a card would not
+    // count it as missing. As the Wanted page does.
+    if monitoring_service::ensure_rows_for_aired(&state.db, &library, &aired_map).await > 0 {
+        monitored_map = monitoring::get_monitored_all_series(&state.db)
+            .await
+            .unwrap_or(monitored_map);
+    }
     let mut completed_by_series: HashMap<i64, std::collections::HashSet<i32>> = HashMap::new();
     let mut downloading_series: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for (sid, ep, tag_state) in tag_rows.unwrap_or_default() {
@@ -300,15 +316,20 @@ pub async fn index(
             let total = i64::from(s.episodes.unwrap_or(0));
             // Downloaded = distinct episode numbers on disk or with a
             // completed grab tag — same union the series page's
-            // `downloaded` flag uses. The season filter mirrors
-            // build_episodes: with a known episode count, only
-            // season-1 / unseasoned files belong to the main list.
+            // `downloaded` flag uses, over the files that page shows
+            // (`services::own_season`).
             let mut have: std::collections::HashSet<i32> = disk_map
                 .get(&s.id)
-                .map(|files| media::main_list_episodes(files, total))
+                .map(SeriesFiles::shown_episodes)
                 .unwrap_or_default();
             if let Some(eps) = completed_by_series.get(&s.id) {
                 have.extend(eps);
+            }
+            // A number past the count is an extra (`S01E13` beside
+            // twelve), and counted as one it made up for an episode that
+            // is missing.
+            if total > 0 {
+                have.retain(|ep| i64::from(*ep) <= total);
             }
             let downloaded = have.len() as i64;
             // The Wanted page's bound too: one rule, in the model.
@@ -331,12 +352,19 @@ pub async fn index(
             // `future` mode) is absent, not missing: counting those
             // turned a series red, and listed it under Filter >
             // Missing, while Wanted had nothing to search for.
+            // So is one whose file may be another season's: nothing looks
+            // for it.
+            let unclear = disk_map
+                .get(&s.id)
+                .map(SeriesFiles::unclear_episodes)
+                .unwrap_or_default();
             let wanted_missing = if s.monitor_mode == "none" {
                 0
             } else {
                 monitored_map.get(&s.id).map_or(0, |eps| {
                     eps.iter()
                         .filter(|ep| **ep >= 1 && i64::from(**ep) <= aired && !have.contains(*ep))
+                        .filter(|ep| !unclear.contains(*ep))
                         .count()
                 })
             };
@@ -1078,9 +1106,9 @@ where
     missing > JIKAN_MAL_LAG_TOLERANCE
 }
 
-/// The file shown for each episode `1..=ep_count`: the first file in
-/// scan order that is in Ryokan's own numbering (no season or season 1)
-/// and holds the episode. A multi-episode file (issue #246) answers for
+/// The file shown for each episode `1..=ep_count`: the first of the
+/// series' own files (`SeriesFiles::shown`) in scan order that holds the
+/// episode. A multi-episode file (issue #246) answers for
 /// every episode in its span, so `S01E05-E06` fills both rows. Built
 /// once so the page does not scan every file for every episode.
 fn disk_files_by_episode(
@@ -1088,7 +1116,7 @@ fn disk_files_by_episode(
     ep_count: i32,
 ) -> HashMap<i32, &media::EpisodeFile> {
     let mut by_episode = HashMap::new();
-    for f in disk_files.iter().filter(|f| f.is_own_season()) {
+    for f in disk_files {
         for ep in f.episode_number.max(1)..=f.episode_last.min(ep_count) {
             by_episode.entry(ep).or_insert(f);
         }
@@ -1129,7 +1157,11 @@ pub(super) async fn build_episodes(
     //   3. monitored-episode set (DB, only when the series is tracked)
     //   4. per-episode quality tags (DB, only when the series is tracked)
     //   5. the airing schedule's aired bound (DB, only when tracked)
-    let disk_files_fut = media::scan_series_folder(media_root, folder_name);
+    let disk_files_fut = async move {
+        let files = media::scan_series_folder(media_root, folder_name).await;
+        let read = own_season::read_files(db, db_id.unwrap_or(0), i64::from(ep_count), files).await;
+        read.shown().cloned().collect::<Vec<_>>()
+    };
 
     let detail_id = detail.id;
     let cached_eps_fut = async move {
@@ -1538,18 +1570,6 @@ pub(super) async fn build_episodes(
     // doesn't, and we want the "imported" state to win over any stale
     // "grabbed" tag if the user somehow hits this for both sources.
     for f in &disk_files {
-        // Match the main loop's season filter on the ep_count > 0 path:
-        // only render season 1 / unseasoned files. Specials/ or S02
-        // files under a tracked series folder aren't part of the main
-        // episode list. The ep_count == 0 path historically rendered
-        // every file regardless of season — preserve that behavior to
-        // avoid regressions for movies and airing-with-no-episodes shows.
-        if ep_count > 0
-            && let Some(s) = f.season_number
-            && s != 1
-        {
-            continue;
-        }
         if f.episode_number <= 0 {
             continue;
         }

@@ -783,8 +783,48 @@ async fn api_rebuild_cached_metadata_with_empty_library_reports_all_zeros() {
 
 // ── api_rss_sync ─────────────────────────────────────────────────
 
+/// The two tests below take the process-wide `RSS_SYNC_LOCK`, which is
+/// shared under plain `cargo test`.
+static RSS_SYNC_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// o04: a Sync now during the scheduled sync marked the task started,
+/// was refused the lock, and wrote `error` over the row of the sync
+/// still going.
+#[tokio::test]
+async fn api_rss_sync_during_a_running_sync_leaves_its_row_alone() {
+    let _serial = RSS_SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    seed_task_definition(&db, "rss_sync").await;
+    crate::models::scheduled_tasks::mark_started(&db, "rss_sync", "Automatic RSS sync started")
+        .await
+        .unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    // The sync that is running.
+    let _held = crate::services::rss::RSS_SYNC_LOCK.lock().await;
+
+    let (status, body) = api_rss_sync(axum::extract::State(state))
+        .await
+        .expect_err("a sync is running");
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert!(body.contains("RSS sync is already running"), "{body}");
+    let row: (String, String) = sqlx::query_as(
+        "SELECT last_status, last_detail FROM scheduled_task_runs WHERE task_key = 'rss_sync'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            "running".to_string(),
+            "Automatic RSS sync started".to_string()
+        )
+    );
+}
+
 #[tokio::test]
 async fn api_rss_sync_with_master_switch_off_returns_friendly_no_op_summary() {
+    let _serial = RSS_SYNC_SERIAL.lock().await;
     // PR 112 review #3: when rss_master_enabled is false, the
     // sync_once early-exits with a SyncSummary whose `detail`
     // explains the kill switch. Pins the handler's success-wrapping

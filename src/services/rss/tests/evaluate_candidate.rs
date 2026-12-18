@@ -102,8 +102,11 @@ fn gate<'a>(policy: &'a source::UpgradePolicy, item: &'a RssItem) -> UpgradeGate
         incoming_group: &item.group,
         incoming_cf_score: 0,
         series_monitors_episodes: true,
+        unclear: &NONE_UNCLEAR,
     }
 }
+
+static NONE_UNCLEAR: std::sync::LazyLock<HashSet<i32>> = std::sync::LazyLock::new(HashSet::new);
 
 fn disk_file(ep: i32, quality: &str) -> media::EpisodeFile {
     media::EpisodeFile {

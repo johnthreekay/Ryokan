@@ -18,6 +18,7 @@ pub mod media;
 pub mod numbering;
 pub mod nyaa;
 pub mod oauth_state;
+pub mod own_season;
 pub mod paths;
 pub mod sanitize;
 pub mod scoring;

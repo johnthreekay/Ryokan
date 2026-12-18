@@ -456,6 +456,47 @@
       },
       "verified": "hand",
       "note": "the same disc set with its group first"
+    },
+    {
+      "title": "[BDMV][2021][86 不存在的战区][86 -Eighty Six-][86―エイティシックス―][1080P][Vol.1-8 Fin][H264][外挂结构简中字幕][JP]",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": null,
+        "resolution": 1080,
+        "batch": true
+      },
+      "series": {
+        "aliases": [
+          "86",
+          "86 Eighty Six"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "the first title bracket opens with the show's own number, which is no episode (seen on Nyaa's listing, bug hunt 2026-12)"
+    },
+    {
+      "title": "[Group][Mob Psycho 100][07]",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "Group",
+        "episodes": [
+          7
+        ],
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Mob Psycho 100"
+        ],
+        "episodes": [
+          7
+        ]
+      },
+      "verified": "hand",
+      "note": "the episode has its own bracket, so the number ending the name is the name's"
     }
   ]
 }

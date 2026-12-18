@@ -316,11 +316,23 @@ async fn file_holding_its_episode(
     let original = std::path::Path::new(&entry.manifest.original_path);
     let name = original.file_name()?.to_str()?;
     let span = media::parse_episode_span(&name.to_lowercase())?;
-    let own_season = span.season.is_none_or(|s| s == 1);
+    // Both read by the series' season: `S02E05` and `S01E05` are one
+    // episode of a sequel kept under season 2, and two in a first
+    // season's folder with the second one merged in.
+    use crate::services::own_season::{OwnSeason, Owner};
+    let season = OwnSeason::load(&state.db, row.id).await;
+    let episode = |span: &media::EpisodeSpan| match season.owner_of(span) {
+        Owner::Series { first, last } => (None, first, last),
+        Owner::OtherSeason | Owner::Unclear => (span.season, span.first, span.last),
+    };
+    let (of, first, last) = episode(&span);
     media::scan_series_folder(media_root, &row.folder_name)
         .await
         .into_iter()
-        .find(|f| f.is_own_season() == own_season && span.episodes().any(|ep| f.holds(ep)))
+        .find(|f| {
+            let (held_of, held_first, held_last) = episode(&f.span());
+            held_of == of && held_first <= last && first <= held_last
+        })
         .map(|f| f.filename)
 }
 

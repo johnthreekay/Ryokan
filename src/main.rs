@@ -1920,6 +1920,11 @@ async fn async_main() {
                         if minutes_since_last < backoff {
                             continue;
                         }
+                        // A Sync now is going, and stands for this one.
+                        if services::rss::is_running() {
+                            minutes_since_last = 0;
+                            continue;
+                        }
 
                         minutes_since_last = 0;
                         let _ = models::scheduled_tasks::mark_started(

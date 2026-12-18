@@ -167,6 +167,8 @@ You can't remove the Nyaa card, but you can click it to:
 
 Name the indexer in Ryokan the same as autobrr's identifier for it, such as `animebytes`, so a push uses its download client and seed rules. A push from `nyaa` uses the Nyaa card's client.
 
+A push is checked like an RSS release. Ryokan takes it only when its title names a series in your library, and the episode is monitored, isn't already downloading, and is missing or better than your file.
+
 A torrent push from an unknown indexer goes to the default torrent client without seed rules. Ryokan skips a push that isn't a torrent.
 
 ## Quality & Releases

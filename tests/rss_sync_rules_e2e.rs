@@ -939,6 +939,401 @@ async fn an_nzb_with_no_usenet_client_is_not_handed_to_the_torrent_client() {
     );
 }
 
+/// A feed item as SubsPlease's feed writes one: the magnet in `<link>`
+/// and a guid that is not the hash the way Ryokan spells it.
+fn magnet_link_item(title: &str, info_hash: &str) -> String {
+    format!(
+        "<item><title>{title}</title><link>magnet:?xt=urn:btih:{info_hash}&amp;dn=x</link>\
+         <guid>sp-{info_hash}</guid></item>"
+    )
+}
+
+#[tokio::test]
+async fn an_item_grabbed_under_its_old_key_is_not_grabbed_again() {
+    // A magnet-only item used to be keyed by its guid, now by the hash
+    // in the magnet. Its grab from before the update is not downloading
+    // anymore (deleted in the client), so only the old tombstone keeps
+    // it out.
+    let rig = Rig::new().await;
+    let sid = rig
+        .series(9244, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
+        .await;
+    let title = "[SubsPlease] Yoru no Kurage wa Oyogenai - 05 (1080p)";
+    rss::record_decision(
+        &rig.db,
+        rss::DecisionRecord {
+            item_key: &format!("guid:sp-{}", hash(0x05)),
+            title,
+            link: "magnet:",
+            series_id: Some(sid),
+            series_title: "Yoru no Kurage wa Oyogenai",
+            group_name: "SubsPlease",
+            is_batch: false,
+            decision: "grabbed",
+            reason: "before the update",
+            source: "direct",
+            source_id: Some(rig.feed_id),
+        },
+    )
+    .await
+    .unwrap();
+    rig.serve(&[
+        magnet_link_item(title, &hash(0x05)),
+        magnet_link_item(
+            "[SubsPlease] Yoru no Kurage wa Oyogenai - 06 (1080p)",
+            &hash(0x06),
+        ),
+    ])
+    .await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x06)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
+async fn one_release_in_two_feeds_is_grabbed_once() {
+    // The same torrent listed by Nyaa's feed and a direct feed. Grabbed
+    // from one and then removed in the client, it was taken again from
+    // the other, which knew it by another key.
+    let rig = Rig::new().await;
+    let sid = rig
+        .series(9245, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
+        .await;
+    let title = "[SubsPlease] Yoru no Kurage wa Oyogenai - 05 (1080p)";
+    rss::record_decision(
+        &rig.db,
+        rss::DecisionRecord {
+            item_key: &format!("hash:{}", hash(0x05)),
+            title,
+            link: "https://nyaa.si/view/5",
+            series_id: Some(sid),
+            series_title: "Yoru no Kurage wa Oyogenai",
+            group_name: "SubsPlease",
+            is_batch: false,
+            decision: "grabbed",
+            reason: "from Nyaa's feed",
+            source: "nyaa",
+            source_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    rig.serve(&[magnet_link_item(title, &hash(0x05))]).await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        Vec::<String>::new(),
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+// ── Links that are no download ───────────────────────────────────────
+
+/// Serve `body` at `/t/1` and one item linking there, and sync.
+async fn sync_with_link_body(anilist_id: i64, response: ResponseTemplate) -> (Rig, String) {
+    let rig = Rig::new().await;
+    rig.series(anilist_id, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
+        .await;
+    let url = format!("{}/t/1", rig.mock.uri());
+    rig.serve(&[link_item(
+        "[BHT] Yoru no Kurage wa Oyogenai - 05 (1080p)",
+        &url,
+    )])
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/t/1"))
+        .respond_with(response)
+        .mount(&rig.mock)
+        .await;
+    rig.sync().await;
+    (rig, url)
+}
+
+#[tokio::test]
+async fn a_link_to_a_web_page_is_not_sent_and_not_recorded_as_grabbed() {
+    let (rig, _) = sync_with_link_body(
+        9246,
+        ResponseTemplate::new(200)
+            .set_body_string("<!doctype html><html><body>[BHT] Jellyfish - 05</body></html>"),
+    )
+    .await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+    assert!(
+        decisions
+            .iter()
+            .all(|d| d.contains("neither a torrent nor an NZB")),
+        "{decisions:#?}"
+    );
+    let grabs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents")
+        .fetch_one(&rig.db)
+        .await
+        .unwrap();
+    assert_eq!(grabs, 0);
+}
+
+#[tokio::test]
+async fn a_web_page_gives_way_to_the_next_release_of_its_episode() {
+    let rig = Rig::new().await;
+    rig.series(9247, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
+        .await;
+    rig.serve(&[
+        link_item(
+            "[BHT] Yoru no Kurage wa Oyogenai - 05 (1080p)",
+            &format!("{}/t/1", rig.mock.uri()),
+        ),
+        item("[BHU] Yoru no Kurage wa Oyogenai - 05 (720p)", &hash(0x05)),
+    ])
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/t/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html></html>"))
+        .mount(&rig.mock)
+        .await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x05)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
+async fn a_link_ryokan_cannot_read_still_goes_to_the_client() {
+    // The client may hold a cookie Ryokan does not have.
+    for (n, response) in [
+        ResponseTemplate::new(403).set_body_string("<html>log in</html>"),
+        ResponseTemplate::new(500),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (rig, url) = sync_with_link_body(9248 + n as i64, response).await;
+        assert_eq!(
+            rig.client.added(),
+            vec![url],
+            "{:#?}",
+            rig.decisions().await
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_nzb_behind_a_plain_link_is_not_sent_to_a_torrent_client() {
+    let (rig, _) = sync_with_link_body(
+        9250,
+        ResponseTemplate::new(200).set_body_string(
+            "<?xml version=\"1.0\"?><!DOCTYPE nzb PUBLIC \"-//newzBin//DTD NZB 1.1//EN\" \"x\">\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"></nzb>",
+        ),
+    )
+    .await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+    assert!(
+        decisions.iter().all(|d| !d.contains(": grabbed: ")),
+        "{decisions:#?}"
+    );
+}
+
+// ── Another path after the same episode ──────────────────────────────
+
+#[tokio::test]
+async fn an_episode_another_search_grabbed_while_the_sync_ran_is_left() {
+    // o12: what is downloading is read when the sync starts. The
+    // upgrade search takes episode 5 while this one is still reading
+    // the release's link.
+    let rig = Rig::new().await;
+    let sid = rig
+        .series(9251, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
+        .await;
+    rig.serve(&[
+        link_item(
+            "[BHT] Yoru no Kurage wa Oyogenai - 05 (1080p)",
+            &format!("{}/t/1", rig.mock.uri()),
+        ),
+        item("[BHT] Yoru no Kurage wa Oyogenai - 06 (1080p)", &hash(0x06)),
+    ])
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/t/1"))
+        .respond_with(ResponseTemplate::new(403).set_delay(std::time::Duration::from_millis(600)))
+        .mount(&rig.mock)
+        .await;
+    let other = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        ryokan::models::grabbed_torrents::record_grab(
+            &rig.db,
+            &hash(0x99),
+            "[Sweep] Yoru no Kurage wa Oyogenai - 05 (1080p)",
+            sid,
+            &[5],
+            false,
+        )
+        .await
+        .unwrap();
+    };
+    let (summary, ()) = tokio::join!(rig.sync(), other);
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x06)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
+async fn a_pack_downloading_for_another_series_is_not_taken_or_tagged() {
+    // Review bug 5: the pack is another library series' download. The
+    // sync wrote `grabbed` tags for this one with no grab behind them,
+    // and every search then skipped its episodes for good.
+    let rig = Rig::new().await;
+    let sid = rig.series(9252, "Twin Show Side", 3, "RELEASING").await;
+    let other = rig.series(9253, "Twin Show", 3, "RELEASING").await;
+    sqlx::query("UPDATE series SET monitor_mode = 'none' WHERE id = ?")
+        .bind(other)
+        .execute(&rig.db)
+        .await
+        .unwrap();
+    let title = "[Packers] Twin Show Side (01-03) [BD 1080p]";
+    ryokan::models::grabbed_torrents::record_grab(
+        &rig.db,
+        &hash(0x31),
+        title,
+        other,
+        &[1, 2, 3],
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("recorded");
+    rig.serve(&[item(title, &hash(0x31))]).await;
+    let summary = rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(
+        rig.client.added(),
+        Vec::<String>::new(),
+        "{summary:?}\n{decisions:#?}"
+    );
+    assert!(
+        decisions.iter().any(|d| d.contains("another series")),
+        "{decisions:#?}"
+    );
+    let tagged: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ?")
+            .bind(sid)
+            .fetch_one(&rig.db)
+            .await
+            .unwrap();
+    assert_eq!(tagged, 0);
+}
+
+#[tokio::test]
+async fn another_seasons_file_does_not_keep_the_episode_out() {
+    // f25: `Season 02/... S02E05` is the sequel's episode in a merged
+    // folder, not this series' fifth, which the series page shows as
+    // missing.
+    let root = tempfile::tempdir().unwrap();
+    let rig = Rig::with_config(config::Config {
+        rss_enabled: false,
+        media_root: root.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .await;
+    let sid = rig.series(9254, "Merged Feed Show", 12, "RELEASING").await;
+    // Refreshed, with nothing before it: a first season.
+    sqlx::query("UPDATE series SET cumulative_offset_known = 1 WHERE id = ?")
+        .bind(sid)
+        .execute(&rig.db)
+        .await
+        .unwrap();
+    let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id = ?")
+        .bind(sid)
+        .fetch_one(&rig.db)
+        .await
+        .unwrap();
+    let folder = root.path().join(folder);
+    std::fs::create_dir_all(folder.join("Season 02")).unwrap();
+    std::fs::write(
+        folder.join("Season 02/Merged Feed Show - S02E05 (1080p) [BD].mkv"),
+        b"x",
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("Merged Feed Show - S01E06 (1080p) [BD].mkv"),
+        b"x",
+    )
+    .unwrap();
+    rig.serve(&[
+        item("[G] Merged Feed Show - 05 (1080p)", &hash(0x45)),
+        item("[G] Merged Feed Show - 06 (1080p)", &hash(0x46)),
+    ])
+    .await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x45)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
+async fn a_sequel_s_own_season_and_an_unclear_one_keep_their_episodes() {
+    // `S02Exx` files in "Season 2"'s folder are its own, and in the
+    // folder of a sequel whose season nothing gives they may be. RSS
+    // took both series' episodes again.
+    let root = tempfile::tempdir().unwrap();
+    let rig = Rig::with_config(config::Config {
+        rss_enabled: false,
+        media_root: root.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .await;
+    for (id, title) in [
+        (9255, "Kept Show Season 2"),
+        (9256, "Subtitled Feed Show: Farmland"),
+    ] {
+        let sid = rig.series(id, title, 12, "RELEASING").await;
+        let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id = ?")
+            .bind(sid)
+            .fetch_one(&rig.db)
+            .await
+            .unwrap();
+        let folder = root.path().join(folder).join("Season 02");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Kept - S02E05 (480p) [WEB].mkv"), b"x").unwrap();
+    }
+    rig.serve(&[
+        // No better than the file: nothing to take.
+        item("[G] Kept Show Season 2 - 05 (480p) [WEB]", &hash(0x55)),
+        item("[G] Kept Show Season 2 - 06 (480p) [WEB]", &hash(0x56)),
+        // Better, and still nothing: the file would stay beside it.
+        item(
+            "[G] Subtitled Feed Show: Farmland - 05 [BD 1080p]",
+            &hash(0x65),
+        ),
+        item(
+            "[G] Subtitled Feed Show: Farmland - 06 [BD 1080p]",
+            &hash(0x66),
+        ),
+    ])
+    .await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x56), hash(0x66)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
 // ── Films ────────────────────────────────────────────────────────────
 
 #[tokio::test]

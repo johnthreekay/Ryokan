@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use sqlx::{Row, SqlitePool};
 
@@ -791,6 +792,8 @@ pub async fn get_episode_map_compact_for_provider(
 pub async fn aired_episode_counts(db: &SqlitePool) -> Result<HashMap<i64, i64>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(format!(
         "SELECT series_id, MAX(n) FROM (
+             {before_next}
+             UNION ALL
              SELECT m.series_id AS series_id, MAX(m.episode_number) AS n
              FROM series_episode_metadata m
              WHERE {DATED_AIRED}
@@ -798,7 +801,8 @@ pub async fn aired_episode_counts(db: &SqlitePool) -> Result<HashMap<i64, i64>, 
              UNION ALL
              SELECT series_id, {SCHEDULE_BOUND} AS n FROM episode_airings
              GROUP BY series_id
-         ) GROUP BY series_id"
+         ) GROUP BY series_id",
+        before_next = *BEFORE_NEXT,
     )))
     .fetch_all(db)
     .await?;
@@ -855,6 +859,24 @@ const SCHEDULE_BOUND: &str = "MAX(
                  COALESCE(MAX(CASE WHEN airing_at <= unixepoch() THEN episode END), 0),
                  COALESCE(MIN(CASE WHEN airing_at > unixepoch() THEN episode END) - 1, 0))";
 
+/// The cached detail's answer, as `(series_id, n)` rows: the episodes
+/// before its next airing one have aired. All there is to go by for a
+/// series added a moment ago, with no slot and no date yet. Without it
+/// monitoring and the series page, which hold the detail, said four
+/// episodes had aired while Wanted and the searches took all twelve for
+/// aired. An ended series counts in full whatever this says, so its
+/// detail is not read.
+static BEFORE_NEXT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT c.series_id AS series_id,
+                json_extract(c.detail_json, '$.next_airing_episode') - 1 AS n
+         FROM series_metadata_cache c JOIN series s ON s.id = c.series_id
+         WHERE s.status NOT IN ('FINISHED', 'FINISHED_AIRING', 'CANCELLED')
+           AND json_extract(c.detail_json, '$.next_airing_episode') BETWEEN 1 AND {}",
+        crate::services::anilist::MAX_PLAUSIBLE_EPISODES
+    )
+});
+
 /// `aired_episode_counts` for one series, for the readers that hold
 /// one (the Wanted page's per-series search menu, a search's bound,
 /// `aired_through`) and must not scan the library.
@@ -866,7 +888,16 @@ pub async fn aired_episode_count(db: &SqlitePool, series_id: i64) -> Result<i64,
     .bind(series_id)
     .fetch_one(db)
     .await?;
-    Ok(dated.max(scheduled_aired_bound(db, series_id).await?.unwrap_or(0)))
+    let before_next = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+        "SELECT n FROM ({}) WHERE series_id = ?",
+        *BEFORE_NEXT
+    )))
+    .bind(series_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(dated
+        .max(scheduled_aired_bound(db, series_id).await?.unwrap_or(0))
+        .max(before_next.unwrap_or(0)))
 }
 
 /// How far one library series has aired: every episode at or below the
@@ -1447,6 +1478,45 @@ mod tests {
         assert_eq!(aired_through(&db, 1, "RELEASING", 12, None).await, 12);
         assert_eq!(aired_through(&db, 1, "NOT_YET_RELEASED", 12, None).await, 0);
         assert_eq!(aired_through(&db, 1, "FINISHED", 12, Some(5)).await, 12);
+    }
+
+    /// Review bug 12: monitoring and the series page read the cached next
+    /// episode for a series with no dates, while Wanted, the library
+    /// card and the searches counted every episode as aired. The count
+    /// they all read has it now.
+    #[tokio::test]
+    async fn the_aired_count_reads_the_cached_next_episode() {
+        let db = test_pool().await;
+        for (id, next) in [(1_i64, Some(5)), (2, None), (3, Some(5))] {
+            seed_airing_series(&db, id, &[], &[]).await;
+            sqlx::query(
+                "INSERT INTO series_metadata_cache (series_id, provider_id, detail_json) VALUES (?, ?, ?)",
+            )
+            .bind(id)
+            .bind(2000 + id)
+            .bind(serde_json::json!({ "next_airing_episode": next }).to_string())
+            .execute(&db)
+            .await
+            .expect("cached detail");
+        }
+        // A slot that has passed since the detail was cached counts on.
+        sqlx::query(
+            "INSERT INTO episode_airings (series_id, episode, airing_at)
+             VALUES (3, 5, unixepoch() - 60)",
+        )
+        .execute(&db)
+        .await
+        .expect("airing row");
+        let counts = aired_episode_counts(&db).await.expect("counts");
+        for (id, counted) in [(1_i64, 4), (2, 0), (3, 5)] {
+            assert_eq!(aired_episode_count(&db, id).await.expect("count"), counted);
+            assert_eq!(
+                counts.get(&id).copied().unwrap_or(0),
+                counted,
+                "series {id}"
+            );
+        }
+        assert_eq!(aired_bound("RELEASING", 12, counts.get(&1).copied()), 4);
     }
 
     fn cached_ep(

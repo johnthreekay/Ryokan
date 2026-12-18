@@ -390,7 +390,19 @@ async fn scan_for_unclassified(
             }
             report.series_scanned += 1;
 
-            for file in &disk_files {
+            // A tag row says the episode is here, to the card, Wanted and
+            // the calendar, so another season's file writes none. The
+            // sequel's `S02E03` in a first season's folder marked episode
+            // 3 as downloaded.
+            let files = crate::services::own_season::read_files(
+                &state.db,
+                row.id,
+                i64::from(row.episodes.unwrap_or(0)),
+                disk_files.clone(),
+            )
+            .await;
+            let own_files = files.own.len();
+            for (at, file) in files.present().iter().enumerate() {
                 report.files_scanned += 1;
 
                 // Decide whether to (re-)classify this file.
@@ -456,7 +468,7 @@ async fn scan_for_unclassified(
                 // again from this file. Pinned rows are the user's and
                 // stay.
                 let pinned = |ep: i32| existing.get(&ep).is_some_and(|t| t.manual_override);
-                let replaced_by_hand = file.is_own_season()
+                let replaced_by_hand = at < own_files
                     && !file.episodes().any(pinned)
                     && existing
                         .get(&file.episode_number)
