@@ -40,6 +40,7 @@ use services::{
         handlers::library::search::api_series_detail,
         handlers::library::crud::add_series,
         handlers::library::crud::library_contains,
+        handlers::library::crud::library_list,
         handlers::library::crud::remove_series,
         handlers::library::crud::reconcile_fallbacks,
         handlers::library::crud::set_folder,
@@ -195,6 +196,7 @@ use services::{
         handlers::system::ClientLogForm,
         handlers::library::AddSeriesForm,
         handlers::library::LibraryContains,
+        handlers::library::LibraryEntry,
         handlers::library::RemoveSeriesForm,
         handlers::library::SetFolderForm,
         handlers::library::RefreshSeriesForm,
@@ -964,9 +966,10 @@ async fn async_main() {
             "/api/anilist/search",
             get(handlers::library::search::anilist_search),
         )
-        // These two also answer a scoped API key
-        // (`scoped_auth::KEYED_ROUTES`), so a script can check for a
-        // series and add it without a login session.
+        // These three also answer a scoped API key
+        // (`scoped_auth::KEYED_ROUTES`), so a script can read the
+        // library and add to it without a login session.
+        .route("/api/library", get(handlers::library::crud::library_list))
         .route(
             "/api/library/add",
             post(handlers::library::crud::add_series),
@@ -1149,6 +1152,7 @@ async fn async_main() {
         )
         .route("/api/grab/confirm", post(handlers::grab::grab_confirm))
         .route("/api/grab/cancel", post(handlers::grab::grab_cancel))
+        // Answers a key with the `search` scope too.
         .route("/api/search/page", get(handlers::search::search_page_api))
         // The download queue as JSON, for other callers; the Activity
         // page draws its own rows (`/downloads/queue` below).

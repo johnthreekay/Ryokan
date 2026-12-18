@@ -6,6 +6,7 @@ use crate::services::anilist;
 
 pub mod bulk;
 pub mod cleanup;
+mod counts;
 pub mod crud;
 pub mod episodes;
 pub mod misgrabs;
@@ -525,6 +526,47 @@ pub struct LibraryContains {
     /// The title the library holds it under. Null when it isn't in
     /// the library.
     pub title: Option<String>,
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct LibraryListQuery {
+    /// Only series with this text in one of their titles, in any case.
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
+/// One series, as `GET /api/library` lists it.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct LibraryEntry {
+    /// The series' library id, the one `/series/{id}` and
+    /// `/api/series/{id}` take.
+    pub id: i64,
+    /// Null for a series held under MyAnimeList alone.
+    pub anilist_id: Option<i64>,
+    pub mal_id: Option<i64>,
+    /// The title the library holds it under.
+    pub title: String,
+    /// The three titles AniList gives; empty when there is none.
+    pub title_romaji: String,
+    pub title_english: String,
+    pub title_native: String,
+    /// `TV`, `MOVIE`, `OVA` and so on, as AniList names them.
+    pub format: String,
+    /// `RELEASING`, `FINISHED`, `NOT_YET_RELEASED` and so on.
+    pub status: String,
+    pub year: Option<i32>,
+    /// Whether new episodes are looked for: false when `monitor_mode`
+    /// is `none`.
+    pub monitored: bool,
+    pub monitor_mode: String,
+    /// How many episodes the series has in all. Null when not known.
+    pub episodes: Option<i32>,
+    pub episodes_aired: i64,
+    pub episodes_downloaded: i64,
+    /// Aired episodes that are monitored and not downloaded.
+    pub episodes_missing: usize,
+    /// Whether a download for the series is under way.
+    pub downloading: bool,
 }
 
 /// The two bodies `POST /api/library/add` takes.

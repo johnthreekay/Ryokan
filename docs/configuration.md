@@ -84,7 +84,7 @@ For the first 15 minutes after a restart, Ryokan doesn't mark anything failed or
 
 Ryokan doesn't retry a failed *import*. Check the logs for what went wrong.
 
-Each download client has a **Remove failed downloads** box (on by default) that also removes a failed download from that client.
+A SABnzbd client has a **Remove failed downloads** box (on by default) that also removes a failed download from it.
 
 ### RSS
 
@@ -211,11 +211,12 @@ This page lists what each release group usually releases, for example BluRay enc
 These are keys for other tools that connect to Ryokan. A key's scopes set what it can do. Each key's card has **Show** and **Copy** buttons.
 
 - **calendar**: read the calendar subscription feed. The [Calendar](calendar.md) page builds the subscription URL for you.
-- **library:read**: check whether a series is in the library from another tool.
+- **search**: search Nyaa from another tool. It can't download anything.
+- **library:read**: list the series in your library from another tool, or check whether one is there.
 - **library:write**: add a series from another tool.
 - **admin**: everything the other scopes allow.
 
-For the requests the two library scopes allow, see [Can I use the API directly?](faq.md#can-i-use-the-api-directly)
+For the requests the search and library scopes allow, see [Can I use the API directly?](faq.md#can-i-use-the-api-directly)
 
 ## Reset or wipe
 
@@ -229,4 +230,4 @@ For the requests the two library scopes allow, see [Can I use the API directly?]
 
 ---
 
-*Page last edited: 2026-12-11.*
+*Page last edited: 2026-12-18.*

@@ -76,7 +76,25 @@ pub const KEYED_ROUTES: &[KeyedRoute] = &[
         path: "/api/library/contains",
         scope: "library:read",
     },
+    KeyedRoute {
+        method: "GET",
+        path: "/api/library",
+        scope: "library:read",
+    },
+    // Nyaa only, like the Search page. An indexer's results carry
+    // download links with the indexer's own key in them, which a key
+    // that may only search has no business reading.
+    KeyedRoute {
+        method: "GET",
+        path: "/api/search/page",
+        scope: "search",
+    },
 ];
+
+/// Put on a request [`check_scope`] let through: a key asked, and no
+/// person is known to be waiting on the answer.
+#[derive(Debug, Clone, Copy)]
+pub struct AskedByKey;
 
 /// The scope `req` is answered by, when it shows a key on one of the
 /// [`KEYED_ROUTES`]. `None` is every other request, which the session
@@ -109,7 +127,7 @@ pub(crate) fn keyed_request_scope(req: &Request<axum::body::Body>) -> Option<&'s
 /// `require_auth`'s keyed branch.
 pub(crate) async fn check_scope(
     state: AppState,
-    req: Request<axum::body::Body>,
+    mut req: Request<axum::body::Body>,
     next: Next,
     required_scope: &'static str,
 ) -> Response {
@@ -210,6 +228,7 @@ pub(crate) async fn check_scope(
     )
     .await;
 
+    req.extensions_mut().insert(AskedByKey);
     next.run(req).await
 }
 
@@ -746,9 +765,8 @@ mod tests {
         }
     }
 
-    /// o18: Settings offered a `search` scope ("Read-only access to
-    /// manual search") that no route read: a key made with it alone got
-    /// the redirect to `/login` everywhere. A scope a key can be made
+    /// o18: Settings offered a `search` scope that no route read: a key
+    /// made with it alone got the redirect to `/login` everywhere. A scope a key can be made
     /// with opens something: the calendar feed's own middleware, or a
     /// row of `KEYED_ROUTES`.
     #[test]

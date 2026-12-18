@@ -4704,6 +4704,7 @@ async fn during_a_nyaa_cooldown_a_persons_search_goes_out_and_an_automatic_one_w
         .unwrap();
     let axum::Json(page) = ryokan::handlers::search::search_page_api(
         axum::extract::State(state.clone()),
+        None,
         axum::extract::Query::try_from_uri(&uri).unwrap(),
     )
     .await
@@ -4715,7 +4716,41 @@ async fn during_a_nyaa_cooldown_a_persons_search_goes_out_and_an_automatic_one_w
         "{:?}",
         page.results
     );
-    assert!(ryokan::services::nyaa::cooling_down().is_some());
+
+    // The same search asked with an API key may be a loop: it waits,
+    // and goes out once the cooldown is over.
+    let (_, key) = ryokan::models::api_key::create(&state.db, "script", &["search".to_string()])
+        .await
+        .unwrap();
+    let app = axum::Router::new()
+        .route(
+            "/api/search/page",
+            axum::routing::get(ryokan::handlers::search::search_page_api),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            ryokan::handlers::auth::require_auth,
+        ))
+        .with_state(state.clone());
+    let by_key = || {
+        let request = axum::http::Request::get(uri.clone())
+            .header("X-Api-Key", &key)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        tower::ServiceExt::oneshot(app.clone(), request)
+    };
+    let before = sent().await;
+    let refused = by_key().await.unwrap();
+    assert_eq!(refused.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(sent().await, before, "a key's search sent nothing");
+
+    ryokan::services::nyaa::end_cooldown_for_tests();
+    let answered = by_key().await.unwrap();
+    assert_eq!(answered.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(answered.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Cooldown Show - 03"));
     ryokan::services::nyaa::end_cooldown_for_tests();
     unset_nyaa_base();
 }

@@ -38,7 +38,15 @@ There are three ways to authenticate:
 
 - **Your login session**, for the same endpoints the web UI uses.
 - **The Sonarr / Radarr API keys** from **Settings → Connections**, for the endpoints Seerr calls. Send the key in the `X-Api-Key` header or as `?apikey=`.
-- **Keys from Settings → API Keys**, for specific features. Send the key the same way. A **calendar** key reads the calendar feed at `/api/calendar.ics` (see [Calendar](calendar.md)). A **library:read** key and a **library:write** key are for the two library requests in [Checking for a series and adding it with a key](#checking-for-a-series-and-adding-it-with-a-key). An **admin** key does everything the others do. Every other endpoint needs your login session.
+- **Keys from Settings → API Keys**, for specific features. Send the key the same way. A **calendar** key reads the calendar feed at `/api/calendar.ics` (see [Calendar](calendar.md)). A **library:read** key, a **library:write** key and a **search** key are for the requests in the sections below. An **admin** key does everything the others do. Every other endpoint needs your login session.
+
+### Listing your library with a key
+
+`GET /api/library` lists every series with its AniList and MAL ids, whether it's monitored, and how many of its episodes have aired, are downloaded and are missing. Add `?search=frieren` to list only the series with that text in a title. This needs a **library:read** key.
+
+### Searching with a key
+
+`GET /api/search/page?query=frieren` searches Nyaa, like the Search page. Add `&p=2` for the second page of results. This needs a **search** key. It doesn't search your indexers and it can't download anything. While Nyaa is limiting requests, Ryokan refuses the search, so try again a few minutes later.
 
 ### Checking for a series and adding it with a key
 
@@ -83,4 +91,4 @@ The data folder contains a hidden `.ryokan-key` file. Keep it with the database.
 
 ---
 
-*Page last edited: 2026-12-11.*
+*Page last edited: 2026-12-18.*

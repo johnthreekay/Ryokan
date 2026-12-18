@@ -20,7 +20,6 @@ use crate::AppState;
 use crate::models::local_metadata::relation_identity_key;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, local_metadata, monitoring, series};
-use crate::services::own_season::SeriesFiles;
 use crate::services::{
     anilist, artwork, jikan, kitsu, logger, media, monitoring as monitoring_service, own_season,
 };
@@ -265,77 +264,22 @@ pub async fn index(
         _ => ("recent", true),
     };
 
-    // Per-card completeness summaries ("do I have what's aired?").
-    // Three sources, each one round-trip and proportional to the
-    // library: a batched folder scan (single spawn_blocking hop), the
-    // aired-count GROUP BY, and the active-tag-state slice. Computed
-    // AFTER filter + sort so only rendered cards pay for it.
+    // Per-card completeness summaries ("do I have what's aired?"),
+    // computed AFTER filter + sort so only rendered cards pay for it.
     let media_root = cfg
         .as_ref()
         .map(|c| c.media_root.clone())
         .unwrap_or_default();
-    let folder_list: Vec<(i64, String)> = library
-        .iter()
-        .map(|s| (s.id, s.folder_name.clone()))
-        .collect();
-    let (disk_map, aired_map, tag_rows, monitored_map) = tokio::join!(
-        media::scan_series_folders_batch(&media_root, folder_list),
-        local_metadata::aired_episode_counts(&state.db),
-        episode_tags::active_states_all_series(&state.db),
-        monitoring::get_monitored_all_series(&state.db),
-    );
-    let totals: HashMap<i64, i64> = library
-        .iter()
-        .map(|s| (s.id, i64::from(s.episodes.unwrap_or(0))))
-        .collect();
-    let disk_map = own_season::read_batch(&state.db, disk_map, |id| {
-        totals.get(&id).copied().unwrap_or(0)
-    })
-    .await;
-    let aired_map = aired_map.unwrap_or_default();
-    let mut monitored_map = monitored_map.unwrap_or_default();
-    // An episode that has just aired has no row yet, and a card would not
-    // count it as missing. As the Wanted page does.
-    if monitoring_service::ensure_rows_for_aired(&state.db, &library, &aired_map).await > 0 {
-        monitored_map = monitoring::get_monitored_all_series(&state.db)
-            .await
-            .unwrap_or(monitored_map);
-    }
-    let mut completed_by_series: HashMap<i64, std::collections::HashSet<i32>> = HashMap::new();
-    let mut downloading_series: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    for (sid, ep, tag_state) in tag_rows.unwrap_or_default() {
-        if tag_state == "grabbed" {
-            downloading_series.insert(sid);
-        } else {
-            completed_by_series.entry(sid).or_default().insert(ep);
-        }
-    }
+    let counts = super::counts::LibraryCounts::load(&state.db, &media_root, &library).await;
     let mut cards: Vec<(series::Series, super::CardProgress)> = library
         .into_iter()
         .map(|s| {
-            let total = i64::from(s.episodes.unwrap_or(0));
-            // Downloaded = distinct episode numbers on disk or with a
-            // completed grab tag — same union the series page's
-            // `downloaded` flag uses, over the files that page shows
-            // (`services::own_season`).
-            let mut have: std::collections::HashSet<i32> = disk_map
-                .get(&s.id)
-                .map(SeriesFiles::shown_episodes)
-                .unwrap_or_default();
-            if let Some(eps) = completed_by_series.get(&s.id) {
-                have.extend(eps);
-            }
-            // A number past the count is an extra (`S01E13` beside
-            // twelve), and counted as one it made up for an episode that
-            // is missing.
-            if total > 0 {
-                have.retain(|ep| i64::from(*ep) <= total);
-            }
-            let downloaded = have.len() as i64;
-            // The Wanted page's bound too: one rule, in the model.
-            let aired =
-                local_metadata::aired_bound(&s.status, total, aired_map.get(&s.id).copied());
-            let downloading = downloading_series.contains(&s.id);
+            let super::counts::SeriesCounts {
+                aired,
+                downloaded,
+                missing: wanted_missing,
+                downloading,
+            } = counts.of(&s);
             let pct = if aired > 0 {
                 (downloaded * 100 / aired).clamp(0, 100)
             } else {
@@ -345,29 +289,6 @@ pub async fn index(
             // zero on-disk episodes — an invisible "in flight" state
             // defeats the point of the bar.
             let pct = if downloading { pct.max(6) } else { pct };
-            // Aired episodes that are monitored and not here: what
-            // the Wanted page lists for the series, and what Sonarr
-            // means by "missing". An aired episode nobody asked for
-            // (everything before the join point under the default
-            // `future` mode) is absent, not missing: counting those
-            // turned a series red, and listed it under Filter >
-            // Missing, while Wanted had nothing to search for.
-            // So is one whose file may be another season's: nothing looks
-            // for it.
-            let unclear = disk_map
-                .get(&s.id)
-                .map(SeriesFiles::unclear_episodes)
-                .unwrap_or_default();
-            let wanted_missing = if s.monitor_mode == "none" {
-                0
-            } else {
-                monitored_map.get(&s.id).map_or(0, |eps| {
-                    eps.iter()
-                        .filter(|ep| **ep >= 1 && i64::from(**ep) <= aired && !have.contains(*ep))
-                        .filter(|ep| !unclear.contains(*ep))
-                        .count()
-                })
-            };
             // Sonarr's key: in flight beats everything, then missing
             // (red when a missing episode is monitored, orange when
             // none of them is), then complete (split by whether the

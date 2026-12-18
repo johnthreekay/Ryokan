@@ -17,19 +17,17 @@
 //!
 //! ## Scopes
 //!
-//! Four scope strings: `calendar` (the iCal feed at
-//! `/api/calendar.ics`), `library:read` (`GET /api/library/contains`),
+//! Five scope strings: `calendar` (the iCal feed at
+//! `/api/calendar.ics`), `search` (`GET /api/search/page`),
+//! `library:read` (`GET /api/library` and `GET /api/library/contains`),
 //! `library:write` (`POST /api/library/add`) and `admin`. See
-//! [`ALL_SCOPES`]. A fifth, `search`, was offered through 2.5.1 and
-//! opened no route; it is no longer a scope a key can be made with
-//! (a stored key that has it keeps the string, which grants nothing).
-//! Opening the search routes to a key is a decision of its own: a
-//! search goes out to Nyaa and the indexers.
+//! [`ALL_SCOPES`].
 //!
 //! Scope semantics:
 //! - `calendar` — read-only access to the iCal feed.
-//! - `library:read` — read-only access to library state; whether a
-//!   series is in the library so far.
+//! - `search` — search Nyaa for releases. Nothing is downloaded.
+//! - `library:read` — read-only access to library state: the list of
+//!   series, and whether one is in it.
 //! - `library:write` — library mutation; adding a series so far.
 //! - `admin` — equivalent to holding every other scope. Not a session:
 //!   it opens the routes some scope opens, and no others.
@@ -49,7 +47,13 @@ use sqlx::{Row, SqlitePool};
 /// new scope means adding it here, in the create-key UI's checkbox
 /// row, and in `LogCategory::Auth`'s display copy if it warrants
 /// special-case logging.
-pub const ALL_SCOPES: &[&str] = &["calendar", "library:read", "library:write", "admin"];
+pub const ALL_SCOPES: &[&str] = &[
+    "calendar",
+    "search",
+    "library:read",
+    "library:write",
+    "admin",
+];
 
 /// In-memory shape for an `api_keys` row. The plaintext key is NOT a
 /// field here — the caller of [`create`] gets it as the second tuple

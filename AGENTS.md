@@ -260,10 +260,10 @@ Static `LazyLock`s crossing request boundaries — inventory:
 Six route groups in `main.rs`, each with a different auth layer — pick the right group when adding a new route:
 
 - **`public_routes`** — unauthenticated; wrapped in `csrf_public` so POSTs still enforce Origin/Referer (`/login`, `/setup`, `/forgot-password`, and `/themes/<id>.css`, a custom theme's stylesheet, since the sign-in page is themed too).
-- **`protected_routes`** — behind `require_auth` cookie middleware. Default for all UI routes and web-UI-facing API endpoints. The rows of `scoped_auth::KEYED_ROUTES` (`POST /api/library/add` with `library:write`, `GET /api/library/contains` with `library:read`) answer a scoped API key as well, by the key alone; every other route here is cookie-only, for an `admin` key too. **`src/handlers/auth/AGENTS.md`** ("Scoped keys on cookie routes").
+- **`protected_routes`** — behind `require_auth` cookie middleware. Default for all UI routes and web-UI-facing API endpoints. The rows of `scoped_auth::KEYED_ROUTES` (adding to and reading the library, searching Nyaa) answer a scoped API key as well, by the key alone; every other route here is cookie-only, for an `admin` key too. **`src/handlers/auth/AGENTS.md`** ("Scoped keys on cookie routes").
 - **`sonarr_routes`** and **`radarr_routes`** — merged *outside* the cookie-auth layer; use `arr_auth::check_api_key` instead. Two separate routers because Seerr only allows two Sonarr + two Radarr indexer slots and both shims must coexist on one host/port.
 - **`webhook_routes`** — outside cookie-auth; each receiver carries its own API-key middleware.
-- **`calendar_routes`** — outside cookie-auth; carries `require_calendar_scope` (scoped-API-key middleware from #114) so iCal subscribers (Apple Calendar / Google Calendar / Thunderbird, which can't carry cookies) can reach `/api/calendar.ics`. Same scoped-key shape as the future `search`-scoped surfaces planned on top of #114.
+- **`calendar_routes`** — outside cookie-auth; carries `require_calendar_scope` (scoped-API-key middleware from #114) so iCal subscribers (Apple Calendar / Google Calendar / Thunderbird, which can't carry cookies) can reach `/api/calendar.ics`.
 
 **Boot order matters for #126**: `services::backup::apply_pending_restore` runs in `main.rs` before `SqlitePoolOptions::connect`, so a staged restore is swapped in with no connection open; the post-migration `logger::info` line is the only DB write it makes.
 

@@ -2470,3 +2470,103 @@ async fn add_refuses_a_monitor_choice_it_cannot_apply_and_writes_nothing() {
         );
     }
 }
+
+// ─── library_list ─────────────────────────────────────────────
+mod library_list_route {
+    use super::super::*;
+    use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+
+    async fn list(state: &AppState, search: Option<&str>) -> Vec<LibraryEntry> {
+        let query = LibraryListQuery {
+            search: search.map(str::to_string),
+        };
+        library_list(State(state.clone()), Query(query))
+            .await
+            .expect("the list")
+            .0
+    }
+
+    async fn set(db: &sqlx::SqlitePool, id: i64, assignments: &'static str) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE series SET {assignments} WHERE id = ?"
+        )))
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lists_each_series_with_its_ids_and_counts() {
+        let db = in_memory_pool().await;
+        let root = std::env::temp_dir().join(format!("ryokan-list-{}", rand::random::<u64>()));
+        crate::models::config::save_config(
+            &db,
+            &crate::models::config::Config {
+                media_root: root.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let shown = seed_series(&db, 10, "Finished Show").await;
+        set(
+            &db,
+            shown,
+            "mal_id = 20, episodes = 3, status = 'FINISHED', monitor_mode = 'all', \
+             folder_name = 'Finished Show'",
+        )
+        .await;
+        for ep in 1..=3 {
+            crate::models::monitoring::set_episode_monitored(&db, shown, ep, true)
+                .await
+                .unwrap();
+        }
+        let folder = root.join("Finished Show");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Finished Show - S01E01.mkv"), b"x").unwrap();
+        // Held under MyAnimeList alone: its stored id is Ryokan's own.
+        let mal_only = seed_series(&db, -77, "MAL Show").await;
+        set(&db, mal_only, "mal_id = 77, monitor_mode = 'none'").await;
+
+        let state = build_test_app_state(db, None);
+        let all = list(&state, None).await;
+        assert_eq!(all.len(), 2);
+
+        let one = all.iter().find(|s| s.id == shown).unwrap();
+        assert_eq!((one.anilist_id, one.mal_id), (Some(10), Some(20)));
+        assert!(one.monitored);
+        assert_eq!(one.episodes, Some(3));
+        assert_eq!(
+            (
+                one.episodes_aired,
+                one.episodes_downloaded,
+                one.episodes_missing,
+                one.downloading
+            ),
+            (3, 1, 2, false)
+        );
+
+        let other = all.iter().find(|s| s.id == mal_only).unwrap();
+        assert_eq!((other.anilist_id, other.mal_id), (None, Some(77)));
+        assert!(!other.monitored);
+
+        // The text is looked for in any title, whatever its case.
+        let found = list(&state, Some(" finISHED ")).await;
+        assert_eq!(found.iter().map(|s| s.id).collect::<Vec<_>>(), [shown]);
+        assert!(list(&state, Some("nothing like it")).await.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A script would take an empty list for an empty library.
+    #[tokio::test]
+    async fn a_failed_read_is_not_an_empty_library() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        db.close().await;
+        let (status, _) = library_list(State(state), Query(LibraryListQuery { search: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}

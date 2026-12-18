@@ -67,9 +67,9 @@ use super::reconcile::reconcile_all_fallback_entries;
 use super::search::{AutoSearchQuery, auto_search_series};
 use super::{
     AddBody, AddSeriesForm, BulkManualOverrideForm, LibraryContains, LibraryContainsQuery,
-    ReclassifyEpisodeForm, RefreshSeriesForm, RemoveSeriesForm, SetAllowPtUpgradesForm,
-    SetAllowUpgradesForm, SetEpisodeMonitoringForm, SetFolderForm, SetManualOverrideForm,
-    SetMonitoringForm, SetSearchOverridesForm,
+    LibraryEntry, LibraryListQuery, ReclassifyEpisodeForm, RefreshSeriesForm, RemoveSeriesForm,
+    SetAllowPtUpgradesForm, SetAllowUpgradesForm, SetEpisodeMonitoringForm, SetFolderForm,
+    SetManualOverrideForm, SetMonitoringForm, SetSearchOverridesForm,
 };
 
 #[utoipa::path(
@@ -302,6 +302,69 @@ pub async fn library_contains(
             title: None,
         },
     }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/library",
+    tag = "Library",
+    summary = "List the library",
+    description = "Every series in the library, newest first, with its ids, what is monitored and how many of its episodes are downloaded. `search` keeps the series with that text in one of their titles. Besides the login session, this endpoint takes a key from Settings → API Keys with the `library:read` or `admin` scope, in the `X-Api-Key` header or as `?apikey=`.",
+    params(LibraryListQuery),
+    responses(
+        (status = 200, description = "The series; an empty list when none matches", body = Vec<LibraryEntry>),
+        (status = 401, description = "The API key is unknown or disabled"),
+        (status = 403, description = "The API key lacks the `library:read` scope"),
+        (status = 500, description = "Database error"),
+    ),
+)]
+pub async fn library_list(
+    State(state): State<AppState>,
+    Query(query): Query<LibraryListQuery>,
+) -> Result<Json<Vec<LibraryEntry>>, (StatusCode, String)> {
+    // A failed read is an error, never an empty library: a script that
+    // fills the library would take that at its word.
+    let failed = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let mut library = series::get_all(&state.db).await.map_err(failed)?;
+    let media_root = config::get_config(&state.db)
+        .await
+        .map_err(failed)?
+        .map(|c| c.media_root)
+        .unwrap_or_default();
+    let needle = query.search.unwrap_or_default().trim().to_lowercase();
+    if !needle.is_empty() {
+        library.retain(|s| super::shell::title_matches(s, &needle));
+    }
+    let counts = super::counts::LibraryCounts::load(&state.db, &media_root, &library).await;
+    Ok(Json(
+        library
+            .into_iter()
+            .map(|s| {
+                let has = counts.of(&s);
+                LibraryEntry {
+                    id: s.id,
+                    // Below zero is Ryokan's own number for a series
+                    // AniList doesn't have.
+                    anilist_id: Some(s.anilist_id).filter(|id| *id > 0),
+                    mal_id: s.mal_id.filter(|id| *id > 0),
+                    title: s.title,
+                    title_romaji: s.title_romaji,
+                    title_english: s.title_english,
+                    title_native: s.title_native,
+                    format: s.format,
+                    status: s.status,
+                    year: s.season_year,
+                    monitored: s.monitor_mode != "none",
+                    monitor_mode: s.monitor_mode,
+                    episodes: s.episodes.filter(|n| *n > 0),
+                    episodes_aired: has.aired,
+                    episodes_downloaded: has.downloaded,
+                    episodes_missing: has.missing,
+                    downloading: has.downloading,
+                }
+            })
+            .collect(),
+    ))
 }
 
 /// The status for an add by id that found nothing to add.
