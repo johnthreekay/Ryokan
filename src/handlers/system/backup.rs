@@ -4,7 +4,9 @@
 //! is the HTTP shape around it.
 //!
 //! Downloads stream from a temp dir that is removed when the response
-//! body is dropped (finished or abandoned). Uploads stream to a temp
+//! body is dropped (finished or abandoned), or by the backup's own task
+//! when the request went away before there was a body
+//! (`backup::create_download`). Uploads stream to a temp
 //! file first, so a multi-gigabyte artwork backup never sits in
 //! memory. Both stay cookie-authenticated: a backup carries the
 //! encryption key and every stored password, and no API-key scope
@@ -26,8 +28,8 @@ use crate::handlers::responses::htmx_aware_redirect;
 use crate::models::log::LogCategory;
 use crate::models::{config, scheduled_tasks};
 use crate::services::backup::{
-    self, BACKUP_WORK_DIR_NAME, BackupError, BackupKind, BackupOptions, BackupPaths,
-    MAX_UPLOAD_BYTES, RESTORE_WORK_DIR_NAME, RestoreError,
+    self, BackupError, BackupKind, BackupOptions, BackupPaths, MAX_UPLOAD_BYTES,
+    RESTORE_WORK_DIR_NAME, RestoreError,
 };
 use crate::services::logger;
 
@@ -120,20 +122,9 @@ fn download_file_name(sanitize: bool, timestamp: i64) -> String {
     }
 }
 
-/// Removes a temp dir when dropped: the download's work dir lives
-/// exactly as long as its response body.
-struct TempDirGuard(Option<PathBuf>);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
-/// The file's bytes in 64 KiB chunks, with `guard` riding along in the
-/// stream state so its cleanup runs when the body is done.
+/// The file's bytes in 64 KiB chunks, with `guard` (a download's own
+/// folder, `backup::create_download`) riding along in the stream state
+/// so the folder goes when the body is done or dropped.
 ///
 /// Fused on purpose: a body layer may poll the stream once more after
 /// it has ended (the compression middleware does, while it finishes
@@ -142,7 +133,7 @@ impl Drop for TempDirGuard {
 /// `Accept-Encoding`, while curl, which does not, got the whole file.
 fn file_stream(
     file: tokio::fs::File,
-    guard: TempDirGuard,
+    guard: Option<backup::WorkDirGuard>,
 ) -> futures_util::stream::Fuse<
     impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
 > {
@@ -165,7 +156,7 @@ fn file_stream(
 async fn file_response(
     path: &Path,
     download_name: &str,
-    guard: TempDirGuard,
+    guard: Option<backup::WorkDirGuard>,
 ) -> Result<Response, String> {
     let file = tokio::fs::File::open(path)
         .await
@@ -254,15 +245,9 @@ pub async fn api_backup_download(
         sanitize: flag(&q.sanitize),
     };
     let paths = BackupPaths::from_env();
-    let work = paths.data_dir.join(BACKUP_WORK_DIR_NAME).join(format!(
-        "download-{}",
-        hex::encode(rand::random::<[u8; 8]>())
-    ));
-    let guard = TempDirGuard(Some(work.clone()));
     let name = download_file_name(opts.sanitize, crate::services::datetime::now_unix());
-    let out = work.join(&name);
-    let manifest = match backup::create_backup(&state.db, &paths, opts, &out).await {
-        Ok(m) => m,
+    let archive = match backup::create_download(&state.db, &paths, opts, &name).await {
+        Ok(archive) => archive,
         Err(e) => {
             logger::warn(
                 &state.db,
@@ -281,13 +266,13 @@ pub async fn api_backup_download(
         &format!(
             "{} ({}{}{})",
             name,
-            backup::human_bytes(manifest.db_size_bytes),
-            if manifest.includes_artwork {
+            backup::human_bytes(archive.manifest.db_size_bytes),
+            if archive.manifest.includes_artwork {
                 " + artwork"
             } else {
                 ""
             },
-            if manifest.sanitized {
+            if archive.manifest.sanitized {
                 ", sanitized"
             } else {
                 ""
@@ -295,7 +280,7 @@ pub async fn api_backup_download(
         ),
     )
     .await;
-    match file_response(&out, &name, guard).await {
+    match file_response(&archive.path, &name, Some(archive.dir)).await {
         Ok(resp) => resp,
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -445,7 +430,7 @@ pub async fn api_backup_file(
     let Some(path) = named_backup(&dir, &name) else {
         return json_error(StatusCode::NOT_FOUND, "No such backup.".to_string());
     };
-    match file_response(&path, &name, TempDirGuard(None)).await {
+    match file_response(&path, &name, None).await {
         Ok(resp) => resp,
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -756,7 +741,7 @@ mod tests {
         let path = dir.join("payload.bin");
         std::fs::write(&path, vec![7u8; 70 * 1024]).unwrap();
         let file = tokio::fs::File::open(&path).await.unwrap();
-        let mut stream = std::pin::pin!(file_stream(file, TempDirGuard(None)));
+        let mut stream = std::pin::pin!(file_stream(file, None));
         let mut total = 0usize;
         while let Some(chunk) = stream.next().await {
             total += chunk.unwrap().len();

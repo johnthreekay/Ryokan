@@ -44,7 +44,10 @@
 //! (`grabbed_torrents::AheadGrab`), so a grab cut at any point leaves
 //! either nothing or a row the next import pass finds. None of these
 //! needs a hold: they are safe against a kill, not only against a
-//! stop.
+//! stop. A stop does tidy one thing a kill leaves to the next start:
+//! the backup work dir, where a backup cut here leaves its snapshot and
+//! a download its archive (`backup::clear_backup_work_dir`, the last
+//! thing before the exit).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};

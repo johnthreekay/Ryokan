@@ -432,6 +432,18 @@ function selectBulkMonitorMode(btn) {
     if (confirmBtn) confirmBtn.disabled = false;
 }
 
+// Whether a dialog still shows what a request was sent from: asked as
+// the request goes out, answered when it comes back. A bulk delete can
+// take minutes, and by then its dialog may have been closed and this
+// one or the other opened for another selection. Only the opening that
+// sent a request is closed by its answer, or given its button back.
+function bulkDialogShown(id) {
+    var opening = window.ryokanModal.opening(id);
+    return function () {
+        return !!opening && window.ryokanModal.opening(id) === opening;
+    };
+}
+
 function confirmBulkMonitor() {
     if (!bulkPendingMode || bulkSelectedIds.size === 0) return;
     var ids = Array.from(bulkSelectedIds);
@@ -441,6 +453,7 @@ function confirmBulkMonitor() {
         confirmBtn.disabled = true;
         confirmBtn.textContent = 'Applying…';
     }
+    var shown = bulkDialogShown('bulk-monitor-modal');
     fetch('/api/library/bulk/monitor', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -448,6 +461,7 @@ function confirmBulkMonitor() {
     })
     .then(function (r) { return r.json(); })
     .then(function (outcome) {
+        if (shown()) window.ryokanModal.close('bulk-monitor-modal');
         renderBulkOutcome(outcome, 'Monitor mode updated');
         // A card's bar says whether its missing episodes are monitored
         // (red or orange), and the Monitored / Unmonitored filters go
@@ -457,7 +471,7 @@ function confirmBulkMonitor() {
         if (!(outcome.failed || []).length) refreshLibraryGrid();
     })
     .catch(function (e) {
-        if (confirmBtn) {
+        if (confirmBtn && shown()) {
             confirmBtn.disabled = false;
             confirmBtn.textContent = 'Apply';
         }
@@ -478,20 +492,9 @@ function confirmBulkMonitor() {
 function renderBulkOutcome(outcome, verb, action) {
     var ok = (outcome.succeeded || []).length;
     var bad = (outcome.failed || []).length;
-    // Close any open bulk modal FIRST — the early-return below on
-    // missing toast helper would otherwise leave the modal open with
-    // a stuck "Applying…" button. Modal cleanup is independent of
-    // toast availability.
-    ['bulk-monitor-modal', 'bulk-delete-modal'].forEach(function (id) {
-        window.ryokanModal.close(id);
-    });
-    // Defensive: reset the bulk-monitor confirm button so a subsequent
-    // openBulkMonitorModal opens with "Apply", not stale "Applying…".
-    var confirmBtn = document.getElementById('bulk-monitor-confirm-btn');
-    if (confirmBtn) {
-        confirmBtn.disabled = true;
-        confirmBtn.textContent = 'Apply';
-    }
+    // The dialog is closed by the caller, which knows the one its
+    // request was sent from (`bulkDialogShown`). Each dialog's button
+    // is put right when it next opens.
     if (!window.ryokanToast) return;
 
     if (bad === 0) {
@@ -710,6 +713,7 @@ function confirmBulkDelete() {
     var action = (choice.files && recycleOn)
         ? { label: 'View recycle bin', onClick: function () { window.location.href = '/library/recycle'; } }
         : undefined;
+    var shown = bulkDialogShown('bulk-delete-modal');
     fetch('/api/library/bulk/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -722,6 +726,7 @@ function confirmBulkDelete() {
     })
     .then(function (r) { return r.json(); })
     .then(function (outcome) {
+        if (shown()) window.ryokanModal.close('bulk-delete-modal');
         if (!choice.remove) {
             // Files only: every series is still in the library, so no
             // card goes. The grid is drawn again for the bars, which
@@ -775,7 +780,7 @@ function confirmBulkDelete() {
         if (!stillThere.length) refreshLibraryGrid();
     })
     .catch(function (e) {
-        syncBulkDeleteChoices();
+        if (shown()) syncBulkDeleteChoices();
         if (window.ryokanToast) {
             window.ryokanToast({ kind: 'error', title: 'Bulk delete failed', body: (e && e.message) || 'Network error', log: true });
         }

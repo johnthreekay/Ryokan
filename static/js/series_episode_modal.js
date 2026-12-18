@@ -401,11 +401,21 @@ function markEpisodeFailed(historyId, epNum, btn) {
 // the listener and a single delete fires N toasts on the Nth visit
 // ("Episode 10 deleted × 7" was the symptom). Same pattern repeated
 // at the other module-scope listeners across system.js / settings.js.
+//
+//
+// Heard on `document` too: htmx raises the answer's event on the button
+// that sent the request, and when that button has left the page with a
+// navigation, on `document` itself, which a listener on `<body>` never
+// hears. A delete answered after its page was left said nothing at
+// all, a failed one included. The toast follows the user; the rows are
+// touched only while the button is still on the page, since the next
+// series page has rows with the same numbers.
 if (!window.__ryokanSeriesListeners) {
     window.__ryokanSeriesListeners = true;
-    document.body.addEventListener('ryokan-episode-deleted', function (ev) {
+    const episodeDeleted = function (ev) {
         const detail = ev.detail || {};
         const epNum = parseInt(detail.episode_number, 10);
+        const onPage = ev.target !== document;
         if (!detail.ok) {
             window.ryokanToast({
                 kind: 'error',
@@ -420,8 +430,10 @@ if (!window.__ryokanSeriesListeners) {
         const held = Array.isArray(detail.episode_numbers) && detail.episode_numbers.length
             ? detail.episode_numbers.map(function (n) { return parseInt(n, 10); }).filter(Boolean)
             : (epNum ? [epNum] : []);
-        held.forEach(function (n) { updateEpisodeRow(n, 'deleted'); });
-        if (held.length) refreshEpisodeRows({ force: true });
+        if (onPage) {
+            held.forEach(function (n) { updateEpisodeRow(n, 'deleted'); });
+            if (held.length) refreshEpisodeRows({ force: true });
+        }
         const label = held.length > 1
             ? `Episodes ${held[0]}-${held[held.length - 1]}`
             : (epNum ? `Episode ${epNum}` : '');
@@ -465,6 +477,10 @@ if (!window.__ryokanSeriesListeners) {
                 },
             } : undefined,
         });
+    };
+    document.body.addEventListener('ryokan-episode-deleted', episodeDeleted);
+    document.addEventListener('ryokan-episode-deleted', function (ev) {
+        if (ev.target === document) episodeDeleted(ev);
     });
 }
 
@@ -523,13 +539,18 @@ function canceledToast(epNum, data, holds) {
 async function cancelPendingEpisode() {
     const epNum = _currentEpNum;
     if (!epNum) return;
+    // The dialog as it is open now. The client can take a while over
+    // the delete, and by the answer the dialog may show another
+    // episode, or this one opened again with its buttons given back.
+    const opening = window.ryokanModal.opening('ep-detail-modal');
+    const shown = () => window.ryokanModal.opening('ep-detail-modal') === opening;
     const url = `/api/series/${SD.id}/cancel-pending/${epNum}`;
     let holds = null;
     try {
         const r = await fetch(url + '?preview=true', { method: 'POST' });
         if (r.ok) holds = await r.json();
     } catch (_) {}
-    if (_currentEpNum !== epNum) return;
+    if (!shown()) return;
     const confirmed = await window.ryokanConfirm({
         title: 'Cancel download',
         body: cancelPendingBody(epNum, holds),
@@ -546,17 +567,18 @@ async function cancelPendingEpisode() {
     fetch(url + (holds && holds.whole_download_needed ? '?whole_download=true' : ''), { method: 'POST' })
         .then(async r => {
             const data = await readAnswer(r, 'Cancel failed');
-            // The rows and the dialog are this series' only while its
-            // page is showing.
+            // The rows are this series' only while its page is showing,
+            // and the dialog is this cancel's only while it is the
+            // opening the cancel was pressed in.
+            if (shown()) window.ryokanModal.close('ep-detail-modal');
             if (seriesPage() === page) {
-                window.ryokanModal.close('ep-detail-modal');
                 if (!hasFile) updateEpisodeRow(epNum, 'deleted');
                 refreshEpisodeRows({ force: true });
             }
             window.ryokanToast(canceledToast(epNum, data, holds));
         })
         .catch(err => {
-            if (btn) resetFooterButton(btn);
+            if (btn && shown()) resetFooterButton(btn);
             window.ryokanToast({
                 kind: 'error',
                 category: 'library',

@@ -146,6 +146,12 @@ function confirmAddSeries() {
     if (!entry || _addInFlight) return;
     _addInFlight = true;
     setMonitorConfirmBusy(true);
+    // The dialog as it is open now. It cannot be closed while the
+    // request is out, but the page can be left and come back to (Back
+    // and Forward), with the dialog open for another series by the
+    // time this one answers.
+    const opening = window.ryokanModal.opening('monitor-modal');
+    const shown = () => !!opening && window.ryokanModal.opening('monitor-modal') === opening;
     const lang = document.documentElement.getAttribute('data-title-language') || 'english';
     const shownTitle = getTitleByLang(entry, lang) || entry.title_romaji || entry.title_english || '';
 
@@ -180,10 +186,12 @@ function confirmAddSeries() {
         return data;
     })
     .then(data => {
-        _addInFlight = false;
-        _pendingEntry = null;
-        setMonitorConfirmBusy(false);
-        window.ryokanModal.close('monitor-modal');
+        if (shown()) {
+            _addInFlight = false;
+            _pendingEntry = null;
+            setMonitorConfirmBusy(false);
+            window.ryokanModal.close('monitor-modal');
+        }
         // `warning`: the series is in, and something about it is not
         // as asked (its monitor mode could not be saved).
         const warning = data && data.warning ? String(data.warning) : '';
@@ -208,8 +216,10 @@ function confirmAddSeries() {
         }
     })
     .catch(err => {
-        _addInFlight = false;
-        setMonitorConfirmBusy(false);
+        if (shown()) {
+            _addInFlight = false;
+            setMonitorConfirmBusy(false);
+        }
         window.ryokanToast({
             kind: 'error',
             category: 'library',

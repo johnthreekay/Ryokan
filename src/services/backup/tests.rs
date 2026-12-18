@@ -1128,3 +1128,207 @@ async fn the_snapshot_does_not_say_its_own_backup_is_still_running() {
     snapshot.close().await;
     cleanup(&paths);
 }
+
+/// Everything under the backup work dir, each folder's files indented
+/// under it.
+fn work_dir_listing(paths: &BackupPaths) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(paths.data_dir.join(BACKUP_WORK_DIR_NAME)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .flat_map(|e| {
+            let mut names = vec![e.file_name().to_string_lossy().into_owned()];
+            if let Ok(inner) = fs::read_dir(e.path()) {
+                names.extend(
+                    inner
+                        .filter_map(|i| i.ok())
+                        .map(|i| format!("  {}", i.file_name().to_string_lossy())),
+                );
+            }
+            names
+        })
+        .collect()
+}
+
+/// A download's request can end while the snapshot is still being
+/// taken: the tab is closed, or a proxy gives up, since nothing reaches
+/// the browser until the archive is whole. The backup goes on to its
+/// end, and used to write the finished archive, database and encryption
+/// key, into a folder the dropped request had already removed and
+/// nothing else would before the next start.
+#[tokio::test]
+async fn a_download_whose_request_goes_away_leaves_no_archive() {
+    let paths = temp_paths("dropped-download");
+    let db = pool_at(&paths).await;
+    let _serial = SERIAL.lock().await;
+
+    // The request gives up almost at once.
+    let abandoned = tokio::time::timeout(
+        std::time::Duration::from_millis(1),
+        super::create_download(
+            &db,
+            &paths,
+            BackupOptions::default(),
+            "ryokan-backup-1.tar.gz",
+        ),
+    )
+    .await;
+    if abandoned.is_ok() {
+        // The backup beat the timer on this run: nothing was dropped.
+        cleanup(&paths);
+        return;
+    }
+
+    // The backup that went on holds the lock until it is done, and its
+    // folder goes as its task ends, a moment later.
+    let _free = BACKUP_LOCK.lock().await;
+    let mut left = work_dir_listing(&paths);
+    for _ in 0..100 {
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        left = work_dir_listing(&paths);
+    }
+    assert!(
+        left.is_empty(),
+        "an abandoned download left this in the work dir: {left:?}"
+    );
+    cleanup(&paths);
+}
+
+/// The other ends of a download: one that is answered keeps its archive
+/// for as long as the answer is held (the response body) and no longer,
+/// and one that fails halfway through the archive leaves no folder.
+#[tokio::test]
+async fn a_download_s_folder_lasts_as_long_as_its_answer() {
+    let paths = temp_paths("download-folder");
+    let db = pool_at(&paths).await;
+    let _serial = SERIAL.lock().await;
+
+    let archive = super::create_download(
+        &db,
+        &paths,
+        BackupOptions::default(),
+        "ryokan-backup-1.tar.gz",
+    )
+    .await
+    .expect("a download");
+    assert!(read_archive(&archive.path).contains_key(".ryokan-key"));
+    assert_eq!(
+        work_dir_listing(&paths).len(),
+        2,
+        "the download's folder and its archive, no snapshot: {:?}",
+        work_dir_listing(&paths)
+    );
+    drop(archive);
+    assert!(
+        work_dir_listing(&paths).is_empty(),
+        "the folder goes with the answer: {:?}",
+        work_dir_listing(&paths)
+    );
+
+    // A socket in the artwork cache cannot be archived: the backup
+    // fails after the database and the key have been written.
+    #[cfg(unix)]
+    {
+        let _socket =
+            std::os::unix::net::UnixListener::bind(paths.artwork_dir.join("blobs/odd.sock"))
+                .expect("a socket");
+        let failed = super::create_download(
+            &db,
+            &paths,
+            BackupOptions {
+                include_artwork: true,
+                sanitize: false,
+            },
+            "ryokan-backup-2.tar.gz",
+        )
+        .await;
+        assert!(failed.is_err(), "a socket is not archived");
+        assert!(
+            work_dir_listing(&paths).is_empty(),
+            "a download that failed halfway leaves nothing: {:?}",
+            work_dir_listing(&paths)
+        );
+    }
+    cleanup(&paths);
+}
+
+/// A leftover `.partial` is near the size of a whole archive, so on a
+/// tight disk it is the reason there is no room for the next backup.
+/// The room was measured first and the leftover removed after, so every
+/// later backup was refused and the leftover stayed for good.
+#[tokio::test]
+async fn a_stale_partial_goes_before_the_room_is_measured() {
+    let paths = temp_paths("partial-no-room");
+    let db = pool_at(&paths).await;
+    let dir = paths.data_dir.join("backups");
+    fs::create_dir_all(&dir).unwrap();
+    let stale = dir.join("ryokan-backup-1700000000.tar.gz.partial");
+    fs::write(&stale, b"x").unwrap();
+
+    // A database that reads as larger than the room there is: a sparse
+    // file of the free space and a little more. Only its size is read;
+    // the snapshot is taken through the pool.
+    let Some(free) = free_bytes(&dir) else {
+        cleanup(&paths);
+        return;
+    };
+    let mut crowded = paths.clone();
+    crowded.db_path = paths.data_dir.join("huge.db");
+    let sparse = fs::File::create(&crowded.db_path).unwrap();
+    if sparse.set_len(free.saturating_add(1 << 20)).is_err() {
+        // A filesystem that cannot hold a file that large.
+        cleanup(&paths);
+        return;
+    }
+    drop(sparse);
+
+    let refused = create_backup(
+        &db,
+        &crowded,
+        BackupOptions::default(),
+        &dir.join("ryokan-backup-1700000003.tar.gz"),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(BackupError::NoSpace { .. })),
+        "refused for want of room: {refused:?}"
+    );
+    assert!(
+        !stale.exists(),
+        "the leftover goes even when this backup is refused"
+    );
+    cleanup(&paths);
+}
+
+/// A stop cuts a backup where it stands. What that leaves in the work
+/// dir (a snapshot, a download's archive with the key) goes on the way
+/// out; an upload being staged is left for the next start.
+#[test]
+fn a_stop_clears_the_backup_work_dir_and_leaves_the_staging_dir() {
+    let paths = temp_paths("stop-clears");
+    let snapshot = paths.data_dir.join(BACKUP_WORK_DIR_NAME).join("abc");
+    let download = paths
+        .data_dir
+        .join(BACKUP_WORK_DIR_NAME)
+        .join("download-0123456789abcdef");
+    let staging = paths.data_dir.join(RESTORE_WORK_DIR_NAME).join("def");
+    for dir in [&snapshot, &download, &staging] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(snapshot.join("ryokan.db"), b"db").unwrap();
+    fs::write(download.join("ryokan-backup-1.tar.gz"), b"archive").unwrap();
+    fs::write(staging.join("upload.tar.gz"), b"upload").unwrap();
+
+    clear_backup_work_dir(&paths);
+
+    assert!(work_dir_listing(&paths).is_empty());
+    assert!(staging.join("upload.tar.gz").is_file());
+    assert!(paths.key_path.is_file(), "nothing else in the data dir");
+    // Nothing to clear is not an error.
+    clear_backup_work_dir(&paths);
+    cleanup(&paths);
+}

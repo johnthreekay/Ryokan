@@ -363,7 +363,6 @@ function autoSearchEpisode(episodeNumber, btn) {
     });
 
     const page = seriesPage();
-    const leaving = watchPageLeaving();
     fetch(`/api/series/${SD.id}/auto-search/${episodeNumber}?progress_id=${encodeURIComponent(pid)}${seriesIdKindParam()}`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'}
@@ -383,15 +382,13 @@ function autoSearchEpisode(episodeNumber, btn) {
         }
     })
     .catch(err => {
-        if (leaving.left) return;
         setEpisodeButtonState(btn, 'error', err.message || 'Episode search failed');
         toast.finalize({
             kind: 'error',
             title: `Episode ${episodeNumber} search failed`,
             body: err && err.message ? err.message : 'Unknown error',
         });
-    })
-    .finally(leaving.done);
+    });
 }
 
 function autoSearchSeries(btn) {
@@ -407,7 +404,6 @@ function autoSearchSeries(btn) {
     });
 
     const page = seriesPage();
-    const leaving = watchPageLeaving();
     fetch(`/api/series/${SD.id}/auto-search?progress_id=${encodeURIComponent(pid)}${seriesIdKindParam()}`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'}
@@ -429,13 +425,11 @@ function autoSearchSeries(btn) {
         }
     })
     .catch(err => {
-        if (leaving.left) return;
         setBusyButton(btn, false);
         toast.finalize({
             kind: 'error',
             title: 'Auto search failed',
             body: err && err.message ? err.message : 'Unknown error',
         });
-    })
-    .finally(leaving.done);
+    });
 }

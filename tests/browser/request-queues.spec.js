@@ -132,18 +132,36 @@ test('a_sort_pick_is_not_lost_to_a_redraw_already_out', async ({ app, page }) =>
   await expect.poll(() => cardTitles(page)).toEqual(['Beta Show', 'Alpha Show']);
 });
 
+// The second pick is the slow one. The other way round (the first held,
+// the second let through) says nothing about the shared queue: the
+// second pick's answer replaces the region, and the first's late answer
+// is dropped with the region it was for, queue or no queue. Here the
+// first pick answers while the second is still out, and without the
+// links' `hx-sync="#library-page:replace"` it was drawn and the newest
+// pick thrown away with the region it had been sent for.
 test('the_newest_of_two_sort_picks_is_the_one_shown', async ({ app, page }) => {
   await seedTwo(app);
   await page.goto('/?sort=title_asc');
-  const first = await holdPick(page, (url) => url.searchParams.get('sort') === 'title_desc');
+  let firstSent = false;
+  await page.route(
+    (url) => url.searchParams.get('sort') === 'title_desc',
+    async (route) => {
+      firstSent = true;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await route.continue().catch(() => {});
+    },
+  );
+  const second = await holdPick(page, (url) => url.searchParams.get('filter') === 'unmonitored');
   await page.locator('#library-sort-trigger').click();
   await page.locator('#library-page .dropdown-item[href*="sort=title_desc"]').click();
+  await expect.poll(() => firstSent).toBe(true);
   await page.locator('#library-filter-trigger').click();
   await page.locator('#library-page .dropdown-item[href*="filter=unmonitored"]').click();
-  await expect(page).toHaveURL(/filter=unmonitored/);
-  first.open();
-  await settle(page);
-  await expect(page).toHaveURL(/filter=unmonitored/);
+  // Time for the first pick's answer to arrive and be drawn, if it is
+  // going to be.
+  await page.waitForTimeout(700);
+  second.open();
+  await expect(page, 'the newest pick is the one shown').toHaveURL(/filter=unmonitored/, { timeout: 3000 });
   await expect(page.locator('#library-filter-trigger')).toHaveClass(/active/);
 });
 

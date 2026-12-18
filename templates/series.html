@@ -715,13 +715,18 @@
                and the empty 200 + `HX-Trigger: ryokan-episode-deleted`
                from the handler drives the toast + row update via the
                listener in `series_episode_modal.js`. The `hx-on::after:request`
-               handler closes the modal on success. #}
+               handler closes the modal on success, when it is still the
+               opening the delete was pressed in (`ryokanModal.opening`,
+               noted on the request as it goes out): moving a file to
+               the recycle bin can take a while, and the dialog may show
+               another episode by then. #}
             <button class="btn btn-sm btn-danger-quiet" id="btn-delete-file" style="display:none"
                 hx-swap="none"
                 data-ryokan-confirm-title="Delete episode file"
                 data-ryokan-confirm-yes="Delete"
                 data-ryokan-confirm-danger="1"
-                hx-on::after:request="if (event.detail.ctx.response.status < 400) ryokanModal.close('ep-detail-modal')">
+                hx-on::before:request="event.detail.ctx.dialogOpening = ryokanModal.opening('ep-detail-modal')"
+                hx-on::after:request="if (event.detail.ctx.response.status < 400 && event.detail.ctx.dialogOpening === ryokanModal.opening('ep-detail-modal')) ryokanModal.close('ep-detail-modal')">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:4px"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2"/></svg>
                 Delete file
             </button>

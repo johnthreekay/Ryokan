@@ -216,7 +216,6 @@ function refreshAndScanSeries(btn) {
         sticky: true,
         busy: true,
     });
-    const leaving = watchPageLeaving();
     fetch('/api/library/refresh', {
         method: 'POST',
         headers: {'Content-Type': 'application/x-www-form-urlencoded'},
@@ -245,18 +244,11 @@ function refreshAndScanSeries(btn) {
         }
     })
     .catch(err => {
-        // A reload in the middle ends the request, and with it the
-        // refresh: nothing failed, and nothing is left to report.
-        if (leaving.left) {
-            toast.dismiss();
-            return;
-        }
         setBusyButton(btn, false);
         toast.finalize({
             kind: 'error',
             title: 'Refresh failed',
             body: err && err.message ? err.message : 'The request did not complete.',
         });
-    })
-    .finally(leaving.done);
+    });
 }

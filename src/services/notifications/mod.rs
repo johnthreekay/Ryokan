@@ -630,12 +630,37 @@ pub async fn emit_indexer_down(state: &crate::AppState, indexer_id: i64, reason:
     );
 }
 
+/// How long after a start a download client that does not answer goes
+/// unreported, in seconds, measured against `AppState.start_time`.
+/// Ryokan and its client usually start together (`docker compose up`, a
+/// host coming back), and the client's web UI is rarely listening in
+/// Ryokan's first seconds, least of all behind a VPN container: every
+/// start of the stack sent "Download client unreachable" for a client
+/// that was fine a moment later. A client that is still down when this
+/// is over is reported by whichever sender asks next: the startup probe
+/// asks again right then, and post-processing at its next pass.
+pub const DC_UNREACHABLE_STARTUP_GRACE_SECS: i64 = 90;
+
+/// What is left of [`DC_UNREACHABLE_STARTUP_GRACE_SECS`], or `None`
+/// once it is over.
+pub fn dc_unreachable_grace_left(state: &crate::AppState) -> Option<std::time::Duration> {
+    let uptime = (crate::services::datetime::now() - state.start_time).whole_seconds();
+    // A clock set back since the start reads as a negative uptime,
+    // which says nothing: that is no grace, or it would last until the
+    // clock had caught up.
+    (0..DC_UNREACHABLE_STARTUP_GRACE_SECS)
+        .contains(&uptime)
+        .then(|| {
+            std::time::Duration::from_secs((DC_UNREACHABLE_STARTUP_GRACE_SECS - uptime) as u64)
+        })
+}
+
 /// Convenience: dispatch a `DownloadClientUnreachable` event with
-/// per-id dedup (1h cooldown per `download_client_id`). Fired from the
-/// Settings → Connections status-probe handler when `client.test()`
-/// returns Err. The probe fires on Settings → Connections page load
-/// and on the auto-refresh cadence, so dedup is the difference
-/// between one ping and a stream of identical alerts.
+/// per-id dedup (1h cooldown per `download_client_id`), and never in
+/// the first [`DC_UNREACHABLE_STARTUP_GRACE_SECS`] after a start. Every
+/// sender goes through here (`src/services/download_client/AGENTS.md`
+/// lists them), so the grace holds for all of them. A failure inside
+/// the grace leaves no dedup stamp: the next one after it is sent.
 ///
 /// `client_kind` is the wire kind discriminator ("qbittorrent",
 /// "deluge", etc.) resolved from the row, so the event payload can be
@@ -647,6 +672,9 @@ pub async fn emit_download_client_unreachable(
     client_kind: &str,
     reason: &str,
 ) {
+    if dc_unreachable_grace_left(state).is_some() {
+        return;
+    }
     let providers = state.notification_providers.read().await.clone();
     if providers.is_empty() {
         return;

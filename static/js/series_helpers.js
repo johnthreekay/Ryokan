@@ -73,26 +73,6 @@ async function readAnswer(resp, fallback) {
     return data || {};
 }
 
-// Whether the document is on its way out (a reload, a full navigation)
-// while a request is open: `left` turns true, and `done()` ends the
-// watch. The browser fails every open request on the way out, and a
-// search's `.catch` then turned its progress toast into "Auto search
-// failed / Failed to fetch", which the next page restored as a sticky
-// error for a search that carried on and grabbed. Left alone, a
-// progress toast is restored by its id and follows the job to its end
-// (the library's Refresh all does the same, index.js).
-function watchPageLeaving() {
-    const watch = { left: false };
-    const mark = function () { watch.left = true; };
-    window.addEventListener('beforeunload', mark, { once: true });
-    window.addEventListener('pagehide', mark, { once: true });
-    watch.done = function () {
-        window.removeEventListener('beforeunload', mark);
-        window.removeEventListener('pagehide', mark);
-    };
-    return watch;
-}
-
 // Title-language switching is handled entirely by CSS via the
 // `html[data-title-language]` attribute set by the inline head script
 // in base.html. No DOM walking here — doing it post-parse caused a

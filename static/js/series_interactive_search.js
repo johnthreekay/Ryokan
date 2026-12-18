@@ -31,7 +31,6 @@ function searchBatchReleases(btn) {
         body: SD.titleEnglish || SD.titleRomaji || '',
     });
     const page = seriesPage();
-    const leaving = watchPageLeaving();
     fetch(`/api/series/${SD.id}/search-batch?progress_id=${encodeURIComponent(pid)}`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'}
@@ -53,15 +52,13 @@ function searchBatchReleases(btn) {
         }
     })
     .catch(err => {
-        if (leaving.left) return;
         setBusyButton(btn, false);
         toast.finalize({
             kind: 'error',
             title: 'Batch search failed',
             body: err && err.message ? err.message : 'Unknown error',
         });
-    })
-    .finally(leaving.done);
+    });
 }
 
 function openInteractiveSearch(epNum, btn) {
@@ -168,7 +165,10 @@ function grabInteractiveResult(epNum, btn) {
                 updateEpisodeRow(epNum, 'grabbed', result.group);
                 ensureDlPollRunning();
                 refreshEpisodeRows({ force: true });
-                window.ryokanModal.close('isearch-modal');
+                // The picker's answer can come after it was closed:
+                // the search dialog is closed only while it still
+                // shows the search this release was picked from.
+                if (btn.isConnected) window.ryokanModal.close('isearch-modal');
             },
         });
         return;
@@ -286,7 +286,7 @@ function grabInteractiveBatchResult(btn) {
                 if (seriesPage() !== page) return;
                 ensureDlPollRunning();
                 refreshEpisodeRows({ force: true });
-                window.ryokanModal.close('isearch-modal');
+                if (btn.isConnected) window.ryokanModal.close('isearch-modal');
             },
         });
         return;

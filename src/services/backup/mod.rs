@@ -388,9 +388,9 @@ pub fn is_running() -> bool {
 }
 
 /// Write a backup of the live database to `out` (the final `.tar.gz`
-/// path; the parent is created). The archive is assembled at
-/// `<out>.partial` and renamed into place, so a reader never sees a
-/// half-written file.
+/// path; the parent is created as the backup starts). The archive is
+/// assembled at `<out>.partial` and renamed into place, so a reader
+/// never sees a half-written file.
 ///
 /// **The backup runs in a task of its own and to its end**, whatever
 /// becomes of the caller. A request that is dropped (the page left, a
@@ -410,6 +410,63 @@ pub async fn create_backup(
     tokio::spawn(async move { create_backup_now(&db, &paths, opts, &out).await })
         .await
         .map_err(|e| BackupError::Other(format!("the backup task ended early: {e}")))?
+}
+
+/// A folder under the backup work dir, removed with everything in it
+/// when this is dropped.
+pub struct WorkDirGuard(PathBuf);
+
+impl Drop for WorkDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A backup made to be sent to a browser: the archive, in a folder of
+/// its own under the work dir, which goes when this is dropped.
+pub struct DownloadArchive {
+    pub path: PathBuf,
+    pub manifest: BackupManifest,
+    pub dir: WorkDirGuard,
+}
+
+/// Write a backup for a download, as `file_name` in a folder of its own
+/// under the work dir. Whoever holds the answer holds the folder.
+///
+/// **The folder is the backup task's until there is an answer to hand
+/// over.** A download's request can go away at any point (the tab
+/// closed, a proxy's timeout: nothing reaches the browser until the
+/// archive is whole), and the backup runs to its end regardless. With
+/// the folder's removal in the request, a request dropped while the
+/// snapshot was being taken removed the folder, or found it not made
+/// yet, and the backup then wrote the finished archive, database and
+/// encryption key, into a folder nothing would remove before the next
+/// start. Here the guard is made in the task: an answer nobody is
+/// waiting for is dropped with it when the task ends, after the last
+/// write, and so is the folder of a backup that failed halfway.
+pub async fn create_download(
+    db: &SqlitePool,
+    paths: &BackupPaths,
+    opts: BackupOptions,
+    file_name: &str,
+) -> Result<DownloadArchive, BackupError> {
+    let folder = paths
+        .data_dir
+        .join(BACKUP_WORK_DIR_NAME)
+        .join(format!("download-{}", random_id()));
+    let path = folder.join(file_name);
+    let (db, paths) = (db.clone(), paths.clone());
+    tokio::spawn(async move {
+        let dir = WorkDirGuard(folder);
+        let manifest = create_backup_now(&db, &paths, opts, &path).await?;
+        Ok(DownloadArchive {
+            path,
+            manifest,
+            dir,
+        })
+    })
+    .await
+    .map_err(|e| BackupError::Other(format!("the backup task ended early: {e}")))?
 }
 
 async fn create_backup_now(
@@ -437,6 +494,19 @@ async fn create_backup_now(
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| paths.data_dir.clone());
+    // Made here and nowhere later. The writer used to make it as it
+    // began the archive, minutes into a large backup: a folder its
+    // owner had removed meanwhile (an abandoned download's) came back
+    // with the archive in it.
+    fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+
+    // With the lock held nothing else is writing an archive, so a
+    // `.partial` in the folder this one goes to is what a backup cut by
+    // a stop left behind. Before the space is measured: a leftover is
+    // near full size, and on a tight disk it was the reason every later
+    // backup was refused for want of room.
+    remove_stale_partials(&out_dir);
+
     for (dir, needed) in [(&paths.data_dir, work_needed), (&out_dir, out_needed)] {
         if let Some(free) = free_bytes(dir)
             && free < needed
@@ -444,11 +514,6 @@ async fn create_backup_now(
             return Err(BackupError::NoSpace { needed, free });
         }
     }
-
-    // With the lock held nothing else is writing an archive, so a
-    // `.partial` in the folder this one goes to is what a backup cut by
-    // a stop left behind.
-    remove_stale_partials(&out_dir);
 
     let work = paths.data_dir.join(BACKUP_WORK_DIR_NAME).join(random_id());
     fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
@@ -641,9 +706,6 @@ fn write_archive(
     key_file: Option<&Path>,
     artwork_dir: Option<&Path>,
 ) -> Result<(), String> {
-    if let Some(parent) = out.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
     let mut partial = out.as_os_str().to_os_string();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
@@ -1336,6 +1398,20 @@ pub fn apply_pending_restore(paths: &BackupPaths) -> Result<Option<RestoreApplie
         artwork_replaced,
         warnings,
     }))
+}
+
+/// On the way out of a stop: remove what is in the backup work dir. A
+/// backup cut by the stop leaves its snapshot there, and a download cut
+/// while it was being built or sent leaves its archive, database and
+/// encryption key, with nothing to use either until the next start
+/// clears them ([`sweep_work_dirs`]), which for a container that is
+/// stopped and kept can be a long time. Called as the last thing before
+/// the process exits, so nothing that was writing there goes on to
+/// write more. The restore's staging dir is left to the next start: an
+/// upload being staged may be a moment from being renamed into place,
+/// and half of it removed would be staged as it stood.
+pub fn clear_backup_work_dir(paths: &BackupPaths) {
+    let _ = fs::remove_dir_all(paths.data_dir.join(BACKUP_WORK_DIR_NAME));
 }
 
 /// Remove whatever a crash left in the two work dirs. Their contents

@@ -1270,6 +1270,15 @@ function submitExternalAccountPaste(provider) {
     err.hidden = true;
     btn.disabled = true;
     btn.textContent = 'Linking…';
+    // The dialog as it is open now. The provider is asked before the
+    // answer comes, and by then the dialog may have been closed, opened
+    // for a new attempt, or left with its page. A failure is written
+    // into the dialog only while it is still this opening, and a
+    // success loads the page again only when that is still this page
+    // with no newer attempt open on it. Otherwise a toast says it.
+    const opening = window.ryokanModal.opening(dialog);
+    const shown = () => !!opening && window.ryokanModal.opening(dialog) === opening;
+    const account = provider === 'anilist' ? 'AniList' : 'MyAnimeList';
     const body = provider === 'anilist'
         ? { access_token: value, state: stateValue }
         : { code: value, state: stateValue };
@@ -1287,12 +1296,21 @@ function submitExternalAccountPaste(provider) {
         }
     })
     .then(() => {
+        if (!dialog.isConnected || (window.ryokanModal.isOpen(dialog) && !shown())) {
+            window.ryokanToast({ kind: 'success', category: 'external_sync', title: account + ' account linked' });
+            return;
+        }
         // Reload so the server-rendered card reflects the new link.
         window.ryokanModal.close(dialog);
         window.location.reload();
     })
     .catch((e) => {
-        fail(e && e.message ? e.message : 'Link failed');
+        const why = e && e.message ? e.message : 'Link failed';
+        if (!shown()) {
+            window.ryokanToast({ kind: 'error', category: 'external_sync', title: account + ' account not linked', body: why });
+            return;
+        }
+        fail(why);
         btn.disabled = false;
         btn.textContent = 'Link';
     });

@@ -410,7 +410,9 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
                 // one episode when one was picked, else the wanted set.
                 wantedEpisodes: isearch.pickEpisodes.length ? isearch.pickEpisodes : isearch.episodes,
                 onConfirm: function () {
-                    closeWantedInteractive();
+                    // The picker's answer can come after it was closed,
+                    // and the dialog may show another series by then.
+                    if (btn.isConnected) closeWantedInteractive();
                     refreshWantedList();
                 },
             });

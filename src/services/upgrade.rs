@@ -413,10 +413,59 @@ pub(crate) async fn downloading_for_another_series(
         .is_ok_and(|row| row.is_some())
 }
 
+/// What [`run_once`] answers while another search holds the lock.
+const ALREADY_RUNNING: &str = "Upgrade search is already running";
+
+/// The daily search with its task row, as `main.rs`'s loop runs it.
+///
+/// It stands aside for a search that is already going (a Run now), and
+/// touches the row only for a search of its own. It used to mark the
+/// task started without asking, be refused the lock, and write `error`,
+/// "Upgrade search is already running", over the row of the search
+/// still in progress, with an error in the log for a search that was
+/// fine. The Run now handler has asked first since it did the same to
+/// this one.
+pub async fn run_scheduled(state: &AppState) {
+    use crate::models::scheduled_tasks;
+    if is_running() {
+        return;
+    }
+    let _ = scheduled_tasks::mark_started(
+        &state.db,
+        "upgrade_search",
+        "Searching for quality upgrades",
+    )
+    .await;
+    let (status, detail, logged) = match tokio::time::timeout(
+        std::time::Duration::from_secs(30 * 60),
+        run_once(state),
+    )
+    .await
+    {
+        Ok(Ok(summary)) => (summary.status, summary.detail, None),
+        // A Run now took the lock between the question above and the
+        // search: the row is that run's to finish.
+        Ok(Err(err)) if err == ALREADY_RUNNING => return,
+        Ok(Err(err)) => ("error", err.clone(), Some(("Upgrade search failed", err))),
+        Err(_) => (
+            "error",
+            "Timed out after 30 minutes".to_string(),
+            Some((
+                "Upgrade search timed out",
+                "Exceeded 30-minute limit".to_string(),
+            )),
+        ),
+    };
+    let _ = scheduled_tasks::mark_finished(&state.db, "upgrade_search", status, &detail).await;
+    if let Some((title, detail)) = logged {
+        logger::error(&state.db, LogCategory::System, title, &detail).await;
+    }
+}
+
 pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     let _guard = UPGRADE_LOCK
         .try_lock()
-        .map_err(|_| "Upgrade search is already running".to_string())?;
+        .map_err(|_| ALREADY_RUNNING.to_string())?;
 
     let cfg = config::get_config(&state.db)
         .await
@@ -1337,6 +1386,56 @@ mod tests {
                 "Scheduled upgrade search".to_string()
             )
         );
+    }
+
+    /// The other direction: the daily search coming due while a Run
+    /// now is going. It marked the task started, was refused the lock,
+    /// and wrote `error` over the running search's row.
+    #[tokio::test]
+    async fn the_daily_search_leaves_a_running_search_s_row_alone() {
+        use crate::models::scheduled_tasks;
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let db = in_memory_pool().await;
+        scheduled_tasks::touch_definition(&db, "upgrade_search", "Upgrade search", "Daily", true)
+            .await
+            .unwrap();
+        scheduled_tasks::mark_started(&db, "upgrade_search", "Manual upgrade search started")
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        let row = || async {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT last_status, last_detail FROM scheduled_task_runs WHERE task_key = 'upgrade_search'",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        };
+        {
+            // The search that is running.
+            let _held = UPGRADE_LOCK.lock().await;
+            run_scheduled(&state).await;
+            assert_eq!(
+                row().await,
+                (
+                    "running".to_string(),
+                    "Manual upgrade search started".to_string()
+                ),
+                "the row still describes the search that is running"
+            );
+            let errors: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM logs WHERE lower(level) = 'error'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(errors, 0, "no failure is logged for a search that is fine");
+        }
+
+        // With nothing else running the daily search is its own run,
+        // and finishes its row.
+        run_scheduled(&state).await;
+        let (status, _) = row().await;
+        assert_ne!(status, "running", "its own run is marked finished");
     }
 
     #[tokio::test]

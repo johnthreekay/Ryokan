@@ -212,8 +212,17 @@ test('a_closed_interactive_search_does_not_fill_the_next_dialog', async ({ app, 
   await page.goto(`/series/${seriesId}`);
   await page.waitForLoadState('networkidle');
 
+  // Closing the dialog is what ends its search. A new search would
+  // replace it as well, so that the closed one is ended is read off the
+  // request itself, before another is started.
+  const ended = page.waitForEvent('requestfailed', {
+    predicate: (request) => request.url().includes('/interactive-search/1'),
+    timeout: 3000,
+  });
   await row(page, 1).locator('.btn-episode-isearch').click();
+  await expect(page.locator('#isearch-body .isearch-loading')).toBeVisible();
   await page.keyboard.press('Escape');
+  await ended;
   await page.locator('#btn-toolbar-isearch').click();
   await expect(page.locator('#isearch-title')).toHaveText('Interactive Batch Search');
   await page.waitForTimeout(1200);

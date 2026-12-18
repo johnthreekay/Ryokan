@@ -278,19 +278,12 @@ function reportAndReload(btn, toast) {
 function runRssSync(btn) {
     btn.disabled = true;
     window.ryokanToast({kind: 'info', title: 'RSS sync running', body: 'Checking the feed for new episodes.'});
-    // AbortController + pagehide/beforeunload listeners so a user who
-    // tabs out mid-sync doesn't see a misleading "RSS sync failed:
-    // NetworkError" toast (and have it persisted to /api/logs/client).
-    // The server-side work continues regardless thanks to the
-    // detached_task spawn-detach in api_rss_sync.
-    const controller = new AbortController();
-    const onLeaving = () => controller.abort();
-    window.addEventListener('beforeunload', onLeaving, { once: true });
-    window.addEventListener('pagehide', onLeaving, { once: true });
+    // A page load in the middle ends this request without a word here
+    // (base.js keeps a request the page left from reading as failed);
+    // the sync itself runs on, detached, in `api_rss_sync`.
     fetch('/api/rss/sync', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        signal: controller.signal,
     })
         .then(async r => {
             const data = await r.json();
@@ -302,7 +295,6 @@ function runRssSync(btn) {
             }), 600);
         })
         .catch(err => {
-            if (controller.signal.aborted) return;
             window.ryokanToast({
                 kind: 'error',
                 title: 'RSS sync failed',
@@ -310,11 +302,6 @@ function runRssSync(btn) {
             });
         })
         .finally(() => {
-            // Listeners self-remove on first fire via {once: true}; if
-            // the fetch settled normally without navigation, they
-            // stay registered until the next pagehide / beforeunload
-            // fires (one-shot, no leak). The btn re-enable is the
-            // only thing this needs to do.
             btn.disabled = false;
         });
 }
@@ -350,16 +337,10 @@ function forceRunTask(btn, taskKey) {
     }
     btn.disabled = true;
     btn.textContent = 'Running...';
-    // AbortController + pagehide/beforeunload listeners so tab-out
-    // doesn't surface a misleading "Task error: NetworkError" toast.
-    // Server-side work continues thanks to the `detached_task`
-    // spawn-detach in each handler — the in-flight fetch being
-    // cancelled is just the browser unwinding its connection.
-    const controller = new AbortController();
-    const onLeaving = () => controller.abort();
-    window.addEventListener('beforeunload', onLeaving, { once: true });
-    window.addEventListener('pagehide', onLeaving, { once: true });
-    fetch(url, { method: 'POST', signal: controller.signal })
+    // A page load in the middle ends this request without a word here
+    // (base.js); each handler runs its task detached, so the work
+    // carries on.
+    fetch(url, { method: 'POST' })
         .then(r => r.json().then(data => ({ ok: r.ok, data })).catch(() => ({ ok: r.ok, data: null })))
         .then(({ ok, data }) => {
             // A 200 with `ok: false` (task skipped as already running,
@@ -386,7 +367,6 @@ function forceRunTask(btn, taskKey) {
             }
         })
         .catch(err => {
-            if (controller.signal.aborted) return;
             window.ryokanToast({
                 kind: 'error',
                 title: 'Task error',
@@ -394,8 +374,6 @@ function forceRunTask(btn, taskKey) {
             });
         })
         .finally(() => {
-            // Listeners self-remove on first fire via {once: true};
-            // see runRssSync for the rationale.
             btn.disabled = false;
             btn.textContent = 'Run now';
         });
@@ -409,15 +387,10 @@ function forceRunTask(btn, taskKey) {
 //
 // The long-running actions (metadata rebuild, library classify, …) run
 // detached on the server via `tokio::spawn`, so their server-side work
-// continues even if the client navigates away. The browser, however,
-// still aborts its own in-flight fetch on navigation, which used to
-// fire a misleading "Rebuild failed / NetworkError" toast that then
-// got persisted back to the server logs via `/api/logs/client`.
-//
-// Wire up an AbortController to the fetch and trip it on
-// `beforeunload` / `pagehide`: when the catch fires, `signal.aborted`
-// tells us the abort was ours (navigation) vs. a real network/server
-// failure, and we skip the toast on the navigation case.
+// continues even if the client navigates away. The browser ends the
+// request on the way out, which base.js keeps from reading as a
+// failure; the `.catch` below is for a request that really had no
+// answer.
 function runDebugAction(btn, opts) {
     // The button says it is running, as a Scheduled Tasks row's Run
     // now does, and gets its word back when the job ends.
@@ -429,17 +402,9 @@ function runDebugAction(btn, opts) {
         title: opts.startTitle,
         body: opts.startBody || '',
     });
-    const controller = new AbortController();
-    const onLeaving = () => controller.abort();
-    // `pagehide` is the reliable signal across browsers — `beforeunload`
-    // is deliberately skipped by some (iOS Safari) and blocked by BFCache.
-    // Register both; whichever fires first wins.
-    window.addEventListener('beforeunload', onLeaving, { once: true });
-    window.addEventListener('pagehide', onLeaving, { once: true });
     fetch(opts.url, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        signal: controller.signal,
     })
     .then(async r => {
         const data = await r.json();
@@ -455,12 +420,6 @@ function runDebugAction(btn, opts) {
         });
     })
     .catch(err => {
-        if (controller.signal.aborted) {
-            // Browser cancelled our own fetch because the user is
-            // navigating away. The server-side work continues
-            // detached; don't show a misleading failure toast.
-            return;
-        }
         window.ryokanToast({
             kind: 'error',
             title: opts.failureTitle,
@@ -468,8 +427,6 @@ function runDebugAction(btn, opts) {
         });
     })
     .finally(() => {
-        window.removeEventListener('beforeunload', onLeaving);
-        window.removeEventListener('pagehide', onLeaving);
         btn.disabled = false;
         btn.textContent = word;
     });
@@ -758,7 +715,8 @@ var bindBackupTab = function () {
                 return;
             }
             if (!button.isConnected) {
-                window.ryokanToast({ kind: 'success', category: 'system', title: 'Restore staged', body: 'Restart Ryokan to apply it.', sticky: true });
+                const said = ['Restart Ryokan to apply it.'].concat((data.warnings || []).map(String));
+                window.ryokanToast({ kind: 'success', category: 'system', title: 'Restore staged', body: said.join(' '), sticky: true });
                 return;
             }
             const strong = document.createElement('strong');
@@ -778,7 +736,12 @@ var bindBackupTab = function () {
                 if (button.isConnected) window.location.href = '/system?tab=backup';
             }, 1500);
         } catch (e) {
-            out.textContent = 'Upload failed: ' + (e && e.message ? e.message : e);
+            const why = String(e && e.message ? e.message : e);
+            if (!button.isConnected) {
+                window.ryokanToast({ kind: 'error', category: 'system', title: 'Restore upload failed', body: why });
+                return;
+            }
+            out.textContent = 'Upload failed: ' + why;
             button.disabled = false;
         }
     });

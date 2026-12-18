@@ -86,3 +86,65 @@ test('a_restore_staged_elsewhere_stays_there', async ({ page }) => {
   await page.locator('#restore-upload').click();
   await typeElsewhereWhile(page, held, 'Restart Ryokan to apply it');
 });
+
+// The third way an upload can end: with no answer at all (the connection
+// dropped, a proxy cut a large body). On its own page that is written
+// under the button; with the page left there is nowhere to write it,
+// and nothing said the restore had not been staged.
+test('a_restore_upload_that_fails_elsewhere_says_so', async ({ page }) => {
+  const held = gate();
+  await page.route('**/api/restore/upload', async (route) => {
+    await held.opened;
+    await route.abort('connectionreset');
+  });
+  await page.goto('/system?tab=backup');
+  await page.locator('#restore-file').setInputFiles({
+    name: 'backup.tar.gz',
+    mimeType: 'application/gzip',
+    buffer: Buffer.from('not read by the test'),
+  });
+  await page.locator('#restore-upload').click();
+  await clickSidebarLink(page, '/settings', '/settings');
+  await expect(page.locator('[name="rss_interval_minutes"]')).toBeVisible();
+  held.open();
+  await expect(page.locator('#ryokan-toast-stack'), 'the failed upload is reported').toContainText(
+    'Restore upload failed',
+    { timeout: 3000 },
+  );
+});
+
+// On the page that asked it is still written under the button, which
+// is given back for another try.
+test('a_restore_upload_that_fails_on_its_page_says_so_there', async ({ page }) => {
+  await page.route('**/api/restore/upload', (route) => route.abort('connectionreset'));
+  await page.goto('/system?tab=backup');
+  await page.locator('#restore-file').setInputFiles({
+    name: 'backup.tar.gz',
+    mimeType: 'application/gzip',
+    buffer: Buffer.from('not read by the test'),
+  });
+  await page.locator('#restore-upload').click();
+  await expect(page.locator('#restore-result')).toContainText('Upload failed');
+  await expect(page.locator('#restore-upload')).toBeEnabled();
+  await expect(page.locator('#ryokan-toast-stack')).not.toContainText('Restore upload failed');
+});
+
+// What a restore staged from elsewhere warns of is in its toast: the
+// page's own line, which lists it, is not there to be read.
+test('a_restore_staged_elsewhere_keeps_its_warnings', async ({ page }) => {
+  const held = await hold(page, '**/api/restore/upload', {
+    ok: true,
+    backup_time: 'now',
+    version: '1.0.0',
+    pre_restore_backup: 'before.tar.gz',
+    warnings: ['This is a sanitized backup.'],
+  });
+  await page.goto('/system?tab=backup');
+  await page.locator('#restore-file').setInputFiles({
+    name: 'backup.tar.gz',
+    mimeType: 'application/gzip',
+    buffer: Buffer.from('not read by the test'),
+  });
+  await page.locator('#restore-upload').click();
+  await typeElsewhereWhile(page, held, 'This is a sanitized backup.');
+});
