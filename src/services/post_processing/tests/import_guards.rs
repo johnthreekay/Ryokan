@@ -446,6 +446,94 @@ async fn a_pack_that_waits_does_not_run_auto_expand() {
     assert_eq!(ran, 0, "the retry ran for a pack that could not import");
 }
 
+async fn count_logs(fx: &ImportFixture, like: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM logs WHERE message LIKE ?")
+        .bind(like)
+        .fetch_one(&fx.db)
+        .await
+        .unwrap()
+}
+
+/// A pack whose every file is left where it is (a later season's tags,
+/// grabbed for a series that can only be a first season) waits from the
+/// end of the import, past the retry. No sibling was found, so no route
+/// said the retry had run, and it ran again on every pass for as long
+/// as the grab waited: a provider request, a rewrite of the grab's
+/// list and two log rows a minute.
+#[tokio::test]
+async fn a_pack_left_whole_does_not_run_auto_expand_on_every_pass() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "[Judas] Show Title - S02E01.mkv",
+        "[Judas] Show Title - S02E02.mkv",
+    ];
+    let fx = seed_import_fixture(
+        "leftwhole",
+        "[Judas] Show Title (Season 2)",
+        &[1, 2],
+        true,
+        &files,
+    )
+    .await;
+    sqlx::query("UPDATE series SET cumulative_offset_known = 1 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_sources(&fx, &files);
+    cache_detail(&fx, 12).await;
+
+    for _ in 0..3 {
+        post_processing::run_once(&fx.state).await;
+    }
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "pending", "it waits");
+    assert_eq!(landed(&fx), Vec::<String>::new());
+    assert_eq!(
+        count_logs(&fx, "Auto-expand: finished batch%").await,
+        1,
+        "the retry runs once for a grab that waits, not once a pass"
+    );
+    assert_eq!(
+        count_logs(&fx, "Skipping '%later season%").await,
+        2,
+        "each file is named once"
+    );
+}
+
+/// Two more ways into the same wait, each of which wrote a row for
+/// every file on every pass: a series folder that cannot be made, and
+/// a pack of nothing but extras.
+#[tokio::test]
+async fn a_pack_that_waits_names_each_file_once() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[G] Show Title - 01.mkv", "[G] Show Title - 02.mkv"];
+    let fx = seed_import_fixture("nofolder", "[G] Show Title 01-02", &[1, 2], true, &files).await;
+    write_sources(&fx, &files);
+    cache_detail(&fx, 12).await;
+    // Something that is no folder sits where the series' folder goes.
+    std::fs::write(fx.media_root.path().join("Show Title"), b"not a folder").unwrap();
+
+    for _ in 0..3 {
+        post_processing::run_once(&fx.state).await;
+    }
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "pending", "it waits");
+    assert_eq!(count_logs(&fx, "Failed to load series context%").await, 2);
+    assert_eq!(count_logs(&fx, "Auto-expand: finished batch%").await, 1);
+
+    let extras = ["[G] Show Title - NCOP1.mkv", "[G] Show Title - NCED1.mkv"];
+    let fx = seed_import_fixture("allextras", "[G] Show Title Extras", &[1], true, &extras).await;
+    write_sources(&fx, &extras);
+
+    for _ in 0..3 {
+        post_processing::run_once(&fx.state).await;
+    }
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "pending", "it waits");
+    assert_eq!(count_logs(&fx, "Could not parse episode number%").await, 2);
+}
+
 // ── What an upgrade removes from the client ──────────────────────────
 
 /// A database from before the fix holds packs whose rows claim every
@@ -514,6 +602,46 @@ async fn an_upgrade_removes_the_download_it_replaced_whole() {
     assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
     assert_eq!(deleted, vec!["oldsingle".to_string()]);
     assert_eq!(grab_state(&fx, old).await, "replaced");
+}
+
+/// The old download had left its client and Ryokan had written that
+/// down. The upgrade still asked the client to delete its hash, with
+/// its data: whatever sat there under that hash by then (the same
+/// torrent, added again by hand under another category) went.
+#[tokio::test]
+async fn an_upgrade_does_not_ask_for_a_download_that_had_left_the_client() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[New] Show Title - 01 (1080p).mkv"];
+    let fx = seed_import_fixture(
+        "newoverold",
+        "[New] Show Title - 01 (1080p)",
+        &[1],
+        false,
+        &files,
+    )
+    .await;
+    write_sources(&fx, &files);
+    let old =
+        seed_imported_grab(&fx, "oldandgone", "[Old] Show Title - 01", &[1], "hardlink").await;
+    grabbed_torrents::stamp_client_removed(&fx.db, old)
+        .await
+        .unwrap();
+    write_library_episode(&fx, 1);
+
+    let deleted = run_recording_deletes(&fx, "newoverold", &files).await;
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    assert_eq!(library_bodies(&fx), vec!["video content"]);
+    assert_eq!(
+        deleted,
+        Vec::<String>::new(),
+        "a hash Ryokan had seen leave the client was deleted from it"
+    );
+    assert_eq!(
+        grab_state(&fx, old).await,
+        "replaced",
+        "the old grab is still the one this import replaced"
+    );
 }
 
 /// A pack whose import was partial still holds a file that is nowhere
@@ -601,6 +729,63 @@ async fn a_usenet_job_with_no_file_list_is_imported_from_its_folder() {
 
     assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
     assert_eq!(landed(&fx).len(), 1);
+}
+
+/// A SABnzbd job whose folder is the complete folder every job shares:
+/// the walk lists other jobs' videos too. They are strangers to the
+/// grab and were skipped, but when they read as a run past this series'
+/// last episode they were first counted as files the grab left behind,
+/// which made its import partial: the job was never removed from
+/// SABnzbd.
+#[tokio::test]
+async fn other_jobs_files_in_a_shared_usenet_folder_are_not_left_behind_by_the_grab() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let hash = "SABnzbd_nzo_shared";
+    let fx = seed_import_fixture(hash, "[G] Show Title - 01", &[1], false, &[]).await;
+    sqlx::query("UPDATE series SET episodes = 12 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    // This job's file, and four of another job's in the same folder.
+    write_sources(
+        &fx,
+        &[
+            "[G] Show Title - 01.mkv",
+            "[X] Long Runner - 20.mkv",
+            "[X] Long Runner - 21.mkv",
+            "[X] Long Runner - 22.mkv",
+            "[X] Long Runner - 23.mkv",
+        ],
+    );
+    let mut client = ScriptedClient::new(vec![seeding(hash, &fx.source_dir)]);
+    client.protocol = "usenet";
+    let client = Arc::new(client);
+    install_pool(
+        &fx.state,
+        vec![(1, client.clone() as Arc<dyn DownloadClient>, true)],
+    )
+    .await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(
+        landed(&fx),
+        vec!["Show Title - S01E01.mkv".to_string()],
+        "its own file landed, no stranger did"
+    );
+    assert_eq!(
+        grabbed_torrents::import_mode(&fx.db, fx.grab_id)
+            .await
+            .as_deref(),
+        Some("hardlink"),
+        "other jobs' files counted as files this grab left behind"
+    );
+    assert_eq!(
+        client.deleted(),
+        vec![hash.to_string()],
+        "a finished usenet job leaves the client after its import"
+    );
 }
 
 /// With post-processing off nothing is imported, but a finished
@@ -1022,22 +1207,33 @@ async fn an_automatic_pack_lands_only_the_episodes_it_improves() {
 
 /// The import tells the two kinds of grab apart by a mark the grab
 /// path leaves. Every path where Ryokan picks the release has to leave
-/// it, and no path where a person picks one may.
+/// it, and no path where a person picks one may. The mark is written
+/// with the row (`GrabAhead::automatic`), never stamped once the client
+/// has answered: a row whose process died in between came back as a
+/// release a person picked.
 #[test]
 fn every_automatic_grab_path_marks_its_grab() {
     let read = |rel: &str| {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     };
-    for automatic in [
-        "src/services/rss/mod.rs",
-        "src/services/upgrade.rs",
-        "src/handlers/webhook/autobrr.rs",
-        "src/handlers/library/search/auto_search.rs",
+    for (automatic, mark) in [
+        ("src/services/rss/mod.rs", "automatic: true,"),
+        ("src/services/upgrade.rs", "automatic: true,"),
+        ("src/handlers/webhook/autobrr.rs", "automatic: true,"),
+        (
+            "src/handlers/library/search/auto_search.rs",
+            "automatic: asked == nyaa::Asked::Automatically,",
+        ),
     ] {
+        let source = read(automatic);
         assert!(
-            read(automatic).contains("mark_automatic("),
-            "{automatic} grabs on its own and does not say so"
+            source.contains(mark),
+            "{automatic} grabs on its own and does not say so on the row it writes ahead"
+        );
+        assert!(
+            !source.contains("mark_automatic("),
+            "{automatic} stamps the mark after the client answered"
         );
     }
     for by_hand in [
@@ -1047,11 +1243,69 @@ fn every_automatic_grab_path_marks_its_grab() {
         "src/handlers/search.rs",
         "src/services/grab_commit.rs",
     ] {
+        let source = read(by_hand);
         assert!(
-            !read(by_hand).contains("mark_automatic("),
+            !source.contains("mark_automatic(") && !source.contains("automatic: true"),
             "{by_hand} records a release a person picked"
         );
     }
+}
+
+/// An automatic grab's row says so from the moment it is written. RSS
+/// sent a release for a missing episode and Ryokan stopped before the
+/// client's answer; the row the reconcile then imported read as a
+/// release a person picked, and replaced a file that had arrived and
+/// been pinned in the meantime.
+#[tokio::test]
+async fn an_automatic_grab_cut_off_before_the_clients_answer_keeps_a_pin() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let hash = "aaaabbbbccccddddeeeeffff1111222233334444";
+    let title = "[G] Show Title - 01 (BD 1080p)";
+    let files = ["[G] Show Title - 01 (BD 1080p).mkv"];
+    let fx = seed_import_fixture(hash, title, &[1], false, &files).await;
+    write_sources(&fx, &files);
+    sqlx::query("DELETE FROM grabbed_torrents")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let ahead = grabbed_torrents::AheadGrab::write(
+        &fx.db,
+        grabbed_torrents::GrabAhead {
+            hash,
+            torrent_name: title,
+            series_id: fx.series_id,
+            is_batch: false,
+            download_client_id: Some(1),
+            source_url: "magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff1111222233334444",
+            automatic: true,
+        },
+    )
+    .await;
+    let id = ahead.id().expect("a row written ahead");
+    // The process died here: neither `sent` nor `refused` ran.
+    drop(ahead);
+    assert!(grabbed_torrents::is_automatic(&fx.db, id).await);
+    let old = write_library_episode(&fx, 1);
+    crate::models::episode_tags::set_manual_override(
+        &fx.db,
+        fx.series_id,
+        1,
+        "web",
+        "720p",
+        false,
+        false,
+        "",
+    )
+    .await
+    .unwrap();
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(
+        std::fs::read_to_string(old).unwrap(),
+        OLD_BODY,
+        "the interrupted grab went past the pin"
+    );
 }
 
 // ── A long pass and what it read when it began ───────────────────────
@@ -1147,6 +1401,127 @@ async fn a_grab_cancelled_during_the_pass_is_not_imported() {
     assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
     assert_eq!(grab_state(&fx, cancelled).await, "removed");
     assert_eq!(landed(&fx).len(), 1, "only the first grab's file landed");
+}
+
+/// The same cancel, of the very grab whose file list the import is
+/// waiting for. The pass had read the row as pending a moment earlier
+/// and went on: the cancelled release replaced the file on disk, and
+/// the row stayed `removed`. The import asks again once the client has
+/// answered, under the gate a cancel takes for its write
+/// (`grabbed_torrents::begin_filing`).
+#[tokio::test]
+async fn a_grab_cancelled_while_its_own_file_list_is_read_is_not_imported() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[G] Show Title - 01v2.mkv"];
+    let title = "[G] Show Title - 01v2";
+    let fx = seed_import_fixture("incoming", title, &[1], false, &files).await;
+    write_sources(&fx, &files);
+    let old = write_library_episode(&fx, 1);
+    fx.seed_grab_tags(title, &[1]).await;
+    let mut client = ScriptedClient::new(vec![seeding("incoming", &fx.source_dir)])
+        .with_files("incoming", &files);
+    client.db = Some(fx.db.clone());
+    client.on_get_files = Some(format!(
+        "UPDATE grabbed_torrents SET state = 'removed' WHERE id = {}",
+        fx.grab_id
+    ));
+    install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(
+        std::fs::read_to_string(old).unwrap(),
+        OLD_BODY,
+        "the cancelled release replaced the file on disk"
+    );
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "removed");
+}
+
+/// With post-processing off a finished download is only marked done.
+/// One cancelled after the pass had read its grabs was written back to
+/// `imported`, and its episode shown as downloaded.
+#[tokio::test]
+async fn a_grab_cancelled_during_the_pass_is_not_marked_done_with_post_processing_off() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "[G] Show Title - 01";
+    let fx = seed_import_fixture("offcancelled", title, &[1], false, &[]).await;
+    sqlx::query("UPDATE config SET post_processing_enabled = 0 WHERE id = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    fx.seed_grab_tags(title, &[1]).await;
+    let mut client = ScriptedClient::new(vec![seeding("offcancelled", &fx.source_dir)]);
+    client.db = Some(fx.db.clone());
+    client.after_first_list = Some(format!(
+        "UPDATE grabbed_torrents SET state = 'removed' WHERE id = {}",
+        fx.grab_id
+    ));
+    install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "removed");
+    assert_eq!(fx.tag_states().await, vec![(1, "grabbed".to_string())]);
+}
+
+/// The other order: the import has begun placing the grab's files, so
+/// a person can no longer end it. Held here after the new file is in
+/// place and before the grab's row says so (at the old download's
+/// removal): the cancel is told the grab is being imported and changes
+/// nothing, and the import ends with the grab `imported`. Marked
+/// removed in that moment, the row stayed `removed` over a file that
+/// had replaced the old one.
+#[tokio::test]
+async fn a_grab_being_filed_cannot_be_ended() {
+    use grabbed_torrents::{Ended, Ending};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[New] Show Title - 01 (1080p).mkv"];
+    let fx = seed_import_fixture(
+        "beingfiled",
+        "[New] Show Title - 01 (1080p)",
+        &[1],
+        false,
+        &files,
+    )
+    .await;
+    write_sources(&fx, &files);
+    seed_imported_grab(&fx, "filedover", "[Old] Show Title - 01", &[1], "hardlink").await;
+    write_library_episode(&fx, 1);
+    let held = Held::default();
+    let client = ScriptedClient::new(vec![seeding("beingfiled", &fx.source_dir)])
+        .with_files("beingfiled", &files);
+    *client.hold_first_delete.lock().unwrap() = Some(held.clone());
+    install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
+
+    let state = fx.state.clone();
+    let import = tokio::spawn(async move { post_processing::run_once(&state).await });
+    held.asked.notified().await;
+    assert_eq!(
+        library_bodies(&fx),
+        vec!["video content"],
+        "the file is placed"
+    );
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "pending");
+    let cancel = grabbed_torrents::end_unless_filing(&fx.db, fx.grab_id, Ending::Removed)
+        .await
+        .unwrap();
+    let mark_failed = grabbed_torrents::end_unless_filing(&fx.db, fx.grab_id, Ending::Failed)
+        .await
+        .unwrap();
+    held.go.notify_one();
+    import.await.unwrap();
+
+    assert_eq!(cancel, Ended::BeingImported);
+    assert_eq!(mark_failed, Ended::BeingImported);
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    // Done with, the gate is free again, and the grab is nobody's to end.
+    assert_eq!(
+        grabbed_torrents::end_unless_filing(&fx.db, fx.grab_id, Ending::Removed)
+            .await
+            .unwrap(),
+        Ended::NotPending
+    );
 }
 
 // ── A client that is disabled for a while ────────────────────────────

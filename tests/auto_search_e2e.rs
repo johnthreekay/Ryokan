@@ -6274,6 +6274,7 @@ async fn a_series_search_leaves_an_episode_another_path_grabbed_meanwhile() {
                 is_batch: false,
                 download_client_id: Some(1),
                 source_url: "magnet:",
+                automatic: false,
             },
         )
         .await

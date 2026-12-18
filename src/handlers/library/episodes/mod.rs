@@ -570,7 +570,18 @@ pub async fn delete_episode_file(
                     else {
                         continue;
                     };
-                    let delete_result = client.delete(&grab.hash, true).await;
+                    // A download Ryokan saw leave its client is not
+                    // asked for again: what sits there under its hash
+                    // by now was added by someone else, and a delete by
+                    // hash would take it with its data.
+                    let left_client = grabbed_torrents::client_removed_at(&state.db, grab.id)
+                        .await
+                        .is_some();
+                    let delete_result = if left_client {
+                        Ok(())
+                    } else {
+                        client.delete(&grab.hash, true).await
+                    };
 
                     // Source-side cleanup for a usenet job. The client's
                     // own `delete(hash, true)` is unreliable for SAB (its
@@ -711,6 +722,7 @@ pub async fn delete_episode_file(
                     // showed the episode as still imported even
                     // though it was actually deleted on disk.
                     match delete_result {
+                        Ok(()) if left_client => {}
                         Ok(()) => {
                             qbit_removed.push(grab.torrent_name.clone());
                         }
@@ -1059,14 +1071,23 @@ pub async fn cancel_pending_episode(
     );
 
     let mut removed_count = 0;
+    let mut being_imported = false;
     let mut torrent_failures: Vec<String> = Vec::new();
     for grab in &pending {
         // The row first, and only while it is still `pending`: an
         // import that finished since the lookup has made it `imported`,
-        // and that download is no longer this handler's to delete.
-        match grabbed_torrents::mark_removed_if_pending(&state.db, grab.id).await {
-            Ok(true) => removed_count += 1,
-            Ok(false) => continue,
+        // and that download is no longer this handler's to delete. Nor
+        // is one the import is putting in place at this moment
+        // (`end_unless_filing`): marked removed under it, the release
+        // went on to replace the file on disk all the same.
+        use grabbed_torrents::{Ended, Ending};
+        match grabbed_torrents::end_unless_filing(&state.db, grab.id, Ending::Removed).await {
+            Ok(Ended::Yes) => removed_count += 1,
+            Ok(Ended::NotPending) => continue,
+            Ok(Ended::BeingImported) => {
+                being_imported = true;
+                continue;
+            }
             Err(e) => {
                 logger::warn(
                     &state.db,
@@ -1125,14 +1146,15 @@ pub async fn cancel_pending_episode(
     )
     .await;
 
-    (
-        axum::http::StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
-            "cancelled": removed_count,
-            "torrent_failures": torrent_failures,
-        })),
-    )
+    let mut body = serde_json::json!({
+        "ok": true,
+        "cancelled": removed_count,
+        "torrent_failures": torrent_failures,
+    });
+    if being_imported && removed_count == 0 {
+        body["note"] = serde_json::json!("The download has finished and is being imported.");
+    }
+    (axum::http::StatusCode::OK, Json(body))
 }
 
 /// Get grab history for a specific episode.
@@ -1314,11 +1336,21 @@ async fn fail_chosen_grab(
     let mut grab_ids = Vec::new();
     let mut fed: std::collections::BTreeSet<i64> = std::collections::BTreeSet::from([series_id]);
     for grab in &chosen {
-        if grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "")
+        // Not a grab the import is putting in place at this moment:
+        // failed under it, its file landed all the same.
+        use grabbed_torrents::{Ended, Ending};
+        match grabbed_torrents::end_unless_filing(&state.db, grab.id, Ending::Failed)
             .await
             .map_err(internal)?
         {
-            grab_ids.push(grab.id);
+            Ended::Yes => grab_ids.push(grab.id),
+            Ended::NotPending => {}
+            Ended::BeingImported => {
+                return Err((
+                    axum::http::StatusCode::CONFLICT,
+                    "That download has finished and is being imported.".to_string(),
+                ));
+            }
         }
         fed.insert(grab.series_id);
         fed.extend(

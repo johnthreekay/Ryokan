@@ -847,12 +847,65 @@ pub(crate) async fn do_file_op_reporting(
     src: &Path,
     dst: &Path,
 ) -> std::io::Result<Option<std::io::Error>> {
+    place_file(mode, src, dst, None).await
+}
+
+/// [`do_file_op_reporting`] for a destination in the library: the
+/// folders `dst` is missing are made only below `media_root`
+/// ([`create_dirs_below`]), never the root itself. An import files one
+/// download for minutes, and a share that dropped in the middle was
+/// made again on the local disk by the next file's own `create_dir_all`,
+/// with the rest of the pack landing in it.
+pub(crate) async fn do_file_op_below(
+    media_root: &Path,
+    mode: &str,
+    src: &Path,
+    dst: &Path,
+) -> std::io::Result<Option<std::io::Error>> {
+    place_file(mode, src, dst, Some(media_root.to_path_buf())).await
+}
+
+/// `create_dir_all(dir)` for a folder inside `root` that makes nothing
+/// at or above `root`: each missing folder below it is made on its own,
+/// so with the root gone the first one fails ("No such file or
+/// directory") where `create_dir_all` would have made the root too. A
+/// media root that is not there is a share that is not mounted
+/// ([`media_root_is_there`]), and what is made in its place is on the
+/// wrong disk. A `dir` that is not inside `root` is refused.
+pub(crate) fn create_dirs_below(root: &Path, dir: &Path) -> std::io::Result<()> {
+    let below = dir.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not inside {}", dir.display(), root.display()),
+        )
+    })?;
+    let mut at = root.to_path_buf();
+    for part in below.components() {
+        at.push(part);
+        match std::fs::create_dir(&at) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && at.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn place_file(
+    mode: &str,
+    src: &Path,
+    dst: &Path,
+    below: Option<PathBuf>,
+) -> std::io::Result<Option<std::io::Error>> {
     let mode = mode.to_string();
     let src = src.to_path_buf();
     let dst = dst.to_path_buf();
     tokio::task::spawn_blocking(move || -> std::io::Result<Option<std::io::Error>> {
         if let Some(p) = dst.parent() {
-            std::fs::create_dir_all(p)?;
+            match &below {
+                Some(root) => create_dirs_below(root, p)?,
+                None => std::fs::create_dir_all(p)?,
+            }
         }
         // A symlinked source is imported as the file it names, never as
         // the link itself: `hard_link` links the symlink's own inode and
@@ -1194,12 +1247,12 @@ async fn import_special_file(
     span: media::EpisodeSpan,
     taken: &mut HashSet<PathBuf>,
 ) -> Result<SpecialOutcome, String> {
-    let specials_dir = Path::new(&cfg.media_root)
-        .join(&ctx.folder_name)
-        .join(SPECIALS_FOLDER);
+    let media_root = PathBuf::from(&cfg.media_root);
+    let specials_dir = media_root.join(&ctx.folder_name).join(SPECIALS_FOLDER);
     {
         let dir = specials_dir.clone();
-        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&dir))
+        let root = media_root.clone();
+        tokio::task::spawn_blocking(move || create_dirs_below(&root, &dir))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("could not create {}: {e}", specials_dir.display()))?;
@@ -1265,7 +1318,7 @@ async fn import_special_file(
         .await;
         return Ok(SpecialOutcome::Occupied);
     }
-    do_file_op(&cfg.post_processing_mode, src, &dest)
+    do_file_op_below(&media_root, &cfg.post_processing_mode, src, &dest)
         .await
         .map_err(|e| e.to_string())?;
     taken.insert(dest.clone());
@@ -1734,7 +1787,7 @@ async fn load_series_import_ctx(
                     format!("the media root {} is not there", media_root.display()),
                 ));
             }
-            std::fs::create_dir_all(&season_dir)
+            create_dirs_below(&media_root, &season_dir)
         })
         .await
         .map_err(|e| format!("create season dir join: {}", e))?
@@ -1813,9 +1866,10 @@ pub(crate) enum ImportOutcome {
     Imported,
     /// `failed_specials` are the file names of the specials that could
     /// not be filed; they have no episode number to go by. `left` are
-    /// the names of files that read as episodes and are none of this
-    /// series' (another season's in the pack): nothing failed, and the
-    /// download folder has their only copy.
+    /// the names of the videos the pass put nowhere and did not count
+    /// as failed (another season's in the pack, a series whose folder
+    /// could not be made, a departed series' share): the download
+    /// folder has their only copy.
     PartiallyImported {
         failed_episodes: Vec<i32>,
         failed_specials: Vec<String>,
@@ -1831,6 +1885,10 @@ pub(crate) enum ImportOutcome {
     NotAnUpgrade {
         refused_episodes: Vec<i32>,
     },
+    /// The grab was ended (Cancel download, Mark failed) while the
+    /// import was still reading up on it. Nothing was placed, and the
+    /// row stays as the person who ended it left it.
+    Ended,
 }
 
 /// Phase 2: if the grab has routing rows in `grabbed_torrent_series`
@@ -1850,11 +1908,24 @@ async fn import_torrent(
     // re-fetched here as `default_download_client()`, which silently
     // routed `get_files` to the wrong client for any pinned grab.
     client: &std::sync::Arc<dyn DownloadClient>,
+    // The hold on the grab while its files are put in place
+    // (`grabbed_torrents::begin_filing`), taken here once everything
+    // the client and the providers are asked is answered, and kept by
+    // the caller until the outcome is on the row.
+    filing: &mut Option<grabbed_torrents::Filing>,
 ) -> Result<ImportOutcome, String> {
     let mut files = client
         .get_files(torrent_hash)
         .await
         .map_err(|e| format!("get torrent files: {}", e))?;
+    // The wanted videos whose fate this pass has decided as anything
+    // but "left where it is": landed, counted as failed, or not this
+    // import's to file at all (a sample, a lower version of a file that
+    // lands, an extra with no episode in its name, a stranger the grab
+    // does not claim). Every other wanted video of the download is a
+    // file left behind, by one rule after the loop, whatever kept it
+    // from being filed.
+    let mut settled: HashSet<usize> = HashSet::new();
 
     // The source base is the item's own save path as Ryokan sees it
     // (`run_once` maps it through the client row's Download path,
@@ -1992,6 +2063,7 @@ async fn import_torrent(
                 "import_torrent: leaving a sample out of the import"
             );
             files_for_readiness[file_idx].wanted = false;
+            settled.insert(file_idx);
         }
     }
 
@@ -2167,7 +2239,28 @@ async fn import_torrent(
     // request, tag writes and two log rows each time), and so the
     // import's own verdict, which knows the series' alternate titles,
     // is the one stamped.
-    if routes.is_empty() && grab.is_batch && grab.series_id > 0 {
+    //
+    // At most once an hour for a grab, for the same reason: a pack
+    // whose every file is left where it is (another season's tags)
+    // comes back to wait from the end of the import, past this point,
+    // and a retry that found no sibling writes no route to say it ran.
+    //
+    // Never for a pack that imports only what its routes name: its
+    // siblings were found once, and the series whose route is missing
+    // left the library. Looking again would add it back.
+    let routed_only = grabbed_torrents::imports_routed_files_only(&state.db, grab.id).await;
+    if routes.is_empty()
+        && grab.is_batch
+        && grab.series_id > 0
+        && !routed_only
+        && logger::first_in_window(
+            &format!(
+                "import-expand:{}:{}:{}",
+                grab.id, grab.hash, grab.grabbed_at
+            ),
+            std::time::Duration::from_secs(3600),
+        )
+    {
         match metadata_cache::get_by_series_id(&state.db, grab.series_id).await {
             Ok(Some(cached)) => {
                 // A file the client was told to skip (a partial pick
@@ -2280,13 +2373,16 @@ async fn import_torrent(
         }
     }
 
-    // A pack handed to a sibling series when the series it was grabbed
-    // for left the library (`hand_shared_grabs_to_siblings`): the files
-    // no route names were that series'. They used to fall back to "the
-    // grab's series" below, which is the sibling now, and landed in
-    // its folder as its own episodes, or failed the preflight for the
-    // whole pack. They are nobody's, and are left where they are.
-    if grabbed_torrents::imports_routed_files_only(&state.db, grab.id).await {
+    // A pack one of whose series left the library: handed to a sibling
+    // when the series it was grabbed for went
+    // (`hand_shared_grabs_to_siblings`), or kept by its own series when
+    // a sibling it also fed went (`route_only_packs_feeding`). The files
+    // no route names were the departed series'. They used to fall back
+    // to "the grab's series" below and landed in its folder as its own
+    // episodes, over the ones it had, or failed the preflight for the
+    // whole pack. They are nobody's, and are left where they are, which
+    // keeps the download in the client like any other file left behind.
+    if routed_only {
         video_files.retain(|(file_idx, _)| routes_by_file.contains_key(file_idx));
         if video_files.is_empty() {
             return Ok(ImportOutcome::NotReady);
@@ -2432,19 +2528,31 @@ async fn import_torrent(
     // those paths already log their own warning and aren't retryable
     // by re-running the file op.
     let mut failed_episodes: Vec<i32> = Vec::new();
-    // Files left where they are because they are another entry's
-    // episodes. A pack holding one is not imported whole: counted as
-    // such, the download was deleted with them in it (in move mode and
-    // for a usenet job at once, otherwise once it had seeded), and
-    // those seasons were nowhere else.
-    let mut left: Vec<String> = Vec::new();
     // Said once in a while for a file of a download that waits: one
-    // holding nothing but another season's comes back every tick.
+    // holding nothing but another season's, or nothing but extras, or
+    // whose series folder cannot be made, comes back every tick.
     let first_said = |file_idx: usize| {
         logger::first_in_window(
-            &format!("import-left:{}:{}:{}", grab.id, grab.grabbed_at, file_idx),
+            &format!(
+                "import-left:{}:{}:{}:{}",
+                grab.id, grab.hash, grab.grabbed_at, file_idx
+            ),
             std::time::Duration::from_secs(6 * 3600),
         )
+    };
+    // Whether a file the pass cannot place is the grab's own by the
+    // numbers its name gives (`grab_claims_episode`, the rule the
+    // episode path applies to a file it can place). One that is not is
+    // a stranger: another job's file in a usenet folder every job
+    // shares, which this grab did not leave behind.
+    let claims_by_name = |file_idx: usize, span: Option<media::EpisodeSpan>| {
+        let routed = routes_by_file.contains_key(&file_idx);
+        match span {
+            Some(span) => span
+                .episodes()
+                .any(|n| grab_claims_episode(grab.is_batch, routed, &grab.episode_numbers, n)),
+            None => grab.is_batch || routed || grab.episode_numbers.is_empty(),
+        }
     };
     // Whether Ryokan chose this release itself; such a grab replaces a
     // file on disk only as an upgrade over it. The episodes refused
@@ -2478,8 +2586,29 @@ async fn import_torrent(
         })
     };
 
+    // Everything the client and the providers are asked for this grab
+    // has been answered. From here on the pass changes the library, so
+    // the grab is claimed for it: a person can no longer end it
+    // (`grabbed_torrents::end_unless_filing`), and one that was ended
+    // while the file list was being read is not filed. It used to be:
+    // a cancel pressed in that moment marked the row removed, and the
+    // release still replaced the file on disk.
+    match grabbed_torrents::begin_filing(&state.db, grab.id).await {
+        Some(claim) => *filing = Some(claim),
+        None => return Ok(ImportOutcome::Ended),
+    }
+
+    // Set when the media root went away while the pass was filing.
+    let mut library_gone = false;
     for (file_idx, file) in &video_files {
         debug_assert!(!unsafe_video_indices.contains(file_idx));
+        // The library is looked for again before each file. A share
+        // that drops in the middle of a pack ends the pass here: what
+        // has landed stays landed, and the rest stays in the download.
+        if !media_root_is_there(&cfg.media_root).await {
+            library_gone = true;
+            break;
+        }
         // Route this file: prefer the routes table (Phase 2 batch
         // auto-expansion), fall back to `grab.series_id` for legacy
         // grabs and for any completed video file whose index wasn't
@@ -2508,13 +2637,23 @@ async fn import_torrent(
                 match load_series_import_ctx(state, cfg, target_series_id).await {
                     Ok(ctx) => entry.insert(ctx),
                     Err(e) => {
-                        logger::error(
-                            &state.db,
-                            LogCategory::PostProcess,
-                            &format!("Failed to load series context for id={}", target_series_id),
-                            &e,
-                        )
-                        .await;
+                        // Not settled, so the file counts as left
+                        // behind: a pack whose other series lands is
+                        // not imported whole while this one's folder
+                        // cannot be made. It used to count as nothing,
+                        // and the download was deleted with the file.
+                        if first_said(*file_idx) {
+                            logger::error(
+                                &state.db,
+                                LogCategory::PostProcess,
+                                &format!(
+                                    "Failed to load series context for id={}",
+                                    target_series_id
+                                ),
+                                &e,
+                            )
+                            .await;
+                        }
                         continue;
                     }
                 }
@@ -2624,14 +2763,24 @@ async fn import_torrent(
                 &format!("series={}", ctx.series.title),
             )
             .await;
+            settled.insert(*file_idx);
             continue;
         }
 
+        let lower_name = filename_only.to_lowercase();
+        let series_anchors = crate::services::grab_commit::series_anchors(&ctx.series);
+        let name_span = media::parse_file_path_for(&file.name, &series_anchors);
+
         // A file the preflight read as an episode and found to be no
         // episode of this series (another season's tag, a run past the
-        // series' end). Said here once, and not read again below.
+        // series' end). Said here once, and not read again below. It is
+        // left where it is, which keeps the download in the client,
+        // unless it is a stranger to the grab.
         if let Some(reason) = batch_episode_plan.skipped.get(file_idx) {
-            left.push(filename_only.to_string());
+            if !claims_by_name(*file_idx, name_span) {
+                settled.insert(*file_idx);
+                continue;
+            }
             if first_said(*file_idx) {
                 logger::warn(
                     &state.db,
@@ -2648,9 +2797,6 @@ async fn import_torrent(
         // set it aside for a batch; the single-file path reads the
         // name here. It goes to the Specials folder as `S00Exx`, with
         // no tag or history row, and never fails the grab.
-        let lower_name = filename_only.to_lowercase();
-        let series_anchors = crate::services::grab_commit::series_anchors(&ctx.series);
-        let name_span = media::parse_file_path_for(&file.name, &series_anchors);
         let is_special = batch_episode_plan.specials.contains(file_idx)
             || (!preflight_ran
                 && media::is_tv_format(&ctx.series.format)
@@ -2659,6 +2805,9 @@ async fn import_torrent(
                     || (media::path_names_specials(Path::new(&file.name))
                         && !name_is_an_extra(&file.name, &series_anchors))));
         if is_special {
+            // Whatever becomes of it below, it is not left unaccounted:
+            // filed, a stranger, or one of `specials_refused`.
+            settled.insert(*file_idx);
             // The ownership rule the episode path applies below
             // (`grab_claims_episode`): a batch, a routed file, or a
             // legacy grab with no episode list claims every file; a
@@ -2751,19 +2900,27 @@ async fn import_torrent(
                 && grab_list_numbering(&ctx.series)
                     != crate::services::grab_commit::ListNumbering::TitlesOwn;
             let Some(span) = parsed.or(fallback) else {
-                logger::warn(
-                    &state.db,
-                    LogCategory::PostProcess,
-                    &format!("Could not parse episode number from '{}'", filename_only),
-                    &format!("series={}", ctx.series.title),
-                )
-                .await;
+                // An extra: no file an import places, so none it left
+                // behind either.
+                settled.insert(*file_idx);
+                if first_said(*file_idx) {
+                    logger::warn(
+                        &state.db,
+                        LogCategory::PostProcess,
+                        &format!("Could not parse episode number from '{}'", filename_only),
+                        &format!("series={}", ctx.series.title),
+                    )
+                    .await;
+                }
                 continue;
             };
             // The preflight's season rule for a lone file: a later
             // season's tag is no episode of a first season.
             if ctx.first_season_only && span.season.is_some_and(|season| season > 1) {
-                left.push(filename_only.to_string());
+                if !claims_by_name(*file_idx, Some(span)) {
+                    settled.insert(*file_idx);
+                    continue;
+                }
                 if first_said(*file_idx) {
                     logger::warn(
                         &state.db,
@@ -2801,7 +2958,10 @@ async fn import_torrent(
                 Ok(resolved) => resolved,
                 // An earlier part's number (#303), or an episode 0.
                 Err(reason) => {
-                    left.push(filename_only.to_string());
+                    if !claims_by_name(*file_idx, Some(span)) {
+                        settled.insert(*file_idx);
+                        continue;
+                    }
                     if first_said(*file_idx) {
                         logger::warn(
                             &state.db,
@@ -2877,8 +3037,12 @@ async fn import_torrent(
                 "",
             )
             .await;
+            settled.insert(*file_idx);
             continue;
         }
+        // The grab's own episode: from here it lands, or it is one of
+        // `failed_episodes`.
+        settled.insert(*file_idx);
         // #303 — A list recorded before the split was stored names the
         // title's own number (`- 07` as `[7]`), and so does the `grabbed`
         // tag row the grab wrote. The file lands one slot lower (E06), so
@@ -3235,7 +3399,15 @@ async fn import_torrent(
         };
         let placed = match &already_there {
             Some(_) => Ok(None),
-            None => do_file_op_reporting(&cfg.post_processing_mode, &src, &landing).await,
+            None => {
+                do_file_op_below(
+                    Path::new(&cfg.media_root),
+                    &cfg.post_processing_mode,
+                    &src,
+                    &landing,
+                )
+                .await
+            }
         };
 
         if placed.is_ok() && is_upgrade {
@@ -3767,6 +3939,51 @@ async fn import_torrent(
         }
     }
 
+    // One rule for every way a video of the download ends up nowhere:
+    // a wanted video this pass did not settle is left where it is, and
+    // a download that holds one is not imported whole
+    // (`ImportOutcome::PartiallyImported.left`), so it stays in its
+    // client. Counted as whole, it was deleted with the file in it (in
+    // move mode and for a usenet job at once, otherwise once it had
+    // seeded), and that was the file's only copy. What gets a file here:
+    // another entry's episodes in the pack (the preflight's skips, the
+    // lone file's season rule, an earlier part's number), a series whose
+    // folder could not be made, a pack's files for a series that left
+    // the library, a name refused as unsafe, and whatever the pass did
+    // not reach because the library went away under it. A new way out
+    // of the loop above lands here too unless it says otherwise.
+    let left: Vec<String> = files
+        .iter()
+        .enumerate()
+        .filter(|(file_idx, file)| {
+            file.wanted && is_video_file(&file.name) && !settled.contains(file_idx)
+        })
+        .map(|(_, file)| {
+            Path::new(&file.name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&file.name)
+                .to_string()
+        })
+        .collect();
+    if library_gone && imported_count + specials_imported > 0 {
+        logger::warn(
+            &state.db,
+            LogCategory::PostProcess,
+            &format!(
+                "Import of '{}' stopped: the media root is not there anymore",
+                grab.torrent_name
+            ),
+            &format!(
+                "{} is not a folder Ryokan can see; {} file(s) were not placed and stay in the download. hash={}",
+                cfg.media_root,
+                left.len(),
+                grab.hash
+            ),
+        )
+        .await;
+    }
+
     // The picker (and auto-expand's backfill) wrote `grabbed` tag rows
     // for the episodes the grab claimed; a file that landed as a
     // special, or in another slot than the list named (#303, a list
@@ -3918,13 +4135,33 @@ async fn import_torrent(
             continue;
         }
         if !old_grab.hash.is_empty() {
-            // Issue #28 — preserve PT seed rules across
-            // upgrade-replace. The old torrent has imported and is
-            // seeding to its per-tracker ratio; deleting it mid-seed
-            // could ding the user's tracker ratio. The grab row still
-            // gets `mark_replaced` below so the upgrade sweep doesn't
-            // re-grab.
-            if grabbed_torrents::respects_seed_rules(&state.db, &old_grab.hash).await {
+            // A download Ryokan already saw leave its client
+            // (`client_removed_at`: removed after its import, or found
+            // gone) is not asked for again. What sits in the client
+            // under that hash by now was added there by someone else,
+            // under a category of their own, and a delete by hash takes
+            // it with its data whatever category it is in.
+            if grabbed_torrents::client_removed_at(&state.db, old_grab.id)
+                .await
+                .is_some()
+            {
+                logger::debug(
+                    &state.db,
+                    LogCategory::DownloadClient,
+                    &format!(
+                        "Not asking the client to delete upgraded torrent {}: it had left the client already",
+                        old_grab.torrent_name
+                    ),
+                    &old_grab.hash,
+                )
+                .await;
+            } else if grabbed_torrents::respects_seed_rules(&state.db, &old_grab.hash).await {
+                // Issue #28 — preserve PT seed rules across
+                // upgrade-replace. The old torrent has imported and is
+                // seeding to its per-tracker ratio; deleting it mid-seed
+                // could ding the user's tracker ratio. The grab row still
+                // gets `mark_replaced` below so the upgrade sweep doesn't
+                // re-grab.
                 logger::info(
                     &state.db,
                     LogCategory::DownloadClient,
@@ -3965,7 +4202,15 @@ async fn import_torrent(
     // behavior meant any NFO written before metadata enrichment shipped
     // never got upgraded. The file is small and the write is local;
     // rewriting on every import run is cheap.
+    //
+    // Not into a library that went away during the pass: the artwork
+    // copy makes its destination's folders, and would make the media
+    // root with them.
+    let library_there = !library_gone && media_root_is_there(&cfg.media_root).await;
     for series_id in &touched_series {
+        if !library_there {
+            break;
+        }
         let Some(ctx) = series_ctx_cache.get(series_id) else {
             continue;
         };
@@ -4102,8 +4347,11 @@ pub async fn write_series_sidecars(state: &AppState, series_id: i64) -> Result<(
         1,
     ));
     {
+        // Below the media root only: the sidecars of a series whose
+        // library went away are not written onto the local disk.
         let season_dir = season_dir.clone();
-        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&season_dir))
+        let media_root = PathBuf::from(cfg.media_root.trim());
+        tokio::task::spawn_blocking(move || create_dirs_below(&media_root, &season_dir))
             .await
             .map_err(|e| format!("create season dir join: {e}"))?
             .map_err(|e| format!("create season dir: {e}"))?;
@@ -4458,7 +4706,10 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                 .all(|client| client.protocol() == "torrent");
             match hashless::look_for(state, &grab, &listed, from_torrent_client).await {
                 hashless::Hashless::Is(hash) => grab.hash = hash,
-                hashless::Hashless::MayBeThere => continue,
+                hashless::Hashless::MayBeThere => {
+                    give_up_if_never_told_apart(state, &cfg, &grab).await;
+                    continue;
+                }
                 hashless::Hashless::NotThere => {}
             }
         }
@@ -4692,8 +4943,20 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
         let Some(_filing) = files_into(grab.series_id) else {
             continue;
         };
-        let outcome =
-            import_torrent(state, &cfg, grab, &torrent.hash, &local_save_path, &client).await;
+        // Held from the moment the import begins placing files until
+        // the outcome below is on the row, so a cancel cannot fall
+        // between the two (`grabbed_torrents::begin_filing`).
+        let mut filing = None;
+        let outcome = import_torrent(
+            state,
+            &cfg,
+            grab,
+            &torrent.hash,
+            &local_save_path,
+            &client,
+            &mut filing,
+        )
+        .await;
         // The library going away under an import that had landed nothing
         // yet is the same wait as finding it gone before the import.
         let outcome = match outcome {
@@ -4707,13 +4970,15 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
         match outcome {
             Ok(ImportOutcome::Imported) => {
                 any_imported = true;
-                let _ = grabbed_torrents::mark_imported(&state.db, grab.id).await;
-                let _ = grabbed_torrents::stamp_import_mode(
-                    &state.db,
-                    grab.id,
-                    &cfg.post_processing_mode,
-                )
-                .await;
+                // The state and the mode in one write, and nothing that
+                // follows it (the removal from the client) unless it
+                // landed.
+                if !record_import(state, grab, &cfg.post_processing_mode).await {
+                    continue;
+                }
+                // The outcome is on the row; what follows asks the
+                // client, and is not done under the grab's gate.
+                drop(filing.take());
                 // #27 — log every successful import so there's a trail
                 // from grab → complete in System → Logs. Before this,
                 // the only log a successful grab produced was the grab
@@ -4764,20 +5029,24 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                 // would silently report as fully imported and the user
                 // would only notice in Jellyfin.
                 any_imported = true;
-                let _ = grabbed_torrents::mark_imported(&state.db, grab.id).await;
                 // Issue #228: a partial import must never be swept out
                 // of the client; the episodes that failed are still only
                 // in the download folder. "partial" keeps the row out of
-                // `list_imported_in_client` for good.
-                let _ = grabbed_torrents::stamp_import_mode(&state.db, grab.id, "partial").await;
+                // `list_imported_in_client` for good, and is written
+                // with the state: as a second write, a stop between the
+                // two left the row reading as a whole import.
+                if !record_import(state, grab, "partial").await {
+                    continue;
+                }
+                drop(filing.take());
                 if failed_episodes.is_empty() && failed_specials.is_empty() {
-                    // Every episode the download has for the series
-                    // landed, and each of the rest was named above.
+                    // Nothing failed; each file left was named above
+                    // where the pass had a reason of its own for it.
                     logger::info(
                         &state.db,
                         LogCategory::PostProcess,
                         &format!(
-                            "Imported '{}' without {} file(s) that are no episodes of this series. The download stays in the client.",
+                            "Imported '{}' without {} of its files. The download stays in the client.",
                             grab.torrent_name,
                             left.len()
                         ),
@@ -4794,8 +5063,8 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                             what_failed(&failed_episodes, &failed_specials)
                         ),
                         &format!(
-                            "series_id={} failed_episodes={:?} failed_specials={:?}",
-                            grab.series_id, failed_episodes, failed_specials
+                            "series_id={} failed_episodes={:?} failed_specials={:?} left={:?}",
+                            grab.series_id, failed_episodes, failed_specials, left
                         ),
                     )
                     .await;
@@ -4868,6 +5137,9 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                     fail_grab_tags(state, grab).await;
                 }
             }
+            // Ended by a person while the import read up on it:
+            // nothing was placed, and the row stays as they left it.
+            Ok(ImportOutcome::Ended) => {}
             Ok(ImportOutcome::NotReady) => {
                 // Torrent complete but no video files yet — leave as pending.
                 // The caller (qBit) might still be finalizing the files,
@@ -4912,6 +5184,54 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                 "",
             )
             .await;
+        }
+    }
+}
+
+/// Write an import's outcome onto the grab's row: `imported`, with the
+/// kind of import (`mode`: the file mode, or `partial`), in one
+/// statement (`grabbed_torrents::mark_imported_as`). False when the row
+/// did not take it, which is said in the log, and then nothing that
+/// follows an import is done for the grab: least of all its removal
+/// from the client, which reads the row to know that it may.
+async fn record_import(
+    state: &AppState,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    mode: &str,
+) -> bool {
+    match grabbed_torrents::mark_imported_as(&state.db, grab.id, mode).await {
+        Ok(true) => true,
+        Ok(false) => {
+            logger::warn(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "'{}' was imported, but its grab is no longer waiting for one",
+                    grab.torrent_name
+                ),
+                &format!(
+                    "grab_id={}; the row was ended while its files were placed and is left as it is, and the download is left in the client",
+                    grab.id
+                ),
+            )
+            .await;
+            false
+        }
+        Err(e) => {
+            logger::error(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Could not record the import of '{}'",
+                    grab.torrent_name
+                ),
+                &format!(
+                    "grab_id={}; {e}. The grab stays pending and the download stays in the client; the next pass tries again.",
+                    grab.id
+                ),
+            )
+            .await;
+            false
         }
     }
 }
@@ -5111,6 +5431,69 @@ async fn escalate_if_stalled(
     .await;
 }
 
+/// The end of the wait for a grab with no hash that Ryokan cannot tell
+/// from the downloads its client lists (`hashless::Hashless::MayBeThere`).
+/// Nothing else ends that wait: such a grab never reaches the stall
+/// clock, which starts when its download is seen complete, and is never
+/// "not in the client" while the client lists a download that is no
+/// live grab's (one Ryokan itself left there after a refused import
+/// will do). The episode read as downloading for good.
+///
+/// Once the grab is older than the stall window
+/// (`cfg.import_stall_hours`; `0` keeps waiting, as for the stall
+/// timer, and the same boot grace applies so a restart gets its own
+/// tries first) it ends the way a download that is gone does: `removed`,
+/// its own rows cleared, so the episode is wanted and searched again.
+/// Nothing is deleted in the client, since Ryokan does not know which
+/// download it would be, and nothing is blocklisted, since the release
+/// did nothing wrong.
+async fn give_up_if_never_told_apart(
+    state: &AppState,
+    cfg: &config::Config,
+    grab: &grabbed_torrents::GrabbedTorrent,
+) {
+    if cfg.import_stall_hours <= 0 {
+        return;
+    }
+    let uptime_secs = (crate::services::datetime::now() - state.start_time).whole_seconds();
+    if uptime_secs < IMPORT_STALL_BOOT_GRACE_SECS {
+        return;
+    }
+    let Some(age_secs) = state::sqlite_age_secs(&grab.grabbed_at) else {
+        return;
+    };
+    if age_secs <= cfg.import_stall_hours.saturating_mul(3600) {
+        return;
+    }
+    if !grabbed_torrents::mark_removed_if_pending(&state.db, grab.id)
+        .await
+        .unwrap_or(false)
+    {
+        return;
+    }
+    logger::warn(
+        &state.db,
+        LogCategory::PostProcess,
+        &format!(
+            "Gave up on '{}': after {}h Ryokan still cannot tell which download it is",
+            grab.torrent_name,
+            age_secs / 3600
+        ),
+        &format!(
+            "The indexer gave no info-hash and no download in the client could be matched to the grab. Nothing was removed from the download client and the release is not blocklisted; the episode can be searched again. series_id={} grab_id={} limit_hours={}",
+            grab.series_id, grab.id, cfg.import_stall_hours
+        ),
+    )
+    .await;
+    let _ = episode_tags::clear_rows_of_removed_grab(
+        &state.db,
+        grab.id,
+        grab.series_id,
+        &grab.torrent_name,
+    )
+    .await;
+}
+
 /// Lightweight variant of `run_once` used when post-processing is
 /// disabled (or media_root is unset). Advances a qBit-complete pending
 /// grab's state on `grabbed_torrents` and `episode_quality_tags` so the
@@ -5266,7 +5649,14 @@ async fn advance_state_without_import(state: &AppState) -> Result<(), ()> {
         // the episode tag(s) to 'completed' so the checkmark appears
         // on the next poll. Phase-2 sibling routes get the per-series
         // treatment too.
-        let _ = grabbed_torrents::mark_completed_no_import(&state.db, grab.id).await;
+        // Only when the grab was still pending: one cancelled since the
+        // pass read it stays cancelled, and its episodes are not marked.
+        if !grabbed_torrents::mark_completed_no_import(&state.db, grab.id)
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
 
         let routes = grabbed_torrents::get_series_routes(&state.db, grab.id)
             .await

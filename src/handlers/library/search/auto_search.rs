@@ -1015,6 +1015,13 @@ async fn run_auto_search_targets_with_upgrades(
                                 is_batch: result.is_batch,
                                 download_client_id: Some(dispatch_client_id),
                                 source_url: &url,
+                                // A search nobody picked an episode for
+                                // is Ryokan's own pick, and the import
+                                // replaces a file with it only as an
+                                // upgrade. One episode's own search
+                                // button stays a person's. Mark failed
+                                // marks its own replacement.
+                                automatic: asked == nyaa::Asked::Automatically,
                             },
                         )
                         .await
@@ -1165,18 +1172,6 @@ async fn run_auto_search_targets_with_upgrades(
                                     &state.db, gid, &url,
                                 )
                                 .await;
-                                // A search nobody picked an episode for is
-                                // Ryokan's own pick, and the import replaces
-                                // a file with it only as an upgrade. One
-                                // episode's own search button stays a
-                                // person's. Mark failed marks its own
-                                // replacement.
-                                if asked == nyaa::Asked::Automatically {
-                                    let _ = crate::models::grabbed_torrents::mark_automatic(
-                                        &state.db, gid,
-                                    )
-                                    .await;
-                                }
                             }
                             // Issue #28 — apply per-indexer
                             // seed rules + stamp attribution.

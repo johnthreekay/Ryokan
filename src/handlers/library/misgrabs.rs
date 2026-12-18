@@ -181,6 +181,7 @@ pub async fn restore_misgrab(
             is_batch: row.is_batch,
             download_client_id: row.download_client_id,
             source_url: &url,
+            automatic: false,
         },
     )
     .await;

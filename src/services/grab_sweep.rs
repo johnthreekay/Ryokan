@@ -236,11 +236,11 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         return;
     }
 
-    // Library attribution. Walkaway means the user got every
-    // file wanted, so the full file list is passed to auto-expand —
-    // unlike the confirm path which passes only the user-selected
-    // subset. Failures inside `commit_grab_and_expand` are logged;
-    // the sweep still deletes the pending row so it doesn't loop.
+    // Library attribution, for the files the walkaway took: the list
+    // auto-expand is given is the preview's whole list, the files left
+    // out as empty names (`selected_file_names`), as on the confirm
+    // path. Failures inside `commit_grab_and_expand` are logged; the
+    // sweep still deletes the pending row so it doesn't loop.
     let release_title = crate::handlers::grab::extract_release_title(&row.release_metadata_json)
         .unwrap_or_else(|| row.info_hash.clone());
     // Search-hit batch flag is the authoritative source; the
@@ -248,14 +248,11 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
     // (see `extract_release_is_batch`).
     let is_batch = crate::handlers::grab::extract_release_is_batch(&row.release_metadata_json)
         .unwrap_or(file_count > 1);
-    let wanted_set: std::collections::HashSet<usize> = wanted.iter().copied().collect();
     let wanted_count = wanted.len();
-    let filenames: Vec<String> = files
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| wanted_set.contains(i))
-        .map(|(_, f)| f.name)
-        .collect();
+    let filenames = crate::services::grab_commit::selected_file_names(
+        files.iter().map(|f| f.name.as_str()),
+        &wanted,
+    );
     crate::services::grab_commit::commit_grab_and_expand(
         state,
         row,

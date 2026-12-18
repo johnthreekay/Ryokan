@@ -1757,6 +1757,9 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 is_batch: cand.item.is_batch,
                 download_client_id: Some(dispatch_client_id),
                 source_url: &grab_url,
+                // Ryokan's own pick: the import replaces a file with it
+                // only as an upgrade.
+                automatic: true,
             },
         )
         .await;
@@ -1838,9 +1841,6 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     let _ =
                         crate::models::grabbed_torrents::set_source_url(&state.db, gid, &grab_url)
                             .await;
-                    // Ryokan's own pick: the import replaces a file with
-                    // it only as an upgrade.
-                    let _ = crate::models::grabbed_torrents::mark_automatic(&state.db, gid).await;
                 }
                 if let Some(gid) = grab_id {
                     let _ = crate::models::grabbed_torrents::set_download_client(

@@ -47,7 +47,7 @@ Ryokan removes a download once it has been imported and has finished seeding. If
 - **Remove completed downloads is off** for that client. Edit the client under Settings → Download Clients.
 - **It's still seeding.** Ryokan only removes a torrent after the client stops it at a ratio or time limit. Set a limit in the client, and make pause or stop the action rather than delete. rTorrent needs a ratio group in `.rtorrent.rc`.
 - **You paused it yourself.** Ryokan leaves those alone.
-- **The import failed or was partial.** Those stay so you can look at them.
+- **The import failed, or left files behind.** A download stays when some of its files were not placed in your library. That can be an import that failed part way, another season's episodes in a pack, or episodes of a series you removed while the pack was downloading. The download holds the only copy of those files. System → Logs, category `Post-Process`, names them.
 - **It only just finished.** Ryokan checks every five minutes.
 
 ### Ryokan removed a download it decided was the wrong series

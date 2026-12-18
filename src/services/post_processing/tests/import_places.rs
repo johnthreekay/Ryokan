@@ -126,6 +126,74 @@ async fn a_missing_media_root_never_fails_what_waits_for_it() {
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
 }
 
+/// The root is looked for before a pass files anything. A share that
+/// dropped while a pack was being imported was made again on the local
+/// disk by the next file's own folder creation, and the rest of the
+/// pack landed there, hidden as soon as the share was back. Here the
+/// root is moved away as soon as the first file has landed.
+#[tokio::test]
+async fn a_media_root_that_goes_away_mid_pack_is_not_made_again() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let names: Vec<String> = (1..=40)
+        .map(|n| format!("[G] Show Title - {n:02}.mkv"))
+        .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let episodes: Vec<i32> = (1..=40).collect();
+    let fx =
+        seed_import_fixture("rootdrops", "[G] Show Title 01-40", &episodes, true, &files).await;
+    write_sources(&fx, &files);
+    // The mount point stays, the share under it is the media root.
+    let root = fx.media_root.path().join("nas").join("anime");
+    std::fs::create_dir_all(&root).unwrap();
+    set_media_root(&fx, &root).await;
+    let unmounted = fx.media_root.path().join("nas").join("anime-unmounted");
+    let watcher = {
+        let (root, unmounted) = (root.clone(), unmounted.clone());
+        let season = root.join("Show Title").join("Season 01");
+        std::thread::spawn(move || {
+            for _ in 0..200_000 {
+                let landed = std::fs::read_dir(&season)
+                    .map(|dir| {
+                        dir.flatten()
+                            .any(|e| e.file_name().to_string_lossy().ends_with(".mkv"))
+                    })
+                    .unwrap_or(false);
+                if landed {
+                    return std::fs::rename(&root, &unmounted).is_ok();
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            false
+        })
+    };
+
+    post_processing::run_once(&fx.state).await;
+
+    assert!(watcher.join().unwrap(), "the share went away mid-pack");
+    assert!(
+        !root.exists(),
+        "the media root was made again on the local disk and the rest of the pack landed in it"
+    );
+    let placed = std::fs::read_dir(unmounted.join("Show Title").join("Season 01"))
+        .map(|dir| {
+            dir.flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".mkv"))
+                .count()
+        })
+        .unwrap_or(0);
+    // What landed before the share went stays landed, and the rest is
+    // still in the download, which is therefore kept.
+    if placed < files.len() {
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert_eq!(
+            crate::models::grabbed_torrents::import_mode(&fx.db, fx.grab_id)
+                .await
+                .as_deref(),
+            Some("partial")
+        );
+    }
+}
+
 // ── What an upgrade replaces ─────────────────────────────────────────
 
 async fn import_episode_5(hash: &str) -> ImportFixture {
@@ -242,6 +310,493 @@ async fn a_pack_handed_to_a_sibling_imports_only_the_siblings_files() {
         !fx.media_root.path().join("Parent Show").exists(),
         "the removed series' file was imported"
     );
+}
+
+// ── A pack that feeds two series, and a file that is filed nowhere ───
+
+const TWO_SERIES_PACK: &str = "[G] Show Title + Other Show (BD 1080p)";
+const TWO_SERIES_FILES: [&str; 2] = ["[G] Show Title - 01.mkv", "[G] Other Show - 02.mkv"];
+
+/// A pack grabbed for the fixture's series that auto-expand also routes
+/// to "Other Show": file 0 is Show Title's episode 1, file 1 is Other
+/// Show's episode 2. Move mode with Remove Completed on, so a pack that
+/// counts as imported whole leaves its client, with its data, at once.
+/// Answers with Other Show's id.
+async fn two_series_pack(hash: &str) -> (ImportFixture, i64) {
+    use crate::models::grabbed_torrents::{GrabSeriesRoute, record_grab_series_routes};
+
+    let fx = seed_import_fixture(hash, TWO_SERIES_PACK, &[1], true, &TWO_SERIES_FILES).await;
+    write_sources(&fx, &TWO_SERIES_FILES);
+    let other = crate::test_support::seed_series(&fx.db, 2, "Other Show").await;
+    let route = |series_id, file: usize| GrabSeriesRoute {
+        grab_id: fx.grab_id,
+        series_id,
+        file_indices: vec![file],
+        episode_numbers: vec![1 + file as i32],
+        matched_subtitle: String::new(),
+        episode_offset: 0,
+    };
+    record_grab_series_routes(&fx.db, &[route(fx.series_id, 0), route(other, 1)])
+        .await
+        .unwrap();
+    sqlx::query("UPDATE download_clients SET remove_completed = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE config SET post_processing_mode = 'move' WHERE id = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    (fx, other)
+}
+
+fn other_show_landed(fx: &ImportFixture) -> bool {
+    fx.media_root
+        .path()
+        .join("Other Show/Season 01/Other Show - S01E02.mkv")
+        .is_file()
+}
+
+async fn import_mode(fx: &ImportFixture) -> Option<String> {
+    crate::models::grabbed_torrents::import_mode(&fx.db, fx.grab_id).await
+}
+
+/// The case next to every one below: with both series in the library
+/// and both folders writable, the pack files each series' episode, is
+/// imported whole, and leaves the client.
+#[tokio::test]
+async fn a_pack_of_two_series_is_imported_whole_when_every_file_is_filed() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, _other) = two_series_pack("bothland").await;
+
+    let deleted = run_recording_deletes(&fx, "bothland", &TWO_SERIES_FILES).await;
+
+    assert_eq!(landed(&fx), vec!["Show Title - S01E01.mkv".to_string()]);
+    assert!(other_show_landed(&fx));
+    assert_eq!(import_mode(&fx).await.as_deref(), Some("move"));
+    assert_eq!(deleted, vec!["bothland".to_string()]);
+}
+
+/// The series the pack was grabbed for is removed while it downloads,
+/// and the pack goes to the sibling. The removed series' file is filed
+/// nowhere, so the download is all there is of it. The import counted
+/// as whole all the same, and the pack was deleted from the client with
+/// that file in it.
+#[tokio::test]
+async fn a_pack_handed_to_a_sibling_keeps_its_download() {
+    use crate::models::{episode_tags, grabbed_torrents, series};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, other) = two_series_pack("handedkept").await;
+    episode_tags::record_grab(
+        &fx.db,
+        other,
+        2,
+        &crate::services::source::classify_release_sync(TWO_SERIES_PACK, None),
+        TWO_SERIES_PACK,
+        "G",
+        26,
+        true,
+    )
+    .await
+    .unwrap();
+    series::remove(&fx.db, fx.series_id).await.unwrap();
+    assert!(grabbed_torrents::imports_routed_files_only(&fx.db, fx.grab_id).await);
+
+    let deleted = run_recording_deletes(&fx, "handedkept", &TWO_SERIES_FILES).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert!(other_show_landed(&fx), "the sibling's episode landed");
+    assert_eq!(
+        episode_tags::get_for_series(&fx.db, other).await.unwrap()[&2].state,
+        "completed"
+    );
+    assert!(
+        fx.source_dir.join(TWO_SERIES_FILES[0]).exists(),
+        "the removed series' file stays in the download folder"
+    );
+    assert_eq!(import_mode(&fx).await.as_deref(), Some("partial"));
+    assert_eq!(
+        deleted,
+        Vec::<String>::new(),
+        "the pack was deleted with a file that was filed nowhere"
+    );
+}
+
+/// A sibling's series folder cannot be made (something that is no
+/// folder sits at its path; a folder of another user's or a name too
+/// long does the same). Its file was skipped with an error row and
+/// counted as nothing, so the pack was imported whole and deleted with
+/// the file.
+#[tokio::test]
+async fn a_pack_whose_siblings_folder_cannot_be_made_keeps_its_download() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, _other) = two_series_pack("siblingfolder").await;
+    std::fs::write(fx.media_root.path().join("Other Show"), b"not a folder").unwrap();
+
+    let deleted = run_recording_deletes(&fx, "siblingfolder", &TWO_SERIES_FILES).await;
+
+    assert_eq!(
+        landed(&fx),
+        vec!["Show Title - S01E01.mkv".to_string()],
+        "the grab's own series landed"
+    );
+    assert!(
+        fx.source_dir.join(TWO_SERIES_FILES[1]).exists(),
+        "the sibling's file is still only in the download folder"
+    );
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(import_mode(&fx).await.as_deref(), Some("partial"));
+    assert_eq!(deleted, Vec::<String>::new());
+}
+
+/// A partial import is written down as one in the same statement that
+/// calls the grab imported. As two writes, a stop of Ryokan between
+/// them (or the second one failing, as here) left the row `imported`
+/// with no mode, which the finished-seed sweep reads as a whole import:
+/// once the client called the seeding done, it deleted the download
+/// with the file that was never filed.
+#[tokio::test]
+async fn a_partial_import_is_never_on_record_as_a_whole_one() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, _other) = two_series_pack("cutpartial").await;
+    sqlx::query("UPDATE config SET post_processing_mode = 'hardlink' WHERE id = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    // The sibling's episode cannot be written: a folder has its name.
+    std::fs::create_dir_all(
+        fx.media_root
+            .path()
+            .join("Other Show/Season 01/Other Show - S01E02.mkv"),
+    )
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER cut BEFORE UPDATE OF import_mode ON grabbed_torrents \
+         WHEN new.import_mode = 'partial' BEGIN SELECT RAISE(ABORT, 'cut'); END",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    let mut item = seeding("cutpartial", &fx.source_dir);
+    item.seeding_done = true;
+    let client =
+        Arc::new(ScriptedClient::new(vec![item]).with_files("cutpartial", &TWO_SERIES_FILES));
+    install_pool(
+        &fx.state,
+        vec![(1, client.clone() as Arc<dyn DownloadClient>, true)],
+    )
+    .await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(landed(&fx).len(), 1, "the pack's own episode landed");
+    assert!(fx.source_dir.join(TWO_SERIES_FILES[1]).is_file());
+    assert_eq!(
+        state_and_reason(&fx.db, fx.grab_id).await.0,
+        "pending",
+        "half of the outcome was written"
+    );
+    let _ = post_processing::sweep_finished_seeds_now(&fx.state).await;
+    assert_eq!(client.deleted(), Vec::<String>::new());
+
+    // The next pass finds the landed file in place and writes the
+    // outcome whole.
+    sqlx::query("DROP TRIGGER cut")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(import_mode(&fx).await.as_deref(), Some("partial"));
+    let _ = post_processing::sweep_finished_seeds_now(&fx.state).await;
+    assert_eq!(
+        client.deleted(),
+        Vec::<String>::new(),
+        "the sweep deleted a download with a file that was never filed"
+    );
+}
+
+/// The sibling is removed while the pack downloads. Its route went with
+/// it and the pack's own route stayed, so siblings were not looked for
+/// again, and the sibling's file fell back to "the grab's series": it
+/// was filed as that series' episode 2 over the one it had.
+#[tokio::test]
+async fn a_removed_siblings_file_does_not_replace_the_packs_own_series_episode() {
+    use crate::models::{grabbed_torrents, series};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, other) = two_series_pack("siblinggone").await;
+    let own_episode_2 = write_library_episode(&fx, 2);
+
+    series::remove(&fx.db, other).await.unwrap();
+    let routes = grabbed_torrents::get_series_routes(&fx.db, fx.grab_id)
+        .await
+        .unwrap();
+    assert_eq!(routes.len(), 1, "the pack's own route is what is left");
+    let deleted = run_recording_deletes(&fx, "siblinggone", &TWO_SERIES_FILES).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(
+        std::fs::read_to_string(own_episode_2).unwrap(),
+        OLD_BODY,
+        "the removed sibling's file replaced episode 2 of the series that stayed"
+    );
+    assert_eq!(
+        landed(&fx),
+        vec![
+            "Show Title - S01E01.mkv".to_string(),
+            "Show Title - S01E02.mkv".to_string()
+        ],
+        "the pack's own episode landed beside the one that was there"
+    );
+    assert!(fx.source_dir.join(TWO_SERIES_FILES[1]).exists());
+    assert_eq!(
+        deleted,
+        Vec::<String>::new(),
+        "the sibling's file is filed nowhere, so the download stays"
+    );
+}
+
+/// The same removal where both files read as episode 1: two files for
+/// one slot failed the whole pack, nothing landed, and the release was
+/// blocklisted.
+#[tokio::test]
+async fn a_removed_sibling_does_not_fail_the_pack_that_also_fed_it() {
+    use crate::models::{grabbed_torrents, series};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[G] Other Show - 01.mkv", "[G] Show Title - 01.mkv"];
+    let fx = seed_import_fixture(
+        "siblingsame",
+        "[G] Show Title + Other Show",
+        &[1],
+        true,
+        &files,
+    )
+    .await;
+    std::fs::create_dir_all(&fx.source_dir).unwrap();
+    std::fs::write(fx.source_dir.join(files[0]), b"the other show's episode").unwrap();
+    std::fs::write(fx.source_dir.join(files[1]), b"this show's episode one").unwrap();
+    let sibling = crate::test_support::seed_series(&fx.db, 2, "Other Show").await;
+    let route = |series_id, file: usize| grabbed_torrents::GrabSeriesRoute {
+        grab_id: fx.grab_id,
+        series_id,
+        file_indices: vec![file],
+        episode_numbers: vec![1],
+        matched_subtitle: String::new(),
+        episode_offset: 0,
+    };
+    grabbed_torrents::record_grab_series_routes(
+        &fx.db,
+        &[route(sibling, 0), route(fx.series_id, 1)],
+    )
+    .await
+    .unwrap();
+
+    series::remove(&fx.db, sibling).await.unwrap();
+    post_processing::run_once(&fx.state).await;
+
+    let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
+    assert_eq!(
+        (state.as_str(), library_bodies(&fx)),
+        ("imported", vec!["this show's episode one".to_string()]),
+        "the pack's own episode, and nothing of the removed sibling's (failure reason {reason:?})"
+    );
+}
+
+/// A pack every file of which went to a sibling that has since left the
+/// library has nothing to file. Siblings are not looked for a second
+/// time: that would add the removed series back.
+#[tokio::test]
+async fn a_pack_whose_only_sibling_left_does_not_add_it_back() {
+    use crate::models::{grabbed_torrents, series};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[G] Other Show - 01.mkv", "[G] Other Show - 02.mkv"];
+    let fx = seed_import_fixture("onlysibling", "[G] Other Show (BD)", &[], true, &files).await;
+    write_sources(&fx, &files);
+    cache_detail(&fx, 12).await;
+    // Judged when it was grabbed, with the sibling's names in hand.
+    grabbed_torrents::stamp_verification(&fx.db, fx.grab_id, "verified", "{}")
+        .await
+        .unwrap();
+    let sibling = crate::test_support::seed_series(&fx.db, 2, "Other Show").await;
+    grabbed_torrents::record_grab_series_routes(
+        &fx.db,
+        &[grabbed_torrents::GrabSeriesRoute {
+            grab_id: fx.grab_id,
+            series_id: sibling,
+            file_indices: vec![0, 1],
+            episode_numbers: vec![1, 2],
+            matched_subtitle: String::new(),
+            episode_offset: 0,
+        }],
+    )
+    .await
+    .unwrap();
+
+    series::remove(&fx.db, sibling).await.unwrap();
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+    assert_eq!(landed(&fx), Vec::<String>::new());
+    let expanded: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM logs WHERE message LIKE 'Auto-expand:%'")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(expanded, 0, "siblings were looked for again");
+    let series_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+    assert_eq!(series_left, 1);
+}
+
+/// A two-series pack taken through the file picker with one file left
+/// unticked ahead of the sibling's (a README). The commit handed
+/// auto-expand the ticked names alone, auto-expand recorded each routed
+/// file by its place in that list, and the import read those places as
+/// the client's file indices: every route was one off, the sibling's
+/// last file had none, fell back to the pack's own series, and replaced
+/// that series' episode 4.
+#[tokio::test]
+async fn a_picker_pack_with_a_file_left_out_routes_by_the_clients_indices() {
+    use crate::handlers::grab::{GrabConfirmForm, grab_confirm};
+    use crate::models::{grabbed_torrents, pending_grabs};
+    use axum::{Json, extract::State};
+    use serde_json::json;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let anilist = MockServer::start().await;
+    let sibling = json!({"id": 2, "type": "ANIME",
+        "title": {"romaji": "Show Title: Alpha Beta", "english": "Show Title: Alpha Beta"},
+        "format": "TV", "status": "FINISHED", "episodes": 12});
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+            "Media": {"id": 1, "title": {"romaji": "Show Title", "english": "Show Title"},
+                "format": "TV", "status": "FINISHED", "episodes": 12,
+                "relations": {"edges": [{"relationType": "SEQUEL", "node": sibling}]}},
+            "Page": {"media": [sibling]}
+        }})))
+        .mount(&anilist)
+        .await;
+    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", anilist.uri()) };
+
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let title = "[Group] Show Title + Alpha Beta [BD 1080p]";
+    let files = [
+        "README.txt",
+        "[Group] Show Title - 01.mkv",
+        "[Group] Show Title - 02.mkv",
+        "[Group] Show Title - Alpha Beta - 03.mkv",
+        "[Group] Show Title - Alpha Beta - 04.mkv",
+    ];
+    let fx = seed_import_fixture(hash, title, &[], true, &files).await;
+    grabbed_torrents::remove(&fx.db, fx.grab_id).await.unwrap();
+    let other = crate::test_support::seed_series(&fx.db, 2, "Show Title: Alpha Beta").await;
+    sqlx::query(
+        "UPDATE series SET episodes = 12, format = 'TV', status = 'FINISHED', \
+         cumulative_offset_known = 1",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    write_sources(&fx, &files[1..]);
+    let own_episode_4 = write_library_episode(&fx, 4);
+    let client =
+        Arc::new(ScriptedClient::new(vec![seeding(hash, &fx.source_dir)]).with_files(hash, &files));
+    install_pool(
+        &fx.state,
+        vec![(1, client as Arc<dyn DownloadClient>, true)],
+    )
+    .await;
+    pending_grabs::create(
+        &fx.db,
+        "pick",
+        hash,
+        "qbittorrent",
+        None,
+        Some(fx.series_id),
+        &json!({"title": title, "is_batch": true}).to_string(),
+        true,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    let preview: Vec<_> = files
+        .iter()
+        .map(|name| json!({"name": name, "size": 13}))
+        .collect();
+    pending_grabs::set_file_list(&fx.db, "pick", &json!(preview).to_string())
+        .await
+        .unwrap();
+
+    // Everything but the README.
+    let _ = grab_confirm(
+        State(fx.state.clone()),
+        Json(GrabConfirmForm {
+            preview_id: "pick".into(),
+            wanted_indices: vec![1, 2, 3, 4],
+            unblock: false,
+        }),
+    )
+    .await
+    .unwrap();
+    let grab_id: i64 = sqlx::query_scalar("SELECT id FROM grabbed_torrents WHERE hash = ?")
+        .bind(hash)
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+    // Auto-expand runs in a task of its own after the confirm.
+    let routes = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let routes = grabbed_torrents::get_series_routes(&fx.db, grab_id)
+                .await
+                .unwrap();
+            if routes.len() == 2 {
+                break routes;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
+    let routes = routes.expect("the pack is routed to both series");
+    let route_of = |series_id| {
+        routes
+            .iter()
+            .find(|r| r.series_id == series_id)
+            .map(|r| r.file_indices.clone())
+    };
+    assert_eq!(route_of(other), Some(vec![3, 4]), "the sibling's files");
+    assert_eq!(route_of(fx.series_id), Some(vec![1, 2]), "the pack's own");
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, grab_id).await.0, "imported");
+    assert_eq!(
+        std::fs::read_to_string(own_episode_4).unwrap(),
+        OLD_BODY,
+        "the sibling's episode 4 was filed over the pack's own series' episode 4"
+    );
+    let sibling_season = fx
+        .media_root
+        .path()
+        .join("Show Title: Alpha Beta")
+        .join("Season 01");
+    let mut sibling_files: Vec<String> = std::fs::read_dir(&sibling_season)
+        .map(|dir| {
+            dir.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".mkv"))
+                .collect()
+        })
+        .unwrap_or_default();
+    sibling_files.sort();
+    assert_eq!(sibling_files.len(), 2, "{sibling_files:?}");
 }
 
 // ── A verdict given without a file list ──────────────────────────────
@@ -582,12 +1137,7 @@ async fn a_pack_with_another_seasons_files_keeps_its_download() {
     .unwrap();
     assert_eq!(levels.len(), 1, "{levels:?}");
     assert_eq!(levels[0].0, "info");
-    assert!(
-        levels[0]
-            .1
-            .contains("without 2 file(s) that are no episodes"),
-        "{levels:?}"
-    );
+    assert!(levels[0].1.contains("without 2 of its files"), "{levels:?}");
 }
 
 /// The same through the finished-seed sweep: a run of files numbered

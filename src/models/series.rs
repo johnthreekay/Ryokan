@@ -693,6 +693,10 @@ pub async fn remove(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
 /// a pack that also feeds a sibling series is handed to the sibling
 /// (`grabbed_torrents::hand_shared_grabs_to_siblings`), since the
 /// cascade below would take the sibling's routes with the grab's row.
+/// The other way round, a sibling's pack that feeds this series is told
+/// to import only what its remaining routes name
+/// (`grabbed_torrents::route_only_packs_feeding`), since the cascade
+/// takes this series' route out of it.
 pub async fn remove_listing_live_grabs(
     db: &SqlitePool,
     id: i64,
@@ -743,6 +747,9 @@ pub async fn remove_listing_live_grabs(
     // The live grabs and the row in one transaction, so every grab the
     // cascade takes is one the caller hears about.
     let mut tx = db.begin().await?;
+    // A pack of another series that files some of its episodes under
+    // this one keeps to the files its other routes name.
+    crate::models::grabbed_torrents::route_only_packs_feeding(&mut tx, id).await?;
     let departed = crate::models::grabbed_torrents::take_live_for_series(&mut tx, id).await?;
     sqlx::query("DELETE FROM series WHERE id = ?")
         .bind(id)

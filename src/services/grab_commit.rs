@@ -47,12 +47,14 @@ use crate::services::{media, post_processing};
 /// skipped (no series context, empty title, DB insert deduped against
 /// an in-flight row).
 ///
-/// `filenames` is the file list to feed into auto-expand — the
-/// user-selected subset on the confirm path, the full list on the
-/// auto-commit path. Auto-expand writes `grabbed_torrent_series`
-/// routes only for files present in the list, so a subset here
-/// correctly limits sibling library attribution to what's actually
-/// going to import (decision #7's post-confirm timing shift).
+/// `filenames` is the file list to feed into auto-expand
+/// ([`selected_file_names`]): the client's whole list in the client's
+/// order, with an empty name in place of each file the selection left
+/// out. Auto-expand writes `grabbed_torrent_series` routes only for
+/// files named in the list, so sibling library attribution is limited
+/// to what is going to import (decision #7's post-confirm timing
+/// shift), and the routes it writes hold the client's own file indices,
+/// which is what the import reads them as.
 ///
 /// Auto-expand fires as a `tokio::spawn` — the caller returns to the
 /// HTTP response before the metadata-bound relation walk completes.
@@ -270,7 +272,7 @@ pub async fn commit_grab_and_expand(
     // A failed fetch or panic inside the spawn drops the auto-expand
     // silently; the import-time call in `services::post_processing`
     // is the safety net that guarantees siblings land eventually.
-    if !filenames.is_empty() {
+    if filenames.iter().any(|name| !name.is_empty()) {
         let db_task = state.db.clone();
         let title_task = release_title.to_string();
         let ep_nums_task = ep_nums.clone();
@@ -290,6 +292,35 @@ pub async fn commit_grab_and_expand(
     }
 
     Some(grab_id)
+}
+
+/// The picker's selection as the file list [`commit_grab_and_expand`]
+/// takes: every file of the preview in its place, the ones left
+/// unticked as empty names, which every name-reading pass skips.
+///
+/// The list used to be the ticked names alone. Auto-expand records each
+/// routed file by its position in the list it is given, and the import
+/// reads those positions as the client's file indices, so one unticked
+/// file ahead of a sibling's (a README left out of a two-series pack)
+/// shifted every route by one: the sibling's last file had no route,
+/// fell back to the pack's own series, and replaced that series'
+/// episode of the same number.
+pub(crate) fn selected_file_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    wanted: &[usize],
+) -> Vec<String> {
+    let wanted: std::collections::HashSet<usize> = wanted.iter().copied().collect();
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            if wanted.contains(&index) {
+                name.to_string()
+            } else {
+                String::new()
+            }
+        })
+        .collect()
 }
 
 /// The library series a release grabbed with no series belongs to
@@ -771,6 +802,33 @@ mod tests {
         }
     }
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+
+    /// The list the commit hands auto-expand has every file of the
+    /// preview in its place: a route written from it holds the client's
+    /// own file indices. With the unticked files dropped, every index
+    /// after one was off by the number dropped before it.
+    #[test]
+    fn a_selection_keeps_every_file_in_its_place() {
+        let files = [
+            "README.txt",
+            "[G] Show - 01.mkv",
+            "[G] Show - 02.mkv",
+            "[G] Show II - 01.mkv",
+        ];
+        let names = selected_file_names(files, &[1, 3]);
+        assert_eq!(
+            names,
+            vec!["", "[G] Show - 01.mkv", "", "[G] Show II - 01.mkv"]
+        );
+        assert_eq!(names.len(), files.len());
+        // An index past the list is nobody's file.
+        assert_eq!(selected_file_names(["a.mkv"], &[0, 7]), vec!["a.mkv"]);
+        // The episodes a commit records are still the ticked files'.
+        assert_eq!(
+            episode_numbers_for_commit("[G] Show (Batch)", &names, &GrabSeries::default()),
+            vec![1]
+        );
+    }
 
     fn pending_grab_for(series_id: Option<i64>, info_hash: &str) -> PendingGrab {
         PendingGrab {

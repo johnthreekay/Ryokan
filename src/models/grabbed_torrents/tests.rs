@@ -1243,6 +1243,7 @@ fn ahead_spec<'a>(hash: &'a str, series_id: i64) -> GrabAhead<'a> {
         is_batch: false,
         download_client_id: Some(7),
         source_url: "magnet:?xt=urn:btih:abc",
+        automatic: false,
     }
 }
 
@@ -1454,6 +1455,61 @@ async fn automatic_is_off_until_marked_and_cleared_by_a_regrab() {
     assert!(!is_automatic(&db, id).await);
 }
 
+/// An automatic grab's row carries the mark from the moment it exists,
+/// whichever way it comes to exist: written ahead of the client call,
+/// recorded only once the client answered (no hash to write ahead by),
+/// or taken over from an imported grab of the same release. A person's
+/// grab never gets it.
+#[tokio::test]
+async fn an_automatic_grabs_row_says_so_however_it_is_written() {
+    fn automatic<'a>(hash: &'a str, series_id: i64) -> GrabAhead<'a> {
+        GrabAhead {
+            automatic: true,
+            ..ahead_spec(hash, series_id)
+        }
+    }
+    let (db, series_id) = ahead_fixture().await;
+
+    // Written ahead: marked before the client is asked, and after.
+    let ahead = AheadGrab::write(&db, automatic("abc", series_id)).await;
+    let id = ahead.id().unwrap();
+    assert!(is_automatic(&db, id).await, "on the row written ahead");
+    let sent = ahead.sent("abc", "[G] Show - 03", series_id, &[3], false);
+    assert_eq!(sent.await.unwrap(), Some(id));
+    assert!(is_automatic(&db, id).await, "kept once the client answered");
+
+    // No hash to write ahead by: marked when it is recorded.
+    let ahead = AheadGrab::write(&db, automatic("", series_id)).await;
+    assert_eq!(ahead.id(), None);
+    let usenet = ahead
+        .sent("SABnzbd_nzo_1", "Show.E04", series_id, &[4], false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(is_automatic(&db, usenet).await);
+
+    // A re-grab of an imported release: the reactivated row is marked.
+    mark_imported(&db, id).await.unwrap();
+    let ahead = AheadGrab::write(&db, automatic("abc", series_id)).await;
+    assert_eq!(ahead.id(), None, "the imported row stands in the way");
+    let sent = ahead.sent("abc", "[G] Show - 03", series_id, &[3], false);
+    assert_eq!(sent.await.unwrap(), Some(id));
+    assert!(is_automatic(&db, id).await);
+
+    // The same three for a release a person picked.
+    mark_imported(&db, id).await.unwrap();
+    let ahead = AheadGrab::write(&db, ahead_spec("abc", series_id)).await;
+    let sent = ahead.sent("abc", "[G] Show - 03", series_id, &[3], false);
+    assert_eq!(sent.await.unwrap(), Some(id));
+    assert!(
+        !is_automatic(&db, id).await,
+        "a re-grab by hand starts over"
+    );
+    let by_hand = AheadGrab::write(&db, ahead_spec("def", series_id)).await;
+    assert!(!is_automatic(&db, by_hand.id().unwrap()).await);
+    by_hand.refused().await;
+}
+
 // ── State writes made from an old read ────────────────────────────────
 
 async fn state_of(db: &SqlitePool, id: i64) -> (String, String) {
@@ -1509,6 +1565,103 @@ async fn the_guarded_writes_change_a_pending_grab_only() {
         .unwrap();
     assert!(mark_removed_if_pending(&db, id).await.unwrap());
     assert_eq!(state_of(&db, id).await.0, "removed");
+}
+
+// ── Ending a grab and filing it ───────────────────────────────────────
+
+/// A person ending a grab (Cancel download, Mark failed) and the import
+/// placing its files go through one gate: the grab is ended, or it is
+/// filed, never both.
+#[tokio::test]
+async fn a_grab_is_ended_or_filed_never_both() {
+    async fn grab(db: &SqlitePool, series_id: i64, hash: &str) -> i64 {
+        record_grab(db, hash, "[G] Show - 01", series_id, &[1], false)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    let db = crate::test_support::in_memory_pool().await;
+    let series_id = crate::test_support::seed_series(&db, 1, "Show").await;
+
+    // The import has begun filing it: an ending is refused, and says why.
+    let filed = grab(&db, series_id, "filed").await;
+    let filing = begin_filing(&db, filed)
+        .await
+        .expect("pending, so the import's");
+    for ending in [Ending::Removed, Ending::Failed] {
+        assert_eq!(
+            end_unless_filing(&db, filed, ending).await.unwrap(),
+            Ended::BeingImported
+        );
+    }
+    assert_eq!(state_of(&db, filed).await.0, "pending");
+    // Another grab is not held by it.
+    let other = grab(&db, series_id, "other").await;
+    assert_eq!(
+        end_unless_filing(&db, other, Ending::Failed).await.unwrap(),
+        Ended::Yes
+    );
+    assert_eq!(state_of(&db, other).await.0, "failed");
+    // The outcome is written under the hold, in one statement.
+    assert!(mark_imported_as(&db, filed, "partial").await.unwrap());
+    drop(filing);
+    assert_eq!(
+        end_unless_filing(&db, filed, Ending::Removed)
+            .await
+            .unwrap(),
+        Ended::NotPending
+    );
+    assert_eq!(state_of(&db, filed).await.0, "imported");
+    assert_eq!(import_mode(&db, filed).await.as_deref(), Some("partial"));
+
+    // Ended first: the import finds the grab is not its to file, and
+    // an outcome written anyway does not bring it back.
+    let ended = grab(&db, series_id, "ended").await;
+    assert_eq!(
+        end_unless_filing(&db, ended, Ending::Removed)
+            .await
+            .unwrap(),
+        Ended::Yes
+    );
+    assert!(begin_filing(&db, ended).await.is_none());
+    assert!(!mark_imported_as(&db, ended, "hardlink").await.unwrap());
+    assert_eq!(state_of(&db, ended).await.0, "removed");
+    assert_eq!(import_mode(&db, ended).await, None);
+}
+
+/// The gate is a grab's in one database. Two databases in one process
+/// (the tests under plain `cargo test`) have grabs of the same id.
+#[tokio::test]
+async fn a_gate_holds_one_databases_grab() {
+    let mut ids = Vec::new();
+    let mut dbs = Vec::new();
+    for _ in 0..2 {
+        let db = crate::test_support::in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 1, "Show").await;
+        let id = record_grab(&db, "same", "[G] Show - 01", series_id, &[1], false)
+            .await
+            .unwrap()
+            .unwrap();
+        ids.push(id);
+        dbs.push(db);
+    }
+    assert_eq!(ids[0], ids[1]);
+
+    let _filing = begin_filing(&dbs[0], ids[0]).await.unwrap();
+
+    assert_eq!(
+        end_unless_filing(&dbs[1], ids[1], Ending::Removed)
+            .await
+            .unwrap(),
+        Ended::Yes
+    );
+    assert_eq!(
+        end_unless_filing(&dbs[0].clone(), ids[0], Ending::Removed)
+            .await
+            .unwrap(),
+        Ended::BeingImported,
+        "a clone of the pool is the same database"
+    );
 }
 
 // ── a grab and the removal of its series ──
@@ -1619,6 +1772,50 @@ async fn only_a_live_grab_is_handed_to_a_sibling() {
     let dead = get_by_id(&db, ids[1]).await.unwrap().unwrap();
     assert_eq!(dead.series_id, parent);
     assert!(!imports_routed_files_only(&db, ids[1]).await);
+}
+
+#[tokio::test]
+async fn a_pack_that_fed_a_removed_series_keeps_to_its_other_routes() {
+    // The other direction of the hand-over: the pack's own series
+    // stays and a sibling it also files episodes for is removed. The
+    // sibling's route goes with it, and the files it named must not
+    // fall back to the pack's own series.
+    let db = crate::test_support::in_memory_pool().await;
+    let parent = crate::test_support::seed_series(&db, 41, "Parent").await;
+    let sibling = crate::test_support::seed_series(&db, 42, "Sibling").await;
+    let pack = record_grab(&db, "pack", "[G] Pack", parent, &[1], true)
+        .await
+        .unwrap()
+        .unwrap();
+    let plain = record_grab(&db, "plain", "[G] Parent - 05", parent, &[5], false)
+        .await
+        .unwrap()
+        .unwrap();
+    let route = |series_id, file: usize| GrabSeriesRoute {
+        grab_id: pack,
+        series_id,
+        file_indices: vec![file],
+        episode_numbers: vec![1],
+        matched_subtitle: String::new(),
+        episode_offset: 0,
+    };
+    record_grab_series_routes(&db, &[route(parent, 0), route(sibling, 1)])
+        .await
+        .unwrap();
+    assert!(!imports_routed_files_only(&db, pack).await);
+
+    series::remove(&db, sibling).await.unwrap();
+
+    let routes = get_series_routes(&db, pack).await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(
+        (routes[0].series_id, &routes[0].file_indices),
+        (parent, &vec![0])
+    );
+    assert!(imports_routed_files_only(&db, pack).await);
+    assert!(!imports_routed_files_only(&db, plain).await);
+    let row = get_by_id(&db, pack).await.unwrap().unwrap();
+    assert_eq!((row.series_id, row.state.as_str()), (parent, "pending"));
 }
 
 // ── a hash grabbed again ──

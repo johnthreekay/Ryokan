@@ -1129,10 +1129,8 @@ pub async fn grab_confirm(
     // is imperfect (`.mkv + subs` produces false positives) but only
     // fires when a modal predating the fix reaches an updated server.
     let is_batch = extract_release_is_batch(&row.release_metadata_json).unwrap_or(total > 1);
-    let selected_filenames: Vec<String> = wanted
-        .iter()
-        .filter_map(|&i| files.get(i).map(|f| f.name.clone()))
-        .collect();
+    let selected_filenames =
+        grab_commit::selected_file_names(files.iter().map(|f| f.name.as_str()), &wanted);
     // A grab from the Search page names no series. Its series is
     // looked up here, as the commit would, so the answer can say what
     // it was linked to, or that it was not.

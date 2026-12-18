@@ -595,7 +595,18 @@ pub async fn run_import(
                     let specials_dir = Path::new(&media_root)
                         .join(&row.folder_name)
                         .join(post_processing::SPECIALS_FOLDER);
-                    if let Err(e) = tokio::fs::create_dir_all(&specials_dir).await {
+                    // Below the media root only, like every folder this
+                    // import makes: a root that went away since the
+                    // import began is not made again (`create_dirs_below`).
+                    let made = {
+                        let (root, dir) = (PathBuf::from(&media_root), specials_dir.clone());
+                        tokio::task::spawn_blocking(move || {
+                            post_processing::create_dirs_below(&root, &dir)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+                    };
+                    if let Err(e) = made {
                         gr.errors.push(format!("{}: {e}", file.rel_path));
                         report.files_failed += 1;
                         done_files += 1;
@@ -611,8 +622,15 @@ pub async fn run_import(
                         done_files += 1;
                         continue;
                     }
-                    match post_processing::do_file_op(mode, &file.path, &dest).await {
-                        Ok(()) => {
+                    match post_processing::do_file_op_below(
+                        Path::new(&media_root),
+                        mode,
+                        &file.path,
+                        &dest,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
                             gr.written += 1;
                             report.files_written += 1;
                             report.bytes_written += file.size_bytes;
@@ -768,8 +786,14 @@ pub async fn run_import(
                 done_files += 1;
                 continue;
             }
-            match post_processing::do_file_op(mode, &file.path, &dest).await {
-                Ok(()) => {
+            // The folders the file is missing are made below the media
+            // root only: the root was there when the import began, and
+            // one that drops during a long import is not made again on
+            // the local disk for the rest of the files to land in.
+            match post_processing::do_file_op_below(Path::new(&media_root), mode, &file.path, &dest)
+                .await
+            {
+                Ok(_) => {
                     if replacing {
                         gr.replaced += 1;
                         report.files_replaced += 1;

@@ -792,6 +792,7 @@ mod tests {
                 is_batch: false,
                 download_client_id: None,
                 source_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                automatic: false,
             },
         )
         .await;

@@ -129,6 +129,7 @@ pub async fn grab_batch_result(
                     is_batch: true,
                     download_client_id: Some(dispatch_client_id),
                     source_url: &url,
+                    automatic: false,
                 },
             )
             .await
@@ -487,6 +488,7 @@ pub async fn grab_interactive_result(
                     is_batch: false,
                     download_client_id: Some(dispatch_client_id),
                     source_url: &url,
+                    automatic: false,
                 },
             )
             .await

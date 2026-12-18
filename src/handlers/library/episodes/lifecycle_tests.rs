@@ -438,6 +438,45 @@ async fn a_cancel_preview_says_what_would_go_and_removes_nothing() {
     assert_eq!(tag(&db, series_id, 7).await.unwrap().0, "grabbed");
 }
 
+#[tokio::test]
+async fn cancel_leaves_a_download_alone_while_it_is_being_imported() {
+    // The import had begun putting the upgrade's file in place. The
+    // cancel marked the grab removed under it and deleted the download,
+    // and the file replaced the one on disk all the same. Now the
+    // cancel says the import is under way and changes nothing.
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9006, "Lifecycle Show").await;
+    on_disk(&db, series_id, 2, ON_DISK, HASH_A).await;
+    let upgrade = in_flight(&db, series_id, &[2], UPGRADE, HASH_B).await;
+    let client = Recorder::listing(vec![]);
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+    let filing = grabbed_torrents::begin_filing(&db, upgrade)
+        .await
+        .expect("the import takes a pending grab");
+
+    let (status, body) = cancel(&state, 9006, 2, false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 0);
+    assert_eq!(
+        body["note"],
+        "The download has finished and is being imported."
+    );
+    assert!(client.deleted().is_empty(), "{:?}", client.deleted());
+    assert_eq!(grab_state(&db, upgrade).await, "pending");
+    assert_eq!(
+        history(&db, series_id, 2).await,
+        vec![row(ON_DISK, "completed"), row(UPGRADE, "grabbed")]
+    );
+
+    // Had the import not begun, the same cancel removes it.
+    drop(filing);
+    let (_, body) = cancel(&state, 9006, 2, false).await;
+    assert_eq!(body["cancelled"], 1);
+    assert_eq!(client.deleted(), vec![HASH_B.to_string()]);
+    assert_eq!(grab_state(&db, upgrade).await, "removed");
+}
+
 // ─── Mark failed ────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -538,6 +577,34 @@ async fn mark_failed_refuses_a_grab_that_is_not_under_way() {
         history(&db, series_id, 6).await,
         vec![row(ON_DISK, "completed")]
     );
+}
+
+#[tokio::test]
+async fn mark_failed_refuses_a_grab_that_is_being_imported() {
+    // Failed under an import that had begun, the grab's file landed
+    // anyway, over a row that said it never would.
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9014, "Lifecycle Show").await;
+    on_disk(&db, series_id, 3, ON_DISK, HASH_A).await;
+    let history_id = grabbed_rows(&db, series_id, 3, UPGRADE).await;
+    let chosen = pending_grab(&db, series_id, &[3], UPGRADE, HASH_B).await;
+    let state = build_test_app_state(db.clone(), Some(Recorder::listing(vec![])));
+    let filing = grabbed_torrents::begin_filing(&db, chosen).await.unwrap();
+
+    let refused = mark_failed(&state, series_id, 3, history_id, true).await;
+
+    assert_eq!(refused, Err(StatusCode::CONFLICT));
+    assert_eq!(grab_state(&db, chosen).await, "pending");
+    assert_eq!(
+        history(&db, series_id, 3).await,
+        vec![row(ON_DISK, "completed"), row(UPGRADE, "grabbed")]
+    );
+
+    drop(filing);
+    mark_failed(&state, series_id, 3, history_id, true)
+        .await
+        .unwrap();
+    assert_eq!(grab_state(&db, chosen).await, "failed");
 }
 
 // ─── The progress poll's reconcile ──────────────────────────────────
@@ -854,6 +921,36 @@ async fn deleting_an_episode_leaves_the_path_of_a_job_already_removed() {
 
     assert_eq!(status, StatusCode::OK);
     assert!(source.exists());
+}
+
+#[tokio::test]
+async fn deleting_an_episode_asks_no_client_for_a_download_that_had_left_it() {
+    // Ryokan had seen the grab's download leave its client. What sits
+    // there under that hash by now was added again by someone else, and
+    // the delete took it with its data. A download still in the client
+    // goes with the file, as before.
+    for (anilist_id, left_client) in [(9036, true), (9037, false)] {
+        let lib = library(anilist_id).await;
+        let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
+        if left_client {
+            grabbed_torrents::stamp_client_removed(&lib.db, grab)
+                .await
+                .unwrap();
+        }
+        let client = Recorder::listing(vec![]);
+
+        let status = lib.delete_episode(client.clone()).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(!lib.file.exists());
+        assert_eq!(grab_state(&lib.db, grab).await, "removed");
+        let asked: Vec<String> = if left_client {
+            Vec::new()
+        } else {
+            vec![HASH_A.to_string()]
+        };
+        assert_eq!(client.deleted(), asked, "left_client={left_client}");
+    }
 }
 
 #[tokio::test]
