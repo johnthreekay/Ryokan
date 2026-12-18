@@ -1368,3 +1368,296 @@ async fn a_monitored_film_is_taken_and_its_trailer_is_not() {
         .unwrap();
     assert_eq!(episodes, "[1]");
 }
+
+// ── A title another entry can claim ──────────────────────────────────
+
+/// Cache a library series' detail as the metadata refresh does, with
+/// one related entry: `(AniList id, title, format, episodes, year,
+/// relation)`.
+async fn cache_detail(
+    rig: &Rig,
+    series_id: i64,
+    anilist_id: i64,
+    title: &str,
+    format: &str,
+    year: i32,
+    related: (i64, &str, &str, i32, i32, &str),
+) {
+    use ryokan::services::anilist::{AnimeDetail, RelatedEntry};
+    let (rel_id, rel_title, rel_format, rel_episodes, rel_year, relation) = related;
+    let detail = AnimeDetail {
+        is_adult: false,
+        id: anilist_id,
+        id_mal: None,
+        title_romaji: title.to_string(),
+        title_english: title.to_string(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        banner_url: String::new(),
+        format: format.to_string(),
+        status: "FINISHED".to_string(),
+        status_display: String::new(),
+        episodes: Some(1),
+        duration: None,
+        season: String::new(),
+        season_year: Some(year),
+        end_year: Some(year),
+        description: String::new(),
+        genres: Vec::new(),
+        average_score: None,
+        average_score_display: None,
+        score_is_ten_point: false,
+        score_class: String::new(),
+        next_airing_episode: None,
+        next_airing_at: None,
+        synonyms: Vec::new(),
+        streaming_episodes: Vec::new(),
+        relations: vec![RelatedEntry {
+            id: rel_id,
+            id_mal: None,
+            title_romaji: rel_title.to_string(),
+            title_english: rel_title.to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: rel_format.to_string(),
+            status: "FINISHED".to_string(),
+            status_display: String::new(),
+            episodes: Some(rel_episodes),
+            relation_type: relation.to_string(),
+            season_year: Some(rel_year),
+            media_type: "ANIME".to_string(),
+        }],
+    };
+    ryokan::models::metadata_cache::upsert(&rig.db, series_id, anilist_id, None, &detail)
+        .await
+        .expect("cache the detail");
+}
+
+async fn set_format(rig: &Rig, series_id: i64, format: &str) {
+    sqlx::query("UPDATE series SET format = ? WHERE id = ?")
+        .bind(format)
+        .bind(series_id)
+        .execute(&rig.db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_series_disc_release_is_not_sent_for_a_one_episode_ova_of_its_name() {
+    // Only the one-episode OVA "Yuru Yuri," is in the library. The
+    // series' BD names no episode, was read as the OVA's episode 1, and
+    // the whole season went to the client for it.
+    let rig = Rig::new().await;
+    let ova = rig.series(9401, "Yuru Yuri,", 1, "FINISHED").await;
+    set_format(&rig, ova, "OVA").await;
+    cache_detail(
+        &rig,
+        ova,
+        9401,
+        "Yuru Yuri,",
+        "OVA",
+        2019,
+        (9400, "Yuru Yuri", "TV", 12, 2011, "PARENT"),
+    )
+    .await;
+    rig.serve(&[
+        item(
+            "[Yousei-raws] Yuru Yuri [BDrip 1920x1080 x264 FLAC]",
+            &hash(0x91),
+        ),
+        // A year that is the OVA's and not the series' says which.
+        item(
+            "[Yousei-raws] Yuru Yuri (2019) [BDrip 1920x1080 x264 FLAC]",
+            &hash(0x94),
+        ),
+    ])
+    .await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x94)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
+async fn a_series_disc_release_is_not_sent_for_the_film_of_the_same_name() {
+    // The film and the series are both in the library, and no detail is
+    // cached for either. The series' BD was sent for the film.
+    let rig = Rig::new().await;
+    let film = rig
+        .series(9402, "Little Witch Academia", 1, "FINISHED")
+        .await;
+    set_format(&rig, film, "MOVIE").await;
+    let tv = rig
+        .series(9403, "Little Witch Academia (TV)", 25, "FINISHED")
+        .await;
+    // Nothing of the series is wanted.
+    sqlx::query("UPDATE series SET monitor_mode = 'none' WHERE id = ?")
+        .bind(tv)
+        .execute(&rig.db)
+        .await
+        .unwrap();
+    rig.serve(&[item(
+        "[Asenshi] Little Witch Academia [BD 810p AAC]",
+        &hash(0x92),
+    )])
+    .await;
+    let summary = rig.sync().await;
+    let for_film: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents WHERE series_id = ?")
+            .bind(film)
+            .fetch_one(&rig.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        (rig.client.added(), for_film),
+        (Vec::<String>::new(), 0),
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
+async fn a_seasons_weekly_release_is_not_sent_for_its_ova() {
+    // The OVA's row is the older one, and took the season's first
+    // episode: both were named "Golden Kamuy" and season 2.
+    let rig = Rig::new().await;
+    let ova = rig
+        .series(9404, "Golden Kamuy 2nd Season OVA", 3, "FINISHED")
+        .await;
+    set_format(&rig, ova, "OVA").await;
+    let tv = rig
+        .series(9405, "Golden Kamuy 2nd Season", 12, "RELEASING")
+        .await;
+    rig.serve(&[item(
+        "[SubsPlease] Golden Kamuy S2 - 01 (1080p) [ABCD1234].mkv",
+        &hash(0x93),
+    )])
+    .await;
+    let summary = rig.sync().await;
+    let grabbed_for: Vec<i64> = sqlx::query_scalar("SELECT series_id FROM grabbed_torrents")
+        .fetch_all(&rig.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        grabbed_for,
+        vec![tv],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+// ── A pack that holds another series' episodes ───────────────────────
+
+/// A pending pack grabbed for `owner` whose second file auto-expand
+/// routed to `sibling` as its episode 2.
+async fn routed_pack(rig: &Rig, owner: i64, sibling: i64) -> i64 {
+    use ryokan::models::grabbed_torrents as gt;
+    let grab = gt::record_grab(
+        &rig.db,
+        &hash(0x41),
+        "[Packers] Twin Show + Other Show (BD 1080p)",
+        owner,
+        &[1],
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("recorded");
+    route_to(rig, grab, owner, 0, 1).await;
+    route_to(rig, grab, sibling, 1, 2).await;
+    grab
+}
+
+async fn route_to(rig: &Rig, grab_id: i64, series_id: i64, file: usize, episode: i32) {
+    use ryokan::models::grabbed_torrents as gt;
+    gt::record_grab_series_routes(
+        &rig.db,
+        &[gt::GrabSeriesRoute {
+            grab_id,
+            series_id,
+            file_indices: vec![file],
+            episode_numbers: vec![episode],
+            matched_subtitle: String::new(),
+            episode_offset: 0,
+        }],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_episode_a_pack_holds_for_a_sibling_is_not_grabbed_again() {
+    // The pack's row names only the series it was grabbed for, so the
+    // sibling's routed episode read as not downloading.
+    let rig = Rig::new().await;
+    let owner = rig.series(9406, "Twin Show", 12, "RELEASING").await;
+    let sibling = rig.series(9407, "Other Show", 12, "RELEASING").await;
+    routed_pack(&rig, owner, sibling).await;
+    rig.serve(&[
+        item("[SubsPlease] Other Show - 02 (1080p)", &hash(0x42)),
+        // An episode the pack does not hold for it is still taken.
+        item("[SubsPlease] Other Show - 03 (1080p)", &hash(0x43)),
+    ])
+    .await;
+    let summary = rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x43)],
+        "{summary:?}\n{decisions:#?}"
+    );
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.contains("Other Show - 02") && d.contains("queued")),
+        "{decisions:#?}"
+    );
+}
+
+#[tokio::test]
+async fn an_episode_routed_to_a_sibling_while_the_sync_ran_is_left() {
+    // The pack was there when the sync read what is downloading, and
+    // its files were routed to the sibling while the sync was still
+    // reading the release's link.
+    let rig = Rig::new().await;
+    let owner = rig.series(9408, "Twin Show", 12, "RELEASING").await;
+    let sibling = rig.series(9409, "Other Show", 12, "RELEASING").await;
+    let grab = ryokan::models::grabbed_torrents::record_grab(
+        &rig.db,
+        &hash(0x51),
+        "[Packers] Twin Show + Other Show (BD 1080p)",
+        owner,
+        &[1],
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("recorded");
+    rig.serve(&[
+        link_item(
+            "[SubsPlease] Other Show - 02 (1080p)",
+            &format!("{}/t/1", rig.mock.uri()),
+        ),
+        item("[SubsPlease] Other Show - 03 (1080p)", &hash(0x53)),
+    ])
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/t/1"))
+        .respond_with(ResponseTemplate::new(403).set_delay(std::time::Duration::from_millis(600)))
+        .mount(&rig.mock)
+        .await;
+    let routing = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        route_to(&rig, grab, sibling, 1, 2).await;
+    };
+    let (summary, ()) = tokio::join!(rig.sync(), routing);
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x53)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}

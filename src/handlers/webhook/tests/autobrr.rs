@@ -1167,3 +1167,95 @@ async fn a_push_under_the_franchise_name_goes_to_the_sequel_its_number_maps_into
     assert!(body.contains("skipped"), "body: {body}");
     assert_eq!(adds(&count), 1);
 }
+
+// ── The blocklist by title, and two pushes at once ──
+
+/// A push with no hash and a link nothing answers at, so it goes on
+/// without a hash.
+fn hashless_push(title: &str) -> String {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    format!(
+        r#"{{"torrent_name": "{title}", "torrent_url": "http://127.0.0.1:{port}/a.torrent", "indexer": "nyaa"}}"#
+    )
+}
+
+#[tokio::test]
+async fn a_push_of_a_release_marked_failed_is_skipped_under_another_hash() {
+    // Mark failed blocks a release for its series by title as well as by
+    // hash. The receiver asked about the hash alone, so the same release
+    // announced again under another hash, or with none, was grabbed.
+    use crate::models::grabbed_torrents as gt;
+    let (state, id, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
+    let title = "[SubsPlease] One Piece - 1100 (1080p) [ABCDEF12].mkv";
+    let failed = gt::record_grab(&state.db, &"a".repeat(40), title, id, &[1100], false)
+        .await
+        .unwrap()
+        .unwrap();
+    gt::mark_failed(&state.db, failed).await.unwrap();
+
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(title, 'b')).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("blocklisted"), "{body}");
+    // No hash at all, and a link that can't be read.
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &hashless_push(title)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("blocklisted"), "{body}");
+    assert_eq!(adds(&count), 0);
+
+    // Another group's release of the episode is not the blocked one.
+    let other = "[Erai-raws] One Piece - 1100 [1080p][ABCDEF34].mkv";
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(other, 'c')).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("grabbed"), "{body}");
+    assert_eq!(adds(&count), 1);
+}
+
+#[tokio::test]
+async fn two_pushes_for_one_episode_at_once_are_one_grab() {
+    // Each push was judged against what stood when it arrived, so two
+    // groups' releases of one episode pushed together were both sent.
+    let (state, _, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
+    let first = push("[SubsPlease] One Piece - 1100 (1080p) [ABCDEF12].mkv", 'a');
+    let second = push("[Erai-raws] One Piece - 1100 [1080p][ABCDEF34].mkv", 'b');
+    let (one, two) = tokio::join!(
+        post_payload(autobrr_webhook_router(state.clone()), &first),
+        post_payload(autobrr_webhook_router(state.clone()), &second),
+    );
+    assert_eq!(adds(&count), 1, "{one:?}\n{two:?}");
+    let bodies = [one.1, two.1];
+    assert!(
+        bodies.iter().any(|b| b.contains("grabbed for series"))
+            && bodies.iter().any(|b| b.contains("skipped")),
+        "{bodies:?}"
+    );
+
+    // Another episode pushed beside it is its own grab.
+    let (state, _, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
+    let other = push("[Erai-raws] One Piece - 1101 [1080p][ABCDEF34].mkv", 'b');
+    tokio::join!(
+        post_payload(autobrr_webhook_router(state.clone()), &first),
+        post_payload(autobrr_webhook_router(state.clone()), &other),
+    );
+    assert_eq!(adds(&count), 2);
+}
+
+#[tokio::test]
+async fn two_pushes_without_a_hash_at_once_are_one_grab() {
+    // With no hash no row is written ahead of the client, so the second
+    // push waits until the first is recorded.
+    let (state, _, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
+    let first = hashless_push("[SubsPlease] One Piece - 1100 (1080p) [ABCDEF12].mkv");
+    let second = hashless_push("[Erai-raws] One Piece - 1100 [1080p][ABCDEF34].mkv");
+    let (one, two) = tokio::join!(
+        post_payload(autobrr_webhook_router(state.clone()), &first),
+        post_payload(autobrr_webhook_router(state.clone()), &second),
+    );
+    assert_eq!(adds(&count), 1, "{one:?}\n{two:?}");
+}

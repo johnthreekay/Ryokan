@@ -255,22 +255,7 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
         return Verdict::Neither;
     }
 
-    let ties: Vec<&Evidence> = rivals
-        .iter()
-        .filter(|r| {
-            let names_as_well = r.said.is_superset(&t.said)
-                && match (r.unsaid_marked, t.unsaid_marked) {
-                    (Some(ru), Some(tu)) => ru <= tu,
-                    (Some(_), None) => true,
-                    _ => false,
-                };
-            // A rival fits as well only if it shows every claim the target
-            // shows: one whose data can't say (an unannounced entry) is no
-            // tie for a target that fits.
-            let fits_as_well = !(t.fits.confirmed() && !r.fits.confirmed());
-            names_as_well && fits_as_well || t.fits.incompatible() && r.said.is_superset(&t.said)
-        })
-        .collect();
+    let ties: Vec<&Evidence> = rivals.iter().filter(|r| ties_with(&t, r)).collect();
     if ties.is_empty() {
         return Verdict::Target;
     }
@@ -312,6 +297,77 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
         entry: r.entry.id,
         title: r.entry.title.clone(),
     }
+}
+
+/// Whether a rival that fits every claim names the title at least as
+/// well as the target and fits as well.
+fn ties_with(t: &Evidence, r: &Evidence) -> bool {
+    let names_as_well = r.said.is_superset(&t.said)
+        && match (r.unsaid_marked, t.unsaid_marked) {
+            (Some(ru), Some(tu)) => ru <= tu,
+            (Some(_), None) => true,
+            _ => false,
+        };
+    // A rival fits as well only if it shows every claim the target
+    // shows: one whose data can't say (an unannounced entry) is no
+    // tie for a target that fits.
+    let fits_as_well = !(t.fits.confirmed() && !r.fits.confirmed());
+    names_as_well && fits_as_well || t.fits.incompatible() && r.said.is_superset(&t.said)
+}
+
+/// An entry the title fits as well as the target ([`tied_entry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tie {
+    pub entry: i64,
+    pub title: String,
+}
+
+/// The closest entry that fits every claim of the title and that the
+/// title names at least as well as the target. Notes and a stated
+/// marker break no tie here, and an exact name only when it tells the
+/// two apart by more than a word that says no entry: `Little Witch
+/// Academia [BD]` is the 2017 series' as much as the 2013 film's, though
+/// AniList titles the series "Little Witch Academia (TV)" and
+/// [`identify`] answers `Target` for the film; `Bocchi the Rock! Re` is
+/// not `Bocchi the Rock! Re:Re:`.
+///
+/// For a caller whose match rests on less than the title naming the
+/// target: RSS reads a title that names no episode as a one-episode
+/// entry's, and the franchise's name with a number as a sequel's. There
+/// a title another entry can claim as well is not the target's, whether
+/// or not that entry is in the library. `None` when the title says none
+/// of the target's words: missing data never makes a tie.
+pub fn tied_entry(franchise: &Franchise, parsed: &ParsedTitle) -> Option<Tie> {
+    let view = TitleView::of(parsed);
+    let target = franchise.target();
+    let t = Evidence::own(target, &view);
+    if t.said.is_empty() {
+        return None;
+    }
+    // The title's name is exactly the target's, and no title of `other`
+    // is that name give or take a word that says no entry.
+    let told_apart = |other: &EntryCard| {
+        view.exact.iter().any(|(name, _)| {
+            target.exact_names.contains(name)
+                && !other
+                    .exact_names
+                    .iter()
+                    .any(|theirs| names::same_but_for_kind_words(name, theirs))
+        })
+    };
+    franchise
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != franchise.target)
+        .map(|(_, r)| Evidence::against(r, target, &view))
+        .filter(|r| !r.said.is_empty() && !r.fits.incompatible() && ties_with(&t, r))
+        .filter(|r| !told_apart(r.entry))
+        .min_by_key(|r| (r.unsaid_marked.unwrap_or(usize::MAX), !r.entry.on_chain))
+        .map(|r| Tie {
+            entry: r.entry.id,
+            title: r.entry.title.clone(),
+        })
 }
 
 /// The title's side: its main names' tokens, numbers it writes, notes

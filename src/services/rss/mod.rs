@@ -219,6 +219,10 @@ struct ParsedRelease {
     series_title_normalized: String,
     series_title_words: Vec<String>,
     season_hint: Option<i32>,
+    /// A later part of a season (2 or more) that the release's own show
+    /// name states (`Show S02 Part 2 - E01`), never one an episode's
+    /// title holds (`S03E11 Tokyo No 1 Colony Part 5`).
+    name_part: Option<i32>,
     /// The episode claim is bound to a season (`S02E05`, `S2 - 05`).
     season_bound: bool,
     parse_mode: &'static str,
@@ -261,6 +265,10 @@ struct SeriesMeta {
     /// less of an alias (`AliasSet::own_season_words`). A split part's
     /// TVDB season opens the same rule (`own_season_words_for`).
     named_season: Option<i32>,
+    /// The parts of a season the row's own names give (`Part 2`, `Cour
+    /// 2`). A release naming another part of the row's season is that
+    /// part's (`named_by_season`).
+    named_parts: HashSet<i32>,
     /// What an alias may hold beyond a release's name when the release
     /// names `named_season`: every word of the entry's own names
     /// (`auto_search::entry_name_segments`, from the cached detail) and
@@ -303,6 +311,11 @@ struct SeriesMeta {
     /// the row's own names give (`named_season`). A release naming that
     /// season names the series by one of these (`named_by_season`).
     season_bases: Vec<(String, i32)>,
+    /// The same for a name that goes on after its season marker with a
+    /// side entry's word ("One Punch Man 2nd Season OVA",
+    /// `SequelBase::side_entry`): the season's OVA or specials, named by
+    /// the season only in a release that says it is a special.
+    side_season_bases: Vec<(String, i32)>,
     /// The names the franchise's absolute-numbered releases carry,
     /// collapsed: every cut name, the franchise names of the cached
     /// detail, and the titles of the entries before this one
@@ -410,6 +423,10 @@ impl SeriesMeta {
         let named_season = own_aliases
             .iter()
             .find_map(|alias| release_title::named_season(alias));
+        let named_parts = own_aliases
+            .iter()
+            .filter_map(|alias| release_title::parse(alias).seasons.part)
+            .collect();
         alias_input.extend(extra_aliases.iter().cloned());
         let aliases = auto_search::dedupe_strings(alias_input);
 
@@ -460,29 +477,38 @@ impl SeriesMeta {
             .filter(|name| !name.is_empty())
             .collect();
         let mut season_bases: Vec<(String, i32)> = Vec::new();
+        let mut side_season_bases: Vec<(String, i32)> = Vec::new();
         let mut franchise_names: HashSet<String> = HashSet::new();
         let mut known_words: HashSet<String> = alias_forms
             .iter()
             .flat_map(|form| form.words.iter().cloned())
             .collect();
         for alias in &own_aliases {
-            let Some((base, position)) = auto_search::sequel_base(alias) else {
+            let Some(cut) = auto_search::sequel_base(alias) else {
                 continue;
             };
-            let base = auto_search::normalize_title(&base);
+            let base = auto_search::normalize_title(&cut.name);
             let collapsed = collapse_alias(&base);
             if collapsed.is_empty() {
                 continue;
             }
+            let own_season = named_season == i32::try_from(cut.position).ok();
+            if cut.side_entry {
+                if own_season {
+                    side_season_bases.push((collapsed, cut.position as i32));
+                }
+                continue;
+            }
             known_words.extend(auto_search::name_words(&base));
-            if named_season == i32::try_from(position).ok() {
-                season_bases.push((collapsed.clone(), position as i32));
+            if own_season {
+                season_bases.push((collapsed.clone(), cut.position as i32));
             }
             franchise_names.insert(collapsed);
         }
         Self {
             own_names,
             season_bases,
+            side_season_bases,
             franchise_names,
             known_words,
             series: series.clone(),
@@ -493,6 +519,7 @@ impl SeriesMeta {
             collapsed_core_aliases: auto_search::dedupe_strings(collapsed_core_aliases),
             season_num,
             named_season,
+            named_parts,
             own_season_words: named_season.iter().map(i32::to_string).collect(),
             aliases,
             anchors,
@@ -631,17 +658,32 @@ impl SeriesMeta {
     /// S03E07 ...` for "Mob Psycho 100 III", `Jujutsu Kaisen Season 3 -
     /// 08` for "JUJUTSU KAISEN Season 3: The Culling Game Part 1". What
     /// the search gate matches through `sequel_variant_aliases`. Without
-    /// the season, or with another one, the cut name names no entry.
+    /// the season, or with another one, the cut name names no entry, and
+    /// a release that names a later part of the season than the row's
+    /// own names give is that part's: `Diamond no Ace Act II S02 Part 2 -
+    /// E01` is not "Diamond no Ace act II: Second Season". A season's OVA
+    /// or specials (`side_season_bases`) are named this way only by a
+    /// release that says it is a special: `One Punch Man S2 - OVA4`, not
+    /// the season's own `S2 - 04`.
     fn named_by_season(&self, parsed: &ParsedRelease) -> bool {
         let Some(season) = parsed.season_hint else {
             return false;
         };
+        if parsed
+            .name_part
+            .is_some_and(|part| !self.named_parts.contains(&part))
+        {
+            return false;
+        }
         let name = collapse_alias(&normalize_core_title(&parsed.series_title_normalized));
-        !name.is_empty()
-            && self
-                .season_bases
+        let named = |bases: &[(String, i32)]| {
+            bases
                 .iter()
                 .any(|(base, of)| *of == season && *base == name)
+        };
+        !name.is_empty()
+            && (named(&self.season_bases)
+                || (parsed.title.special && named(&self.side_season_bases)))
     }
 
     /// Whether the release is named by the franchise alone, with no
@@ -657,6 +699,113 @@ impl SeriesMeta {
             && self
                 .franchise_names
                 .contains(&collapse_alias(&parsed.series_title_normalized))
+    }
+
+    /// The row's alias lists as `alias_holds_item` and its siblings read
+    /// them for one release.
+    fn alias_set(&self, parsed: &ParsedRelease) -> AliasSet<'_> {
+        AliasSet {
+            alias_forms: &self.alias_forms,
+            core_aliases: &self.core_aliases,
+            core_tokens: &self.core_tokens,
+            collapsed_aliases: &self.collapsed_aliases,
+            collapsed_core_aliases: &self.collapsed_core_aliases,
+            franchise_words: &self.franchise_words,
+            own_season_words: self.own_season_words_for(parsed.season_hint),
+        }
+    }
+
+    /// Whether an alias of the row names the release exactly: the title
+    /// sits inside an alias (`alias_holds_item`), or holds one and names
+    /// no more than the series (`names_more`).
+    fn alias_names(&self, parsed: &ParsedRelease, item_view: &ItemView<'_>) -> bool {
+        let alias_set = self.alias_set(parsed);
+        alias_holds_item(item_view, &alias_set)
+            || (alias_in_item(item_view, &alias_set) >= 1.0 && !self.names_more(parsed))
+    }
+
+    /// Whether another entry of the row's franchise fits the release as
+    /// well as the row does (`identify::tied_entry`), in the library or
+    /// not. Unknown without a cached detail, which is no tie.
+    fn tied_in_franchise(&self, parsed: &ParsedRelease) -> bool {
+        self.franchise
+            .as_ref()
+            .is_some_and(|franchise| identify::tied_entry(franchise, &parsed.title).is_some())
+    }
+
+    /// How much of the release's title the row's aliases account for:
+    /// the length, in letters and digits, of the longest alias the title
+    /// holds whole, or of the whole title when it sits inside an alias.
+    /// "Jujutsu Kaisen 0 (1080p)" holds more of the film's name than of
+    /// the series'.
+    fn alias_reach(&self, parsed: &ParsedRelease, item_view: &ItemView<'_>) -> usize {
+        let whole = if alias_holds_item(item_view, &self.alias_set(parsed)) {
+            item_view.collapsed.len()
+        } else {
+            0
+        };
+        let spaced = self
+            .alias_forms
+            .iter()
+            .filter(|form| holds_whole_words(item_view.normalized, &form.normalized))
+            .map(|form| form.collapsed.len());
+        let glued = self
+            .collapsed_aliases
+            .iter()
+            .filter(|alias| {
+                !alias.is_empty()
+                    && item_view.collapsed.contains(alias.as_str())
+                    && (!alias.is_ascii()
+                        || collapsed_run_with_only(item_view.words, alias, |_| true))
+            })
+            .map(String::len);
+        spaced.chain(glued).fold(whole, usize::max)
+    }
+
+    /// Whether a release that names no episode can be this one-episode
+    /// entry's one release. A series' disc release names no episode
+    /// either (`[Asenshi] Little Witch Academia [BD 810p AAC]` is the
+    /// 25-episode series, and the 2013 film has the same name), so not
+    /// when another entry of the franchise fits the title as well. The
+    /// franchise says nothing of a library row it does not hold (two
+    /// entries AniList does not relate, or a row with no cached detail):
+    /// there, not when such a row holds several episodes and is named by
+    /// the title exactly, by as much of it (`alias_reach`), in a year
+    /// the title does not rule out.
+    fn alone_fits_unnumbered(
+        &self,
+        parsed: &ParsedRelease,
+        item_view: &ItemView<'_>,
+        all_meta: &[SeriesMeta],
+    ) -> bool {
+        if self.tied_in_franchise(parsed) {
+            return false;
+        }
+        let in_franchise = |other: &series::Series| {
+            self.franchise.as_ref().is_some_and(|franchise| {
+                franchise.entries().iter().any(|entry| {
+                    entry.id == other.anilist_id
+                        || (other.anilist_id < 0
+                            && entry.mal_id.is_some()
+                            && entry.mal_id == other.mal_id)
+                })
+            })
+        };
+        let year_fits = |other: &series::Series| match (parsed.title.year, other.season_year) {
+            (Some(year), Some(start)) => {
+                (start..=other.end_year.unwrap_or(start).max(start)).contains(&year)
+            }
+            _ => true,
+        };
+        let reach = self.alias_reach(parsed, item_view);
+        !all_meta.iter().any(|other| {
+            other.series.id != self.series.id
+                && !media::EntryShape::of(&other.series.format, other.series.episodes).is_single()
+                && !in_franchise(&other.series)
+                && year_fits(&other.series)
+                && other.alias_names(parsed, item_view)
+                && other.alias_reach(parsed, item_view) >= reach
+        })
     }
 
     /// Whether the release's own show name (`release_title`'s series
@@ -2312,6 +2461,10 @@ pub struct PushedGrab {
     /// For the grab's tag rows.
     pub classification: ClassificationResult,
     pub group: String,
+    /// The grabs that stood when the push was judged, for the receiver's
+    /// look right before it sends (`GrabsSeen::taken_since`), as the
+    /// sweep looks before each grab.
+    pub(crate) grabs_seen: GrabsSeen,
 }
 
 /// Judge a release pushed to Ryokan the way the sweep judges a feed
@@ -2404,6 +2557,7 @@ pub async fn judge_push(
         is_batch: item.is_batch,
         classification: accepted.classification,
         group: item.group,
+        grabs_seen: gates.grabs_seen,
     })
 }
 
@@ -2416,11 +2570,23 @@ async fn load_canonical_history(
 
     // Every grab still in flight, whichever path made it. Not a
     // flagged misgrab: it is waiting for the user, not for an import.
-    for grab in crate::models::grabbed_torrents::get_all_pending(db)
+    let pending = crate::models::grabbed_torrents::get_all_pending(db)
         .await
-        .unwrap_or_default()
-    {
-        history.insert_grab(&grab, all_meta);
+        .unwrap_or_default();
+    let ids: Vec<i64> = pending.iter().map(|grab| grab.id).collect();
+    let mut routes = crate::models::grabbed_torrents::get_series_routes_for_grabs(db, &ids)
+        .await
+        .unwrap_or_default();
+    for grab in &pending {
+        history.insert_grab(grab, all_meta);
+        // What a pack holds for another library series than the one it
+        // was grabbed for (auto-expand's routes) is downloading for that
+        // series too, under its own numbering.
+        for route in routes.remove(&grab.id).unwrap_or_default() {
+            if route.series_id != grab.series_id {
+                history.insert_route(&route, &grab.torrent_name, all_meta);
+            }
+        }
     }
 
     // What the client holds beyond that. A torrent some grab accounts
@@ -2579,17 +2745,49 @@ impl CanonicalHistory {
         {
             resolved = found.resolved_eps;
         }
+        self.push_resolved(meta, resolved, &grab.torrent_name, all_meta);
+    }
+
+    /// The files of a pending pack that go to another library series
+    /// (`grabbed_torrent_series`, written by auto-expand once the client
+    /// lists the pack's files): that series' own episodes, numbered as
+    /// it numbers them. The grab's row names only the series the pack
+    /// was grabbed for, so a routed episode read as not downloading and
+    /// a single release of it was taken beside the pack. A route that
+    /// lists no episode holds its whole series, as a pack does.
+    fn insert_route(
+        &mut self,
+        route: &crate::models::grabbed_torrents::GrabSeriesRoute,
+        title: &str,
+        all_meta: &[SeriesMeta],
+    ) {
+        let Some(meta) = all_meta.iter().find(|m| m.series.id == route.series_id) else {
+            return;
+        };
+        let resolved = route.episode_numbers.iter().copied().collect();
+        self.push_resolved(meta, resolved, title, all_meta);
+    }
+
+    /// `push` for a series' own (relative) episodes: under its family,
+    /// numbered across it.
+    fn push_resolved(
+        &mut self,
+        meta: &SeriesMeta,
+        resolved: HashSet<i32>,
+        title: &str,
+        all_meta: &[SeriesMeta],
+    ) {
         let family = related_family(meta, all_meta);
         let canonical = canonical_absolute_numbers(meta, &family, &resolved);
         self.push(
             &canonical_family_key(&family),
-            grab.series_id,
+            meta.series.id,
             if canonical.is_empty() {
                 resolved
             } else {
                 canonical
             },
-            &grab.torrent_name,
+            title,
         );
     }
 
@@ -3295,37 +3493,28 @@ fn match_against(
     meta: &SeriesMeta,
     all_meta: &[SeriesMeta],
 ) -> Option<(f32, MatchTie, MatchResult)> {
-    let alias_set = AliasSet {
-        alias_forms: &meta.alias_forms,
-        core_aliases: &meta.core_aliases,
-        core_tokens: &meta.core_tokens,
-        collapsed_aliases: &meta.collapsed_aliases,
-        collapsed_core_aliases: &meta.collapsed_core_aliases,
-        franchise_words: &meta.franchise_words,
-        own_season_words: meta.own_season_words_for(parsed.season_hint),
-    };
     // `score_alias_overlap`, except that an alias in a title that names
     // more is another show's or another entry's (`names_more`): only
     // the words the two share count then.
-    let mut alias_score = if alias_holds_item(item_view, &alias_set)
-        || (alias_in_item(item_view, &alias_set) >= 1.0 && !meta.names_more(parsed))
-    {
+    let mut alias_score = if meta.alias_names(parsed, item_view) {
         1.0
     } else {
-        alias_token_overlap(item_view, &alias_set)
+        alias_token_overlap(item_view, &meta.alias_set(parsed))
     };
+    // A real alias wins a tie over a name cut at its season and over an
+    // entry name: the season's own row over its OVA's, whose name was
+    // cut to the same season.
+    let exact_alias = alias_score >= 1.0;
     // The series' name cut at its season marker, in a release naming
-    // that season, is as good as an alias (`named_by_season`).
-    if alias_score < 1.0 && meta.named_by_season(parsed) {
+    // that season, names the series exactly too (`named_by_season`).
+    if !exact_alias && meta.named_by_season(parsed) {
         alias_score = 1.0;
     }
-    // A real alias wins a tie over an entry name.
-    let exact_alias = alias_score >= 1.0;
-    // An entry name standing alone, or beside franchise and generic
-    // words, names the series exactly too (`named_by_entry_name`):
-    // "JoJo no Kimyou na Bouken: Steel Ball Run - 09" for 2nd - 3rd STAGE,
-    // which no alias holds whole.
-    if !exact_alias && meta.named_by_entry_name(parsed) {
+    // So does an entry name standing alone, or beside franchise and
+    // generic words (`named_by_entry_name`): "JoJo no Kimyou na Bouken:
+    // Steel Ball Run - 09" for 2nd - 3rd STAGE, which no alias holds
+    // whole.
+    if alias_score < 1.0 && meta.named_by_entry_name(parsed) {
         alias_score = 1.0;
     }
     // The franchise's name alone names the series for an absolute
@@ -3346,9 +3535,19 @@ fn match_against(
         .own_names
         .iter()
         .any(|name| holds_whole_words(&parsed.normalized_title, name));
-    let (resolved_eps, resolution_mode) =
-        resolve_episode_numbers(parsed, &reading.episodes, meta, &siblings, own_name);
-    if by_franchise && resolution_mode != "absolute_mapped" {
+    let (resolved_eps, resolution_mode) = resolve_episode_numbers(
+        parsed,
+        &reading.episodes,
+        meta,
+        &siblings,
+        own_name,
+        &|| meta.alone_fits_unnumbered(parsed, item_view, all_meta),
+    );
+    // The franchise's name says nothing of which entry, so the number
+    // has to: one that another entry holds under its own numbering is
+    // not this series' (`Mushoku Tensei - 18` is the first season's,
+    // though the second season's second cour counts from 13).
+    if by_franchise && (resolution_mode != "absolute_mapped" || meta.tied_in_franchise(parsed)) {
         return None;
     }
     let canonical_abs_eps = canonical_absolute_numbers(meta, &siblings, &resolved_eps);
@@ -3822,6 +4021,14 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
         .split_whitespace()
         .map(str::to_string)
         .collect();
+    // Read from the name alone, and only when the title holds a part at
+    // all.
+    let name_part = title
+        .seasons
+        .part
+        .and(title.series_title.as_deref())
+        .and_then(|name| release_title::parse(name).seasons.part)
+        .filter(|part| *part > 1);
     ParsedRelease {
         normalized_words: normalized_title
             .split_whitespace()
@@ -3834,6 +4041,7 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
         series_title_normalized,
         series_title_words,
         season_hint: title.season_hint(),
+        name_part,
         season_bound,
         parse_mode,
         title,
@@ -3854,6 +4062,7 @@ fn resolve_episode_numbers(
     meta: &SeriesMeta,
     family: &[SeriesMeta],
     own_name: bool,
+    alone_fits_unnumbered: &dyn Fn() -> bool,
 ) -> (HashSet<i32>, &'static str) {
     // #303 — Under a single absolute reading (a split part) every number
     // counts on from the earlier parts, the TVDB season the split counts
@@ -3880,11 +4089,19 @@ fn resolve_episode_numbers(
         // names no episode: it is the entry's episode 1, as the grab
         // side records it (`grab_commit::grab_episode_list`). Not a
         // trailer or a creditless ending, which name the entry and are
-        // not it, and not a pack, whose rules are the pack's own.
+        // not it, not a pack, whose rules are the pack's own (a series
+        // with its OVA, `Show + OVA`, is one), and not a title a series
+        // of the same name can claim
+        // (`SeriesMeta::alone_fits_unnumbered`).
         let title = &parsed.title;
         let whole_entry = media::EntryShape::of(&meta.series.format, meta.series.episodes)
             .is_single()
-            && !(title.extra || title.half_episode || title.special || title.is_batch());
+            && !(title.extra
+                || title.half_episode
+                || title.special
+                || title.includes_specials
+                || title.is_batch())
+            && alone_fits_unnumbered();
         return if whole_entry {
             (HashSet::from([1]), "single_entry")
         } else {

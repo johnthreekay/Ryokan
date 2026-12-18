@@ -166,6 +166,37 @@ pub(super) fn says_no_entry(word: &str) -> bool {
     FORMAT_WORDS.contains(&word) || IDENTIFY_GENERIC.contains(&word) || is_generic_title_token(word)
 }
 
+/// Whether two clean titles ([`clean_title`]) are one name, give or take
+/// words written after it that say what kind of thing it is and not
+/// which one: `littlewitchacademia` and `littlewitchacademiatv` (AniList's
+/// "(TV)", which no release writes), `show` and `showova`. `showre` and
+/// `showrere` are two names.
+pub(super) fn same_but_for_kind_words(a: &str, b: &str) -> bool {
+    // Longest first, so `specials` is not read as `special` and an `s`.
+    const KIND_WORDS: &[&str] = &[
+        "gekijouban",
+        "specials",
+        "special",
+        "movie",
+        "film",
+        "ova",
+        "oad",
+        "ona",
+        "tv",
+    ];
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let Some(mut rest) = long.strip_prefix(short) else {
+        return false;
+    };
+    while !rest.is_empty() {
+        let Some(after) = KIND_WORDS.iter().find_map(|word| rest.strip_prefix(word)) else {
+            return false;
+        };
+        rest = after;
+    }
+    true
+}
+
 /// Lowercase, apostrophes deleted, diacritics folded.
 pub(super) fn fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

@@ -240,6 +240,7 @@ Static `LazyLock`s crossing request boundaries — inventory:
 - `models::series::UPSERT_LOCK` (`tokio::sync::Mutex<()>`) — serializes `series::upsert`, whose lookup, `unique_series_folder` pick and insert are only correct with no other upsert in between: two interleaved adds of one AniList id failed the second insert on `UNIQUE(anilist_id)` (a raw SQL 500 on a double click), and concurrent adds of same-titled series all took one folder. Held for the whole call; nothing inside it takes another lock.
 - `handlers::settings::CONFIG_WRITE_LOCK` (`tokio::sync::Mutex<()>`) — serializes handler-level read-modify-write of `Config`. Multi-process deployment (which Ryokan doesn't support) would need DB-level locking instead.
 - `handlers::auth::LOGIN_FAILURES` — per-IP throttle map. See `src/handlers/auth/AGENTS.md`.
+- `handlers::webhook::autobrr::PUSH_GRAB_LOCK` — one push at a time between its last look and its grab's row.
 - `handlers::auth::TRUST_PROXY_HEADERS` / `COOKIE_SECURE` — env snapshots. `cookie_secure_for` combines them with the request's `X-Forwarded-Proto` per response, so the two `Set-Cookie` paths (set on login / setup, clear on logout) read it from the same request rather than a global.
 - `handlers::system::CLIENT_LOG_HITS` — sliding-window rate limit on the client-side log-ingest endpoint.
 - `services::logger::first_in_window`'s map — one log row per key per window for lines an unauthenticated client can repeat; bounded at 4096 keys.

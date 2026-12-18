@@ -279,7 +279,13 @@ pub fn judge_release_coverage(
 /// an episode has and sending a release for it, so each looks again
 /// right before it sends ([`GrabsSeen::taken_since`]). Without that two
 /// of them each took an upgrade of the same episode.
-pub(crate) struct GrabsSeen(Option<HashSet<(i64, String)>>);
+pub(crate) struct GrabsSeen {
+    grabs: Option<HashSet<(i64, String)>>,
+    /// What another series' pack held for a series then (auto-expand's
+    /// routes): the grab, the series it routes files to, and the grab's
+    /// state. A pack's row names only the series it was grabbed for.
+    routes: HashSet<(i64, i64, String)>,
+}
 
 impl GrabsSeen {
     /// Read before the tag rows and files the search goes by, so a grab
@@ -287,22 +293,32 @@ impl GrabsSeen {
     /// grabs, or with `None` everyone's.
     pub(crate) async fn read(db: &sqlx::SqlitePool, series_id: Option<i64>) -> Self {
         // A failed read is no reason to grab nothing.
-        Self(
-            sqlx::query_as::<_, (i64, String)>(
-                "SELECT id, state FROM grabbed_torrents \
-                 WHERE state IN ('pending', 'imported') AND (?1 IS NULL OR series_id = ?1)",
-            )
-            .bind(series_id)
-            .fetch_all(db)
-            .await
-            .ok()
-            .map(|rows| rows.into_iter().collect()),
+        let grabs = sqlx::query_as::<_, (i64, String)>(
+            "SELECT id, state FROM grabbed_torrents \
+             WHERE state IN ('pending', 'imported') AND (?1 IS NULL OR series_id = ?1)",
         )
+        .bind(series_id)
+        .fetch_all(db)
+        .await
+        .ok()
+        .map(|rows| rows.into_iter().collect());
+        let routes = sqlx::query_as::<_, (i64, i64, String)>(
+            "SELECT g.id, r.series_id, g.state FROM grabbed_torrent_series r \
+             JOIN grabbed_torrents g ON g.id = r.grab_id \
+             WHERE g.state IN ('pending', 'imported') AND r.series_id != g.series_id \
+               AND (?1 IS NULL OR r.series_id = ?1)",
+        )
+        .bind(series_id)
+        .fetch_all(db)
+        .await
+        .map(|rows| rows.into_iter().collect())
+        .unwrap_or_default();
+        Self { grabs, routes }
     }
 
     /// This path's own grab is nobody else's.
     pub(crate) fn add_own(&mut self, grab_id: Option<i64>) {
-        if let (Some(seen), Some(id)) = (&mut self.0, grab_id) {
+        if let (Some(seen), Some(id)) = (&mut self.grabs, grab_id) {
             seen.insert((id, "pending".to_string()));
         }
     }
@@ -312,14 +328,16 @@ impl GrabsSeen {
     /// series). A grab seen downloading and imported since counts too:
     /// the file the release was judged against is gone. One whose client
     /// has not answered yet has no episode list, and is read by its
-    /// title; a title that names no episode may hold any.
+    /// title; a title that names no episode may hold any. What another
+    /// series' pack holds for this one (auto-expand's route, in this
+    /// series' own numbers) counts as the pack's grab would.
     pub(crate) async fn taken_since(
         &self,
         db: &sqlx::SqlitePool,
         series_id: i64,
         covered: &[i32],
     ) -> Option<String> {
-        let seen = self.0.as_ref()?;
+        let seen = self.grabs.as_ref()?;
         let rows: Vec<(i64, String, String, String, bool)> = sqlx::query_as(
             "SELECT id, state, torrent_name, episode_numbers, COALESCE(is_batch, 0) \
              FROM grabbed_torrents \
@@ -345,6 +363,27 @@ impl GrabsSeen {
                     .map(|series| grab_episode_list(&title, series, GrabFor::Whole, is_batch))
                     .unwrap_or_default();
             }
+            if covered.is_empty() || holds.is_empty() || holds.iter().any(|e| covered.contains(e)) {
+                return Some(title);
+            }
+        }
+        let routed: Vec<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT g.id, g.state, g.torrent_name, r.episode_numbers \
+             FROM grabbed_torrent_series r \
+             JOIN grabbed_torrents g ON g.id = r.grab_id \
+             WHERE r.series_id = ?1 AND g.series_id != ?1 \
+               AND g.state IN ('pending', 'imported') \
+               AND COALESCE(g.verification, '') != 'misgrab'",
+        )
+        .bind(series_id)
+        .fetch_all(db)
+        .await
+        .ok()?;
+        for (id, state, title, episodes) in routed {
+            if self.routes.contains(&(id, series_id, state)) {
+                continue;
+            }
+            let holds: Vec<i32> = serde_json::from_str(&episodes).unwrap_or_default();
             if covered.is_empty() || holds.is_empty() || holds.iter().any(|e| covered.contains(e)) {
                 return Some(title);
             }

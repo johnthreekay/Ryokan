@@ -89,6 +89,13 @@ pub struct AutobrrResponse {
     pub message: String,
 }
 
+/// Held from a push's last look at what is downloading until its grab
+/// has a row. Each push is judged against what stood when it arrived,
+/// so two releases of one episode pushed together both passed: the
+/// second now looks once the first's row is written.
+static PUSH_GRAB_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(Default::default);
+
 fn ok(message: impl Into<String>) -> (StatusCode, Json<AutobrrResponse>) {
     (
         StatusCode::OK,
@@ -403,6 +410,7 @@ pub async fn webhook_autobrr(
     };
     let series = judged.series;
     let ep_nums = judged.episodes;
+    let grabs_seen = judged.grabs_seen;
     // A pack by its title, or by the episodes it names. The title alone
     // used to be ignored, so a season pack that names no episodes was
     // recorded as a single release and its files were never routed to
@@ -490,22 +498,28 @@ pub async fn webhook_autobrr(
             }
         }
     }
-    // A misgrab blocks its hash for the series it was misgrabbed for
-    // only, so that check waits for the match (the one above covers
-    // every other failure, for a hash the push carried).
-    if !info_hash_lc.is_empty()
-        && grabbed_torrents::is_blocklisted_for(&state.db, &info_hash_lc, Some(series.id))
-            .await
-            .unwrap_or(false)
+    // The blocklist as the RSS sync reads it, once the series and the
+    // final hash are known: the hash (a misgrab blocks it for the series
+    // it was misgrabbed for only, so that part waits for the match), or
+    // the release's title for this series. Mark failed blocks a release
+    // by its title too, and a push of the same release under another
+    // hash, or with none, was grabbed again.
+    if grabbed_torrents::is_blocklisted_release(
+        &state.db,
+        series.id,
+        &info_hash_lc,
+        &payload.torrent_name,
+    )
+    .await
     {
         logger::info(
             &state.db,
             LogCategory::Grab,
-            &format!("autobrr: skipping {safe_release}: hash is blocklisted"),
+            &format!("autobrr: skipping {safe_release}: release is blocklisted"),
             &info_hash_lc,
         )
         .await;
-        return skipped("hash is blocklisted");
+        return skipped("release is blocklisted");
     }
     if derived_hash
         && !info_hash_lc.is_empty()
@@ -519,6 +533,21 @@ pub async fn webhook_autobrr(
     // hands back from `mode=addurl`. Either way, persist the
     // returned value so post-processing's `list_scoped` matching
     // works for both protocols.
+    // What is downloading was read when the push was judged, before the
+    // client was resolved and the .torrent fetched. Look again, as the
+    // sweep does right before it sends (`GrabsSeen::taken_since`), with
+    // the next push kept out until this one's grab has a row.
+    let mut last_look = Some(PUSH_GRAB_LOCK.lock().await);
+    if let Some(other) = grabs_seen.taken_since(&state.db, series.id, &ep_nums).await {
+        logger::info(
+            &state.db,
+            LogCategory::Grab,
+            &format!("autobrr: skipping {safe_release}: grabbed since the push arrived"),
+            &sanitize_for_log_capped(&other, 256),
+        )
+        .await;
+        return skipped("another release of this episode was grabbed since the push arrived");
+    }
     // The row first, then the client (`AheadGrab`): a process that dies
     // between the two leaves a grab that is found again.
     let ahead = grabbed_torrents::AheadGrab::write(
@@ -539,6 +568,12 @@ pub async fn webhook_autobrr(
     // Removed since the push was matched: nothing could record the grab.
     if ahead.series_gone() {
         return skipped("series is no longer in the library");
+    }
+    // The row written ahead is what the next push's look finds. With no
+    // hash there is none until the client has answered, so the next
+    // push waits for that.
+    if ahead.id().is_some() {
+        last_look = None;
     }
     let (add_outcome, canonical_id) = match client
         .add_torrent_returning_id(&download_url, &info_hash_lc)
@@ -580,6 +615,7 @@ pub async fn webhook_autobrr(
         .await
         .ok()
         .flatten();
+    drop(last_look);
     // The tag and history rows every other grab path writes: without
     // them the episode read as missing while the push downloaded, so
     // Wanted listed it and a search grabbed it again.
