@@ -841,8 +841,8 @@ async fn run_once_does_not_mark_fresh_grab_removed_when_client_has_not_seen_it_y
 #[tokio::test]
 async fn run_once_marks_grab_failed_when_client_reports_torrent_in_error_state() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // A torrent that the client reports as `Error` / `Failed` /
-    // `MissingFiles` (any `state_kind.is_errored()`) → mark_failed.
+    // A download the client reports as failed (any
+    // `state_kind.is_errored()`) → mark_failed.
     // Pre-multi-client this branch logged a qBit-specific tag; now
     // the message normalizes across all five clients via state_kind
     // slug. The `is_errored()` -> `mark_failed` chain itself is
@@ -875,9 +875,7 @@ async fn run_once_marks_grab_failed_when_client_reports_torrent_in_error_state()
 
     let state = build_test_app_state(db.clone(), None);
     // The `Errored` variant is the sole `is_errored()` mapping
-    // — every wire-level failure (qBit `error`, SAB `Failed`,
-    // Transmission status<0, etc.) lands here in the normalized
-    // state_kind enum.
+    // in the normalized state_kind enum (SABnzbd's `Failed`).
     let default_client = Arc::new(RecordingClient::new(vec![fake_torrent(
         "errhash",
         DownloadItemState::Errored,

@@ -514,14 +514,15 @@ pub enum DownloadItemState {
     PausedComplete,
     /// The client reports a problem it may recover from on its own or
     /// with the user's help, and the item is not moving: qBittorrent's
-    /// `missingFiles` (an unmounted download path), a Transmission
+    /// `error` (a full disk) and `missingFiles` (an unmounted download
+    /// path), a Transmission
     /// local error, Deluge's `Error`, an rtorrent item stopped with a
     /// message. Sonarr's `DownloadItemStatus::Warning`. Post-processing
     /// waits on it (neither complete nor errored), so a dropped mount
     /// never turns into a blocklisted grab whose data is deleted.
     Warning,
     /// The client's own failed-download verdict (SABnzbd `Failed`,
-    /// qBittorrent `error`): the grab fails, the release is
+    /// no torrent client has one): the grab fails, the release is
     /// blocklisted, the item is removed with its data, and a
     /// replacement is searched for. Sonarr's `DownloadItemStatus::
     /// Failed`; a client state Sonarr does not fail belongs in

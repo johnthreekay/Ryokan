@@ -4151,7 +4151,7 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
 
         // Detect failed/error items and mark them. The detail line
         // surfaces both the client's native state string (`Failed`
-        // for SAB, `error` for qBit, etc.) and Ryokan's normalized
+        // for SAB) and Ryokan's normalized
         // `state_kind` slug so a System → Logs reader can diagnose
         // without having to remember which client uses which
         // vocabulary. Pre-multi-client this read `qbit_state=`,
