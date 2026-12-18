@@ -122,6 +122,16 @@ pub async fn settings_direct_rss_feeds_upsert(
     // hiccup at save time shouldn't let a mismatch through; if
     // we can't read the row, refuse the save with a retry-now
     // toast rather than skipping the gate.
+    // An edit of a feed that is gone (deleted in another tab) is refused
+    // in words. It used to answer "updated" with nothing written.
+    if let Some(id) = form.id
+        && matches!(get_by_id(&state.db, id).await, Ok(None))
+    {
+        return htmx_aware_redirect(
+            is_htmx,
+            "/settings?tab=indexers&err=This+feed+was+deleted.+Nothing+was+saved.",
+        );
+    }
     if let (Some(id), Some(client_id)) = (form.id, download_client_id) {
         let feed_row = match get_by_id(&state.db, id).await {
             Ok(Some(row)) => Some(row),
@@ -383,6 +393,37 @@ mod tests {
     use super::*;
     use crate::test_support::{build_test_app_state, in_memory_pool};
     use axum::response::IntoResponse;
+
+    /// o17: a save for a feed deleted in another tab said "updated"
+    /// with nothing written.
+    #[tokio::test]
+    async fn a_save_for_a_feed_that_was_deleted_says_so() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let resp = settings_direct_rss_feeds_upsert(
+            State(state),
+            HxRequest(false),
+            Form(DirectRssFeedUpsertForm {
+                id: Some(4242),
+                name: "Ghost".into(),
+                url: "https://x.example/rss".into(),
+                enabled: Some("on".into()),
+                download_client_id: None,
+                request_timeout_secs: None,
+            }),
+        )
+        .await
+        .into_response();
+        let location = resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(location.contains("err="), "{location}");
+        assert!(location.contains("deleted"), "{location}");
+    }
 
     #[tokio::test]
     async fn upsert_rejects_empty_name_or_url() {

@@ -17,16 +17,17 @@
 //!
 //! ## Scopes
 //!
-//! Five scope strings define the vocabulary up front so it's stable
-//! from day one. Three are wired: `calendar` (the iCal feed at
-//! `/api/calendar.ics`), `library:read` (`GET /api/library/contains`)
-//! and `library:write` (`POST /api/library/add`). `search` is reserved
-//! for a future consumer (Recyclarr-equivalent, etc.). See
-//! [`ALL_SCOPES`].
+//! Four scope strings: `calendar` (the iCal feed at
+//! `/api/calendar.ics`), `library:read` (`GET /api/library/contains`),
+//! `library:write` (`POST /api/library/add`) and `admin`. See
+//! [`ALL_SCOPES`]. A fifth, `search`, was offered through 2.5.1 and
+//! opened no route; it is no longer a scope a key can be made with
+//! (a stored key that has it keeps the string, which grants nothing).
+//! Opening the search routes to a key is a decision of its own: a
+//! search goes out to Nyaa and the indexers.
 //!
 //! Scope semantics:
 //! - `calendar` — read-only access to the iCal feed.
-//! - `search` — read-only access to manual search.
 //! - `library:read` — read-only access to library state; whether a
 //!   series is in the library so far.
 //! - `library:write` — library mutation; adding a series so far.
@@ -48,13 +49,7 @@ use sqlx::{Row, SqlitePool};
 /// new scope means adding it here, in the create-key UI's checkbox
 /// row, and in `LogCategory::Auth`'s display copy if it warrants
 /// special-case logging.
-pub const ALL_SCOPES: &[&str] = &[
-    "calendar",
-    "search",
-    "library:read",
-    "library:write",
-    "admin",
-];
+pub const ALL_SCOPES: &[&str] = &["calendar", "library:read", "library:write", "admin"];
 
 /// In-memory shape for an `api_keys` row. The plaintext key is NOT a
 /// field here — the caller of [`create`] gets it as the second tuple
@@ -512,7 +507,7 @@ mod tests {
         // sleep, both rows can land in the same epoch second and
         // the ORDER BY tiebreaker is undefined.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let (b, _) = create(&pool, "second", &["search".to_string()])
+        let (b, _) = create(&pool, "second", &["library:read".to_string()])
             .await
             .unwrap();
         let keys = list(&pool).await.unwrap();

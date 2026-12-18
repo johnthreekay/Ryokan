@@ -127,12 +127,20 @@ pub async fn verify_user(
     username: &str,
     password: &str,
 ) -> Result<Option<User>, String> {
-    let row: Option<(i64, String, String)> =
-        sqlx::query_as("SELECT id, username, password_hash FROM users WHERE username = ?")
-            .bind(username)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| format!("DB error: {}", e))?;
+    // The name without regard to case: a phone capitalizes the first
+    // letter of a plain text field, and "Admin" was refused with the
+    // right password. There is one account, so no two names can meet;
+    // were there ever two differing only in case, the exact one wins.
+    let row: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, username, password_hash FROM users
+         WHERE username = ? COLLATE NOCASE
+         ORDER BY username = ? DESC LIMIT 1",
+    )
+    .bind(username)
+    .bind(username)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| format!("DB error: {}", e))?;
 
     // bcrypt::verify is ~50ms of CPU work; running it on a runtime
     // worker stalls every other async task on that worker. Wrap both

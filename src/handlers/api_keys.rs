@@ -473,10 +473,10 @@ mod tests {
         let state = build_test_app_state(pool, None);
         let form = CreateApiKeyForm {
             name: "Multi".into(),
-            scopes: "calendar,search".into(),
+            scopes: "calendar,library:read".into(),
         };
         let Json(created) = create(State(state), Form(form)).await.unwrap();
-        assert_eq!(created.view.scopes, vec!["calendar", "search"]);
+        assert_eq!(created.view.scopes, vec!["calendar", "library:read"]);
     }
 
     #[tokio::test]

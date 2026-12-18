@@ -556,7 +556,14 @@ if (!window.__ryokanBulkSelectInit) {
         // its posters did nothing until a reload.
         var card = ev.target.closest && ev.target.closest('#library-grid .series-card');
         if (!card) return;
-        ev.preventDefault();
+        // A click on the box itself is left to tick the box: a
+        // cancelled click on a checkbox is put back by the browser to
+        // what it was before, after this listener has set it, so the
+        // card was selected with its box empty. The box, not the link
+        // around it, is what such a click activates, so nothing
+        // navigates.
+        var onBox = ev.target.matches && ev.target.matches('.series-card-select');
+        if (!onBox) ev.preventDefault();
         ev.stopPropagation();
         var id = parseInt(card.id.slice(7), 10);
         if (!id) return;

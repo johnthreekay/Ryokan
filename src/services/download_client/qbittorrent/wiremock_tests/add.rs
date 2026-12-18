@@ -165,3 +165,62 @@ async fn a_hash_already_in_the_client_is_never_reported_as_added() {
     let outcome = client.add_torrent(MAGNET, HASH).await.expect("add");
     assert_eq!(outcome, AddOutcome::AlreadyPresent);
 }
+
+/// What `torrents/info?hashes=` answers for a torrent the session
+/// holds under `category`.
+fn held_under(category: &str) -> serde_json::Value {
+    serde_json::json!([{
+        "hash": HASH,
+        "name": "Existing release",
+        "size": 1000,
+        "progress": 0.5,
+        "dlspeed": 0,
+        "state": "downloading",
+        "category": category,
+        "eta": 0,
+        "save_path": "/downloads",
+        "content_path": "/downloads/Existing"
+    }])
+}
+
+/// o08: the release is already in qBittorrent under another category
+/// (added by hand, another app's, or Ryokan's own category renamed
+/// since). The add answered "already there", the grab was recorded,
+/// and since the list only shows Ryokan's category the grab was marked
+/// removed a minute later: "grabbed", then missing again, on every
+/// search. The grab is refused with the category named, and the torrent
+/// is not touched: it may be another app's.
+#[tokio::test]
+async fn a_release_held_under_another_category_is_refused_and_left_alone() {
+    let (server, client) = new_fixture().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(held_under("sonarr")))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let err = client
+        .add_torrent(MAGNET, HASH)
+        .await
+        .expect_err("not a grab Ryokan can follow");
+    assert!(err.contains("sonarr"), "names the category: {err}");
+    assert!(err.contains("ryokan-test"), "and Ryokan's own: {err}");
+}
+
+/// A client with no category set lists every torrent, so one held
+/// under any category is one it can follow.
+#[tokio::test]
+async fn a_client_with_no_category_takes_a_release_held_under_any() {
+    let (server, client) = super::fixture::new_with_category("").await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(held_under("sonarr")))
+        .mount(&server)
+        .await;
+    let outcome = client.add_torrent(MAGNET, HASH).await.expect("add");
+    assert_eq!(outcome, AddOutcome::AlreadyPresent);
+}

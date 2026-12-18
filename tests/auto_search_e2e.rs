@@ -224,6 +224,31 @@ fn unset_nyaa_base() {
     }
 }
 
+/// The metadata providers' bases, pointed at the wiremock server too: a
+/// search that adds a series starts its hydration, which would
+/// otherwise ask AniList itself. Under `ENV_LOCK`, like the Nyaa base.
+const PROVIDER_BASES: [&str; 3] = [
+    "RYOKAN_ANILIST_API_BASE",
+    "JIKAN_API_BASE",
+    "RYOKAN_KITSU_API_BASE",
+];
+
+fn set_provider_bases(uri: &str) {
+    for name in PROVIDER_BASES {
+        unsafe {
+            std::env::set_var(name, uri);
+        }
+    }
+}
+
+fn unset_provider_bases() {
+    for name in PROVIDER_BASES {
+        unsafe {
+            std::env::remove_var(name);
+        }
+    }
+}
+
 // ─── Tests ────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -2763,6 +2788,8 @@ async fn an_untracked_series_page_searches_by_its_anilist_id() {
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
+    // The series search adds Research Show, which starts its hydration.
+    set_provider_bases(&server.uri());
 
     let state = build_state().await;
     let decoy = seed_series_with_cache(&state, 9100, "Decoy Show").await;
@@ -2805,6 +2832,186 @@ async fn an_untracked_series_page_searches_by_its_anilist_id() {
     assert_eq!(client.add_calls().len(), 2);
 
     unset_nyaa_base();
+    unset_provider_bases();
+}
+
+/// Nyaa answers with Research Show's two releases, and the fake client
+/// is the torrent default. Research Show (AniList 1) is in the provider
+/// cache and not in the library.
+async fn untracked_research_show(
+    server: &MockServer,
+) -> (AppState, std::sync::Arc<AutoSearchRecordingClient>) {
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(research_results_page()))
+        .mount(server)
+        .await;
+    set_nyaa_base(&server.uri());
+    set_provider_bases(&server.uri());
+    let state = build_state().await;
+    ryokan::models::metadata_cache::upsert_provider(
+        &state.db,
+        1,
+        None,
+        &detail_for(1, "Research Show"),
+    )
+    .await
+    .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+    (state, client)
+}
+
+async fn search_untracked_research_show(
+    state: &AppState,
+) -> ryokan::services::auto_search::AutoSearchReport {
+    let axum::response::Json(report) = auto_search_series(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(1),
+        axum::extract::Query(AutoSearchQuery {
+            by: Some("anilist".into()),
+            ..AutoSearchQuery::default()
+        }),
+    )
+    .await
+    .expect("series search");
+    report
+}
+
+#[tokio::test]
+async fn a_search_of_a_series_outside_the_library_adds_it_when_it_grabs() {
+    // f24: the toolbar search on the page of a series that is not in the
+    // library sent its picks to the client and recorded nothing: no
+    // series, no grab row, no tags. The downloads finished in the client
+    // and were never imported, and the page went on showing every
+    // episode Missing beside "Add to library".
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let (state, client) = untracked_research_show(&server).await;
+
+    let report = search_untracked_research_show(&state).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(client.add_calls().len(), 1);
+
+    let series_id: Option<i64> = sqlx::query_scalar("SELECT id FROM series WHERE anilist_id = 1")
+        .fetch_optional(&state.db)
+        .await
+        .unwrap();
+    let series_id = series_id.expect("the series is in the library once a release was taken");
+    let grab: (i64, String, String) = sqlx::query_as(
+        "SELECT series_id, state, episode_numbers FROM grabbed_torrents WHERE hash = ?",
+    )
+    .bind(&client.add_calls()[0].1)
+    .fetch_one(&state.db)
+    .await
+    .expect("the download has a grab row");
+    assert_eq!(grab, (series_id, "pending".to_string(), "[3]".to_string()));
+    let tag: String = sqlx::query_scalar(
+        "SELECT state FROM episode_quality_tags WHERE series_id = ? AND episode_number = 3",
+    )
+    .bind(series_id)
+    .fetch_one(&state.db)
+    .await
+    .expect("the episode is marked as downloading");
+    assert_eq!(tag, "grabbed");
+
+    unset_nyaa_base();
+    unset_provider_bases();
+}
+
+#[tokio::test]
+async fn a_bare_id_with_no_library_row_adds_no_series() {
+    // A library id whose series was removed reads as an AniList id (the
+    // resolver's fallback), which is some other anime. Only a request
+    // that says `by=anilist` names an entry outside the library on
+    // purpose, and only that one adds it.
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let (state, client) = untracked_research_show(&server).await;
+
+    let axum::response::Json(report) = auto_search_series(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(1),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("series search");
+    assert_eq!(report.grabbed.len(), 1, "as before: {report:?}");
+    assert_eq!(client.add_calls().len(), 1);
+    let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(series, 0);
+
+    unset_nyaa_base();
+    unset_provider_bases();
+}
+
+#[tokio::test]
+async fn a_search_that_finds_nothing_adds_no_series() {
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    ryokan::models::metadata_cache::upsert_provider(
+        &state.db,
+        1,
+        None,
+        &detail_for(1, "Research Show"),
+    )
+    .await
+    .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+
+    let report = search_untracked_research_show(&state).await;
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    assert!(client.add_calls().is_empty());
+    let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        series, 0,
+        "a search that takes nothing leaves the library as it was"
+    );
+
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_search_outside_the_library_adds_nothing_with_auto_add_off() {
+    // "Add the series to the library when grabbing from Search", off:
+    // the release goes to the client and the series is not tracked, as
+    // that setting says.
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let (state, client) = untracked_research_show(&server).await;
+    let cfg = Config {
+        manual_search_auto_add: false,
+        ..default_config()
+    };
+    ryokan::models::config::save_config(&state.db, &cfg)
+        .await
+        .unwrap();
+
+    let report = search_untracked_research_show(&state).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(client.add_calls().len(), 1);
+    let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(series, 0);
+
+    unset_nyaa_base();
+    unset_provider_bases();
 }
 
 #[tokio::test]

@@ -182,18 +182,22 @@ pub async fn index(
     // (an external account is linked); title sorts and oldest-first
     // are universal. Unknown keys fall through to "recent".
     let sort_key = q.sort.as_deref().unwrap_or("recent");
-    // Tiebreaker for non-title primary sorts: title_english,
-    // case-insensitive, with romaji/native fallback so an entry
-    // missing English doesn't sort under everything.
+    // The title a card shows (`pick_title` with the chosen language, as
+    // the template calls it), case-insensitive: the Title sort's key and
+    // every other sort's tiebreaker. It was the English title whatever
+    // the cards showed, so with romaji titles "A to Z" read as shuffled.
+    let sort_language = cfg
+        .as_ref()
+        .map(|c| c.title_language.clone())
+        .unwrap_or_else(|| "english".to_string());
     let title_key = |s: &series::Series| -> String {
-        let raw = if !s.title_english.is_empty() {
-            &s.title_english
-        } else if !s.title_romaji.is_empty() {
-            &s.title_romaji
-        } else {
-            &s.title_native
-        };
-        raw.to_lowercase()
+        let picked = crate::services::library_link::pick_title(
+            &sort_language,
+            &s.title_english,
+            &s.title_romaji,
+            &s.title_native,
+        );
+        if picked.is_empty() { &s.title } else { picked }.to_lowercase()
     };
     let sort_value = match sort_key {
         "score" if !score_format.is_empty() => {
@@ -602,6 +606,26 @@ pub async fn series_detail(
     // root and Kitsu switch.
     let cfg = config::get_config(&state.db).await.ok().flatten();
     let force_mal_fallback = cfg.as_ref().map(|c| c.force_mal_fallback).unwrap_or(false);
+    let title_language_fallback = || {
+        cfg.as_ref()
+            .map(|c| c.title_language.clone())
+            .unwrap_or_else(|| "english".to_string())
+    };
+    // A bare id is a library id on this route, and nothing else: every
+    // link the app writes to a series outside the library says
+    // `?by=anilist`. The resolver would read an id no row has as an
+    // AniList id, so the address of a series that was removed (another
+    // tab's grid, a bookmark) opened whichever anime has that number.
+    if !kind.by_anilist() && matches!(series::get_by_id(&state.db, request_id).await, Ok(None)) {
+        let template = ErrorTemplate {
+            page: "library".to_string(),
+            title: "Series Not Found".to_string(),
+            message: "This series is not in the library. It may have been removed.".to_string(),
+            detail: String::new(),
+            title_language: title_language_fallback(),
+        };
+        return Html(template.render().unwrap_or_default());
+    }
     let resolve_res =
         resolve_series_context_with(&state.db, request_id, kind.by_anilist(), force_mal_fallback)
             .await;
@@ -609,11 +633,6 @@ pub async fn series_detail(
         .as_ref()
         .map(|c| !c.recycle_bin_path.trim().is_empty())
         .unwrap_or(false);
-    let title_language_fallback = || {
-        cfg.as_ref()
-            .map(|c| c.title_language.clone())
-            .unwrap_or_else(|| "english".to_string())
-    };
     let (db_series, provider_id, mut detail, detail_from_series_cache) = match resolve_res {
         Ok(v) => v,
         Err(e) => {
@@ -1077,6 +1096,21 @@ fn disk_files_by_episode(
     by_episode
 }
 
+/// A pinned tag's label, for an episode whose file is on disk: the
+/// user's own word for that file, which the row shows in place of the
+/// quality read from the file's name. A file named `[WEB 1080p]` pinned
+/// to WEB 720p went on reading WEB-1080p beside a red override button.
+/// A tag that is not pinned gives way to the name: nothing says it is
+/// still this file's, and while an upgrade downloads it is the incoming
+/// release's.
+fn pinned_label(
+    on_disk: bool,
+    tag: Option<&crate::models::episode_tags::EpisodeQualityTag>,
+) -> Option<String> {
+    tag.filter(|t| on_disk && t.manual_override && !t.quality_tag.is_empty())
+        .map(|t| t.quality_tag.clone())
+}
+
 /// Build the episode list for a single series (no chain walking).
 /// `media_root` and `force_kitsu_fallback` are the config's, read once by
 /// the caller.
@@ -1399,14 +1433,19 @@ pub(super) async fn build_episodes(
             monitored_count += 1;
         }
 
-        // Quality display: disk file quality takes precedence; fall back to grab tag.
-        let (display_quality, quality_state) = if !quality.is_empty() {
-            (quality.clone(), "disk".to_string())
-        } else if let Some(tag) = quality_tags.get(&ep_num) {
-            (tag.quality_tag.clone(), tag.state.clone())
-        } else {
-            (String::new(), String::new())
-        };
+        // Quality display: a pinned tag is what the user says the file
+        // is and wins over the name's reading; otherwise the disk file's
+        // quality takes precedence, falling back to the grab tag.
+        let (display_quality, quality_state) =
+            if let Some(pinned) = pinned_label(on_disk, quality_tags.get(&ep_num)) {
+                (pinned, "disk".to_string())
+            } else if !quality.is_empty() {
+                (quality.clone(), "disk".to_string())
+            } else if let Some(tag) = quality_tags.get(&ep_num) {
+                (tag.quality_tag.clone(), tag.state.clone())
+            } else {
+                (String::new(), String::new())
+            };
 
         let tag = quality_tags.get(&ep_num);
         let class_source = tag.map(|t| t.source.clone()).unwrap_or_default();
@@ -1529,13 +1568,16 @@ pub(super) async fn build_episodes(
             if monitored {
                 monitored_count += 1;
             }
-            let (display_quality, quality_state) = if !f.quality.is_empty() {
-                (f.quality.clone(), "disk".to_string())
-            } else if let Some(tag) = quality_tags.get(&ep) {
-                (tag.quality_tag.clone(), tag.state.clone())
-            } else {
-                (String::new(), String::new())
-            };
+            let (display_quality, quality_state) =
+                if let Some(pinned) = pinned_label(true, quality_tags.get(&ep)) {
+                    (pinned, "disk".to_string())
+                } else if !f.quality.is_empty() {
+                    (f.quality.clone(), "disk".to_string())
+                } else if let Some(tag) = quality_tags.get(&ep) {
+                    (tag.quality_tag.clone(), tag.state.clone())
+                } else {
+                    (String::new(), String::new())
+                };
             let tag = quality_tags.get(&ep);
             let class_source = tag.map(|t| t.source.clone()).unwrap_or_default();
             let class_resolution = tag.map(|t| t.resolution.clone()).unwrap_or_default();

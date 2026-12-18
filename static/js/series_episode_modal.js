@@ -75,18 +75,56 @@ function showEpisodeDetail(epNum, btn) {
     // column shows "seeding" / "paused" on open even when the poller
     // is idle; the poller keeps ticking while the modal stays open.
     _currentEntries = null;
+    _currentRowState = episodeRowState(row);
     if (SD.dbId && typeof pollDownloadProgress === 'function') pollDownloadProgress();
 
-    // Load grab history
+    // Load grab history. The answer is drawn only if the dialog still
+    // shows this episode of this series: a slow one used to land in the
+    // dialog opened after it.
     if (SD.dbId) {
+        const page = seriesPage();
+        const current = () => _currentEpNum === epNum && seriesPage() === page;
         fetch(`/api/series/${SD.id}/grab-history/${epNum}`)
             .then(r => r.json())
-            .then(entries => renderGrabHistory(entries, epNum))
+            .then(entries => { if (current()) renderGrabHistory(entries, epNum); })
             .catch(() => {
                 const el = document.getElementById('grab-history-body');
-                if (el) el.textContent = 'The history could not be loaded.';
+                if (el && current()) el.textContent = 'The history could not be loaded.';
             });
+    } else {
+        // A series that is not in the library has no history to fetch.
+        renderGrabHistory([], epNum);
     }
+}
+
+// Which of its states a row is drawn in (`ep-row-have`, `ep-row-queued`
+// and so on), as one word.
+function episodeRowState(row) {
+    if (!row) return '';
+    return EP_ROW_STATES.find(function (cls) { return row.classList.contains(cls); }) || '';
+}
+
+// The open dialog's episode row, as it was when its grab history was
+// last asked for.
+var _currentRowState = '';
+
+// The open dialog's grab history is fetched again when its row changed
+// state under it (the import landed, the download was removed): the
+// table is drawn once per fetch, and a row kept the Mark failed button
+// it was drawn with after its grab had ended.
+function syncGrabHistoryRows(epNum) {
+    const modal = document.getElementById('ep-detail-modal');
+    if (!modal || modal.style.display !== 'flex' || epNum == null || epNum !== _currentEpNum) return;
+    let state = _currentRowState;
+    for (const row of document.querySelectorAll('.episode-table tbody tr')) {
+        const numCell = row.querySelector('.ep-col-num');
+        if (!numCell || parseInt(numCell.textContent.trim()) !== epNum) continue;
+        state = episodeRowState(row);
+        break;
+    }
+    if (state === _currentRowState) return;
+    _currentRowState = state;
+    reloadGrabHistory(epNum);
 }
 
 // Grab-history entries of the open modal, kept so a poll tick can
@@ -185,7 +223,7 @@ function grabStateCell(entry, item) {
     }
     // Still downloading: the grab's own state, with the client's numbers under it.
     let detail = label.key === 'downloading' ? pct : label.text.toLowerCase() + ' at ' + pct;
-    if (label.key === 'downloading' && item.speed > 0) detail += ', ' + formatBytes(item.speed) + '/s';
+    if (label.key === 'downloading' && item.speed > 0) detail += ', ' + formatSpeed(item.speed);
     return { cls: dbClass, text: entry.state, title: '', detail: detail };
 }
 
@@ -269,9 +307,10 @@ function renderGrabHistory(entries, epNum) {
 // The open dialog's grab history, fetched again and redrawn.
 function reloadGrabHistory(epNum) {
     if (!SD.dbId) return;
+    const page = seriesPage();
     fetch(`/api/series/${SD.id}/grab-history/${epNum}`)
         .then(r => r.json())
-        .then(entries => { if (_currentEpNum === epNum) renderGrabHistory(entries, epNum); })
+        .then(entries => { if (_currentEpNum === epNum && seriesPage() === page) renderGrabHistory(entries, epNum); })
         .catch(() => {});
 }
 
@@ -293,6 +332,7 @@ function markEpisodeFailed(historyId, epNum, btn) {
         const addToBlocklist = !!res.extras.blocklist;
         btn.disabled = true;
         btn.textContent = 'Searching…';
+        const page = seriesPage();
         fetch(`/api/series/${SD.id}/mark-failed/${epNum}`, {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
@@ -300,17 +340,18 @@ function markEpisodeFailed(historyId, epNum, btn) {
         })
         .then(async r => {
             // A refusal is the server's own sentence, not JSON.
-            const text = await r.text();
-            let data = {};
-            try { data = JSON.parse(text); } catch (_) {}
-            if (!r.ok) throw new Error(data.message || text || 'Failed');
+            const data = await readAnswer(r, 'Failed');
             const grabbed = Array.isArray(data.grabbed) ? data.grabbed.length : 0;
             btn.textContent = grabbed > 0 ? 'Re-grabbed' : 'No result';
+            // The rows are this series' only while its page is showing.
+            const showing = seriesPage() === page;
             if (grabbed > 0) {
                 const first = data.grabbed[0];
-                updateEpisodeRow(epNum, 'grabbed', first.release_group);
-                ensureDlPollRunning();
-                refreshEpisodeRows({ force: true });
+                if (showing) {
+                    updateEpisodeRow(epNum, 'grabbed', first.release_group);
+                    ensureDlPollRunning();
+                    refreshEpisodeRows({ force: true });
+                }
                 window.ryokanToast({
                     kind: 'success',
                     category: 'auto_search',
@@ -320,7 +361,7 @@ function markEpisodeFailed(historyId, epNum, btn) {
             } else {
                 // The grab is over either way: the row goes back to
                 // what the episode has.
-                refreshEpisodeRows({ force: true });
+                if (showing) refreshEpisodeRows({ force: true });
                 window.ryokanToast({
                     kind: 'warn',
                     category: 'auto_search',
@@ -469,14 +510,17 @@ async function cancelPendingEpisode() {
     // An episode with a file keeps its row: only the download goes.
     const deleteBtn = document.getElementById('btn-delete-file');
     const hasFile = !!deleteBtn && deleteBtn.style.display !== 'none';
+    const page = seriesPage();
     fetch(url + (holds && holds.whole_download_needed ? '?whole_download=true' : ''), { method: 'POST' })
         .then(async r => {
-            let data = {};
-            try { data = await r.json(); } catch (_) {}
-            if (!r.ok) throw new Error(data.message || 'Cancel failed');
-            window.ryokanModal.close('ep-detail-modal');
-            if (!hasFile) updateEpisodeRow(epNum, 'deleted');
-            refreshEpisodeRows({ force: true });
+            const data = await readAnswer(r, 'Cancel failed');
+            // The rows and the dialog are this series' only while its
+            // page is showing.
+            if (seriesPage() === page) {
+                window.ryokanModal.close('ep-detail-modal');
+                if (!hasFile) updateEpisodeRow(epNum, 'deleted');
+                refreshEpisodeRows({ force: true });
+            }
             window.ryokanToast({
                 kind: 'success',
                 category: 'library',

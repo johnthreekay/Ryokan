@@ -3101,8 +3101,16 @@ pub async fn settings_groups_delete(
 }
 
 /// Side effect of a save that can change the media server connection:
-/// test it, and make the live client the tested one or none. The
-/// result goes into the save toast.
+/// test it and say how that went in the save's answer, then make the
+/// live client the saved connection.
+///
+/// **The live client is the saved connection whether the test passed or
+/// not**, as at boot, which installs it untested. It used to be "the
+/// tested one or none": any Connections save while the server was
+/// restarting dropped the client, and every refresh after an import was
+/// skipped until another save or a restart, with a warning that read as
+/// a passing connection problem. Only a cleared address or key
+/// disconnects.
 async fn connect_media_server(
     state: &AppState,
     cfg: &config::Config,
@@ -3110,7 +3118,7 @@ async fn connect_media_server(
     warnings: &mut Vec<String>,
 ) {
     let Some(client) = JellyfinClient::from_config(cfg) else {
-        *state.jellyfin.write().await = None;
+        install_saved_media_server(state).await;
         return;
     };
     let server = client.label();
@@ -3132,17 +3140,28 @@ async fn connect_media_server(
             )
             .await;
             notices.push(label);
-            *state.jellyfin.write().await = Some(client);
         }
         Err(e) => {
             logger::error(&state.db, LogCategory::Jellyfin, "Connection failed", &e).await;
-            *state.jellyfin.write().await = None;
             // The client's messages are sentences already.
             warnings.push(format!(
                 "{server} connection failed: {}.",
                 e.trim_end_matches('.')
             ));
         }
+    }
+    install_saved_media_server(state).await;
+}
+
+/// Make the live media server client the one the saved settings name.
+/// Read from the database after the test, not taken from the save that
+/// asked: the test runs outside `CONFIG_WRITE_LOCK` and can take ten
+/// seconds, and a save that finished its slow test last used to put its
+/// own, older connection over a newer save's. A failed read leaves the
+/// client as it is.
+async fn install_saved_media_server(state: &AppState) {
+    if let Ok(saved) = config::get_config(&state.db).await {
+        *state.jellyfin.write().await = saved.as_ref().and_then(JellyfinClient::from_config);
     }
 }
 

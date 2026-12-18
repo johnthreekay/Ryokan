@@ -7,7 +7,7 @@ use std::io::Read;
 /// Tests that share a process (plain `cargo test`; nextest gives each
 /// its own) would trip over each other, so the two wrappers below,
 /// which shadow the real functions for this module, run one at a time.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn create_backup(
     db: &SqlitePool,
@@ -530,6 +530,16 @@ fn apply_pending_restore_swaps_files_and_keeps_the_previous_database() {
     assert_eq!(fs::read(&paths.key_path).unwrap(), vec![9u8; 32]);
     assert!(paths.artwork_dir.join("blobs/bb.jpg").is_file());
     assert!(!paths.artwork_dir.join("blobs/aa.jpg").exists());
+    // o19: the cache that was replaced stayed beside the new one as
+    // `artwork.pre-restore-<ts>`, read by nothing, named nowhere and
+    // never removed (gigabytes on a real library, once more a restore).
+    let old_caches: Vec<_> = fs::read_dir(paths.artwork_dir.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("artwork.pre-restore-"))
+        .collect();
+    assert!(old_caches.is_empty(), "{old_caches:?}");
     assert!(!pending.exists());
     #[cfg(unix)]
     {
@@ -984,5 +994,137 @@ async fn work_databases_open_under_a_data_dir_with_url_characters() {
         SANITIZED_LOG_ROWS
     );
     trimmed.close().await;
+    cleanup(&paths);
+}
+
+/// o19: "Back up now" awaited the backup in the request. A request
+/// dropped before it ended (the page left, a proxy's timeout) dropped
+/// the backup's future with it: the lock was released while the archive
+/// was still being written, and the snapshot in the work dir, a whole
+/// copy of the database with every stored credential, stayed there
+/// until the next start.
+#[tokio::test]
+async fn a_backup_whose_caller_goes_away_still_finishes_and_tidies_up() {
+    let paths = temp_paths("dropped");
+    let db = pool_at(&paths).await;
+    let _serial = SERIAL.lock().await;
+    let out = paths.data_dir.join("backups/ryokan-backup-1.tar.gz");
+
+    // The caller gives up almost at once.
+    let abandoned = tokio::time::timeout(
+        std::time::Duration::from_millis(1),
+        super::create_backup(&db, &paths, BackupOptions::default(), &out),
+    )
+    .await;
+    if abandoned.is_ok() {
+        // The backup beat the timer on this run: nothing was dropped.
+        cleanup(&paths);
+        return;
+    }
+
+    // Whatever is still writing holds the lock until it is done.
+    let _free = BACKUP_LOCK.lock().await;
+    assert!(out.is_file(), "the archive was finished");
+    let archive = read_archive(&out);
+    assert!(archive.contains_key("ryokan.db"));
+    let work = paths.data_dir.join(BACKUP_WORK_DIR_NAME);
+    let left: Vec<_> = fs::read_dir(&work)
+        .map(|entries| entries.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "no snapshot is left behind: {left:?}");
+    cleanup(&paths);
+}
+
+/// o19: a backup cut by a stop leaves its `.partial` in the backup
+/// folder, and nothing removed one: the listing does not show it and
+/// the pruning does not count it. The next backup clears what the last
+/// one left, and nothing else in the folder.
+#[tokio::test]
+async fn a_stale_partial_in_the_backup_folder_goes_with_the_next_backup() {
+    let paths = temp_paths("partial");
+    let db = pool_at(&paths).await;
+    let dir = paths.data_dir.join("backups");
+    fs::create_dir_all(&dir).unwrap();
+    let stale = [
+        "ryokan-backup-1700000000.tar.gz.partial",
+        "auto-pre-restore-1700000000.tar.gz.partial",
+    ];
+    let kept = [
+        "ryokan-backup-1700000000.tar.gz",
+        "notes.partial",
+        "ryokan-backup-nonsense.tar.gz.partial",
+        "holiday.tar.gz.partial",
+    ];
+    for name in stale.iter().chain(kept.iter()) {
+        fs::write(dir.join(name), b"x").unwrap();
+    }
+    // A folder that merely has a partial's name is not a file to remove.
+    let odd = dir.join("ryokan-backup-1700000002.tar.gz.partial");
+    fs::create_dir_all(&odd).unwrap();
+
+    let out = dir.join("ryokan-backup-1700000003.tar.gz");
+    create_backup(&db, &paths, BackupOptions::default(), &out)
+        .await
+        .expect("backup");
+
+    for name in stale {
+        assert!(!dir.join(name).exists(), "{name} is a leftover");
+    }
+    for name in kept {
+        assert!(dir.join(name).exists(), "{name} is not Ryokan's to remove");
+    }
+    assert!(odd.is_dir());
+    assert!(out.is_file());
+    cleanup(&paths);
+}
+
+/// o19: the task row is marked `running` before the snapshot is taken,
+/// so every folder backup held its own run as still going, and a
+/// restore of it showed the Backup task as "interrupted by process
+/// restart" although that very run had written the archive.
+#[tokio::test]
+async fn the_snapshot_does_not_say_its_own_backup_is_still_running() {
+    let paths = temp_paths("own-row");
+    let db = pool_at(&paths).await;
+    for key in ["backup", "cleanup"] {
+        crate::models::scheduled_tasks::touch_definition(&db, key, key, "daily", true)
+            .await
+            .unwrap();
+        crate::models::scheduled_tasks::mark_started(&db, key, "Manual backup")
+            .await
+            .unwrap();
+    }
+    let out = paths.data_dir.join("out.tar.gz");
+    create_backup(&db, &paths, BackupOptions::default(), &out)
+        .await
+        .expect("backup");
+
+    let extracted = paths.data_dir.join("extracted.db");
+    fs::write(&extracted, &read_archive(&out)["ryokan.db"]).unwrap();
+    let snapshot = open_file_db(&extracted).await;
+    let status = |key: &'static str| {
+        let snapshot = snapshot.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT last_status FROM scheduled_task_runs WHERE task_key = ?",
+            )
+            .bind(key)
+            .fetch_one(&snapshot)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(status("backup").await, "ok");
+    // Another task that was running when the snapshot was taken is
+    // truly cut off by a restore.
+    assert_eq!(status("cleanup").await, "running");
+    // The live row is the handler's to finish.
+    let live: String =
+        sqlx::query_scalar("SELECT last_status FROM scheduled_task_runs WHERE task_key = 'backup'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(live, "running");
+    snapshot.close().await;
     cleanup(&paths);
 }

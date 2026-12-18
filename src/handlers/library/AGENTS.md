@@ -38,3 +38,12 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
 ## Restoring from the recycle bin
 
 - An episode is not restored beside another file that holds it now (409, `file_holding_its_episode`), and a series folder restored under a series that is still in the library is scanned for its tags (started, not waited for: the scan wants the import lock the restore holds).
+
+## The series page and its searches
+
+- **`GET /series/{id}` reads a bare id as a library id and nothing else** (`pages::series_detail`); an id no row has is the Series Not Found page. The resolver's AniList fallback stays for the API routes. Every link the app writes to an entry outside the library says `?by=anilist`, and with the fallback the address of a removed series opened whichever anime has that number.
+- **A search of an entry outside the library adds it when it takes a release** (`search::auto_search::add_searched_series`: the row, the offset, then `library_add::start_hydration`), under the Search page's setting (`config.manual_search_auto_add`; off, the release is sent untracked, as that setting says), and only for a request that says `by=anilist`: a bare id with no row is a removed series' library id read as an AniList id, some other anime. A search that takes nothing adds nothing. The page's script then loads the page again as a library series'. Before, the picks went to the client with no series, no grab row and no tags, and were never imported.
+- **An override needs something to tag** (`crud::require_something_to_tag`, both override handlers): a tag row, or a file on disk with none yet; otherwise 409. `episode_tags::set_manual_override` inserts a missing row as `completed`, which made a Missing episode read as downloaded everywhere. The row's button is drawn `disabled` by the same rule (`series.html`, `syncEpisodeDataset`).
+- **A pinned tag is the row's label for a file on disk**, over the quality read from the file's name (`pages::pinned_label`). A tag that is not pinned gives way to the name.
+- **The library's Title sort and every sort's tiebreak use the title the cards show** (`pick_title` with `config.title_language`).
+

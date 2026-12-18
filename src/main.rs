@@ -400,6 +400,27 @@ fn main() {
 /// CPU per brotli One Piece view among them against 69 ms with four.
 const MAX_DEFAULT_WORKERS: usize = 4;
 
+/// What `RYOKAN_RESET_AUTH` asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum ResetAuthFlag {
+    On,
+    Off,
+    /// Set to something that is neither, which gets a warning: it took
+    /// only `1` and `true`, and `yes` was silently no reset at all.
+    Unreadable,
+}
+
+/// `RYOKAN_RESET_AUTH` read like the other boolean variables
+/// (`RYOKAN_TRUSTED_PROXY`, `RYOKAN_COOKIE_SECURE`): 1 / true / yes / on,
+/// in any case. Blank counts as unset.
+fn reset_auth_flag(value: Option<&str>) -> ResetAuthFlag {
+    match value.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => ResetAuthFlag::On,
+        "" | "0" | "false" | "no" | "off" => ResetAuthFlag::Off,
+        _ => ResetAuthFlag::Unreadable,
+    }
+}
+
 /// The worker count: `TOKIO_WORKER_THREADS` when it is a positive number,
 /// else one per CPU up to [`MAX_DEFAULT_WORKERS`] (that many when the CPU
 /// count is unknown). Read here because the builder ignores the variable
@@ -680,10 +701,16 @@ async fn async_main() {
     // Before #259 the sentinel was CWD-relative `data/.reset-auth`,
     // which the Docker image (WORKDIR /app) resolved to
     // `/app/data/.reset-auth`, not the data volume the docs pointed at.
-    let reset_auth_requested = std::env::var("RYOKAN_RESET_AUTH")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-        || std::env::args().any(|a| a == "--reset-auth");
+    let reset_auth_env = std::env::var("RYOKAN_RESET_AUTH").ok();
+    let reset_auth_flag = reset_auth_flag(reset_auth_env.as_deref());
+    if reset_auth_flag == ResetAuthFlag::Unreadable {
+        tracing::warn!(
+            "RYOKAN_RESET_AUTH is set to a value Ryokan does not read as on or off; \
+             not resetting auth. Use 1 to reset."
+        );
+    }
+    let reset_auth_requested =
+        reset_auth_flag == ResetAuthFlag::On || std::env::args().any(|a| a == "--reset-auth");
     if reset_auth_requested {
         let sentinel = services::paths::reset_auth_sentinel();
         if sentinel.exists() {
@@ -818,14 +845,9 @@ async fn async_main() {
     // the listener bind by ~5s. Subsequent visits within
     // DC_STATUS_CACHE_TTL pick up the warmed entries.
     {
-        let pool_cache = state.download_clients.clone();
-        let status_cache = state.dc_status_cache.clone();
+        let prewarm_state = state.clone();
         tokio::spawn(async move {
-            handlers::settings::download_clients::prewarm_dc_status_cache(
-                &pool_cache,
-                &status_cache,
-            )
-            .await;
+            handlers::settings::download_clients::prewarm_dc_status_cache(&prewarm_state).await;
         });
     }
     if let Ok(Some(config)) = models::config::get_config(&db).await
@@ -2124,7 +2146,14 @@ async fn async_main() {
                         {
                             let paths = services::backup::BackupPaths::from_env();
                             let dir = paths.backup_dir(&cfg.backup_directory);
-                            if services::backup::is_due(&dir, interval) {
+                            // Not while a backup is running ("Back up
+                            // now", a pre-restore backup): marking this
+                            // one started and then failing on the lock
+                            // wrote an error over that run's row. The
+                            // folder is still due at the next tick.
+                            if services::backup::is_due(&dir, interval)
+                                && !services::backup::is_running()
+                            {
                                 let _ = models::scheduled_tasks::mark_started(
                                     &db,
                                     "backup",
@@ -2155,6 +2184,9 @@ async fn async_main() {
                                         )
                                         .await;
                                     }
+                                    // Lost the lock to a backup that
+                                    // started in between: its row.
+                                    Err(services::backup::BackupError::Busy) => {}
                                     Err(e) => {
                                         let msg = e.to_string();
                                         services::logger::error(
@@ -3177,6 +3209,33 @@ async fn shutdown_gently(db: &sqlx::SqlitePool) -> ! {
     }
     tracing::info!("Ryokan stopped");
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod reset_auth_flag_tests {
+    use super::{ResetAuthFlag, reset_auth_flag};
+
+    /// o18: the other boolean variables take 1 / true / yes / on. This
+    /// one took 1 and true, and with `yes` a locked-out owner who had
+    /// made the sentinel got no reset and no log line saying why.
+    #[test]
+    fn the_flag_reads_like_the_other_boolean_variables() {
+        for on in ["1", "true", "TRUE", "yes", "On", " on "] {
+            assert_eq!(reset_auth_flag(Some(on)), ResetAuthFlag::On, "{on:?}");
+        }
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+        ] {
+            assert_eq!(reset_auth_flag(off), ResetAuthFlag::Off, "{off:?}");
+        }
+        assert_eq!(reset_auth_flag(Some("maybe")), ResetAuthFlag::Unreadable);
+    }
 }
 
 #[cfg(test)]

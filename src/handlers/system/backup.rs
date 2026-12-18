@@ -311,6 +311,13 @@ async fn run_to_folder_tracked(state: &AppState) -> Result<backup::FolderRun, Ba
         .flatten()
         .unwrap_or_default();
     let paths = BackupPaths::from_env();
+    // Asked before the row is touched: a second "Back up now" while one
+    // runs used to mark the task started, be refused the lock, and write
+    // "error, a backup is already running" over the row of the run
+    // still going.
+    if backup::is_running() {
+        return Err(BackupError::Busy);
+    }
     let _ = scheduled_tasks::mark_started(&state.db, "backup", "Manual backup").await;
     match backup::run_to_folder(&state.db, &paths, &cfg).await {
         Ok(run) => {
@@ -328,12 +335,27 @@ async fn run_to_folder_tracked(state: &AppState) -> Result<backup::FolderRun, Ba
             let _ = scheduled_tasks::mark_finished(&state.db, "backup", "ok", &detail).await;
             Ok(run)
         }
+        // Another backup took the lock between the question above and
+        // the run: its row, and its to finish.
+        Err(BackupError::Busy) => Err(BackupError::Busy),
         Err(e) => {
             let msg = e.to_string();
             logger::error(&state.db, LogCategory::System, "Backup failed", &msg).await;
             let _ = scheduled_tasks::mark_finished(&state.db, "backup", "error", &msg).await;
             Err(e)
         }
+    }
+}
+
+/// [`run_to_folder_tracked`] in a task of its own, so a request that is
+/// dropped before the backup ends (the page left) does not cut it: the
+/// task row stayed `running` until the next start, and neither the
+/// pruning nor the "Backup saved" log line ran. The other Run now
+/// handlers detach for the same reason (`super::detached_task`).
+async fn run_to_folder_detached(state: AppState) -> Result<backup::FolderRun, BackupError> {
+    match super::detached_task(async move { run_to_folder_tracked(&state).await }).await {
+        Ok(result) => result,
+        Err((_, e)) => Err(BackupError::Other(e)),
     }
 }
 
@@ -351,7 +373,7 @@ async fn run_to_folder_tracked(state: &AppState) -> Result<backup::FolderRun, Ba
     ),
 )]
 pub async fn api_backup_run(State(state): State<AppState>) -> Response {
-    match run_to_folder_tracked(&state).await {
+    match run_to_folder_detached(state).await {
         Ok(run) => Json(serde_json::json!({
             "ok": true,
             "message": format!("Backup saved as {} in {}.", run.file_name, run.dir.display()),
@@ -372,7 +394,7 @@ pub async fn backup_run_form(
     State(state): State<AppState>,
     HxRequest(is_htmx): HxRequest,
 ) -> Response {
-    let target = match run_to_folder_tracked(&state).await {
+    let target = match run_to_folder_detached(state).await {
         Ok(run) => format!(
             "/system?tab=backup&message={}",
             urlencoding::encode(&format!("Backup saved as {}.", run.file_name))
@@ -619,6 +641,43 @@ pub async fn restore_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// o19: a second "Back up now" while one was running marked the
+    /// task started again, was refused the lock, and wrote
+    /// `error | A backup is already running.` over the row of the run
+    /// still going, with an ERROR "Backup failed" in the log.
+    #[tokio::test]
+    async fn a_refused_run_now_leaves_the_running_backups_row_alone() {
+        let db = crate::test_support::in_memory_pool().await;
+        scheduled_tasks::touch_definition(&db, "backup", "Backup", "Daily or weekly", true)
+            .await
+            .unwrap();
+        scheduled_tasks::mark_started(&db, "backup", "Scheduled backup")
+            .await
+            .unwrap();
+        let state = crate::test_support::build_test_app_state(db.clone(), None);
+        // The backup that is running. Behind the backup tests' own
+        // serializer: under plain `cargo test` they share this process,
+        // and one starting while the lock is held here would be refused.
+        let _serial = crate::services::backup::tests::SERIAL.lock().await;
+        let _running = backup::BACKUP_LOCK.lock().await;
+
+        let refused = run_to_folder_tracked(&state).await;
+        assert!(matches!(refused, Err(BackupError::Busy)));
+        let row: (String, String) = sqlx::query_as(
+            "SELECT last_status, last_detail FROM scheduled_task_runs WHERE task_key = 'backup'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(row, ("running".to_string(), "Scheduled backup".to_string()));
+        let errors: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM logs WHERE message = 'Backup failed'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(errors, 0);
+    }
 
     #[test]
     fn sanitized_downloads_carry_a_marker_in_the_name() {

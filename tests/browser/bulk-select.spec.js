@@ -55,6 +55,36 @@ test('select_brings_out_select_all_and_refresh_follows_the_selection', async ({ 
   await expect(refresh).toHaveText('Refresh all');
 });
 
+// A click on the box itself is the same tick as a click on the card.
+// The page's click listener cancelled the click, so the browser put the
+// box back to what it was before: the card was selected with its box
+// empty, and unselected with its box ticked.
+test('a_click_on_a_cards_box_ticks_that_box', async ({ app, page }) => {
+  const { go } = await openLibrary(app, page);
+  await page.locator('#bulk-select-toggle').click();
+  const card = page.locator(`#series-${go}`);
+  const box = card.locator('.series-card-select');
+
+  await box.click();
+  await expect(card).toHaveClass(/selected/);
+  await expect(page.locator('#bulk-action-count-num')).toHaveText('1');
+  await expect(box).toBeChecked();
+  await expect(card).toHaveAttribute('aria-checked', 'true');
+
+  await box.click();
+  await expect(card).not.toHaveClass(/selected/);
+  await expect(page.locator('#bulk-action-count-num')).toHaveText('0');
+  await expect(box).not.toBeChecked();
+
+  // A click on the card ticks the same box, and the box unticks it.
+  await card.locator('.series-cover').click();
+  await expect(box).toBeChecked();
+  await box.click();
+  await expect(box).not.toBeChecked();
+  await expect(card).not.toHaveClass(/selected/);
+  expect(new URL(page.url()).pathname, 'no click followed the card').toBe('/');
+});
+
 test('refresh_selected_sends_only_the_selected_series', async ({ app, page }) => {
   const { go } = await openLibrary(app, page);
   // Answered here: the real refresh asks the metadata providers, which

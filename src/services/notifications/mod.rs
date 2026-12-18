@@ -684,6 +684,11 @@ pub fn emit_external_sync_relink_required(state: &crate::AppState, provider: &st
 ///
 /// The per-kind constructors are in [`build_providers`].
 pub async fn rebuild_notification_providers_cache(cache: &NotificationProviders, db: &SqlitePool) {
+    // One rebuild at a time, from the table read to the swap, so the
+    // rebuild of an earlier save never swaps in after a later one's
+    // (`download_client::rebuild_clients_cache` has the reason).
+    static REBUILD_ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _in_order = REBUILD_ORDER.lock().await;
     // On DB-load failure, keep the existing snapshot live. A
     // transient blip (lock contention, brief WAL checkpoint stall,
     // a concurrent migration) shouldn't silence every notification

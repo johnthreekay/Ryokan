@@ -1569,6 +1569,17 @@ pub async fn api_force_post_processing(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     detached_task(async move {
+        // Asked before the row is touched, as the metadata refresh
+        // does. `run_once` returns at once when a pass holds the lock
+        // (a pack's import, an ffprobe at its limit), and this used to
+        // stamp the row `ok` and answer "run completed" with nothing
+        // run.
+        if post_processing::POST_PROC_LOCK.try_lock().is_err() {
+            return Ok::<_, (StatusCode, String)>(Json(serde_json::json!({
+                "ok": false,
+                "message": "Post-processing is already running",
+            })));
+        }
         let _ = scheduled_tasks::mark_started(
             &state.db,
             "post_processing",
@@ -1672,6 +1683,15 @@ pub async fn api_force_upgrade_search(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     detached_task(async move {
+        // Asked before the row is touched: a Run now during the daily
+        // search used to mark the task started, be refused the lock,
+        // and write `error` over the row of the search still going.
+        if upgrade::is_running() {
+            return Ok(Json(serde_json::json!({
+                "ok": false,
+                "message": "Upgrade search is already running",
+            })));
+        }
         let _ = scheduled_tasks::mark_started(
             &state.db,
             "upgrade_search",

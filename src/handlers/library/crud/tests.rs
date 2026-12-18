@@ -1127,10 +1127,172 @@ mod crud_ci {
 
     // ─── set_manual_override ─────────────────────────────────
 
+    fn override_form(series_id: i64, episode_number: i32) -> super::super::SetManualOverrideForm {
+        super::super::SetManualOverrideForm {
+            series_id,
+            episode_number,
+            source: "BluRay".to_string(),
+            resolution: "1080".to_string(),
+            is_remux: false,
+            is_bdmv: false,
+            web_kind: String::new(),
+        }
+    }
+
+    async fn tag_state(db: &sqlx::SqlitePool, series_id: i64, episode: i32) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT state FROM episode_quality_tags WHERE series_id = ? AND episode_number = ?",
+        )
+        .bind(series_id)
+        .bind(episode)
+        .fetch_optional(db)
+        .await
+        .expect("read tag row")
+    }
+
+    /// f24: Override tag, then Apply, on a Missing episode wrote a
+    /// `completed` row, so an episode with no file read as downloaded
+    /// on the series page, the library card and Wanted.
+    #[tokio::test]
+    async fn set_manual_override_refuses_an_episode_with_nothing_to_tag() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 64, "Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        let err = set_manual_override(
+            State(state),
+            axum_htmx::HxRequest(false),
+            axum::Form(override_form(series_id, 9)),
+        )
+        .await
+        .expect_err("nothing to tag");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains("Episode 9"), "names the episode: {}", err.1);
+        assert_eq!(
+            tag_state(&db, series_id, 9).await,
+            None,
+            "no row is written"
+        );
+    }
+
+    /// A file the classifier never saw has no row yet and is still
+    /// tagged: the file is what the override describes.
+    #[tokio::test]
+    async fn set_manual_override_tags_a_file_that_has_no_row() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 65, "Show").await;
+        let season = tmp.path().join("Show").join("Season 01");
+        std::fs::create_dir_all(&season).expect("season folder");
+        std::fs::write(season.join("Show - S01E04.mkv"), b"x").expect("episode file");
+        let cfg = crate::models::config::Config {
+            media_root: tmp.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        crate::models::config::save_config(&db, &cfg)
+            .await
+            .expect("save config");
+        let state = build_test_app_state(db.clone(), None);
+
+        set_manual_override(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            axum::Form(override_form(series_id, 4)),
+        )
+        .await
+        .expect("a file on disk is tagged");
+        assert_eq!(
+            tag_state(&db, series_id, 4).await.as_deref(),
+            Some("completed")
+        );
+
+        // Its neighbor has no file.
+        let err = set_manual_override(
+            State(state),
+            axum_htmx::HxRequest(false),
+            axum::Form(override_form(series_id, 5)),
+        )
+        .await
+        .expect_err("episode 5 has no file");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+    }
+
+    /// A download under way has a row, and can be pinned before it lands.
+    #[tokio::test]
+    async fn set_manual_override_pins_a_row_that_exists_and_keeps_its_state() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 66, "Show").await;
+        sqlx::query(
+            "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state)
+             VALUES (?, 2, 'WEB-1080p', 'grabbed')",
+        )
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .expect("seed tag");
+        let state = build_test_app_state(db.clone(), None);
+        set_manual_override(
+            State(state),
+            axum_htmx::HxRequest(false),
+            axum::Form(override_form(series_id, 2)),
+        )
+        .await
+        .expect("a row that exists is pinned");
+        assert_eq!(
+            tag_state(&db, series_id, 2).await.as_deref(),
+            Some("grabbed")
+        );
+        let pinned: i64 = sqlx::query_scalar(
+            "SELECT manual_override FROM episode_quality_tags WHERE series_id = ? AND episode_number = 2",
+        )
+        .bind(series_id)
+        .fetch_one(&db)
+        .await
+        .expect("read pin");
+        assert_eq!(pinned, 1);
+    }
+
+    /// The Needs Review page's bulk Apply goes through the same rule,
+    /// one item at a time.
+    #[tokio::test]
+    async fn bulk_manual_override_refuses_only_the_item_with_nothing_to_tag() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 67, "Show").await;
+        sqlx::query(
+            "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state)
+             VALUES (?, 1, 'WEB-1080p', 'completed')",
+        )
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .expect("seed tag");
+        let state = build_test_app_state(db.clone(), None);
+        let body = ok_json(
+            bulk_manual_override(
+                State(state),
+                AxumJson(super::super::BulkManualOverrideForm {
+                    items: vec![override_form(series_id, 1), override_form(series_id, 7)],
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["applied"], 1);
+        assert_eq!(body["failed"][0]["episode_number"], 7);
+        assert_eq!(tag_state(&db, series_id, 7).await, None);
+    }
+
     #[tokio::test]
     async fn set_manual_override_accepts_valid_source_and_resolution() {
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 60, "Show").await;
+        sqlx::query(
+            "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state)
+             VALUES (?, 3, 'WEB-1080p', 'completed')",
+        )
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .expect("seed tag");
         let state = build_test_app_state(db, None);
         let form = super::super::SetManualOverrideForm {
             series_id,

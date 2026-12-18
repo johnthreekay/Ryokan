@@ -1603,7 +1603,7 @@ struct SeriesImportCtx {
 
 impl SeriesImportCtx {
     /// The series' episode count from what the context already holds,
-    /// in the order `monitoring::effective_episode_count` reads it (the
+    /// in the order `monitoring::known_episodes` reads it (the
     /// row, the cached detail with its aired bound, the episode map),
     /// so the import and the search agree on which episodes exist.
     /// 0 when none of them knows.
@@ -4343,6 +4343,22 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                     &e.to_string(),
                 )
                 .await;
+                // A client holding downloads that stopped answering is
+                // reported from here (at most once an hour for each
+                // client): the Settings pill's probe was the only
+                // sender, so a client that died with nobody on that
+                // page was never reported.
+                if let Ok(Some(row)) =
+                    crate::models::download_clients::get_by_id(&state.db, id).await
+                {
+                    crate::services::notifications::emit_download_client_unreachable(
+                        state,
+                        id,
+                        &row.kind,
+                        &e.to_string(),
+                    )
+                    .await;
+                }
                 // Fall through — this client's grabs stay pending; the
                 // others still get processed.
             }

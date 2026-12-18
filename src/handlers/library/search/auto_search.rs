@@ -321,6 +321,69 @@ async fn emit_auto_search_terminal(
     }
 }
 
+/// Add the series a search is about to take a release for, when it is
+/// not in the library: the row, then the hydration an add starts
+/// (`library_add`). The series page of an entry outside the library has
+/// a search button, and its picks went to the download client with no
+/// series, no grab row and no tags behind them: they finished there and
+/// were never imported, and the page went on showing every episode
+/// Missing. The Search page's grab adds the series the same way, under
+/// the same setting (`config.manual_search_auto_add`), which the caller
+/// reads: off, the release is sent untracked, as that setting says.
+/// `None` when the row could not be written; the grab then goes out
+/// untracked, as it did.
+async fn add_searched_series(
+    state: &AppState,
+    detail: &anilist::AnimeDetail,
+) -> Option<series::Series> {
+    let title_pref = crate::services::library_link::title_language(&state.db).await;
+    let picked = crate::services::library_link::pick_title(
+        &title_pref,
+        &detail.title_english,
+        &detail.title_romaji,
+        &detail.title_native,
+    );
+    let title = if picked.is_empty() {
+        detail.title_romaji.as_str()
+    } else {
+        picked
+    };
+    let core = series::SeriesCore {
+        anilist_id: detail.id,
+        mal_id: detail.id_mal,
+        title,
+        title_romaji: &detail.title_romaji,
+        title_english: &detail.title_english,
+        title_native: &detail.title_native,
+        cover_url: &detail.cover_url,
+        format: &detail.format,
+        status: &detail.status,
+        episodes: detail.episodes,
+        season_year: detail.season_year,
+        end_year: detail.end_year,
+    };
+    let added = match crate::services::library_add::upsert_row(state, core).await {
+        Ok(added) => added,
+        Err(e) => {
+            logger::warn(
+                &state.db,
+                LogCategory::Library,
+                "Search of a series outside the library: the series could not be added",
+                &e,
+            )
+            .await;
+            return None;
+        }
+    };
+    let row = series::get_by_id(&state.db, added.id)
+        .await
+        .ok()
+        .flatten()?;
+    let row = maybe_hydrate_cumulative_offset(&state.db, Some(row), detail).await?;
+    crate::services::library_add::start_hydration(state, &row);
+    Some(row)
+}
+
 /// `by_anilist` says `request_id` is an AniList id (`?by=anilist`, see
 /// [`AutoSearchQuery::by`]); otherwise it is read internal-first.
 #[allow(clippy::too_many_arguments)]
@@ -453,6 +516,10 @@ async fn run_auto_search_targets_with_upgrades(
     // scoring loop below runs without holding it.
     let cfs = state.custom_formats.read().await.clone();
 
+    // A series that is not in the library (its page's toolbar search)
+    // gets its row when this search takes a release for it
+    // ([`add_searched_series`]), and is a library series from then on.
+    let mut series_id = series_id;
     let mut grabbed = Vec::new();
     let mut skipped = Vec::new();
     let total_targets = targets.len();
@@ -707,7 +774,7 @@ async fn run_auto_search_targets_with_upgrades(
             Some((
                 result,
                 incoming_classification,
-                ep_nums,
+                mut ep_nums,
                 release_key,
                 qbit,
                 dispatch_client_id,
@@ -822,6 +889,25 @@ async fn run_auto_search_targets_with_upgrades(
                 // capture, SAB-routed grabs land with `hash=""` and the
                 // post-processing reconcile loop marks them removed after
                 // 30s when `list_scoped` can't match them.
+                // Only for a request that names an AniList entry as one
+                // (`?by=anilist`, the page of a series outside the
+                // library). A bare id with no row behind it is a library
+                // id whose series was removed, which the resolver reads
+                // as an AniList id: that is some other anime, and it is
+                // not added.
+                if series_id.is_none()
+                    && by_anilist
+                    && cfg.manual_search_auto_add
+                    && let Some(added) = add_searched_series(state, &detail).await
+                {
+                    ep_nums = grab_episode_list(
+                        &result.title,
+                        &GrabSeries::from_row(&added).with_episode_count(detail.episodes),
+                        grab_for,
+                        result.is_batch,
+                    );
+                    series_id = Some(added.id);
+                }
                 // The episodes this grab was recorded for (filled
                 // below once the grab row is written).
                 let mut queued_episodes: Vec<i32> = Vec::new();

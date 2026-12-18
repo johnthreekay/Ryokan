@@ -10,6 +10,13 @@ use crate::services::{auto_search, logger, media};
 static UPGRADE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// Whether an upgrade search is running right now. The Run now handler
+/// asks before it marks a run started, so a refused run does not write
+/// over the row of the one still going.
+pub fn is_running() -> bool {
+    UPGRADE_LOCK.try_lock().is_err()
+}
+
 pub struct UpgradeSummary {
     pub series_checked: usize,
     pub episodes_checked: usize,
@@ -1082,6 +1089,46 @@ mod tests {
             Err(msg) => assert!(msg.contains("already running"), "unexpected message: {msg}"),
             Ok(_) => panic!("expected Err on contended lock"),
         }
+    }
+
+    /// o19: Run now while the daily search was going marked the task
+    /// started, was refused the lock, and wrote `error` over the row of
+    /// the run still in progress, with a 502 and "Task failed".
+    #[tokio::test]
+    async fn a_run_now_during_a_search_leaves_the_running_search_s_row_alone() {
+        use crate::models::scheduled_tasks;
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let db = in_memory_pool().await;
+        scheduled_tasks::touch_definition(&db, "upgrade_search", "Upgrade search", "Daily", true)
+            .await
+            .unwrap();
+        scheduled_tasks::mark_started(&db, "upgrade_search", "Scheduled upgrade search")
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        // The search that is running.
+        let _held = UPGRADE_LOCK.lock().await;
+        assert!(is_running());
+
+        let axum::Json(answer) =
+            crate::handlers::system::api_force_upgrade_search(axum::extract::State(state))
+                .await
+                .expect("an answer, not a 502");
+        assert_eq!(answer["ok"], false);
+        assert_eq!(answer["message"], "Upgrade search is already running");
+        let row: (String, String) = sqlx::query_as(
+            "SELECT last_status, last_detail FROM scheduled_task_runs WHERE task_key = 'upgrade_search'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                "running".to_string(),
+                "Scheduled upgrade search".to_string()
+            )
+        );
     }
 
     #[tokio::test]

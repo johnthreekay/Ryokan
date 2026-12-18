@@ -351,12 +351,11 @@ async fn render_section(state: &AppState) -> Response {
 ///
 /// Called once from `main.rs` after `rebuild_clients_cache` populates
 /// the pool. Runs in the background so a slow probe (e.g. SAB on a
-/// tarpitting tracker) can't delay the listener bind.
-pub async fn prewarm_dc_status_cache(
-    pool_cache: &crate::DownloadClientsCache,
-    status_cache: &crate::DcStatusCache,
-) {
-    let pool = pool_cache.read().await.clone();
+/// tarpitting tracker) can't delay the listener bind. A failure also
+/// sends "Download client unreachable".
+pub async fn prewarm_dc_status_cache(state: &AppState) {
+    let status_cache = &state.dc_status_cache;
+    let pool = state.download_clients.read().await.clone();
     let probes: Vec<_> = pool
         .clients
         .iter()
@@ -367,6 +366,21 @@ pub async fn prewarm_dc_status_cache(
         })
         .collect();
     let results = futures_util::future::join_all(probes).await;
+    // A client that does not answer at startup is reported, as the
+    // status pill's own probe reports one (once an hour for each
+    // client). The pill answers from this cache for its whole TTL, so
+    // without this a client that was down when Ryokan started was never
+    // reported at all.
+    for (id, res) in &results {
+        if let Err(reason) = res
+            && let Ok(Some(row)) = get_by_id(&state.db, *id).await
+        {
+            crate::services::notifications::emit_download_client_unreachable(
+                state, *id, &row.kind, reason,
+            )
+            .await;
+        }
+    }
     let mut guard = status_cache.lock().unwrap();
     let now = std::time::Instant::now();
     for (id, res) in results {
@@ -512,6 +526,14 @@ pub async fn settings_download_clients_upsert(
         },
         None => None,
     };
+    // An edit of a row that is gone (deleted in another tab) is refused
+    // in words. It used to answer as a save with nothing written.
+    if form.id.is_some() && stored.is_none() {
+        return crate::handlers::responses::htmx_aware_redirect(
+            is_htmx,
+            "/settings?tab=downloads&err=This+client+was+deleted.+Nothing+was+saved.",
+        );
+    }
     let password = match crate::handlers::secret_field::resolve(
         &form.password,
         stored
@@ -1187,6 +1209,125 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string())
             .unwrap_or_default()
+    }
+
+    /// o20: "Download client unreachable" was sent only by the status
+    /// pill's own probe. The probe at startup stored its failure without
+    /// a word, and the pill then answered from that for ten minutes, so
+    /// a client that was down when Ryokan started was never reported.
+    #[tokio::test]
+    async fn the_startup_probe_reports_a_client_that_does_not_answer() {
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let receiver = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("X-Ryokan-Event", "DownloadClientUnreachable"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&receiver)
+            .await;
+
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        // Saved as the form saves it: the row, and the pool rebuilt.
+        // Nothing listens on port 1.
+        let mut form = upsert_form(None, "Down qBit");
+        form.url = "http://127.0.0.1:1".to_string();
+        settings_download_clients_upsert(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Form(form),
+        )
+        .await;
+        let client_id = list_all(&db).await.unwrap()[0].id;
+        state.dc_status_cache.lock().unwrap().clear();
+
+        let provider_id: i64 = sqlx::query_scalar(
+            "INSERT INTO notification_providers (name, kind, enabled, config_json)
+             VALUES ('hook', 'webhook', 1, '{}') RETURNING id",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO notification_settings (provider_id, event_kind, enabled)
+             VALUES (?, 'DownloadClientUnreachable', 1)",
+        )
+        .bind(provider_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let hook = crate::services::notifications::webhook::WebhookProvider::new(
+            provider_id,
+            "hook".into(),
+            crate::services::notifications::webhook::WebhookConfig {
+                url: format!("{}/hook", receiver.uri()),
+                secret: None,
+                headers: Vec::new(),
+            },
+        );
+        *state.notification_providers.write().await =
+            std::sync::Arc::new(vec![std::sync::Arc::new(hook)
+                as std::sync::Arc<dyn crate::services::notifications::NotificationProvider>]);
+        crate::services::notifications::reset_dc_unreachable_dedup_for_tests(client_id);
+
+        prewarm_dc_status_cache(&state).await;
+
+        let cached = state
+            .dc_status_cache
+            .lock()
+            .unwrap()
+            .get(&client_id)
+            .cloned();
+        assert!(
+            cached.is_some_and(|(_, entry)| entry.version.is_none() && !entry.error.is_empty()),
+            "the failure is what the pill shows"
+        );
+        // The send runs in a task of its own.
+        let mut received = 0;
+        for _ in 0..40 {
+            received = receiver.received_requests().await.unwrap_or_default().len();
+            if received > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(received, 1, "one notification for the client that is down");
+    }
+
+    /// o17: Save in the edit dialog of a client that was deleted in
+    /// another tab answered as a save, and cleared the default flag of
+    /// the protocol's real default on the way.
+    #[tokio::test]
+    async fn a_save_for_a_client_that_was_deleted_says_so_and_changes_nothing() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let mut real = upsert_form(None, "Real");
+        real.is_default = Some("on".to_string());
+        settings_download_clients_upsert(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Form(real),
+        )
+        .await;
+        let kept = get_default(&db).await.unwrap().expect("a default").id;
+
+        let mut ghost = upsert_form(Some(kept + 100), "Ghost");
+        ghost.is_default = Some("on".to_string());
+        let resp = settings_download_clients_upsert(
+            State(state),
+            axum_htmx::HxRequest(false),
+            Form(ghost),
+        )
+        .await;
+        let location = extract_location(resp);
+        assert!(location.contains("err="), "{location}");
+        assert!(location.contains("deleted"), "{location}");
+        assert_eq!(list_all(&db).await.unwrap().len(), 1);
+        assert_eq!(
+            get_default(&db).await.unwrap().map(|row| row.id),
+            Some(kept),
+            "the default keeps its flag"
+        );
     }
 
     #[tokio::test]

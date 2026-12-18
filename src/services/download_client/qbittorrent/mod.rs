@@ -415,14 +415,55 @@ impl QbitClient {
     /// Whether qBittorrent holds `info_hash` (any category). A lookup
     /// that fails reads as "no", leaving the add to answer for itself.
     async fn has_torrent(&self, info_hash: &str) -> bool {
+        self.held_category(info_hash).await.is_some()
+    }
+
+    /// The category qBittorrent holds `info_hash` under (empty for
+    /// none), or `None` when it does not hold it or the lookup failed.
+    async fn held_category(&self, info_hash: &str) -> Option<String> {
         let hash_lc = info_hash.to_ascii_lowercase();
         let lookup = format!("/api/v2/torrents/info?hashes={hash_lc}");
-        match self.do_get(&lookup).await {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<Vec<QbitRawTorrent>>()
-                .await
-                .is_ok_and(|raw| raw.iter().any(|t| t.hash.eq_ignore_ascii_case(&hash_lc))),
-            _ => false,
+        let resp = self.do_get(&lookup).await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Vec<QbitRawTorrent>>()
+            .await
+            .ok()?
+            .into_iter()
+            .find(|t| t.hash.eq_ignore_ascii_case(&hash_lc))
+            .map(|t| t.category)
+    }
+
+    /// Whether an add of `info_hash` would find it already there:
+    /// `Ok(true)` when qBittorrent holds it where this client lists it
+    /// (its own category, or any when it has none), `Ok(false)` when it
+    /// does not hold it. Held under another category is an error.
+    ///
+    /// The list Ryokan reads is its category's alone, so a release held
+    /// under another one (added by hand, another app's, or Ryokan's own
+    /// category renamed since) was "already there" to the add and "not
+    /// in the client" to everything after it: the grab was recorded and
+    /// marked removed a minute later, on every search. The torrent is
+    /// left as it is, unlike in the three clients that re-label a
+    /// duplicate: it may be another app's, and what Ryokan follows it
+    /// also removes.
+    async fn already_present(&self, info_hash: &str) -> Result<bool, String> {
+        match self.held_category(info_hash).await {
+            None => Ok(false),
+            Some(held) if self.category.is_empty() || held == self.category => Ok(true),
+            Some(held) => {
+                let under = if held.is_empty() {
+                    "with no category".to_string()
+                } else {
+                    format!("under the category \"{held}\"")
+                };
+                Err(format!(
+                    "This release is already in qBittorrent {under}, where Ryokan does not follow it. \
+                     Move it to \"{}\" in qBittorrent or remove it there, then grab again.",
+                    self.category
+                ))
+            }
         }
     }
 
@@ -520,7 +561,7 @@ impl DownloadClient for QbitClient {
             // torrent. The file picker took that `Ok.` to mean "ours" and
             // its cancel deleted the torrent with its data, which could be
             // another grab's download. Ask first.
-            if self.has_torrent(info_hash).await {
+            if self.already_present(info_hash).await? {
                 return Ok(AddOutcome::AlreadyPresent);
             }
         }
@@ -553,7 +594,7 @@ impl DownloadClient for QbitClient {
         // normally. Missing → the magnet really was rejected; surface
         // the error so auto-search backs off.
         if body.trim() == "Fails." {
-            if !info_hash.is_empty() && self.has_torrent(info_hash).await {
+            if !info_hash.is_empty() && self.already_present(info_hash).await? {
                 return Ok(AddOutcome::AlreadyPresent);
             }
             return Err(format!(

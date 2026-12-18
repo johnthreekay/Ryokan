@@ -72,7 +72,9 @@
                            checkbox; the visual state follows :checked.
                            A description says what the scope opens today
                            (`scoped_auth::KEYED_ROUTES` and the calendar
-                           feed), not what it may open later. #}
+                           feed), not what it may open later, and a
+                           scope that opens nothing is not offered: a
+                           `search` tile was here and no route read it. #}
                         <label class="api-keys-scope-tile">
                             <input type="checkbox" name="scope" value="calendar">
                             <span class="api-keys-scope-tile-body">
@@ -81,16 +83,6 @@
                                     <code>calendar</code>
                                 </span>
                                 <span class="api-keys-scope-tile-desc">Read-only access to the iCal feed.</span>
-                            </span>
-                        </label>
-                        <label class="api-keys-scope-tile">
-                            <input type="checkbox" name="scope" value="search">
-                            <span class="api-keys-scope-tile-body">
-                                <span class="api-keys-scope-tile-header">
-                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                                    <code>search</code>
-                                </span>
-                                <span class="api-keys-scope-tile-desc">Read-only access to manual search.</span>
                             </span>
                         </label>
                         <label class="api-keys-scope-tile">

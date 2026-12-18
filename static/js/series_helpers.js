@@ -45,6 +45,54 @@ function seriesIdKindParam() {
     return SD.idKind === 'anilist' ? '&by=anilist' : '';
 }
 
+// The page a request is sent from: `#series-data`, an element a boosted
+// navigation replaces. A move from one series to another cancels no
+// request, and both pages have the same table, so an answer is used
+// only while this is still the element it was when the request went
+// out. An answer for the series that was left used to be drawn on the
+// rows of the one on screen, by episode number, until a reload.
+function seriesPage() {
+    return document.getElementById('series-data');
+}
+
+// What one of the page's JSON endpoints answered: its JSON, or for an
+// error status an Error holding the handler's own sentence. A handler
+// answers an error as plain text ("Download client not configured",
+// "AniList unavailable ..."), which `resp.json()` reads as nothing, so
+// a failed search, add or cancel said "Auto search failed" and no more.
+// A page of markup (a proxy's error page) is not a sentence.
+async function readAnswer(resp, fallback) {
+    const text = await resp.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch (_) {}
+    if (!resp.ok) {
+        const plain = text.trim();
+        const said = (data && data.message) || (plain && plain.charAt(0) !== '<' ? plain.slice(0, 400) : '');
+        throw new Error(said || fallback);
+    }
+    return data || {};
+}
+
+// Whether the document is on its way out (a reload, a full navigation)
+// while a request is open: `left` turns true, and `done()` ends the
+// watch. The browser fails every open request on the way out, and a
+// search's `.catch` then turned its progress toast into "Auto search
+// failed / Failed to fetch", which the next page restored as a sticky
+// error for a search that carried on and grabbed. Left alone, a
+// progress toast is restored by its id and follows the job to its end
+// (the library's Refresh all does the same, index.js).
+function watchPageLeaving() {
+    const watch = { left: false };
+    const mark = function () { watch.left = true; };
+    window.addEventListener('beforeunload', mark, { once: true });
+    window.addEventListener('pagehide', mark, { once: true });
+    watch.done = function () {
+        window.removeEventListener('beforeunload', mark);
+        window.removeEventListener('pagehide', mark);
+    };
+    return watch;
+}
+
 // Title-language switching is handled entirely by CSS via the
 // `html[data-title-language]` attribute set by the inline head script
 // in base.html. No DOM walking here — doing it post-parse caused a
@@ -71,5 +119,15 @@ function formatBytes(bytes) {
     if (gb >= 1) return gb.toFixed(1) + ' GiB';
     const mb = bytes / (1024 * 1024);
     return Math.round(mb) + ' MiB';
+}
+
+// A download's speed. `formatBytes` has whole MiB at its smallest, so
+// anything under half a MiB a second read "0 MiB/s", which looks
+// stalled.
+function formatSpeed(bytesPerSecond) {
+    if (!bytesPerSecond || bytesPerSecond <= 0) return '';
+    const mb = bytesPerSecond / (1024 * 1024);
+    if (mb >= 1) return mb.toFixed(1) + ' MiB/s';
+    return Math.max(1, Math.round(bytesPerSecond / 1024)) + ' KiB/s';
 }
 

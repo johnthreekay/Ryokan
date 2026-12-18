@@ -315,8 +315,13 @@ if (typeof window.ryokanRegisterPageInit === 'function') {
 // re-execution, so the singleton-clear has the correct prior handle
 // to cancel.
 var dlPoll = (window.__ryokanSeriesDlPoll = window.__ryokanSeriesDlPoll || {
+    // The waiting timer of the next poll, null once it has fired.
     timer: null,
-    active: false,
+    // The page (`seriesPage()`) a poll is on its way for, and how many
+    // polls in a row got no answer.
+    flight: null,
+    failures: 0,
+    // The page a row refresh is on its way for, else false.
     refreshing: false,
     // Queued-force flag: a force refresh that arrives while a
     // non-force one is in flight would otherwise be silently dropped
@@ -431,7 +436,8 @@ function refreshEpisodeRows(options) {
     const opts = options || {};
     const force = !!opts.force;
     if (!SD.dbId) return;
-    if (dlPoll.refreshing) {
+    const page = seriesPage();
+    if (dlPoll.refreshing === page) {
         // A non-force refresh is in flight. Don't pile on a duplicate
         // fetch, but if the caller wanted force, remember to chain a
         // force refresh once the in-flight one settles. Without this,
@@ -441,11 +447,15 @@ function refreshEpisodeRows(options) {
         if (force) dlPoll.queuedForce = true;
         return;
     }
-    dlPoll.refreshing = true;
+    // `refreshing` is the page the refresh is for. One still out for a
+    // page that was left does not hold this page's up, and its answer
+    // is dropped below.
+    dlPoll.refreshing = page;
+    dlPoll.queuedForce = false;
     fetch(`/api/series/${SD.id}/episodes`)
         .then(r => r.ok ? r.json() : null)
         .then(episodes => {
-            if (!episodes) return;
+            if (!episodes || seriesPage() !== page) return;
             patchEpisodeRows(episodes, force);
             updateSeasonSummary(episodes);
             // After patching the table, the open modal's footer
@@ -455,13 +465,15 @@ function refreshEpisodeRows(options) {
             // should show. No-op when the modal is closed.
             syncDeleteFileButton(_currentEpNum);
             syncCancelPendingButton(_currentEpNum);
+            syncGrabHistoryRows(_currentEpNum);
         })
         .catch(() => {})
         .finally(() => {
+            if (dlPoll.refreshing !== page) return;
             dlPoll.refreshing = false;
             if (dlPoll.queuedForce) {
                 dlPoll.queuedForce = false;
-                refreshEpisodeRows({ force: true });
+                if (seriesPage() === page) refreshEpisodeRows({ force: true });
             }
         });
 }
@@ -504,6 +516,9 @@ function syncEpisodeDataset(row, ep) {
             if (cls === null) override.removeAttribute('data-class');
             else override.setAttribute('data-class', cls);
         }
+        // Off while there is nothing to tag, as series.html renders it.
+        const nothingToTag = !ep.on_disk && !ep.quality && !ep.quality_state;
+        if (override.disabled !== nothingToTag) override.disabled = nothingToTag;
         const pinned = !!ep.manual_override;
         if (override.classList.contains('is-manual-override') !== pinned) {
             override.classList.toggle('is-manual-override', pinned);
@@ -665,7 +680,11 @@ function formatSeasonSize(bytes) {
 // row and the badge but left the total-bytes display stuck at the
 // page-load value until refresh.
 function updateSeasonSummary(episodes) {
-    const onDisk = episodes.filter(ep => ep.on_disk).length;
+    // `downloaded`, as series.html counts it: on disk, or finished with
+    // post-processing off. Counted by `on_disk` alone, a season of
+    // finished downloads fell from "28 / 28" to "0 / 28" at the first
+    // refresh, under rows that kept their ticks.
+    const onDisk = episodes.filter(ep => ep.downloaded).length;
     const total = episodes.length;
     const badge = document.querySelector('.season-header-left .season-badge');
     if (badge) {
@@ -697,9 +716,14 @@ function updateSeasonSummary(episodes) {
 // Start the download-progress poller if it isn't already running. Called
 // after any manual grab so newly-queued progress bars start ticking without
 // waiting for a page reload.
+// Nothing to start while a poll is on its way or the next one is due.
+// "Due" is `dlPoll.timer`, which is only set while a timer is waiting,
+// and a poll put off by failures is asked now: whatever called this
+// has just heard from the server.
 function ensureDlPollRunning() {
-    if (!SD.dbId || dlPoll.active) return;
-    dlPoll.active = true;
+    if (!SD.dbId) return;
+    if (dlPoll.flight === seriesPage()) return;
+    if (dlPoll.timer && !dlPoll.failures) return;
     pollDownloadProgress();
 }
 
@@ -710,11 +734,13 @@ function ensureDlPollRunning() {
 // don't keep it running on their own: nothing in the table shows them.
 function scheduleNextPoll(delay) {
     if (dlPoll.timer) clearTimeout(dlPoll.timer);
-    dlPoll.timer = setTimeout(pollDownloadProgress, delay);
+    dlPoll.timer = setTimeout(function () {
+        dlPoll.timer = null;
+        pollDownloadProgress();
+    }, delay);
 }
 
 function stopDlPoll() {
-    dlPoll.active = false;
     if (dlPoll.timer) {
         clearTimeout(dlPoll.timer);
         dlPoll.timer = null;
@@ -723,9 +749,14 @@ function stopDlPoll() {
 
 function pollDownloadProgress() {
     if (!SD.dbId) return;
+    const page = seriesPage();
+    dlPoll.flight = page;
     fetch(`/api/series/${SD.id}/download-progress`)
         .then(r => r.ok ? r.json() : [])
         .then(items => {
+            // An answer for a series that was left is not this page's.
+            if (seriesPage() !== page) return;
+            dlPoll.failures = 0;
             items = items || [];
             const epMap = {};
             for (const item of items) {
@@ -820,7 +851,18 @@ function pollDownloadProgress() {
                 stopDlPoll();
             }
         })
-        .catch(() => {});
+        .catch(() => {
+            // No answer (the network dropped, Ryokan is restarting): ask
+            // again, each time a little later, up to a minute. The next
+            // poll used to be scheduled only from an answer, so one
+            // failure left every bar where it stood until a reload.
+            if (seriesPage() !== page) return;
+            dlPoll.failures = (dlPoll.failures || 0) + 1;
+            scheduleNextPoll(Math.min(5000 * Math.pow(2, dlPoll.failures - 1), 60000));
+        })
+        .finally(() => {
+            if (dlPoll.flight === page) dlPoll.flight = null;
+        });
 }
 
 // Start polling if the series is tracked. The 5s interval polls the
@@ -834,11 +876,25 @@ function pollDownloadProgress() {
 // declaration above), so the prior visit's `dlPoll.timer` survives
 // the script's re-execution and the singleton-clear can cancel it
 // before starting the new poller.
+// A search that ended may have grabbed for this series: start the bars
+// and draw the rows again. The search's own request does this when it
+// answers, but a page loaded again while the search ran has no such
+// request, only its toast, restored by id: the release was grabbed and
+// the row went on saying Missing. Bound once per document.
+if (!window.__ryokanSeriesProgressEnded) {
+    window.__ryokanSeriesProgressEnded = true;
+    document.addEventListener('ryokan:progress-ended', function (ev) {
+        if (!ev.detail || ev.detail.category !== 'auto_search' || !SD.dbId) return;
+        ensureDlPollRunning();
+        refreshEpisodeRows({ force: true });
+    });
+}
+
+// What the last poll said belongs to the series it asked about.
+dlPoll.lastItems = {};
+dlPoll.lastByHash = {};
 if (SD.dbId) {
-    if (dlPoll.timer) {
-        clearTimeout(dlPoll.timer);
-        dlPoll.timer = null;
-    }
-    dlPoll.active = true;
+    stopDlPoll();
+    dlPoll.failures = 0;
     pollDownloadProgress();
 }

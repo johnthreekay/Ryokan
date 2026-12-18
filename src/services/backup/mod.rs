@@ -43,7 +43,7 @@ use crate::models::config::Config;
 use crate::services::{artwork, crypto, paths, sanitize};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Serializes the scheduled task, the download endpoint, and the
 /// pre-restore backup. `try_lock` so a manual download during the
@@ -380,11 +380,39 @@ pub async fn migration_level(db: &SqlitePool) -> i64 {
         .unwrap_or(0)
 }
 
+/// Whether a backup is being written right now. A caller that keeps a
+/// task row asks before it marks a run started, so a refused run does
+/// not write over the row of the one still going.
+pub fn is_running() -> bool {
+    BACKUP_LOCK.try_lock().is_err()
+}
+
 /// Write a backup of the live database to `out` (the final `.tar.gz`
 /// path; the parent is created). The archive is assembled at
 /// `<out>.partial` and renamed into place, so a reader never sees a
 /// half-written file.
+///
+/// **The backup runs in a task of its own and to its end**, whatever
+/// becomes of the caller. A request that is dropped (the page left, a
+/// proxy's timeout) drops its handler's future; awaited there, the
+/// backup's lock was released while the archive was still being
+/// written, so a second one could start beside it, and the snapshot in
+/// the work dir (the whole database, every stored credential in it)
+/// stayed until the next start. The lock and the work dir's removal
+/// both live in the task.
 pub async fn create_backup(
+    db: &SqlitePool,
+    paths: &BackupPaths,
+    opts: BackupOptions,
+    out: &Path,
+) -> Result<BackupManifest, BackupError> {
+    let (db, paths, out) = (db.clone(), paths.clone(), out.to_path_buf());
+    tokio::spawn(async move { create_backup_now(&db, &paths, opts, &out).await })
+        .await
+        .map_err(|e| BackupError::Other(format!("the backup task ended early: {e}")))?
+}
+
+async fn create_backup_now(
     db: &SqlitePool,
     paths: &BackupPaths,
     opts: BackupOptions,
@@ -417,11 +445,45 @@ pub async fn create_backup(
         }
     }
 
+    // With the lock held nothing else is writing an archive, so a
+    // `.partial` in the folder this one goes to is what a backup cut by
+    // a stop left behind.
+    remove_stale_partials(&out_dir);
+
     let work = paths.data_dir.join(BACKUP_WORK_DIR_NAME).join(random_id());
     fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
     let result = build_backup(db, paths, opts, out, &work, artwork_size).await;
     let _ = fs::remove_dir_all(&work);
     result
+}
+
+/// Remove the half-written archives an interrupted backup left in
+/// `dir`: regular files named `<a backup's name>.partial`, and nothing
+/// else. The name has to be one this module writes
+/// ([`parse_backup_name`]), so a file of someone else's that happens to
+/// end in `.partial` stays. Only called under [`BACKUP_LOCK`]: without
+/// it, such a file may be an archive being written right now.
+///
+/// A backup is staged under `.partial` so a stop cannot leave half an
+/// archive under a backup's name, but nothing removed the half: the
+/// listing skips it (the name does not parse) and so does the pruning,
+/// and a host restarted nightly during the scheduled backup collected
+/// one near-full-size archive a night.
+fn remove_stale_partials(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let name = entry.file_name();
+        let Some(backup_name) = name.to_str().and_then(|n| n.strip_suffix(".partial")) else {
+            continue;
+        };
+        // `file_type` does not follow a link, so a link is not a file here.
+        if parse_backup_name(backup_name).is_some() && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 async fn build_backup(
@@ -435,6 +497,7 @@ async fn build_backup(
     let snapshot = work.join("ryokan.db");
     vacuum_into(db, &snapshot).await?;
     drop_sessions(&snapshot).await?;
+    settle_own_task_row(&snapshot).await?;
 
     let db_for_archive = if opts.sanitize {
         let scrubbed = work.join("ryokan-sanitized.db");
@@ -523,6 +586,31 @@ async fn drop_sessions(db_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("secure_delete: {e}"))?;
     // An old database without the table has nothing to drop.
     let _ = sqlx::query("DELETE FROM sessions").execute(&pool).await;
+    pool.close().await;
+    Ok(())
+}
+
+/// In the snapshot, the Backup task's own row stops saying `running`.
+/// The row is marked before the snapshot is taken, so every folder
+/// backup carried its own run as still going, and a restore of it
+/// showed the Backup task as "interrupted by process restart" although
+/// that run had written the very archive being restored. The archive
+/// is the proof that it ended well. Other tasks' rows are left: one
+/// that was running when the snapshot was taken is truly cut off.
+async fn settle_own_task_row(db_path: &Path) -> Result<(), String> {
+    let pool = open_work_db(db_path)
+        .await
+        .map_err(|e| format!("open snapshot: {e}"))?;
+    // An old database without the table has no row to settle.
+    let _ = sqlx::query(
+        "UPDATE scheduled_task_runs
+         SET last_status = 'ok',
+             last_detail = 'This backup.',
+             last_finished_at = CURRENT_TIMESTAMP
+         WHERE task_key = 'backup' AND last_status = 'running'",
+    )
+    .execute(&pool)
+    .await;
     pool.close().await;
     Ok(())
 }
@@ -1200,9 +1288,10 @@ pub fn apply_pending_restore(paths: &BackupPaths) -> Result<Option<RestoreApplie
     let staged_art = pending.join("artwork");
     let mut artwork_replaced = false;
     if staged_art.is_dir() {
+        let art_aside = suffixed(&paths.artwork_dir, &suffix);
         let placed = (|| -> Result<(), String> {
             if paths.artwork_dir.is_dir() {
-                fs::rename(&paths.artwork_dir, suffixed(&paths.artwork_dir, &suffix))
+                fs::rename(&paths.artwork_dir, &art_aside)
                     .map_err(|e| format!("move artwork aside: {e}"))?;
             }
             if let Some(parent) = paths.artwork_dir.parent() {
@@ -1211,7 +1300,24 @@ pub fn apply_pending_restore(paths: &BackupPaths) -> Result<Option<RestoreApplie
             move_tree(&staged_art, &paths.artwork_dir)
         })();
         match placed {
-            Ok(()) => artwork_replaced = true,
+            Ok(()) => {
+                artwork_replaced = true;
+                // The cache this restore replaced, moved aside a moment
+                // ago by the rename above. It is a cache (whatever is
+                // missing is fetched again), nothing reads it under its
+                // new name, and it used to stay for good: the whole
+                // artwork cache again for every restore that brought
+                // one. The previous database and key are kept, since
+                // going back needs them; this is not.
+                if art_aside.is_dir()
+                    && let Err(e) = fs::remove_dir_all(&art_aside)
+                {
+                    warnings.push(format!(
+                        "The previous artwork cache at {} could not be removed ({e}). Nothing uses it; remove it by hand.",
+                        art_aside.display()
+                    ));
+                }
+            }
             Err(e) => warnings.push(format!(
                 "The artwork cache was not replaced ({e}). Missing artwork is fetched again on demand."
             )),

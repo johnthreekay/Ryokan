@@ -212,7 +212,6 @@ These are keys for other tools that connect to Ryokan. A key's scopes set what i
 - **library:read**: check whether a series is in the library from another tool.
 - **library:write**: add a series from another tool.
 - **admin**: everything the other scopes allow.
-- **search**: not used yet.
 
 For the requests the two library scopes allow, see [Can I use the API directly?](faq.md#can-i-use-the-api-directly)
 

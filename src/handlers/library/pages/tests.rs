@@ -1959,3 +1959,158 @@ async fn a_view_fetches_an_outside_entry_s_art_again_once_its_url_changed() {
         banner.last_write
     )));
 }
+
+/// f24: the cards show the title in the chosen language, and Sort >
+/// Title ordered them by the English title whatever that was, so with
+/// romaji titles the grid read as shuffled.
+#[tokio::test]
+async fn title_sort_orders_by_the_title_the_cards_show() {
+    let db = crate::test_support::in_memory_pool().await;
+    // Romaji order: Aaa Second, Zzz First. English order: the reverse.
+    let mut ids = Vec::new();
+    for (anilist_id, romaji, english) in [(41, "Zzz First", "Alpha"), (42, "Aaa Second", "Omega")] {
+        let (id, _) = series::upsert(
+            &db,
+            series::SeriesCore {
+                anilist_id,
+                mal_id: None,
+                title: romaji,
+                title_romaji: romaji,
+                title_english: english,
+                title_native: "",
+                cover_url: "",
+                format: "TV",
+                status: "FINISHED",
+                episodes: Some(12),
+                season_year: Some(2020),
+                end_year: Some(2020),
+            },
+        )
+        .await
+        .expect("series upsert");
+        ids.push(id);
+    }
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+    // 41 is "Zzz First" / "Alpha", 42 is "Aaa Second" / "Omega".
+    let order = |page: &str| {
+        let first = page
+            .find(&format!("id=\"series-{}\"", ids[0]))
+            .expect("first card");
+        let second = page
+            .find(&format!("id=\"series-{}\"", ids[1]))
+            .expect("second card");
+        if first < second { [41, 42] } else { [42, 41] }
+    };
+
+    for (language, expected) in [("romaji", [42, 41]), ("english", [41, 42])] {
+        let cfg = config::Config {
+            title_language: language.to_string(),
+            ..Default::default()
+        };
+        config::save_config(&db, &cfg).await.expect("save config");
+        let page = library_page(&state, Some("title_asc")).await;
+        assert_eq!(order(&page), expected, "{language}, A to Z");
+        let page = library_page(&state, Some("title_desc")).await;
+        let mut reversed = expected;
+        reversed.reverse();
+        assert_eq!(order(&page), reversed, "{language}, Z to A");
+    }
+}
+
+/// f24: a pinned tag is what the user says the file is. The row went
+/// on showing the quality read from the file's name, beside an override
+/// button that was red and a dialog that said otherwise.
+#[tokio::test]
+async fn a_pinned_tag_is_the_label_of_a_file_whose_name_says_otherwise() {
+    let db = crate::test_support::in_memory_pool().await;
+    let series_id = crate::test_support::seed_series(&db, 43, "Pinned Show").await;
+    let media_root = unique_media_root("pinned_label");
+    let folder = media_root.join("Pinned Show").join("Season 01");
+    std::fs::create_dir_all(&folder).expect("create series dir");
+    for ep in 1..=2 {
+        let name = format!("Pinned Show - S01E{ep:02} [WEB 1080p].mkv");
+        std::fs::write(folder.join(name), b"x").expect("write ep file");
+    }
+    crate::models::episode_tags::set_manual_override(
+        &db, series_id, 1, "Web", "720p", false, false, "",
+    )
+    .await
+    .expect("pin episode 1");
+    // Episode 2 has a classifier's tag that is not a pin: the name's
+    // reading stays, since nothing says the tag is still this file's.
+    sqlx::query(
+        "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state)
+         VALUES (?, 2, 'WEB-480p', 'completed')",
+    )
+    .bind(series_id)
+    .execute(&db)
+    .await
+    .expect("seed tag");
+
+    let detail = empty_anime_detail(43, "Pinned Show", Some(2));
+    let (episodes, ..) = build_episodes(
+        &db,
+        &detail,
+        Some(series_id),
+        "Pinned Show",
+        media_root.to_str().expect("media root str"),
+        false,
+    )
+    .await;
+    let quality = |n: i32| {
+        episodes
+            .iter()
+            .find(|e| e.number == n)
+            .map(|e| (e.quality.clone(), e.on_disk))
+            .expect("episode row")
+    };
+    assert_eq!(quality(1), ("WEB-720p".to_string(), true));
+    assert_eq!(quality(2), ("WEB-1080p".to_string(), true));
+}
+
+/// f24: a link to a series that was removed (another tab's grid, a
+/// bookmark) carries its old library id. Read as an AniList id it
+/// opened whatever anime has that number, or the library series whose
+/// AniList id it is. Every link the app writes carries a library id, or
+/// an AniList id with `?by=anilist`.
+#[tokio::test]
+async fn a_bare_id_that_is_no_library_series_is_not_found() {
+    let db = crate::test_support::in_memory_pool().await;
+    // A library series whose AniList id is 54, and the cached entry of
+    // AniList 55, which is not in the library.
+    let kept = crate::test_support::seed_series(&db, 54, "Kept Show").await;
+    assert_ne!(kept, 54);
+    crate::models::metadata_cache::upsert_provider(
+        &db,
+        55,
+        None,
+        &empty_anime_detail(55, "Outside Show", Some(12)),
+    )
+    .await
+    .expect("provider cache");
+    let state = crate::test_support::build_test_app_state(db, None);
+    let open = |id: i64, by: Option<&str>| {
+        let state = state.clone();
+        let by = by.map(str::to_string);
+        async move {
+            series_detail(
+                State(state),
+                Path(id),
+                Query(super::super::SeriesIdKind { by }),
+            )
+            .await
+            .0
+        }
+    };
+
+    for stale in [54, 55] {
+        let page = open(stale, None).await;
+        assert!(page.contains("Series Not Found"), "/series/{stale}: {page}");
+        assert!(!page.contains("Kept Show"), "/series/{stale}");
+        assert!(!page.contains("Outside Show"), "/series/{stale}");
+    }
+    // The library id, and an AniList id that says it is one, still open.
+    assert!(open(kept, None).await.contains("Kept Show"));
+    assert!(open(55, Some("anilist")).await.contains("Outside Show"));
+    assert!(open(54, Some("anilist")).await.contains("Kept Show"));
+}

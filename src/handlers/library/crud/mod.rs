@@ -1494,6 +1494,7 @@ pub async fn set_search_overrides(
     request_body = SetManualOverrideForm,
     responses(
         (status = 200, description = "Override applied", body = serde_json::Value),
+        (status = 409, description = "The episode has no file and no download to tag"),
         (status = 500, description = "Database error"),
     ),
 )]
@@ -1529,6 +1530,10 @@ pub async fn set_manual_override(
             parsed_web_kind.as_str().to_string(),
         )
     };
+
+    if !source_str.is_empty() {
+        require_something_to_tag(&state, form.series_id, form.episode_number).await?;
+    }
 
     episode_tags::set_manual_override(
         &state.db,
@@ -1585,6 +1590,53 @@ pub async fn set_manual_override(
         "is_remux": form.is_remux,
     }))
     .into_response())
+}
+
+/// An override describes a file or a download: the episode needs a tag
+/// row (a grab under way, a file already classified, an earlier pin) or
+/// a file on disk with none yet. With neither the answer is 409.
+/// `episode_tags::set_manual_override` inserts a missing row as
+/// `completed`, which is right for a file the classifier never saw and
+/// made a Missing episode read as downloaded on the series page, the
+/// library card and Wanted. The file is looked for the way
+/// `reclassify_episode_inner` does.
+async fn require_something_to_tag(
+    state: &AppState,
+    series_id: i64,
+    episode_number: i32,
+) -> Result<(), (StatusCode, String)> {
+    let internal = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let has_row = episode_tags::get_for_series(&state.db, series_id)
+        .await
+        .map_err(internal)?
+        .contains_key(&episode_number);
+    if has_row {
+        return Ok(());
+    }
+    let series_row = series::get_by_id(&state.db, series_id)
+        .await
+        .map_err(internal)?;
+    let media_root = config::get_config(&state.db)
+        .await
+        .map_err(internal)?
+        .map(|cfg| cfg.media_root)
+        .unwrap_or_default();
+    let on_disk = match series_row {
+        Some(row) if !row.folder_name.is_empty() && !media_root.is_empty() => {
+            media::scan_series_folder(&media_root, &row.folder_name)
+                .await
+                .iter()
+                .any(|f| f.season_number.is_none_or(|s| s == 1) && f.holds(episode_number))
+        }
+        _ => false,
+    };
+    if on_disk {
+        return Ok(());
+    }
+    Err((
+        StatusCode::CONFLICT,
+        format!("Episode {episode_number} has no file or download to tag."),
+    ))
 }
 
 /// Batch apply manual overrides. The bulk-actions UI on `/library/review`
@@ -1646,6 +1698,18 @@ pub async fn bulk_manual_override(
                 parsed_web_kind.as_str().to_string(),
             )
         };
+
+        if !source_str.is_empty()
+            && let Err((_, reason)) =
+                require_something_to_tag(&state, item.series_id, item.episode_number).await
+        {
+            failed.push(serde_json::json!({
+                "series_id": item.series_id,
+                "episode_number": item.episode_number,
+                "error": reason,
+            }));
+            continue;
+        }
 
         let write_result = episode_tags::set_manual_override(
             &state.db,

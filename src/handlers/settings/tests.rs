@@ -2124,6 +2124,59 @@ mod non_htmx_path {
     // would still attempt a connection and surface a "connection
     // failed:" notice.
 
+    /// o17: a Connections save while the media server was down for a
+    /// moment (any save: a Sonarr key, a sync option) tested the
+    /// unchanged connection, failed, and left Ryokan with no media
+    /// server until the next save or restart: no refresh after an
+    /// import, "Not configured" on the health check. The connection is
+    /// the saved one whether it answers right now or not, as at boot.
+    #[tokio::test]
+    async fn a_save_while_the_media_server_is_down_keeps_the_connection() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        // Nothing listens on port 1.
+        let mut form = integrations_form();
+        form.active_client = "qbittorrent".to_string();
+        form.jellyfin_url = "http://127.0.0.1:1".to_string();
+        form.jellyfin_api_key = "media-key".to_string();
+        let resp =
+            settings_integrations_submit(State(state.clone()), HxRequest(false), axum::Form(form))
+                .await
+                .into_response();
+        let body = body_string(resp).await;
+        assert!(
+            body.contains("Jellyfin connection failed"),
+            "the warning is still given: {body}"
+        );
+        let live = state.jellyfin.read().await;
+        assert!(
+            live.as_ref().is_some_and(|c| c.is_configured()),
+            "a server that did not answer is still the configured one"
+        );
+    }
+
+    /// Clearing the address is what disconnects.
+    #[tokio::test]
+    async fn a_save_with_the_media_server_cleared_disconnects() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        *state.jellyfin.write().await = Some(crate::services::jellyfin::JellyfinClient::new(
+            crate::services::jellyfin::MediaServerKind::Jellyfin,
+            "http://127.0.0.1:1",
+            "media-key",
+        ));
+        let mut form = integrations_form();
+        form.active_client = "qbittorrent".to_string();
+        form.jellyfin_api_key = crate::handlers::secret_field::CLEAR.to_string();
+        let _ =
+            settings_integrations_submit(State(state.clone()), HxRequest(false), axum::Form(form))
+                .await
+                .into_response();
+        assert!(state.jellyfin.read().await.is_none());
+    }
+
     #[tokio::test]
     async fn integrations_save_with_only_jellyfin_url_skips_connection_test() {
         let db = in_memory_pool().await;

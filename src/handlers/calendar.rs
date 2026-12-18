@@ -660,10 +660,21 @@ async fn library_has_no_positive_al_series(db: &sqlx::SqlitePool) -> bool {
     count == 0
 }
 
+/// The keys the iCal dialog may write into a feed address: enabled, with
+/// the `calendar` scope, and not `admin`. The feed itself still answers
+/// an admin key, but the dialog never hands one out: a feed address is
+/// stored by a calendar service and passed around, and an admin key
+/// also opens `POST /api/library/add`. It listed admin keys too, newest
+/// first, so the address could carry one with a calendar key right
+/// beside it. With no calendar key the dialog says to make one.
 async fn collect_calendar_keys(db: &sqlx::SqlitePool) -> Vec<CalendarKeyOption> {
     let keys = crate::models::api_key::list(db).await.unwrap_or_default();
     keys.into_iter()
-        .filter(|k| k.enabled && k.scopes.iter().any(|s| s == "calendar" || s == "admin"))
+        .filter(|k| {
+            k.enabled
+                && k.scopes.iter().any(|s| s == "calendar")
+                && !k.scopes.iter().any(|s| s == "admin")
+        })
         .map(|k| CalendarKeyOption {
             id: k.id,
             name: k.name,
@@ -1146,6 +1157,42 @@ fn push_folded_line(out: &mut String, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn key_named(db: &sqlx::SqlitePool, name: &str, scopes: &[&str]) {
+        let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+        crate::models::api_key::create(db, name, &scopes)
+            .await
+            .expect("create key");
+    }
+
+    /// o18: the dialog listed `admin` keys beside `calendar` ones,
+    /// newest first, and wrote the first into the feed's address. A
+    /// feed address is kept by a calendar service and passed around,
+    /// and an admin key in it also adds series.
+    #[tokio::test]
+    async fn the_ical_dialog_offers_calendar_keys_and_never_an_admin_key() {
+        let db = crate::test_support::in_memory_pool().await;
+        key_named(&db, "Feed", &["calendar"]).await;
+        key_named(&db, "Everything", &["admin"]).await;
+        key_named(&db, "Both", &["calendar", "admin"]).await;
+        key_named(&db, "Reader", &["library:read"]).await;
+        let offered: Vec<String> = collect_calendar_keys(&db)
+            .await
+            .into_iter()
+            .map(|k| k.name)
+            .collect();
+        assert_eq!(offered, vec!["Feed"]);
+    }
+
+    /// With no calendar key the dialog says to make one; an admin key
+    /// does not stand in.
+    #[tokio::test]
+    async fn an_admin_key_alone_is_not_offered_for_the_feed() {
+        let db = crate::test_support::in_memory_pool().await;
+        key_named(&db, "Everything", &["admin"]).await;
+        assert!(collect_calendar_keys(&db).await.is_empty());
+    }
+
     use time::macros::date;
 
     /// `If-None-Match` is a list, and a validator may come back weak:

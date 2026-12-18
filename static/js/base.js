@@ -1371,6 +1371,12 @@ window.ryokanProgressToast = function (opts) {
             try { opts.onTerminal(lastTerminal || {}); }
             catch (e) { console.warn('[ryokanProgressToast] onTerminal threw:', e); }
         }
+        // For a page that did not start the job, or was loaded again
+        // while it ran (`onTerminal` does not survive a full load): the
+        // series page draws its rows again when a search ends.
+        document.dispatchEvent(new CustomEvent('ryokan:progress-ended', {
+            detail: { progressId: opts.progressId, category: opts.category || '', event: lastTerminal },
+        }));
     }
 
     // SSE-first path. EventSource is universal in modern browsers and
@@ -1484,6 +1490,45 @@ window.ryokanProgressToast = function (opts) {
     followers[opts.progressId] = handle;
     return handle;
 };
+
+// A request htmx sent that failed says so. A handler answers an error
+// as plain text on a 4xx or 5xx, which is not swapped (`noSwap`,
+// base.html), so unless the element had a handler of its own
+// (templates/AGENTS.md) a refused action looked like a dead button: the
+// override dialog's Re-classify and Apply, an episode's bookmark with
+// the server down, the Edit dialog's Save on a 500. This is the report
+// for every element that has none. It stands down for an element that
+// carries `hx-on::response:error` / `hx-on::error`, for a failure a
+// page's own listener claimed with `preventDefault()` (read a tick
+// later, so the order the listeners were added in does not matter), and
+// for an answer with an `HX-Trigger`, which is the handler's own report.
+if (!window.__ryokanHtmxFailuresBound) {
+    window.__ryokanHtmxFailuresBound = true;
+    var ryokanReportHtmxFailure = function (ev, attr, describe) {
+        var ctx = (ev.detail && ev.detail.ctx) || {};
+        var src = ctx.sourceElement;
+        if (src && src.hasAttribute && src.hasAttribute(attr)) return;
+        setTimeout(function () {
+            if (ev.defaultPrevented) return;
+            window.ryokanToast({ kind: 'error', title: 'Request failed', body: describe(ctx) });
+        }, 0);
+    };
+    document.addEventListener('htmx:response:error', function (ev) {
+        var response = (ev.detail && ev.detail.ctx && ev.detail.ctx.response) || {};
+        if (response.headers && response.headers.get && response.headers.get('HX-Trigger')) return;
+        ryokanReportHtmxFailure(ev, 'hx-on::response:error', function (ctx) {
+            // The handler's own sentence. A page of markup is not one.
+            var text = String(ctx.text || '').trim();
+            if (text && text.charAt(0) !== '<') return text.slice(0, 400);
+            return 'The server answered with an error (' + response.status + ').';
+        });
+    });
+    document.addEventListener('htmx:error', function (ev) {
+        ryokanReportHtmxFailure(ev, 'hx-on::error', function () {
+            return 'The request did not complete.';
+        });
+    });
+}
 
 // A full page load rebuilds the toasts the previous page still had
 // (see the toast runtime above). This has to run after

@@ -1,0 +1,19 @@
+# static/js/AGENTS.md
+
+Rules for the page scripts. Loads with any file under `static/js/`. The htmx and page-lifecycle rules are in `templates/AGENTS.md`; the stylesheet and control rules, and "Scripts that outlive their page", are in `static/AGENTS.md`.
+
+Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code session with a 200K context window is given only its start. `tests/agents_md_audit.rs` enforces it.
+
+## An answer belongs to the page that asked
+
+- **A boosted navigation cancels no request.** A `fetch` or `htmx.ajax` sent from one page answers on whatever page is showing by then, and two pages of one kind have the same elements. On the series page every request that draws something remembers `seriesPage()` (`series_helpers.js`: the `#series-data` element, which every navigation replaces) and drops its answer when that is no longer the element on the page: the row refresh, the progress poll, the grab history, and the callbacks of a search, grab, cancel and Mark failed. A toast is still shown, since toasts follow the user. An answer for series A used to be drawn on series B's rows by episode number and stayed until a reload. A new request on that page does the same; `series-races.spec.js` holds it.
+- **State kept on `window` for a poller says which page it is for.** `dlPoll.refreshing` and `dlPoll.flight` hold the page element, not `true`, so a request still out for a page that was left neither blocks the new page's nor clears its flag when it ends.
+- **A poller's next tick is scheduled from a failure too.** The series page's progress poll scheduled it only from an answer, so one request with no answer stopped every bar until a reload. It backs off (5 s doubling to 60 s) and `ensureDlPollRunning` asks at once when the last poll failed. "Running" is a waiting timer or a request in flight, never a flag someone has to remember to clear.
+- **`htmx.ajax` gets a source.** With none the request queues on `document.body` behind every other such request and behind Back and Forward (one running, one waiting, the rest dropped). The interactive search's source is its dialog's body with `hx-sync="this:replace"`, and closing the dialog aborts it (`htmx.trigger(body, 'htmx:abort')`). `ryokanModal.load` does the same for fetched forms.
+- **`htmx.ajax(...).catch` does not run for a failed request.** The promise settles the same way for an error status and for no answer at all. Listen for `htmx:response:error` and `htmx:error` on the source.
+
+## Saying that something failed
+
+- **`readAnswer(resp, fallback)` reads a `fetch` answer** (`series_helpers.js`): the JSON on success, and for an error status an `Error` holding the handler's own sentence. Handlers answer an error as plain text, which `resp.json()` reads as nothing, so six toasts said "Auto search failed" and no more. A body of markup (a proxy's error page) is not shown.
+- **base.js reports a failed htmx request that nobody else reports**: an error toast with the handler's sentence for `htmx:response:error`, "The request did not complete." for `htmx:error`. It stands down when the source element carries its own `hx-on::response:error` / `hx-on::error`, when a page listener claimed the failure with `preventDefault()` (the interactive search writes it into its dialog), and when the answer carries an `HX-Trigger`. So an element with nothing to undo needs no handler of its own to say it failed.
+- **A request the page is leaving did not fail.** A reload fails every open request; `watchPageLeaving()` tells a `.catch` so, and a search's progress toast is then left alone to be restored by its id on the next page. When a job's toast ends, base.js sends `ryokan:progress-ended` on `document`, which the series page uses to draw its rows again: `onTerminal` does not survive a full load.

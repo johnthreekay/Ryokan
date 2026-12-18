@@ -101,11 +101,18 @@ pub async fn mark_finished(
 /// Returns the number of rows recovered so the caller can log it. The
 /// detail message is deliberately user-facing — it shows up in the
 /// row's last_detail column on the UI.
+///
+/// **`last_finished_at` is left as it was.** The task loops work out
+/// their first wait from it (`duration_until_next_run`,
+/// `minutes_since_last_finished`), and a run that was cut did not
+/// finish. Stamped with the boot time, an interrupted sweep read as
+/// just done and waited its whole interval (12 hours for the metadata
+/// refresh, a day for the upgrade search) where it would otherwise have
+/// run at once; with the old stamp it is as overdue as it was.
 pub async fn recover_stuck_running(db: &SqlitePool) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         r#"UPDATE scheduled_task_runs
            SET last_status = 'error',
-               last_finished_at = CURRENT_TIMESTAMP,
                last_detail = 'Task interrupted by process restart.',
                updated_at = CURRENT_TIMESTAMP
            WHERE last_status = 'running'"#,
@@ -335,14 +342,71 @@ mod tests {
             metadata.last_detail
         );
         assert!(
-            metadata.last_finished_at.is_some(),
-            "recovered row must record a finished_at so the next run can compute elapsed time"
+            metadata.last_finished_at.is_none(),
+            "a run that was cut never finished: the row keeps the finish time it had"
         );
 
         // Healthy row is untouched.
         let cleanup = by_key["cleanup"];
         assert_eq!(cleanup.last_status, "ok");
         assert_eq!(cleanup.last_detail, "Cleanup completed");
+    }
+
+    /// o19: the recovery stamped the interrupted run as finished at
+    /// boot, and the loops work out their first wait from that stamp. A
+    /// sweep cut by a restart (a stop does not wait for sweeps) was
+    /// then treated as just done and waited its whole interval: 12
+    /// hours for the metadata refresh, a day for the upgrade search. A
+    /// box restarted nightly during a long sweep kept pushing it back.
+    #[tokio::test]
+    async fn an_interrupted_sweep_is_due_at_the_next_start() {
+        let db = in_memory_pool().await;
+        for key in ["cleanup", "metadata_refresh", "upgrade_search"] {
+            touch_definition(&db, key, key, "1h", true).await.unwrap();
+        }
+        // cleanup: finished three hours ago, then started again and was
+        // cut. metadata_refresh: cut during its first run ever.
+        // upgrade_search: finished ten minutes ago, not running.
+        mark_started(&db, "cleanup", "Auto cleanup").await.unwrap();
+        mark_started(&db, "metadata_refresh", "Scheduled refresh")
+            .await
+            .unwrap();
+        mark_finished(&db, "upgrade_search", "ok", "done")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE scheduled_task_runs SET last_finished_at = datetime('now', '-3 hours')
+             WHERE task_key = 'cleanup'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE scheduled_task_runs SET last_finished_at = datetime('now', '-10 minutes')
+             WHERE task_key = 'upgrade_search'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        assert_eq!(recover_stuck_running(&db).await.unwrap(), 2);
+
+        let hour = Duration::from_secs(3600);
+        assert_eq!(
+            duration_until_next_run(&db, "cleanup", hour).await,
+            Duration::ZERO,
+            "overdue before it was cut, so it runs now"
+        );
+        assert_eq!(
+            duration_until_next_run(&db, "metadata_refresh", hour).await,
+            Duration::ZERO,
+            "never finished, so it runs now"
+        );
+        let wait = duration_until_next_run(&db, "upgrade_search", hour).await;
+        assert!(
+            wait > Duration::from_secs(45 * 60) && wait <= Duration::from_secs(50 * 60),
+            "a task that was not running keeps its schedule: {wait:?}"
+        );
     }
 
     #[tokio::test]

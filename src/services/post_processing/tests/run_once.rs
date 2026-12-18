@@ -509,6 +509,155 @@ async fn run_once_does_not_null_stamp_on_transient_list_scoped_failure() {
     );
 }
 
+/// o20: "Download client unreachable" was sent only by the Settings
+/// page's status pill, so a client that stopped answering while nobody
+/// had that page open was never reported. The pass that cannot list a
+/// client holding downloads reports it.
+#[tokio::test]
+async fn a_client_that_cannot_be_listed_is_reported() {
+    use wiremock::matchers::{header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let receiver = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header("X-Ryokan-Event", "DownloadClientUnreachable"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    let db = in_memory_pool().await;
+    seed_config(&db).await;
+    let series_id = seed_series(&db, 1, "Show").await;
+    let g = grabbed_torrents::record_grab(&db, "unlisted", "rel", series_id, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    insert_dc(
+        &db,
+        DownloadClientForm {
+            name: "down",
+            kind: "deluge",
+            url: "http://down",
+            username: "",
+            password: "",
+            label: "",
+            download_path: "",
+            enabled: true,
+            is_default: true,
+        },
+    )
+    .await
+    .unwrap();
+    // An id of its own: the "sent in the last hour" record is kept per
+    // client id for the whole process, and plain `cargo test` runs the
+    // tests of one binary in one process.
+    const CLIENT: i64 = 7_701;
+    sqlx::query("UPDATE download_clients SET id = ?")
+        .bind(CLIENT)
+        .execute(&db)
+        .await
+        .unwrap();
+    grabbed_torrents::set_download_client(&db, g, Some(CLIENT))
+        .await
+        .unwrap();
+    let provider_id: i64 = sqlx::query_scalar(
+        "INSERT INTO notification_providers (name, kind, enabled, config_json)
+         VALUES ('hook', 'webhook', 1, '{}') RETURNING id",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO notification_settings (provider_id, event_kind, enabled)
+         VALUES (?, 'DownloadClientUnreachable', 1)",
+    )
+    .bind(provider_id)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let state = build_test_app_state(db.clone(), None);
+    let down = Arc::new(RecordingClient::failing());
+    install_pool(
+        &state,
+        vec![(CLIENT, down.clone() as Arc<dyn DownloadClient>, true)],
+    )
+    .await;
+    let hook = crate::services::notifications::webhook::WebhookProvider::new(
+        provider_id,
+        "hook".into(),
+        crate::services::notifications::webhook::WebhookConfig {
+            url: format!("{}/hook", receiver.uri()),
+            secret: None,
+            headers: Vec::new(),
+        },
+    );
+    *state.notification_providers.write().await = Arc::new(vec![
+        Arc::new(hook) as Arc<dyn crate::services::notifications::NotificationProvider>
+    ]);
+    crate::services::notifications::reset_dc_unreachable_dedup_for_tests(CLIENT);
+
+    post_processing::run_once(&state).await;
+    // A second pass inside the hour says nothing more.
+    post_processing::run_once(&state).await;
+    assert_eq!(down.list_call_count(), 2);
+
+    // The send runs in a task of its own.
+    let mut received = 0;
+    for _ in 0..40 {
+        received = receiver.received_requests().await.unwrap_or_default().len();
+        if received > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let received_after = receiver.received_requests().await.unwrap_or_default().len();
+    assert_eq!(
+        (received, received_after),
+        (1, 1),
+        "one notification, not one a pass"
+    );
+}
+
+/// o19: Run now during the minute tick's import. The pass it asked for
+/// returned at once on the lock, and the handler then stamped the row
+/// `ok`, "Manual run completed", and said "Post-processing run
+/// completed", with nothing run.
+#[tokio::test]
+async fn a_run_now_during_a_pass_says_one_is_running_and_leaves_its_row() {
+    use crate::models::scheduled_tasks;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let db = in_memory_pool().await;
+    seed_config(&db).await;
+    scheduled_tasks::touch_definition(&db, "post_processing", "Post-processing", "1m", true)
+        .await
+        .unwrap();
+    scheduled_tasks::mark_started(&db, "post_processing", "Checking downloads")
+        .await
+        .unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    // The pass that is running.
+    let _held = post_processing::POST_PROC_LOCK.lock().await;
+
+    let axum::Json(answer) =
+        crate::handlers::system::api_force_post_processing(axum::extract::State(state))
+            .await
+            .expect("an answer");
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["message"], "Post-processing is already running");
+    let row: (String, String) = sqlx::query_as(
+        "SELECT last_status, last_detail FROM scheduled_task_runs WHERE task_key = 'post_processing'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        ("running".to_string(), "Checking downloads".to_string())
+    );
+}
+
 #[tokio::test]
 async fn run_once_isolates_failures_per_client() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
