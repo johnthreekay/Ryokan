@@ -8,6 +8,12 @@
 function addSeries() {
     const btn = document.getElementById('btn-track');
     setBusyButton(btn, true, 'Adding…');
+    // Only the page that asked is loaded again: by then another may be
+    // showing, and a reload there would drop what is typed in it.
+    const page = seriesPage();
+    const showAsAdded = () => {
+        if (seriesPage() === page) location.reload();
+    };
 
     fetch('/api/library/add', {
         method: 'POST',
@@ -40,9 +46,9 @@ function addSeries() {
                 title: 'Added to library',
                 body: 'Fetching metadata…',
             });
-            setTimeout(() => location.reload(), 4000);
+            setTimeout(showAsAdded, 4000);
         } else {
-            setTimeout(() => location.reload(), 400);
+            setTimeout(showAsAdded, 400);
         }
     })
     .catch(err => {

@@ -396,7 +396,7 @@ mod tests {
         );
         // The search input writes the page's address as it searches.
         assert!(
-            body.contains("hx-on::config:request=\"syncAddSearchUrl()\""),
+            body.contains("hx-on::config:request=\"beforeAddSearch(event)\""),
             "{body}"
         );
         assert!(

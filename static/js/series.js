@@ -91,6 +91,16 @@ function syncCancelPendingButton(epNum) {
     const item = (dlPoll.lastItems || {})[epNum];
     if (item && !item.imported) isPending = true;
     cancelBtn.style.display = isPending ? '' : 'none';
+    syncEpisodeFooter();
+}
+
+// The episode dialog's footer is there for its two buttons. With
+// neither showing (nothing grabbed, a grab that failed) it was an empty
+// strip under the dialog.
+function syncEpisodeFooter() {
+    const footer = document.getElementById('ep-detail-footer');
+    if (!footer) return;
+    footer.hidden = Array.from(footer.children).every(btn => btn.style.display === 'none');
 }
 
 // Keep the modal-footer Delete File button visibility (and its
@@ -127,6 +137,7 @@ function syncDeleteFileButton(epNum) {
         break;
     }
     deleteBtn.style.display = onDisk ? '' : 'none';
+    syncEpisodeFooter();
     if (onDisk) {
         deleteBtn.setAttribute(
             'hx-post',
@@ -660,7 +671,8 @@ function patchEpisodeRows(episodes, force) {
 
 // Format a byte count to match the server's `services::media::format_size`:
 //   X.X GiB    when bytes ≥ 1 GiB
-//   N MiB      otherwise (rounded to int)
+//   N MiB      when bytes ≥ 1 MiB (rounded to int)
+//   N KiB      otherwise, at least 1
 // Empty string for zero so the season-size span renders invisibly when
 // the season has nothing on disk. Diverges from `formatBytes` in
 // series_helpers.js (different rounding) — this one is the live mirror
@@ -671,7 +683,8 @@ function formatSeasonSize(bytes) {
     const gb = bytes / (1024 * 1024 * 1024);
     if (gb >= 1) return gb.toFixed(1) + ' GiB';
     const mb = bytes / (1024 * 1024);
-    return Math.round(mb) + ' MiB';
+    if (mb >= 1) return Math.round(mb) + ' MiB';
+    return Math.max(1, Math.round(bytes / 1024)) + ' KiB';
 }
 
 // Recompute the "N / total" season badge AND the total-size span at

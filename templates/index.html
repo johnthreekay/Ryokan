@@ -28,7 +28,9 @@
    Right: Sort and Filter, each a menu of plain links back to this
    page (`MenuLink`, built in the handler), so the choice is in the URL
    and survives a refresh. The links also carry `hx-get` + `hx-select`
-   so the grid swaps in place. The page has no visible title: the
+   so the grid swaps in place, and share one queue, the region's own,
+   with index.js's redraw (`hx-sync`): the newest of them is the one
+   shown. The page has no visible title: the
    sidebar says where you are, and the heading stays for screen
    readers. Finding a series is the top bar search box's job. #}
 <div class="page-toolbar library-toolbar">
@@ -67,7 +69,7 @@
             <div class="dropdown-menu dropdown-menu-end" hidden>
                 {% for l in sort_links %}
                 <a class="dropdown-item{% if l.active %} active{% endif %}" href="{{ l.href }}"{% if l.active %} aria-current="true"{% endif %}
-               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
+               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true" hx-sync="#library-page:replace">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
                 {% endfor %}
             </div>
         </div>
@@ -79,19 +81,19 @@
             <div class="dropdown-menu dropdown-menu-end" hidden>
                 {% for l in filter_links %}
                 <a class="dropdown-item{% if l.active %} active{% endif %}" href="{{ l.href }}"{% if l.active %} aria-current="true"{% endif %}
-               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
+               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true" hx-sync="#library-page:replace">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
                 {% endfor %}
                 {% if !list_links.is_empty() %}
                 <div class="dropdown-sep" role="separator"></div>
                 {% for l in list_links %}
                 <a class="dropdown-item{% if l.active %} active{% endif %}" href="{{ l.href }}"{% if l.active %} aria-current="true"{% endif %}
-               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
+               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true" hx-sync="#library-page:replace">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
                 {% endfor %}
                 {% endif %}
                 {% if !search_query.is_empty() %}
                 <div class="dropdown-sep" role="separator"></div>
                 <a class="dropdown-item" href="{{ search_clear_href }}"
-                   hx-get="{{ search_clear_href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">Search: &ldquo;{{ search_query }}&rdquo;<span class="dropdown-item-hint">Clear</span></a>
+                   hx-get="{{ search_clear_href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true" hx-sync="#library-page:replace">Search: &ldquo;{{ search_query }}&rdquo;<span class="dropdown-item-hint">Clear</span></a>
                 {% endif %}
             </div>
         </div>

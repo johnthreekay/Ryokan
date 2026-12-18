@@ -488,6 +488,38 @@ function cancelPendingBody(epNum, holds) {
     return body + tail;
 }
 
+// What a cancel that was answered did. The grab is over in Ryokan even
+// when its client would not delete the download (`torrent_failures`),
+// and then the download is still there and only a person can remove it.
+function canceledToast(epNum, data, holds) {
+    const failures = data.torrent_failures || [];
+    if (failures.length) {
+        return {
+            kind: 'warn',
+            category: 'library',
+            title: `Episode ${epNum} canceled, but the download is still in the client`,
+            body: failures[0],
+            sticky: true,
+        };
+    }
+    if (!data.cancelled) {
+        return {
+            kind: 'info',
+            category: 'library',
+            title: `Nothing to cancel for episode ${epNum}`,
+            body: data.note || 'The download had already ended.',
+        };
+    }
+    const what = data.cancelled > 1 ? `${data.cancelled} downloads were`
+        : (holds && holds.whole_download_needed ? 'The pack was' : 'The download was');
+    return {
+        kind: 'success',
+        category: 'library',
+        title: `Episode ${epNum} canceled`,
+        body: `${what} removed from the download client.`,
+    };
+}
+
 async function cancelPendingEpisode() {
     const epNum = _currentEpNum;
     if (!epNum) return;
@@ -521,12 +553,7 @@ async function cancelPendingEpisode() {
                 if (!hasFile) updateEpisodeRow(epNum, 'deleted');
                 refreshEpisodeRows({ force: true });
             }
-            window.ryokanToast({
-                kind: 'success',
-                category: 'library',
-                title: `Episode ${epNum} canceled`,
-                body: `${data.cancelled || 0} pending grab(s) removed.`,
-            });
+            window.ryokanToast(canceledToast(epNum, data, holds));
         })
         .catch(err => {
             if (btn) resetFooterButton(btn);

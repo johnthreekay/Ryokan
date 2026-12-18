@@ -4,9 +4,11 @@
    the page's own address that swaps the grid; the handler sends this
    group again with the grid (`oob`), since its addresses are the new
    page's. Ids let htmx put the focus back on the button that was
-   pressed. #}
+   pressed. Every press is in the grid's own queue and replaces what
+   is still out there (`hx-sync`), so the last one is what is shown. #}
 <div class="calendar-nav" id="calendar-nav"{% if oob %} hx-swap-oob="true"{% endif %}
-     hx-target:inherited="#calendar-grid" hx-swap:inherited="innerHTML" hx-push-url:inherited="true">
+     hx-target:inherited="#calendar-grid" hx-swap:inherited="innerHTML" hx-push-url:inherited="true"
+     hx-sync:inherited="#calendar-grid:replace">
     <a class="btn btn-flat btn-sm" id="calendar-prev" href="{{ cal.prev_url }}" hx-get="{{ cal.prev_url }}"
        aria-label="Previous {{ cal.view }}" title="Previous {{ cal.view }}">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>

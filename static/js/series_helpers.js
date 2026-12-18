@@ -118,11 +118,13 @@ function formatBytes(bytes) {
     const gb = bytes / (1024 * 1024 * 1024);
     if (gb >= 1) return gb.toFixed(1) + ' GiB';
     const mb = bytes / (1024 * 1024);
-    return Math.round(mb) + ' MiB';
+    if (mb >= 1) return Math.round(mb) + ' MiB';
+    // A small file (a `.strm` stub, a subtitle) read "0 MiB".
+    return Math.max(1, Math.round(bytes / 1024)) + ' KiB';
 }
 
-// A download's speed. `formatBytes` has whole MiB at its smallest, so
-// anything under half a MiB a second read "0 MiB/s", which looks
+// A download's speed, with a decimal where a size has none. In whole
+// MiB anything under half a MiB a second read "0 MiB/s", which looks
 // stalled.
 function formatSpeed(bytesPerSecond) {
     if (!bytesPerSecond || bytesPerSecond <= 0) return '';

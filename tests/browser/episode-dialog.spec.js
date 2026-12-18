@@ -114,5 +114,99 @@ test('cancel_names_a_pack_before_it_removes_it', async ({ app, page }) => {
   await page.locator('#ryokan-confirm-yes').click();
   await expect.poll(() => asked).toEqual(['?preview=true', '?whole_download=true']);
   await expect(page.locator('#ep-detail-modal')).toBeHidden();
+  await expect(page.locator('.ryokan-toast-success')).toContainText('The pack was removed from the download client.');
   expect(errors).toEqual([]);
+});
+
+// The answer of a cancel whose download client would not delete the
+// download lists it in `torrent_failures`. The page said "Episode 2
+// canceled" and nothing about the download that carried on.
+test('a_cancel_the_client_refused_says_the_download_is_still_there', async ({ app, page }) => {
+  const seriesId = await app.seed('episode_series', { anilist_id: 7203, title: 'Refused Rows', episodes: 3 });
+  await app.sql(
+    "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state) VALUES " +
+      "(?, 2, 'WEB 1080p', 'grabbed'), (?, 3, 'WEB 1080p', 'grabbed')",
+    seriesId,
+    seriesId,
+  );
+  await page.route('**/api/series/*/cancel-pending/*', (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get('preview') === 'true') {
+      return route.fulfill({ json: { ok: true, preview: true, downloads: 1, whole_download_needed: false } });
+    }
+    return route.fulfill({
+      json: url.pathname.endsWith('/2')
+        ? { ok: true, cancelled: 1, torrent_failures: ['[Group] Show - 02: connection refused'] }
+        : { ok: true, cancelled: 0, torrent_failures: [], note: "Nothing was downloading. The episode's state was corrected." },
+    });
+  });
+  await page.goto(`/series/${seriesId}`);
+  await page.waitForLoadState('networkidle');
+
+  await row(page, 2).locator('.ep-title-btn').click();
+  await page.locator('#btn-cancel-pending').click();
+  await page.locator('#ryokan-confirm-yes').click();
+  const warning = page.locator('.ryokan-toast-warn');
+  await expect(warning).toContainText('the download is still in the client');
+  await expect(warning).toContainText('[Group] Show - 02: connection refused');
+
+  // Nor is a cancel that found nothing to cancel a success.
+  await row(page, 3).locator('.ep-title-btn').click();
+  await page.locator('#btn-cancel-pending').click();
+  await page.locator('#ryokan-confirm-yes').click();
+  await expect(page.locator('.ryokan-toast', { hasText: 'Nothing to cancel for episode 3' })).toContainText(
+    'Nothing was downloading.',
+  );
+  await expect(page.locator('.ryokan-toast-success')).toHaveCount(0);
+});
+
+// With neither of its buttons showing, the dialog's footer was an empty
+// strip under it.
+test('the_footer_is_there_only_for_its_buttons', async ({ app, page }) => {
+  const seriesId = await app.seed('episode_series', { anilist_id: 7204, title: 'Footer Rows', episodes: 3 });
+  await app.sql(
+    "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state) VALUES (?, 2, 'WEB 1080p', 'grabbed')",
+    seriesId,
+  );
+  await page.goto(`/series/${seriesId}`);
+  await page.waitForLoadState('networkidle');
+  const footer = page.locator('#ep-detail-footer');
+
+  await row(page, 1).locator('.ep-title-btn').click();
+  await expect(page.locator('#ep-detail-modal')).toBeVisible();
+  await expect(footer).toBeHidden();
+  await page.keyboard.press('Escape');
+
+  await row(page, 2).locator('.ep-title-btn').click();
+  await expect(footer).toBeVisible();
+  await expect(page.locator('#btn-cancel-pending')).toBeVisible();
+  // The grab ends while the dialog is open: the button goes, and the
+  // strip with it.
+  await app.sql("UPDATE episode_quality_tags SET state = 'failed' WHERE series_id = ?", seriesId);
+  await page.evaluate(() => refreshEpisodeRows({ force: true }));
+  await expect(page.locator('#btn-cancel-pending')).toBeHidden();
+  await expect(footer).toBeHidden();
+});
+
+test('a_small_files_size_is_in_kib', async ({ page, app }) => {
+  const seriesId = await app.seed('episode_series', { anilist_id: 7205, title: 'Small Rows', episodes: 2 });
+  await page.route('**/api/series/*/grab-history/*', (route) =>
+    route.fulfill({
+      json: [40, 300 * 1024, 5 * 1024 * 1024].map((size, i) => ({
+        id: i + 1,
+        release_title: `Release ${i}`,
+        quality_tag: 'WEB 1080p',
+        size_bytes: size,
+        is_batch: false,
+        grabbed_at: '2026-01-01 00:00:00',
+        state: 'removed',
+        grab_hash: '',
+      })),
+    }),
+  );
+  await page.goto(`/series/${seriesId}`);
+  await row(page, 1).locator('.ep-title-btn').click();
+  await expect(page.locator('#grab-history-body tbody td:nth-child(3)')).toHaveText(['1 KiB', '300 KiB', '5 MiB']);
+  // The season's total is worked out in the page too, after a refresh.
+  expect(await page.evaluate(() => [formatSeasonSize(40), formatSeasonSize(1048576)])).toEqual(['1 KiB', '1 MiB']);
 });

@@ -8,7 +8,8 @@
    rows' addresses and marks are the new page's, and the menu comes
    back closed. #}
 <div class="calendar-views" id="calendar-views"{% if oob %} hx-swap-oob="true"{% endif %}
-     hx-target:inherited="#calendar-grid" hx-swap:inherited="innerHTML" hx-push-url:inherited="true">
+     hx-target:inherited="#calendar-grid" hx-swap:inherited="innerHTML" hx-push-url:inherited="true"
+     hx-sync:inherited="#calendar-grid:replace">
     <div class="dropdown" data-menu>
         <button type="button" class="btn btn-flat btn-sm" id="calendar-view-btn" data-menu-trigger aria-haspopup="true" aria-expanded="false" title="View">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18"/><path d="M3 15h18"/><path d="M9 4v16"/><path d="M15 4v16"/></svg>

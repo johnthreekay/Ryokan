@@ -306,3 +306,120 @@ test('one_failed_progress_poll_does_not_stop_the_poller', async ({ app, page }) 
   await expect.poll(() => polls).toBeGreaterThan(before);
   expect(errors).toEqual([]);
 });
+
+// The page of a series that is not in the library, drawn offline from
+// the cache a provider's answers are kept in: `episode_series` writes
+// the answer with its library row, and the row is then taken away.
+async function seedOutside(app, anilistId, title) {
+  const id = await app.seed('episode_series', { anilist_id: anilistId, title, episodes: 3 });
+  await app.sql(
+    'INSERT INTO provider_metadata_cache (provider_id, mal_id, detail_json) ' +
+      'SELECT provider_id, mal_id, detail_json FROM series_metadata_cache WHERE series_id = ?',
+    id,
+  );
+  await app.sql('DELETE FROM series WHERE id = ?', id);
+  return `/series/${anilistId}?by=anilist`;
+}
+
+test('a_search_that_grabs_outside_the_library_loads_the_library_page', async ({ app, page }) => {
+  const errors = collectErrors(page);
+  const address = await seedOutside(app, 7310, 'Outside Show');
+  const asked = [];
+  let grabs = false;
+  await page.route('**/api/series/7310/auto-search?*', async (route) => {
+    asked.push(new URL(route.request().url()).searchParams.get('by'));
+    // The handler adds the series when its search takes a release.
+    if (grabs) await app.seed('episode_series', { anilist_id: 7310, title: 'Outside Show', episodes: 3 });
+    await route.fulfill({
+      json: { grabbed: grabs ? [{ target_label: 'Episode 1', release_title: 'Release - 01' }] : [] },
+    });
+  });
+  await page.goto(address);
+  await expect(page.locator('#btn-track')).toHaveText('Add to library');
+  await expect(page.locator('.episode-table tbody tr')).toHaveCount(3);
+  await page.evaluate(() => (window.__stayed = true));
+
+  // A search that takes nothing leaves the page as it is.
+  await page.locator('#btn-auto-search').click();
+  await expect.poll(() => asked).toEqual(['anilist']);
+  await expect(page.locator('#btn-auto-search')).toBeEnabled();
+  expect(await page.evaluate(() => window.__stayed)).toBe(true);
+  await expect(page.locator('#btn-track')).toHaveText('Add to library');
+
+  grabs = true;
+  await page.locator('#btn-auto-search').click();
+  await expect(page.locator('#btn-edit-series')).toBeVisible();
+  await expect(page.locator('#series-data')).toHaveAttribute('data-db-id', /^\d+$/);
+  await expect(row(page, 1).locator('.ep-mon-btn')).toBeVisible();
+  expect(asked).toEqual(['anilist', 'anilist']);
+  expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(address);
+  expect(errors).toEqual([]);
+});
+
+test('a_grab_that_lands_after_the_page_was_left_does_not_reload_the_next_one', async ({ app, page }) => {
+  const address = await seedOutside(app, 7311, 'Left Show');
+  const held = gate();
+  await page.route('**/api/series/7311/auto-search?*', async (route) => {
+    await held.opened;
+    await route.fulfill({ json: { grabbed: [{ target_label: 'Episode 1', release_title: 'Release - 01' }] } });
+  });
+  await page.goto(address);
+  await page.locator('#btn-auto-search').click();
+  await clickSidebarLink(page, '/calendar', '/calendar');
+  await page.evaluate(() => (window.__stayed = true));
+  held.open();
+  await page.waitForTimeout(400);
+  expect(await page.evaluate(() => window.__stayed)).toBe(true);
+});
+
+test('adding_a_series_does_not_reload_the_page_gone_to_meanwhile', async ({ app, page }) => {
+  const address = await seedOutside(app, 7312, 'Added Show');
+  await page.route('**/api/library/add', (route) => route.fulfill({ json: { id: 1, hydrating: true } }));
+  await page.clock.install();
+  await page.goto(address);
+  await page.locator('#btn-track').click();
+  await expect(page.locator('#btn-track')).toHaveText('Added');
+  // The page loads again a few seconds later, once the series'
+  // metadata is in. By then this is another page.
+  await clickSidebarLink(page, '/calendar', '/calendar');
+  await page.evaluate(() => (window.__stayed = true));
+  await page.clock.fastForward(5000);
+  await page.waitForTimeout(400);
+  expect(await page.evaluate(() => window.__stayed)).toBe(true);
+});
+
+test('a_grab_closes_its_own_search_and_not_the_next_one', async ({ app, page }) => {
+  const seriesId = await app.seed('episode_series', { anilist_id: 7313, title: 'Two Searches', episodes: 3 });
+  const held = gate();
+  await page.route('**/api/series/*/interactive-search/*', (route) => {
+    const episode = new URL(route.request().url()).pathname.split('/').pop();
+    return route.fulfill({
+      status: 200,
+      contentType: 'text/html',
+      body: `<button type="button" class="stub-grab" onclick="grabInteractiveResult(${episode}, this)" data-result='{"title":"Release ${episode}"}'>Grab</button>`,
+    });
+  });
+  let answered = 0;
+  await page.route('**/api/series/*/grab/*', async (route) => {
+    if (route.request().url().endsWith('/grab/1')) await held.opened;
+    await route.fulfill({ json: {} });
+    answered += 1;
+  });
+  await page.goto(`/series/${seriesId}`);
+  await page.waitForLoadState('networkidle');
+
+  // Episode 1's grab is still on its way when episode 2's search opens.
+  await row(page, 1).locator('.btn-episode-isearch').click();
+  await page.locator('#isearch-body .stub-grab').click();
+  await page.keyboard.press('Escape');
+  await row(page, 2).locator('.btn-episode-isearch').click();
+  await expect(page.locator('#isearch-title')).toHaveText('Interactive Search: Episode 2');
+  held.open();
+  await expect.poll(() => answered).toBe(1);
+  await page.waitForTimeout(1000);
+  await expect(page.locator('#isearch-modal')).toBeVisible();
+
+  // A grab from the dialog on show still closes it.
+  await page.locator('#isearch-body .stub-grab').click();
+  await expect(page.locator('#isearch-modal')).toBeHidden();
+});

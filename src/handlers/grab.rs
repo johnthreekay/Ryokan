@@ -153,7 +153,12 @@ pub(crate) fn file_extra_tags(
     name: &str,
     anchors: &crate::services::release_title::SeriesAnchors,
 ) -> Vec<&'static str> {
-    const NOT_MEDIA: [&str; 7] = ["txt", "nfo", "md", "url", "jpg", "jpeg", "png"];
+    const NOT_MEDIA: [&str; 21] = [
+        "txt", "nfo", "md", "url", "jpg", "jpeg", "png", "gif", "webp", "pdf", "htm", "html",
+        // Programs: never part of a release, and not to be ticked for a
+        // person who goes by the picker's own choice.
+        "exe", "bat", "cmd", "com", "scr", "msi", "lnk", "ps1", "vbs",
+    ];
     /// The parser's extras words that mean an opening or an ending.
     const CREDITS: [&str; 12] = [
         "ncop",
@@ -2735,6 +2740,8 @@ mod file_episode_tests {
         assert_eq!(tags("show.s01e01.sample.1080p-grp.mkv"), ["sample"]);
         assert_eq!(tags("Show - 01 (Sample) [1080p].mkv"), ["sample"]);
         assert_eq!(tags("Show/readme.txt"), ["file"]);
+        assert_eq!(tags("Show/Show - 01 (1080p).mkv.exe"), ["file"]);
+        assert_eq!(tags("Show/setup.bat"), ["file"]);
         // A file can have two reasons: what it is, and where it sits.
         assert_eq!(
             tags("Show/Extras/[Group] Show - NCOP1.mkv"),

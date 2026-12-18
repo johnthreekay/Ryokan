@@ -260,6 +260,21 @@ function filterRssRows() {
     });
 }
 
+// How a run that was started from a button ended, and the page drawn
+// again with what it did. A run can take minutes, and a boosted
+// navigation does not cancel it: by its end another page may be
+// showing, and a reload there dropped what was typed in it. Only the
+// page that asked is loaded again (the toast is queued, so it survives
+// that); anywhere else the toast is all.
+function reportAndReload(btn, toast) {
+    if (!btn.isConnected) {
+        window.ryokanToast(toast);
+        return;
+    }
+    window.ryokanQueueToast(toast);
+    window.location.reload();
+}
+
 function runRssSync(btn) {
     btn.disabled = true;
     window.ryokanToast({kind: 'info', title: 'RSS sync running', body: 'Checking the feed for new episodes.'});
@@ -280,14 +295,11 @@ function runRssSync(btn) {
         .then(async r => {
             const data = await r.json();
             if (!r.ok) throw new Error(data.message || 'RSS sync failed');
-            // Queue across the reload so the toast survives the
-            // navigation that re-renders the RSS decisions table.
-            window.ryokanQueueToast({
+            setTimeout(() => reportAndReload(btn, {
                 kind: 'success',
                 title: 'RSS sync complete',
                 body: data.message || 'Feed checked.',
-            });
-            setTimeout(() => window.location.reload(), 600);
+            }), 600);
         })
         .catch(err => {
             if (controller.signal.aborted) return;
@@ -350,32 +362,28 @@ function forceRunTask(btn, taskKey) {
     fetch(url, { method: 'POST', signal: controller.signal })
         .then(r => r.json().then(data => ({ ok: r.ok, data })).catch(() => ({ ok: r.ok, data: null })))
         .then(({ ok, data }) => {
-            // Queue across the reload — `location.reload()` below
-            // tears down the DOM and a non-queued toast disappears
-            // before the user can read it. A 200 with `ok: false`
-            // (task skipped as already running, or partly failed)
-            // reads as a warning, not a success.
+            // A 200 with `ok: false` (task skipped as already running,
+            // or partly failed) reads as a warning, not a success.
             const good = ok && !(data && data.ok === false);
             if (data && data.message) {
-                window.ryokanQueueToast({
+                reportAndReload(btn, {
                     kind: good ? 'success' : (ok ? 'warn' : 'error'),
                     title: good ? 'Task complete' : (ok ? 'Task not completed' : 'Task failed'),
                     body: data.message,
                 });
             } else if (!ok) {
-                window.ryokanQueueToast({
+                reportAndReload(btn, {
                     kind: 'error',
                     title: 'Task failed',
                     body: 'The task did not report a reason.',
                 });
             } else {
-                window.ryokanQueueToast({
+                reportAndReload(btn, {
                     kind: 'success',
                     title: 'Task complete',
                     body: taskKey + ' finished.',
                 });
             }
-            location.reload();
         })
         .catch(err => {
             if (controller.signal.aborted) return;
@@ -739,8 +747,18 @@ var bindBackupTab = function () {
             });
             const data = await r.json().catch(() => ({}));
             if (!r.ok || !data.ok) {
-                show(['Not staged: ' + String(data.error || ('HTTP ' + r.status))]);
+                const why = String(data.error || ('HTTP ' + r.status));
+                // An upload can outlast the stay on this page.
+                if (!button.isConnected) {
+                    window.ryokanToast({ kind: 'error', category: 'system', title: 'Restore not staged', body: why });
+                    return;
+                }
+                show(['Not staged: ' + why]);
                 button.disabled = false;
+                return;
+            }
+            if (!button.isConnected) {
+                window.ryokanToast({ kind: 'success', category: 'system', title: 'Restore staged', body: 'Restart Ryokan to apply it.', sticky: true });
                 return;
             }
             const strong = document.createElement('strong');
@@ -756,7 +774,9 @@ var bindBackupTab = function () {
             });
             show(parts);
             // Re-render the tab so the staged banner and Cancel appear.
-            setTimeout(() => { window.location.href = '/system?tab=backup'; }, 1500);
+            setTimeout(() => {
+                if (button.isConnected) window.location.href = '/system?tab=backup';
+            }, 1500);
         } catch (e) {
             out.textContent = 'Upload failed: ' + (e && e.message ? e.message : e);
             button.disabled = false;

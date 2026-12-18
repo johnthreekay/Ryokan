@@ -144,8 +144,6 @@ function syncRefreshAllButton() {
         : 'Refresh metadata for every series';
 }
 
-// Draw the grid again from the server with the page's current choices,
-// the same in-place swap the Sort and Filter menus do.
 // The top bar's search form carries this page's sort, list and filter
 // as hidden fields, written when the page was rendered. A Sort or
 // Filter choice swaps `#library-page` only and puts the new choice in
@@ -174,13 +172,23 @@ function syncTopbarSearchScope() {
     });
 }
 
+// Draw the grid again from the server with the page's current choices,
+// the same in-place swap the Sort and Filter menus do.
 function refreshLibraryGrid() {
-    if (!window.htmx || !document.getElementById('library-page')) return;
+    var page = document.getElementById('library-page');
+    if (!window.htmx || !page) return;
+    // `#library-page` is the request's source, and the newest request
+    // for it replaces one still out: the menus' links name the same
+    // queue (`hx-sync` in index.html). With no source it waited in
+    // `document.body`'s queue, where Back and Forward waited behind it
+    // (static/js/AGENTS.md).
+    page.setAttribute('hx-sync', 'this:replace');
     window.htmx.ajax('GET', window.location.pathname + window.location.search, {
-        target: '#library-page',
+        source: page,
+        target: page,
         select: '#library-page',
         swap: 'outerHTML',
-    }).catch(function () {});
+    });
 }
 
 // The add-series flow (search, add, choose what to monitor) lives on

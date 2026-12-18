@@ -132,6 +132,18 @@ test('a_failed_search_gives_the_servers_reason', async ({ app, page }) => {
   );
 });
 
+test('a_batch_search_that_finds_nothing_is_not_an_error', async ({ app, page }) => {
+  const seriesId = await app.seed('episode_series', { anilist_id: 7412, title: 'Batch Rows', episodes: 3 });
+  await page.goto(`/series/${seriesId}`);
+  await page.waitForLoadState('networkidle');
+  await page.route('**/api/series/*/search-batch?**', (route) =>
+    route.fulfill({ status: 404, contentType: 'text/plain', body: 'No batch release found' }),
+  );
+  await page.evaluate(() => searchBatchReleases(document.getElementById('btn-auto-search')));
+  await expect(toasts(page).filter({ hasText: 'No batch release found' })).toHaveCount(1);
+  await expect(page.locator('#ryokan-toast-stack .ryokan-toast-error')).toHaveCount(0);
+});
+
 test('a_reload_during_a_search_leaves_no_failure_behind', async ({ app, page }) => {
   const seriesId = await app.seed('episode_series', { anilist_id: 7405, title: 'Reload Rows', episodes: 3 });
   // The search is still out when the page is loaded again.

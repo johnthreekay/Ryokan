@@ -672,6 +672,7 @@ async function runCfTest() {
     const title = (input.value || '').trim();
     if (!title) {
         out.style.display = 'none';
+        input.focus();
         return;
     }
     // All user-controlled strings flowing into the rendered HTML below

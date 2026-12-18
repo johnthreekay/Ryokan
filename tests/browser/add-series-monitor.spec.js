@@ -294,3 +294,45 @@ test('select_mode_left_on_in_the_library_does_not_swallow_the_posters', async ({
   await expect(page.locator('#monitor-modal')).toBeVisible();
   await expect(page.locator('#monitor-series-title')).toHaveText(ENTRY.title_english);
 });
+
+// An emptied box used to be searched for all the same: the provider was
+// asked for nothing, and the page said "No results found." under it.
+test('an_emptied_search_box_asks_nothing_and_clears_the_results', async ({ page }) => {
+  const asked = [];
+  let hold = null;
+  await page.route('**/api/anilist/search?*', async (route) => {
+    const q = new URL(route.request().url()).searchParams.get('q').trim();
+    asked.push(q);
+    if (q === 'slow') await new Promise((resolve) => (hold = resolve));
+    await route
+      .fulfill({ contentType: 'text/html', body: `<p class="stub-result">Result for ${q}</p>` })
+      .catch(() => {});
+  });
+  await page.goto('/library/add?q=frieren');
+  await expect(page.locator('#anilist-results .stub-result')).toHaveText('Result for frieren');
+
+  const box = page.locator('#anilist-query');
+  await box.press('ControlOrMeta+a');
+  await box.press('Delete');
+  await expect(page.locator('#anilist-results .stub-result')).toHaveCount(0);
+  await expect(page).toHaveURL(/\/library\/add$/);
+  // Spaces alone are nothing either.
+  await box.pressSequentially('  ');
+  await page.waitForTimeout(600);
+  expect(asked).toEqual(['frieren']);
+
+  // Nor does a search still out fill the page after the box is emptied.
+  await box.pressSequentially('slow');
+  await expect.poll(() => hold !== null).toBe(true);
+  await box.press('ControlOrMeta+a');
+  await box.press('Delete');
+  await page.waitForTimeout(600);
+  hold();
+  await page.waitForTimeout(300);
+  await expect(page.locator('#anilist-results')).toBeEmpty();
+  expect(asked).toHaveLength(2);
+
+  // And the next text is searched for as ever.
+  await box.pressSequentially('bebop');
+  await expect(page.locator('#anilist-results .stub-result')).toHaveText('Result for bebop');
+});

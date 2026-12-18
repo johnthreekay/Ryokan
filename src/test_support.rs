@@ -844,6 +844,11 @@ window.addEventListener('DOMContentLoaded', function () {
             // (`wanted-picker.spec.js`): its own script closes menus
             // on the same clicks that `base.js` opens the picker's with.
             .route("/wanted", get(crate::handlers::wanted::page))
+            // Its search dialog's menu (`request-queues.spec.js`).
+            .route(
+                "/wanted/search-menu",
+                get(crate::handlers::wanted::search_menu),
+            )
             .route("/calendar", get(crate::handlers::calendar::page))
             // System → Debug's Save posts here
             // (`system_debug_marks_unsaved_changes_and_asks_before_leaving`).

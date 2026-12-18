@@ -37,7 +37,7 @@ function showSearchSource() {
 // Keep the page's address in step with what it is showing: the text in
 // the box as `?q=`, and `&source=mal` while MyAnimeList is the source
 // (AniList, the default, is left out). Called as each search goes out
-// (the input's `hx-on::config:request`), when the source changes, and
+// (`beforeAddSearch`), when the source changes, and
 // when the page opens. Typing used to leave the address as it was, so
 // a refresh brought back an empty page, or whatever search the page
 // had been opened with. The entry is replaced, never added to: a
@@ -56,6 +56,21 @@ function syncAddSearchUrl() {
     try {
         window.history.replaceState(window.history.state, '', url);
     } catch (_) {}
+}
+
+// As a search goes out (the input's `hx-on::config:request`): the
+// address follows it, and a box with nothing in it searches for
+// nothing. That used to be asked of the provider all the same, and the
+// page said "No results found." under an empty box.
+function beforeAddSearch(ev) {
+    syncAddSearchUrl();
+    var input = document.getElementById('anilist-query');
+    if (!input || (input.value || '').trim()) return;
+    ev.preventDefault();
+    // The search for what was there a moment ago may still be out.
+    window.htmx.trigger(input, 'htmx:abort');
+    var results = document.getElementById('anilist-results');
+    if (results) results.innerHTML = '';
 }
 
 function setSearchSource(btn) {

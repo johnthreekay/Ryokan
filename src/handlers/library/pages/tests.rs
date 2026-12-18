@@ -363,6 +363,14 @@ fn format_size_uses_mib_under_1_gib() {
 }
 
 #[test]
+fn format_size_uses_kib_under_1_mib() {
+    // A library of `.strm` stubs, a few bytes each, read "0 MiB".
+    assert_eq!(format_size(40), "1 KiB");
+    assert_eq!(format_size(300 * 1024), "300 KiB");
+    assert_eq!(format_size(1024 * 1024), "1 MiB");
+}
+
+#[test]
 fn format_size_uses_gib_at_or_above_1_gib() {
     // Boundary: exactly 1 GiB → "1.0 GiB". One decimal precision.
     assert_eq!(format_size(1024 * 1024 * 1024), "1.0 GiB");

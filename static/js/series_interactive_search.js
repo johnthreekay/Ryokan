@@ -37,7 +37,14 @@ function searchBatchReleases(btn) {
         headers: {'Content-Type': 'application/json'}
     })
     .then(async resp => {
-        const data = await readAnswer(resp, resp.status === 404 ? 'No batch release found' : 'Batch search failed');
+        if (resp.status === 404) {
+            // The search ran and found nothing: an answer, not a failure.
+            const said = await readAnswer(resp, 'No batch release found').catch(err => err.message);
+            setBusyButton(btn, false);
+            toast.finalize({ kind: 'warn', title: said });
+            return;
+        }
+        const data = await readAnswer(resp, 'Batch search failed');
         const grabbed = Array.isArray(data.grabbed) ? data.grabbed.length : 0;
         setBusyButton(btn, false);
         if (grabbed > 0 && seriesPage() === page) {
@@ -211,9 +218,11 @@ function grabInteractiveResult(epNum, btn) {
         updateEpisodeRow(epNum, 'grabbed', result.group);
         ensureDlPollRunning();
         refreshEpisodeRows({ force: true });
-        // Close the modal after a short delay
+        // Close the modal after a short delay, unless it shows another
+        // search by now: a new one replaces the rows, this button with
+        // them.
         setTimeout(() => {
-            if (seriesPage() === page) window.ryokanModal.close('isearch-modal');
+            if (seriesPage() === page && btn.isConnected) window.ryokanModal.close('isearch-modal');
         }, 600);
     })
     .catch(err => {
@@ -321,7 +330,7 @@ function grabInteractiveBatchResult(btn) {
         ensureDlPollRunning();
         refreshEpisodeRows({ force: true });
         setTimeout(() => {
-            if (seriesPage() === page) window.ryokanModal.close('isearch-modal');
+            if (seriesPage() === page && btn.isConnected) window.ryokanModal.close('isearch-modal');
         }, 600);
     })
     .catch(err => {

@@ -650,9 +650,12 @@ fn format_size(bytes: u64) -> String {
     let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     if gb >= 1.0 {
         format!("{:.1} GiB", gb)
-    } else {
+    } else if bytes >= 1024 * 1024 {
         let mb = bytes as f64 / (1024.0 * 1024.0);
         format!("{:.0} MiB", mb)
+    } else {
+        // A `.strm` stub is a few bytes and read "0 MiB".
+        format!("{:.0} KiB", (bytes as f64 / 1024.0).max(1.0))
     }
 }
 

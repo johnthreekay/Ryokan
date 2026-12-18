@@ -299,6 +299,8 @@ pub async fn bulk_refresh(
             }
             (refreshed, failures)
         });
+        // The ids go to the log only; the toast is for a person.
+        let mut failed_ids: Vec<i64> = Vec::new();
         let (summary, detail, kind) = match loop_task.await {
             Ok((refreshed, failures)) if failures.is_empty() => (
                 format!("{refreshed} series refreshed"),
@@ -306,13 +308,10 @@ pub async fn bulk_refresh(
                 "success",
             ),
             Ok((refreshed, failures)) => {
-                let failed_ids: Vec<i64> = failures.iter().map(|(id, _)| *id).collect();
+                failed_ids = failures.iter().map(|(id, _)| *id).collect();
                 (
                     format!("{refreshed} refreshed, {} failed", failures.len()),
-                    format!(
-                        "First failure: {}. failed_ids={failed_ids:?}",
-                        failures[0].1
-                    ),
+                    format!("First failure: {}", failures[0].1),
                     if refreshed > 0 { "warn" } else { "error" },
                 )
             }
@@ -323,10 +322,15 @@ pub async fn bulk_refresh(
             ),
         };
         let title = format!("Refresh selected: {summary}");
-        if kind == "error" {
-            logger::error(&state.db, LogCategory::Library, &title, &detail).await;
+        let logged = if failed_ids.is_empty() {
+            detail.clone()
         } else {
-            logger::info(&state.db, LogCategory::Library, &title, &detail).await;
+            format!("{detail} failed_ids={failed_ids:?}")
+        };
+        if kind == "error" {
+            logger::error(&state.db, LogCategory::Library, &title, &logged).await;
+        } else {
+            logger::info(&state.db, LogCategory::Library, &title, &logged).await;
         }
         if let Some(h) = &handle {
             let body = (!detail.is_empty()).then_some(detail);
