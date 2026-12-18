@@ -226,12 +226,25 @@ pub(super) fn parse_feed(xml: &str, source: RssSource) -> Vec<RssItem> {
 
         let link = decode_xml(&extract_tag(block, "link")).trim().to_string();
         let guid = decode_xml(&extract_tag(block, "guid")).trim().to_string();
-        let torrent = decode_xml(&extract_tag(block, "nyaa:downloadurl"))
+        let mut torrent = decode_xml(&extract_tag(block, "nyaa:downloadurl"))
             .trim()
             .to_string();
-        let magnet = decode_xml(&extract_tag(block, "nyaa:magneturi"))
+        let mut magnet = decode_xml(&extract_tag(block, "nyaa:magneturi"))
             .trim()
             .to_string();
+        // A standard RSS 2.0 release feed has a details page in `<link>`
+        // and the file in `<enclosure>`. Without this the page itself
+        // was handed to the client, which took it and added nothing.
+        if torrent.is_empty()
+            && magnet.is_empty()
+            && let Some(url) = enclosure_download(block)
+        {
+            if url.to_ascii_lowercase().starts_with("magnet:") {
+                magnet = url;
+            } else {
+                torrent = url;
+            }
+        }
         let info_hash = crate::services::download_client::normalize_info_hash(&decode_xml(
             &extract_tag(block, "nyaa:infohash"),
         ))
@@ -283,6 +296,51 @@ static RE_EXTRACT_TAGS: LazyLock<HashMap<&'static str, Regex>> = LazyLock::new(|
     }
     m
 });
+
+static RE_ENCLOSURE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<enclosure\b([^>]*)>").unwrap());
+static RE_ATTR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)\b(url|type)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+
+/// The URL of an item's `<enclosure>`, when the enclosure is the
+/// release: its type says torrent or NZB, or gives nothing to go on
+/// (none, or `application/octet-stream`), or the URL is a magnet or ends
+/// in `.torrent` / `.nzb`. A picture or a media file is not.
+fn enclosure_download(block: &str) -> Option<String> {
+    for caps in RE_ENCLOSURE.captures_iter(block) {
+        let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let mut url = String::new();
+        let mut kind = String::new();
+        for attr in RE_ATTR.captures_iter(attrs) {
+            let value = attr
+                .get(2)
+                .or_else(|| attr.get(3))
+                .map(|m| decode_xml(m.as_str()).trim().to_string())
+                .unwrap_or_default();
+            match attr.get(1).map(|m| m.as_str().to_ascii_lowercase()) {
+                Some(name) if name == "url" => url = value,
+                Some(_) => kind = value.to_ascii_lowercase(),
+                None => {}
+            }
+        }
+        if url.is_empty() {
+            continue;
+        }
+        let lower = url.to_ascii_lowercase();
+        let path = lower.split(['?', '#']).next().unwrap_or("");
+        if kind.is_empty()
+            || kind.contains("bittorrent")
+            || kind.contains("nzb")
+            || kind == "application/octet-stream"
+            || lower.starts_with("magnet:")
+            || path.ends_with(".torrent")
+            || path.ends_with(".nzb")
+        {
+            return Some(url);
+        }
+    }
+    None
+}
 
 fn extract_tag(block: &str, tag: &str) -> String {
     let Some(re) = RE_EXTRACT_TAGS.get(tag) else {
@@ -692,6 +750,62 @@ mod parser_tests {
         let items = parse_feed(&xml, RssSource::Nyaa);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "With attrs");
+    }
+
+    #[test]
+    fn parse_feed_takes_the_download_from_the_enclosure() {
+        // Standard RSS 2.0 torrent feeds: a details page in `<link>` and
+        // the file in `<enclosure>`. Only `<link>` was read, so the page
+        // was handed to the client.
+        let xml = make_feed(
+            r#"<item>
+                <title>[BHT] Yoru no Kurage wa Oyogenai - 06 (1080p)</title>
+                <link>https://x.example/view06.html</link>
+                <enclosure url="https://x.example/jelly06.torrent?a=1&amp;b=2" length="20000" type="application/x-bittorrent"/>
+            </item>
+            <item>
+                <title>[BHU] Yoru no Kurage wa Oyogenai - 08 (1080p)</title>
+                <link>https://x.example/details/8</link>
+                <enclosure type='application/x-nzb' url='https://x.example/get/8'></enclosure>
+            </item>
+            <item>
+                <title>[BHV] Yoru no Kurage wa Oyogenai - 09 (1080p)</title>
+                <link>https://x.example/details/9</link>
+                <enclosure url="magnet:?xt=urn:btih:abc" type="application/x-bittorrent"/>
+            </item>"#,
+        );
+        let items = parse_feed(&xml, RssSource::Nyaa);
+        assert_eq!(
+            items[0].torrent,
+            "https://x.example/jelly06.torrent?a=1&b=2"
+        );
+        assert_eq!(items[0].link, "https://x.example/view06.html");
+        assert_eq!(items[1].torrent, "https://x.example/get/8");
+        assert_eq!(items[2].magnet, "magnet:?xt=urn:btih:abc");
+        assert_eq!(items[2].torrent, "");
+    }
+
+    #[test]
+    fn parse_feed_leaves_an_enclosure_that_is_no_download() {
+        let xml = make_feed(
+            r#"<item>
+                <title>[G] Show - 01 (1080p)</title>
+                <link>https://x.example/1.torrent</link>
+                <enclosure url="https://x.example/cover.jpg" type="image/jpeg"/>
+            </item>
+            <item>
+                <title>[G] Show - 02 (1080p)</title>
+                <link>https://x.example/view/2</link>
+                <nyaa:downloadurl>https://x.example/2.torrent</nyaa:downloadurl>
+                <enclosure url="https://x.example/other.torrent" type="application/x-bittorrent"/>
+            </item>"#,
+        );
+        let items = parse_feed(&xml, RssSource::Nyaa);
+        assert_eq!(items[0].torrent, "", "a picture is not the release");
+        assert_eq!(
+            items[1].torrent, "https://x.example/2.torrent",
+            "the feed's own download tag comes first"
+        );
     }
 
     #[test]

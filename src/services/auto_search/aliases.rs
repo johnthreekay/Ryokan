@@ -397,6 +397,17 @@ fn is_distinctive_base(base: &str) -> bool {
     normalized.chars().count() >= 7
 }
 
+/// The name a sequel's alias is cut to at its season or part marker, and
+/// the position the marker gives: "JUJUTSU KAISEN" and 3 for "JUJUTSU
+/// KAISEN Season 3: The Culling Game Part 1", "Mob Psycho 100" and 3 for
+/// "Mob Psycho 100 III". What `sequel_variant_aliases` builds its `S3` /
+/// `S03` forms on, for a caller that matches the season itself (RSS).
+/// `None` for an alias with no marker, or a base too generic to stand
+/// for the series (`is_distinctive_base`).
+pub fn sequel_base(alias: &str) -> Option<(String, u32)> {
+    extract_sequel_position(alias).filter(|(base, _)| is_distinctive_base(base))
+}
+
 /// Generate synthetic alias variants for sequel / part markers. Given an
 /// alias carrying a season or part marker, emits the four release-group
 /// shorthand forms that Nyaa's AND-tokenized search uses: `S{N}`, `S{NN}`,
@@ -1157,8 +1168,31 @@ pub fn names_more_than_the_series(title: &str, aliases: &[String]) -> bool {
     };
     let mut known: HashSet<String> = HashSet::new();
     for alias in aliases {
-        known.extend(token_set(&normalize_title(alias)));
+        known.extend(name_words(alias));
     }
+    series_title_names_more(&claimed, &known)
+}
+
+/// Every word of a series' name, for [`series_title_names_more`]'s
+/// `known`: one-letter words too, which `token_set` drops.
+pub fn name_words(name: &str) -> impl Iterator<Item = String> {
+    normalize_title(name)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// [`names_more_than_the_series`] for a caller that has the release's
+/// series title (`claimed`) and the series' words (`known`:
+/// [`name_words`] of each name) already: RSS, which asks for every
+/// library row.
+///
+/// A lone letter that ends the name, after one of the series' words,
+/// counts as a word left over: "Toaru Kagaku no Railgun T" is not
+/// "Toaru Kagaku no Railgun". Every other one-letter word is none (an
+/// article, a possessive's `s`, the `x` in "Spy x Family").
+pub fn series_title_names_more(claimed: &str, known: &HashSet<String>) -> bool {
     let leftover = |text: &str| -> Vec<String> {
         crate::services::misgrab::verdict::content_tokens(&normalize_title(text))
             .into_iter()
@@ -1170,7 +1204,19 @@ pub fn names_more_than_the_series(title: &str, aliases: &[String]) -> bool {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    // The name itself, before any ` - `, ends in a lone letter the
+    // series' names don't have.
+    let name_ends_in_a_letter = segments.first().is_some_and(|name| {
+        let normalized = normalize_title(name);
+        let words: Vec<&str> = normalized.split_whitespace().collect();
+        matches!(words[..], [.., before, last]
+            if last.len() == 1
+                && last.chars().all(|c| c.is_ascii_alphabetic())
+                && !known.contains(last)
+                && known.contains(before))
+    });
     if segments.len() >= 2
+        && !name_ends_in_a_letter
         && leftover(segments[0]).is_empty()
         && !crate::services::misgrab::verdict::content_tokens(&normalize_title(segments[0]))
             .is_empty()
@@ -1183,7 +1229,7 @@ pub fn names_more_than_the_series(title: &str, aliases: &[String]) -> bool {
                 .any(|t| !known.contains(t) && is_season_marker_token(t))
         });
     }
-    !leftover(&claimed).is_empty()
+    name_ends_in_a_letter || !leftover(claimed).is_empty()
 }
 
 /// Words that mark a season, part, or arc when they follow a series
@@ -1228,6 +1274,24 @@ pub(crate) fn is_season_marker_token(token: &str) -> bool {
         && matches!(&token[digits.len()..], "st" | "nd" | "rd" | "th")
 }
 
+/// A release title as the gates match aliases against it:
+/// `normalize_title`, or, for a title that is all bracket groups
+/// (`[Nekomoe kissaten][Sousou no Frieren][05][1080p][JPSC].mp4`, which
+/// normalizes to nothing), the show's name as `release_title` reads it.
+/// RSS has the same fallback (`rss::parse_release`); without it here the
+/// gate dropped every release titled that way.
+pub(super) fn gate_title(title: &str) -> String {
+    let normalized = normalize_title(title);
+    if !normalized.is_empty() {
+        return normalized;
+    }
+    release_title::parse(title)
+        .series_title
+        .as_deref()
+        .map(normalize_title)
+        .unwrap_or_default()
+}
+
 /// What the auto-search title gate made of one release.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MatchOutcome {
@@ -1255,7 +1319,7 @@ pub fn classify_match_detailed(
     allow_batch_episode: bool,
     numbering: impl Into<Numbering>,
 ) -> MatchOutcome {
-    let normalized_title = normalize_title(title);
+    let normalized_title = gate_title(title);
     let title_tokens = token_set(&normalized_title);
 
     let Some(alias_match) = best_alias_match(
@@ -1421,6 +1485,46 @@ mod tests {
         assert!(!names_more_than_the_series(
             "[New-raws]Dr. Stone New World - 02 [1080p] [CR].mkv",
             &with_alt
+        ));
+    }
+
+    #[test]
+    fn names_more_than_the_series_counts_a_lone_letter_that_ends_the_name() {
+        // `Railgun T` holds `Railgun` and one letter more, and a
+        // one-letter word was no word at all: the release tagged
+        // `S01E05` was grabbed for the first series.
+        let railgun = vec![
+            "Toaru Kagaku no Railgun".to_string(),
+            "A Certain Scientific Railgun".to_string(),
+        ];
+        for title in [
+            "[Judas] Toaru Kagaku no Railgun T - S01E05 [1080p]",
+            "[Judas] Toaru Kagaku no Railgun S - S01E05 [1080p]",
+            "A Certain Scientific Railgun T S01E05 1080p FUNI WEB-DL AAC2.0 H.264-KS",
+            "[Group] Toaru Kagaku no Railgun T - S01 [BD 1080p] (Batch)",
+            "[Nep_Blanc] A Certain Scientific Railgun S - Toaru Kagaku no Railgun S [1080p] [x265] [10Bit] [Dual Audio] [Subbed] (Batch)",
+        ] {
+            assert!(names_more_than_the_series(title, &railgun), "{title}");
+        }
+        for title in [
+            "[Judas] Toaru Kagaku no Railgun - S01E05 [1080p]",
+            "[HorribleSubs] Toaru Kagaku no Railgun - 05 [1080p].mkv",
+            // An episode title, whatever it starts or ends with.
+            "[Group] Toaru Kagaku no Railgun - Level 5 A - 05 [1080p]",
+        ] {
+            assert!(!names_more_than_the_series(title, &railgun), "{title}");
+        }
+        // The letter is the series' own.
+        let railgun_t = vec!["Toaru Kagaku no Railgun T".to_string()];
+        assert!(!names_more_than_the_series(
+            "[Judas] Toaru Kagaku no Railgun T - S01E05 [1080p]",
+            &railgun_t
+        ));
+        // A letter between two words of the name ends nothing.
+        let spy = vec!["SPY×FAMILY".to_string(), "Spy Family".to_string()];
+        assert!(!names_more_than_the_series(
+            "[SubsPlease] Spy x Family - 05 (1080p)",
+            &spy
         ));
     }
 
@@ -2445,6 +2549,87 @@ mod tests {
             &aliases,
             &gate,
             &SearchTarget::Single,
+            1,
+            false,
+            0
+        ));
+        // The number glued to the label (`PV3`), as on the release the
+        // finding was made with: it read as a plain word.
+        let aliases = vec!["Jujutsu Kaisen 0".to_string()];
+        let gate = GatePrecompute::build(&aliases).with_series_format("MOVIE");
+        assert!(!matches_target(
+            "[9volt] Jujutsu Kaisen 0 - PV3.mkv",
+            &aliases,
+            &gate,
+            &SearchTarget::Single,
+            1,
+            false,
+            0
+        ));
+        assert!(matches_target(
+            "[Kaizoku] Jujutsu Kaisen 0 (BD 1080p) [00000000].mkv",
+            &aliases,
+            &gate,
+            &SearchTarget::Single,
+            1,
+            false,
+            0
+        ));
+    }
+
+    #[test]
+    fn an_all_bracket_title_is_matched_by_its_series_title() {
+        // `[Group][Show][05][1080p]`: the usual shape of the Chinese
+        // subtitle groups. With every bracket dropped the title was
+        // empty, so the gate matched it to no alias and the release
+        // never showed, in the automatic searches or the interactive list.
+        let aliases = vec!["Sousou no Frieren".to_string()];
+        let gate = GatePrecompute::build(&aliases);
+        for title in [
+            "[Nekomoe kissaten][Sousou no Frieren][05][1080p][JPSC].mp4",
+            "[KitaujiSub][Sousou no Frieren][05][WebRip][HEVC_AAC][CHS_JP].mp4",
+            "[DMG][Sousou no Frieren][05][1080P][GB].mp4",
+            "[SubsPlease][Sousou no Frieren][05][1080p]",
+        ] {
+            assert!(
+                matches_target(
+                    title,
+                    &aliases,
+                    &gate,
+                    &SearchTarget::Episode(5),
+                    1,
+                    false,
+                    0
+                ),
+                "{title}"
+            );
+        }
+        for title in [
+            // Another show, another episode.
+            "[Nekomoe kissaten][Oshi no Ko][05][1080p][JPSC].mp4",
+            "[Nekomoe kissaten][Sousou no Frieren][06][1080p][JPSC].mp4",
+            // A name that only starts the same.
+            "[Nekomoe kissaten][Sousou no Frieren Mini Anime][05][1080p][JPSC].mp4",
+        ] {
+            let matched = matches_target(
+                title,
+                &aliases,
+                &gate,
+                &SearchTarget::Episode(5),
+                1,
+                false,
+                0,
+            );
+            assert!(
+                !matched || names_more_than_the_series(title, &aliases),
+                "{title}"
+            );
+        }
+        assert!(!matches_target(
+            "[Nekomoe kissaten][Oshi no Ko][05][1080p][JPSC].mp4",
+            &aliases,
+            &gate,
+            &SearchTarget::Episode(5),
             1,
             false,
             0

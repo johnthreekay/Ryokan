@@ -1881,10 +1881,10 @@ async fn async_main() {
                             "rss_sync",
                             "RSS sync",
                             &format!("Every {} minutes", cfg.rss_interval_minutes.clamp(1, 60)),
-                            cfg.rss_enabled,
+                            services::rss::scheduled_sync_enabled(&cfg),
                         )
                         .await;
-                        if !cfg.rss_enabled {
+                        if !services::rss::scheduled_sync_enabled(&cfg) {
                             continue;
                         }
 

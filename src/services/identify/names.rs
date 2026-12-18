@@ -145,14 +145,25 @@ pub(super) fn is_cjk(c: char) -> bool {
 /// `Fruits Basket 1st Season` and `Fruits Basket` are different names, as
 /// are `Ranma 1/2 (2024)` and `Ranma 1/2`.
 pub(super) fn clean_title(text: &str) -> String {
+    clean_words(text).concat()
+}
+
+/// [`clean_title`]'s words, before they are joined.
+pub(super) fn clean_words(text: &str) -> Vec<String> {
     let folded = fold(text).replace('&', " and ");
     folded
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .enumerate()
         .filter(|(i, w)| *i == 0 || !matches!(*w, "a" | "an" | "the" | "and" | "or" | "of"))
-        .map(|(_, w)| w)
+        .map(|(_, w)| w.to_string())
         .collect()
+}
+
+/// A word that says what kind of thing a name is and not which one: a
+/// format word (`OVA`, `Specials`, `Movie`) or a generic one (`series`).
+pub(super) fn says_no_entry(word: &str) -> bool {
+    FORMAT_WORDS.contains(&word) || IDENTIFY_GENERIC.contains(&word) || is_generic_title_token(word)
 }
 
 /// Lowercase, apostrophes deleted, diacritics folded.

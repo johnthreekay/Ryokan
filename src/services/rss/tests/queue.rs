@@ -119,6 +119,94 @@ fn insert_title_matches_the_library_the_way_the_sweep_does() {
 }
 
 #[test]
+fn a_queued_v2_keeps_its_v1_out() {
+    // Only the exact revision counted, so `- 10` was grabbed while
+    // `- 10v2` downloaded.
+    let v2_title = "[Group] Test Series - 05v2 (1080p)";
+    let v1 = found_for("[Group] Test Series - 05 (1080p)");
+    let mut history = CanonicalHistory::default();
+    history.insert(&found_for(v2_title), v2_title);
+    assert_eq!(history.queued(&v1, 1).map(|r| r.revision), Some(2));
+    assert!(history.contains(&v1, 1));
+    assert_eq!(history.lower_revision(&v1, 1), None);
+}
+
+#[test]
+fn a_release_holding_a_queued_episode_overlaps_it() {
+    let single = "[Group] Test Series - 05 (1080p)";
+    let mut history = CanonicalHistory::default();
+    history.insert(&found_for(single), single);
+    assert!(
+        history.overlaps(&found_for("[Group] Test Series - 05-06 (1080p).mkv")),
+        "the file holding 5 and 6 while 5 downloads"
+    );
+    assert!(
+        !history.overlaps(&found_for(single)),
+        "the same item is the revision rules' to judge, not an overlap"
+    );
+    assert!(!history.overlaps(&found_for("[Group] Test Series - 06 (1080p)")));
+
+    // And the other way round: the singles while the double downloads.
+    let double = "[Group] Test Series - 07-08 (1080p).mkv";
+    history.insert(&found_for(double), double);
+    assert!(history.overlaps(&found_for("[Group] Test Series - 08 (1080p)")));
+}
+
+#[test]
+fn a_queued_pack_with_no_range_holds_its_whole_series() {
+    let pack = "[Group] Test Series (Batch) [BD 1080p]";
+    let found = found_for(pack);
+    assert!(found.resolved_eps.is_empty(), "the pack names no range");
+    let mut history = CanonicalHistory::default();
+    assert!(!history.contains(&found, 1), "nothing is queued yet");
+    history.insert(&found, pack);
+    assert!(
+        history.contains(&found_for("[Other] Test Series (Batch) [BDRip 1080p]"), 1),
+        "another group's pack of the series is the same item"
+    );
+    assert!(history.overlaps(&found_for("[Group] Test Series - 05 (1080p)")));
+}
+
+#[test]
+fn a_pending_grab_is_queued_under_its_own_episode_list() {
+    // A pick of two files from a pack: the title says 01-12, the grab
+    // says 3 and 4.
+    let grab = crate::models::grabbed_torrents::GrabbedTorrent {
+        id: 1,
+        hash: "a".repeat(40),
+        torrent_name: "[Group] Test Series - 01-12 (1080p) [Batch]".to_string(),
+        series_id: 1,
+        episode_numbers: vec![3, 4],
+        state: "pending".to_string(),
+        grabbed_at: String::new(),
+        is_batch: true,
+        download_client_id: None,
+        verification: None,
+        misgrab_action: None,
+        source_url: String::new(),
+        indexer_id: None,
+        respect_seed_rules: false,
+    };
+    let mut history = CanonicalHistory::default();
+    history.insert_grab(&grab, &meta());
+    assert!(history.overlaps(&found_for("[Group] Test Series - 03 (1080p)")));
+    assert!(!history.overlaps(&found_for("[Group] Test Series - 05 (1080p)")));
+
+    // With no list, what its title names.
+    let mut history = CanonicalHistory::default();
+    history.insert_grab(
+        &crate::models::grabbed_torrents::GrabbedTorrent {
+            episode_numbers: Vec::new(),
+            torrent_name: "[Group] Test Series - 05 (1080p)".to_string(),
+            ..grab
+        },
+        &meta(),
+    );
+    assert!(history.contains(&found_for("[Other] Test Series - 05 (1080p)"), 1));
+    assert!(!history.contains(&found_for("[Other] Test Series - 06 (1080p)"), 1));
+}
+
+#[test]
 fn judge_queued_revision_needs_prefer_and_upgrade_and_the_same_group() {
     let queued = HistoryRelease {
         revision: 1,

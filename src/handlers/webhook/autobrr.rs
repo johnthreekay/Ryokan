@@ -11,8 +11,9 @@
 //!   3. Ryokan authenticates via API key, looks up the matching
 //!      indexer row to apply seed rules, dedups against
 //!      `grabbed_torrents`, matches the release title to a
-//!      tracked series via [`crate::services::rss::match_library_title`],
-//!      and adds the torrent to the active download client.
+//!      tracked series and judges it as the RSS sync judges a feed
+//!      item ([`crate::services::rss::judge_push`]), and adds the
+//!      torrent to the active download client.
 //!
 //! ## Wire shape
 //!
@@ -209,7 +210,7 @@ async fn check_api_key(
     path = "/api/webhook/autobrr",
     tag = "Webhook",
     summary = "autobrr push webhook",
-    description = "Receives a release push from autobrr's Webhook action and dispatches it to the active download client. API key required via X-Api-Key header or ?apikey= query param. The release is matched against tracked series via title-token overlap; unmatched releases are skipped (200 with status=skipped) so autobrr doesn't retry. Per-indexer seed rules from the matching `indexers` row apply automatically. A push whose indexer matches no configured indexer goes to the default torrent client when it is a torrent and is skipped otherwise.",
+    description = "Receives a release push from autobrr's Webhook action and dispatches it to the active download client. API key required via X-Api-Key header or ?apikey= query param. The release has to name a tracked series, and is then judged as an RSS item is: the series' group filter, monitoring, the file already on disk and what is already downloading. A release that is not taken is skipped (200 with status=skipped) so autobrr doesn't retry. Per-indexer seed rules from the matching `indexers` row apply automatically. A push whose indexer matches no configured indexer goes to the default torrent client when it is a torrent and is skipped otherwise.",
     request_body = AutobrrPayload,
     responses(
         (status = 200, description = "Push handled (grabbed, deduped, or skipped)", body = AutobrrResponse),
@@ -350,25 +351,6 @@ pub async fn webhook_autobrr(
     let unmatched = indexer_id.is_none() && !as_builtin_nyaa;
     let magnet = download_url.starts_with("magnet:");
 
-    // Match the release to a tracked series. autobrr filters are
-    // configured per series (or per group of series), so a push
-    // that doesn't map to any tracked series is a configuration
-    // mismatch — log + skip.
-    let matched = match rss::match_library_title(&state.db, &payload.torrent_name, false).await {
-        Some(m) => m,
-        None => {
-            logger::info(
-                &state.db,
-                LogCategory::Grab,
-                &format!("autobrr: no tracked series matched release '{safe_release}'"),
-                &safe_release,
-            )
-            .await;
-            return skipped("no tracked series matched the release title");
-        }
-    };
-    let (series, ep_nums) = matched;
-
     // A settings read that fails is answered with a 503 (autobrr retries)
     // rather than read as "no group filter", which would grab a group
     // the user filtered out.
@@ -385,28 +367,47 @@ pub async fn webhook_autobrr(
             return err_json(StatusCode::SERVICE_UNAVAILABLE, "could not read settings");
         }
     };
-    // #330 — The series' group filter, as RSS applies it: its own "Only
-    // grab from groups", else the strict Preferred Group list, and the
-    // Blocked Group list. Checked before any client is asked or any
-    // .torrent fetched.
-    let group = crate::services::release_title::release_fields(&payload.torrent_name).group;
-    if let Err(refusal) =
-        crate::services::group_filter::GroupFilter::new(&cfg, &series.only_groups).check(&group)
+    // Match the release to a tracked series and judge it as the RSS
+    // sync judges a feed item (`rss::judge_push`): the title has to name
+    // the series, then the series' group filter (#330), monitoring, the
+    // file already on disk (only an upgrade replaces it) and what is
+    // already downloading. All before any client is asked or any
+    // .torrent fetched. autobrr's filters can't know what the library
+    // holds: a push that named a library series used to be grabbed
+    // whatever its episode's state, and its import replaced a better
+    // file. A push that maps to no tracked series is a configuration
+    // mismatch. Each is logged and skipped.
+    let judged = match rss::judge_push(
+        &state,
+        &cfg,
+        &payload.torrent_name,
+        &info_hash_lc,
+        indexer_id,
+    )
+    .await
     {
-        let reason = refusal.reason(&group);
-        logger::info(
-            &state.db,
-            LogCategory::Grab,
-            &format!(
-                "autobrr: skipping {safe_release} for '{}': {}",
-                series.title,
-                sanitize_for_log_capped(&reason, 256)
-            ),
-            &safe_indexer,
-        )
-        .await;
-        return skipped(reason);
-    }
+        Ok(judged) => judged,
+        Err(reason) => {
+            logger::info(
+                &state.db,
+                LogCategory::Grab,
+                &format!(
+                    "autobrr: skipping {safe_release}: {}",
+                    sanitize_for_log_capped(&reason, 256)
+                ),
+                &safe_indexer,
+            )
+            .await;
+            return skipped(reason);
+        }
+    };
+    let series = judged.series;
+    let ep_nums = judged.episodes;
+    // A pack by its title, or by the episodes it names. The title alone
+    // used to be ignored, so a season pack that names no episodes was
+    // recorded as a single release and its files were never routed to
+    // sibling series at import.
+    let is_batch = judged.is_batch || ep_nums.len() > 1;
 
     // Hand off to the download client. Multi-client routing: the
     // matched indexer's pin, else the Nyaa client for a built-in Nyaa
@@ -508,7 +509,7 @@ pub async fn webhook_autobrr(
             hash: &info_hash_lc,
             torrent_name: &payload.torrent_name,
             series_id: series.id,
-            is_batch: ep_nums.len() > 1,
+            is_batch,
             download_client_id: Some(dispatch_client_id),
             source_url: &download_url,
         },
@@ -549,11 +550,29 @@ pub async fn webhook_autobrr(
             &payload.torrent_name,
             series.id,
             &ep_nums,
-            ep_nums.len() > 1,
+            is_batch,
         )
         .await
         .ok()
         .flatten();
+    // The tag and history rows every other grab path writes: without
+    // them the episode read as missing while the push downloaded, so
+    // Wanted listed it and a search grabbed it again.
+    if grab_id.is_some() {
+        for ep in &ep_nums {
+            let _ = crate::models::episode_tags::record_grab(
+                &state.db,
+                series.id,
+                *ep,
+                &judged.classification,
+                &payload.torrent_name,
+                &judged.group,
+                i64::try_from(payload.size_bytes).unwrap_or(0),
+                is_batch,
+            )
+            .await;
+        }
+    }
     // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
     if let Some(gid) = grab_id {
         let _ =

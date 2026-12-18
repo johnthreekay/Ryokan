@@ -432,6 +432,30 @@
         "batch": false
       },
       "verified": "hand"
+    },
+    {
+      "title": "[BDMV][Mob Psycho 100 II][モブサイコ100 II][1080p][Vol.1-Vol.6 Fin][U2娘@Share]",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": null,
+        "resolution": 1080,
+        "batch": true
+      },
+      "verified": "hand",
+      "note": "all brackets, a metadata bracket first: the first title bracket is the show's name, not the group (seen on Nyaa's listing, bug hunt 2026-12)"
+    },
+    {
+      "title": "[U2娘@Share][Mob Psycho 100 II][モブサイコ100 II][1080p][Vol.1-Vol.6 Fin][BDMV]",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "U2娘@Share",
+        "resolution": 1080,
+        "batch": true
+      },
+      "verified": "hand",
+      "note": "the same disc set with its group first"
     }
   ]
 }

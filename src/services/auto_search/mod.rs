@@ -30,9 +30,10 @@ pub(crate) use aliases::is_season_marker_token;
 pub use aliases::{
     MatchOutcome, classify_match, classify_match_detailed, collect_aliases,
     collect_extended_aliases, collect_sibling_aliases, dedupe_strings, distinctive_overlap_ratio,
-    entry_name_segments, franchise_names, is_generic_title_token, matches_target,
-    names_more_than_the_series, normalize_title, sequel_variant_aliases, sole_bracket_group,
-    token_overlap_ratio, token_set, with_alternate_titles,
+    entry_name_segments, franchise_names, is_generic_title_token, matches_target, name_words,
+    names_more_than_the_series, normalize_title, sequel_base, sequel_variant_aliases,
+    series_title_names_more, sole_bracket_group, token_overlap_ratio, token_set,
+    with_alternate_titles,
 };
 pub use pack_detection::{
     TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack,
@@ -2633,7 +2634,7 @@ fn apply_interactive_filter_and_push(
     // Relaxed alias matching: lower threshold than auto search. The
     // fuzzy half scores distinctive tokens only (#219) so a "The
     // Animation" release can't ride in on the format words alone.
-    let normalized_title = normalize_title(&result.title);
+    let normalized_title = aliases::gate_title(&result.title);
     let title_tokens = token_set(&normalized_title);
     // Relaxed alias matching: lower threshold than auto search and no
     // surplus budget, so users see a broader set of candidates to pick
@@ -2746,7 +2747,7 @@ fn query_target(numbering: Numbering, target: &SearchTarget) -> SearchTarget {
 }
 
 /// [`SeriesSearchCtx::franchise_offset`] for a library row.
-fn franchise_offset(series: &crate::models::series::Series) -> i32 {
+pub(crate) fn franchise_offset(series: &crate::models::series::Series) -> i32 {
     use crate::services::numbering::OffsetSource;
     match OffsetSource::from_str(&series.cumulative_offset_source) {
         OffsetSource::Split => 0,
@@ -2983,27 +2984,38 @@ async fn resolve_search_overrides_from_row_async(
     config: &Config,
 ) -> SeriesSearchCtx {
     let mut ctx = resolve_search_overrides_from_row(series, config);
-    if ctx.franchise_offset > 0 && series.anilist_id != 0 {
-        // #206 — When the offset came from an anime-relations rule the
-        // rule names the entry whose title absolute-numbered releases
-        // carry, which is not always the PREQUEL-chain root. Its titles
-        // come from the provider cache (the metadata refresh hydrates
-        // them); an uncached source falls back to the walk so this is
-        // never worse than before.
-        let mut aliases = Vec::new();
-        if let Some(rule) =
-            crate::services::anime_relations::offset_for(series.anilist_id, series.mal_id)
-        {
-            aliases = crate::services::anime_relations::source_titles(db, &rule).await;
-        }
-        if aliases.is_empty() {
-            aliases =
-                crate::models::local_metadata::resolve_franchise_aliases(db, series.anilist_id)
-                    .await;
-        }
-        ctx.franchise_aliases = aliases;
-    }
+    ctx.franchise_aliases = franchise_aliases_for_row(db, series).await;
     ctx
+}
+
+/// The names absolute-numbered releases of a library row carry, when it
+/// has a franchise offset ([`franchise_offset`]): the titles of the
+/// entries before it. Empty otherwise. RSS reads the same list
+/// (`rss::series_metas`).
+pub(crate) async fn franchise_aliases_for_row(
+    db: &SqlitePool,
+    series: &crate::models::series::Series,
+) -> Vec<String> {
+    if franchise_offset(series) <= 0 || series.anilist_id == 0 {
+        return Vec::new();
+    }
+    // #206 — When the offset came from an anime-relations rule the
+    // rule names the entry whose title absolute-numbered releases
+    // carry, which is not always the PREQUEL-chain root. Its titles
+    // come from the provider cache (the metadata refresh hydrates
+    // them); an uncached source falls back to the walk so this is
+    // never worse than before.
+    let mut aliases = Vec::new();
+    if let Some(rule) =
+        crate::services::anime_relations::offset_for(series.anilist_id, series.mal_id)
+    {
+        aliases = crate::services::anime_relations::source_titles(db, &rule).await;
+    }
+    if aliases.is_empty() {
+        aliases =
+            crate::models::local_metadata::resolve_franchise_aliases(db, series.anilist_id).await;
+    }
+    aliases
 }
 
 fn resolve_search_overrides_from_row(

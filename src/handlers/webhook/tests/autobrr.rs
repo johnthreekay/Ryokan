@@ -822,3 +822,287 @@ async fn the_series_list_lifts_the_global_block_for_its_groups() {
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
 }
+
+// ── A push is judged as RSS judges a feed item (bug hunt 2026-12) ──
+//
+// Any push that named a library series and passed the group filter was
+// grabbed: an unmonitored episode, one already on disk, one already
+// downloading. And the grab wrote no tag or history row.
+
+/// A library series with every episode monitored, plus the app and the
+/// count of adds its client took.
+async fn pushed_app(
+    title: &str,
+    english: &str,
+    episodes: i32,
+    status: &str,
+) -> (
+    crate::AppState,
+    i64,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use crate::models::series::{SeriesCore, upsert};
+    let db = in_memory_pool().await;
+    seed_autobrr_enabled(&db, KEY).await;
+    let (id, _) = upsert(
+        &db,
+        SeriesCore {
+            anilist_id: 4242,
+            mal_id: None,
+            title,
+            title_romaji: title,
+            title_english: english,
+            title_native: "",
+            cover_url: "",
+            format: "TV",
+            status,
+            episodes: Some(episodes),
+            season_year: Some(2024),
+            end_year: Some(2024),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE series SET monitor_mode = 'all', monitor_mode_manual_override = 1 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let adds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let state = build_test_app_state(
+        db,
+        Some(std::sync::Arc::new(AcceptingClient {
+            adds: adds.clone(),
+            usenet: false,
+        })),
+    );
+    (state, id, adds)
+}
+
+fn push(title: &str, hash_digit: char) -> String {
+    let hash: String = std::iter::repeat_n(hash_digit, 40).collect();
+    format!(
+        r#"{{"torrent_name": "{title}", "magnet_uri": "magnet:?xt=urn:btih:{hash}", "indexer": "nyaa"}}"#
+    )
+}
+
+fn adds(count: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+    count.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn a_push_for_an_unmonitored_series_is_skipped() {
+    // Instance 20: ONE PIECE on monitor None, and the push was grabbed.
+    let (state, id, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
+    let title = "[SubsPlease] One Piece - 1100 (1080p) [ABCDEF12].mkv";
+    sqlx::query("UPDATE series SET monitor_mode = 'none' WHERE id = ?")
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(title, 'a')).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert!(body.contains("not monitored"), "body: {body}");
+    assert_eq!(adds(&count), 0);
+    assert!(grab_rows(&state.db).await.is_empty());
+
+    // Monitored, the same push is grabbed.
+    sqlx::query("UPDATE series SET monitor_mode = 'all' WHERE id = ?")
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    crate::services::monitoring::recompute_series_monitoring(&state.db, id)
+        .await
+        .unwrap();
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(title, 'a')).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+}
+
+#[tokio::test]
+async fn a_push_for_an_episode_on_disk_is_taken_only_as_an_upgrade() {
+    // Instance 21: episode 5 was on disk as BD 1080p, the 480p push was
+    // grabbed, and its import replaced the BD file.
+    let (state, id, count) = pushed_app(
+        "FX Senshi Kurumi-chan",
+        "FX Senshi Kurumi-chan",
+        12,
+        "FINISHED",
+    )
+    .await;
+    let media_root = tempfile::tempdir().unwrap();
+    let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    std::fs::create_dir_all(media_root.path().join(&folder)).unwrap();
+    std::fs::write(
+        media_root
+            .path()
+            .join(&folder)
+            .join("[Judas] FX Senshi Kurumi-chan - 05 [BD 1080p].mkv"),
+        b"x",
+    )
+    .unwrap();
+    sqlx::query("UPDATE config SET media_root = ? WHERE id = 1")
+        .bind(media_root.path().to_string_lossy().into_owned())
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let (status, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push(
+            "[Erai-raws] FX Senshi Kurumi-chan - 05 [480p][BH21W005].mkv",
+            'b',
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert!(body.contains("already on disk"), "body: {body}");
+    assert_eq!(adds(&count), 0);
+
+    // A missing episode is taken, and leaves the rows every other grab
+    // path writes: the episode shows as downloading at once.
+    let title = "[Erai-raws] FX Senshi Kurumi-chan - 06 [1080p][BH21W006].mkv";
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(title, 'c')).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+    let tags: Vec<(i32, String, String)> = sqlx::query_as(
+        "SELECT episode_number, state, release_title FROM episode_quality_tags WHERE series_id = ?",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(tags, vec![(6, "grabbed".to_string(), title.to_string())]);
+    let history: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT episode_number, release_title FROM episode_grab_history WHERE series_id = ?",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(history, vec![(6, title.to_string())]);
+
+    // And another group's release of the episode now downloading is not.
+    let (status, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push(
+            "[SubsPlease] FX Senshi Kurumi-chan - 06 (1080p) [0A1B2C3D].mkv",
+            'd',
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert!(body.contains("already queued"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+}
+
+#[tokio::test]
+async fn a_pushed_season_pack_is_recorded_as_a_batch() {
+    // Instance 20: no episode numbers, so the row said `is_batch = 0`.
+    let (state, _, count) = pushed_app(
+        "Sousou no Frieren",
+        "Frieren: Beyond Journey's End",
+        28,
+        "FINISHED",
+    )
+    .await;
+    let (status, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push(
+            "[Judas] Sousou no Frieren (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
+            'e',
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+    let (is_batch, episodes): (i64, String) =
+        sqlx::query_as("SELECT is_batch, episode_numbers FROM grabbed_torrents")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!((is_batch, episodes.as_str()), (1, "[]"));
+}
+
+#[tokio::test]
+async fn a_push_naming_more_than_the_series_is_skipped() {
+    let (state, _, count) = pushed_app("DEATH NOTE", "Death Note", 37, "FINISHED").await;
+    for title in [
+        "[Group] Death Note The Musical - 30 (1080p).mkv",
+        "[Group] Death Notes - 30 (1080p).mkv",
+    ] {
+        let (status, body) =
+            post_payload(autobrr_webhook_router(state.clone()), &push(title, 'f')).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(body.contains("skipped"), "{title}: {body}");
+    }
+    assert_eq!(adds(&count), 0);
+    let (status, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push("[Group] DEATH NOTE - 30 (1080p).mkv", 'f'),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+}
+
+#[tokio::test]
+async fn a_push_under_the_franchise_name_goes_to_the_sequel_its_number_maps_into() {
+    // Instance 20: SubsPlease numbers the third season on (`- 50`), and
+    // the push matched no series.
+    let (state, id, count) = pushed_app(
+        "Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen",
+        "JUJUTSU KAISEN Season 3: The Culling Game Part 1",
+        12,
+        "RELEASING",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET cumulative_prior_episodes = 47, cumulative_offset_source = 'rule' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let (status, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push(
+            "[SubsPlease] Jujutsu Kaisen - 50 (1080p) [F12C66EE].mkv",
+            'a',
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+    assert_eq!(grab_rows(&state.db).await[0].2, "[3]");
+    // The second season's number is not this series'.
+    let (status, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push(
+            "[SubsPlease] Jujutsu Kaisen - 30 (1080p) [F12C66EE].mkv",
+            'b',
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+}

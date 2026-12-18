@@ -432,6 +432,15 @@ fn revision(title: &str) -> super::ReleaseRevision {
 /// CRC: `[SubsPlease]`, `(Wonder-Subs)`, `[Naruto-Kun.Hu - UraharaShop]`.
 /// Metadata brackets before it (`[BD][1080p]`, `【BDMV】`) are skipped.
 fn leading_group(ctx: &mut Ctx) -> Option<String> {
+    // `[BDMV][Mob Psycho 100 II][...][1080p][Vol.1-Vol.6 Fin][U2娘@Share]`:
+    // a title that is all brackets and opens with a metadata one has no
+    // leading group. The first bracket that is not metadata is the
+    // show's name there, and it was taken for the group.
+    let bracket_only = ctx
+        .toks
+        .iter()
+        .all(|t| t.depth > 0 || matches!(t.kind, Kind::Open(_) | Kind::Close(_)));
+    let mut metadata_first = false;
     let mut i = 0;
     while i < ctx.toks.len() {
         let tok = &ctx.toks[i];
@@ -479,6 +488,8 @@ fn leading_group(ctx: &mut Ctx) -> Option<String> {
                                 | Class::Batch
                                 | Class::End
                                 | Class::Version(_)
+                                // `[Vol.1-8 Fin]`: the discs a set holds.
+                                | Class::VolWord
                         )
                 });
                 let crc = content.len() == 1 && is_crc(&tok.text);
@@ -486,11 +497,15 @@ fn leading_group(ctx: &mut Ctx) -> Option<String> {
             }
         };
         if is_group {
+            if bracket_only && metadata_first {
+                return None;
+            }
             for j in g.open..=g.close.min(ctx.toks.len() - 1) {
                 ctx.skip[j] = true;
             }
             return Some(ctx.inner_text(&g));
         }
+        metadata_first = true;
         i = g.close + 1;
     }
     None

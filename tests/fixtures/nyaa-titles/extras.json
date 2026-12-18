@@ -294,6 +294,18 @@
         "batch": false
       },
       "verified": "hand"
+    },
+    {
+      "title": "[9volt] Jujutsu Kaisen 0 - PV3.mkv",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "9volt",
+        "extra": true,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "a promo video with its number glued on, like NCOP1; the automatic search grabbed this one as the film (bug hunt 2026-12)"
     }
   ]
 }

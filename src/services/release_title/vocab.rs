@@ -602,8 +602,8 @@ pub(super) fn classify(tok: &Tok) -> Class {
         }
         "sp" => return Class::Sp,
         w if EXTRA_WORDS.contains(&w) => return Class::Extra,
-        // `ED01`, `OP2`, `NCOP1`.
-        w if ["op", "ed", "ncop", "nced"].iter().any(|p| {
+        // `ED01`, `OP2`, `NCOP1`, `PV3`, `CM02`.
+        w if ["op", "ed", "ncop", "nced", "pv", "cm"].iter().any(|p| {
             w.strip_prefix(p).is_some_and(|n| {
                 (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
             })
