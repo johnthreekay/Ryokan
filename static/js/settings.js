@@ -321,6 +321,9 @@ function applyDcKindCopy(form, option) {
         form.dataset.dcPrevKind = kind;
     }
 
+    const removeFailed = form.querySelector('[data-dc-remove-failed]');
+    if (removeFailed) removeFailed.style.display = copy.protocol === 'usenet' ? '' : 'none';
+
     const urlInput = form.querySelector('[data-dc-url-input]');
     if (urlInput) urlInput.placeholder = copy.urlPlaceholder;
     const urlHint = form.querySelector('[data-dc-url-hint]');

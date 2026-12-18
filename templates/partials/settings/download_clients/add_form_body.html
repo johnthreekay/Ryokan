@@ -77,11 +77,17 @@
                        data-first-torrent="{% if first_torrent_client %}1{% else %}0{% endif %}"
                        data-first-usenet="{% if first_usenet_client %}1{% else %}0{% endif %}">
             {% endcall %}
-            {% call ui::setting_row("Remove completed downloads", "Removes an imported download, files included, once it has finished seeding.") %}
-                <input type="checkbox" name="remove_completed" checked>
-            {% endcall %}
+            {# Usenet only: no torrent client reports a download as
+               failed, so the box does nothing there. Hidden, it is
+               still sent, and keeps what was saved. Not the last
+               row: the last one has no room under it. #}
+            <div data-dc-remove-failed style="display:none">
             {% call ui::setting_row("Remove failed downloads", "Removes a download the client reports as failed, files included. The release is blocklisted either way.") %}
                 <input type="checkbox" name="remove_failed" checked>
+            {% endcall %}
+            </div>
+            {% call ui::setting_row("Remove completed downloads", "Removes an imported download, files included, once it has finished seeding.") %}
+                <input type="checkbox" name="remove_completed" checked>
             {% endcall %}
         </div>
     </div>
