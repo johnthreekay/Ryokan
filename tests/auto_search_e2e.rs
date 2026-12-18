@@ -6671,3 +6671,57 @@ async fn a_subtitle_file_is_not_taken_as_a_pack() {
     assert!(client.add_calls().is_empty());
     unset_nyaa_base();
 }
+
+/// Mark failed asks for another release, but which one is Ryokan's pick:
+/// the import replaces the file on disk with it only as an upgrade. The
+/// row says so from the moment it is written. It was stamped after the
+/// search, and a grab cut off before that read as a person's.
+#[tokio::test]
+async fn mark_failed_grabs_its_replacement_as_ryokans_own_pick() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        ("[One] Replaced Show - 03 (1080p) [WEB].mkv", 0x7a01),
+        ("[Two] Replaced Show - 03 (1080p) [WEB].mkv", 0x7a02),
+    ])
+    .await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9960, "Replaced Show", &[], default_config()).await;
+    let automatic = || async {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT torrent_name, automatic FROM grabbed_torrents WHERE state = 'pending'",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap()
+    };
+
+    let axum::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    let first = automatic().await;
+    assert_eq!(first[0].1, 0, "one episode's own search is the person's");
+
+    let history = ryokan::models::episode_tags::get_grab_history(&state.db, series_id, 3)
+        .await
+        .unwrap();
+    let form = serde_json::from_value(serde_json::json!({ "history_id": history[0].id })).unwrap();
+    let axum::Json(report) = ryokan::handlers::library::episodes::mark_episode_failed(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::Json(form),
+    )
+    .await
+    .expect("mark failed");
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    let second = automatic().await;
+    assert_eq!(second.len(), 1);
+    assert_ne!(second[0].0, first[0].0, "another release");
+    assert_eq!(second[0].1, 1);
+    assert_eq!(client.add_calls().len(), 2);
+    unset_nyaa_base();
+}

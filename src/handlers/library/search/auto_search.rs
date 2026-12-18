@@ -172,6 +172,33 @@ pub async fn run_auto_search_targets(
     .await
 }
 
+/// [`run_auto_search_targets`] for Mark failed. The person asked for
+/// another release and waits on it, so it goes out during a Nyaa
+/// cooldown, but which one is Ryokan's pick: the import may replace the
+/// file on disk with it only as an upgrade
+/// (`grabbed_torrents::is_automatic`).
+pub async fn run_replacement_search(
+    state: &AppState,
+    request_id: i64,
+    target: auto_search::SearchTarget,
+    series_id: i64,
+) -> Result<auto_search::AutoSearchReport, (axum::http::StatusCode, String)> {
+    run_auto_search_targets_with_upgrades(
+        state,
+        request_id,
+        false,
+        vec![target],
+        false,
+        Some(series_id),
+        UpgradeContext {
+            ryokans_pick: true,
+            ..Default::default()
+        },
+        nyaa::Asked::by_person(),
+    )
+    .await
+}
+
 /// What the upgrade half of a search needs to judge a found release
 /// against the file on disk, built by the handler that scanned the
 /// series folder; empty for a search with no upgrade targets.
@@ -195,6 +222,9 @@ pub(crate) struct UpgradeContext {
     /// The grabs there were when the rest of this was read; `None` reads
     /// them as the search starts.
     pub grabs_seen: Option<GrabsSeen>,
+    /// The release is Ryokan's pick although a person waits on the
+    /// search ([`run_replacement_search`]).
+    pub ryokans_pick: bool,
 }
 
 /// Optional `?progress_id=<opaque>` query string the frontend appends to
@@ -449,6 +479,7 @@ async fn run_auto_search_targets_with_upgrades(
     }
     // What another path grabs from here on is not grabbed again. A
     // person's search of one episode takes what it finds all the same.
+    let automatic = asked == nyaa::Asked::Automatically || upgrades.ryokans_pick;
     let mut grabs_seen = match (asked, upgrades.grabs_seen.take()) {
         (nyaa::Asked::ByPerson { .. }, _) => None,
         (nyaa::Asked::Automatically, Some(seen)) => Some(seen),
@@ -1019,9 +1050,9 @@ async fn run_auto_search_targets_with_upgrades(
                                 // is Ryokan's own pick, and the import
                                 // replaces a file with it only as an
                                 // upgrade. One episode's own search
-                                // button stays a person's. Mark failed
-                                // marks its own replacement.
-                                automatic: asked == nyaa::Asked::Automatically,
+                                // button stays a person's; Mark failed's
+                                // replacement is Ryokan's.
+                                automatic,
                             },
                         )
                         .await
@@ -1261,7 +1292,7 @@ async fn run_auto_search_targets_with_upgrades(
                                     &effective_hash,
                                     sid,
                                     &ep_nums,
-                                    asked != nyaa::Asked::Automatically,
+                                    !automatic,
                                 )
                                 .await
                                 .is_some();
@@ -1826,6 +1857,7 @@ pub(crate) async fn search_series(
         allow_pt_upgrades: tracked.as_ref().is_some_and(|s| s.allow_pt_upgrades),
         allow_upgrades: tracked.as_ref().is_none_or(|s| s.allow_upgrades),
         grabs_seen: Some(grabs_seen),
+        ryokans_pick: false,
     };
     // Spawn as an independent task so the grab completes even if the client
     // disconnects. The spawned future is wrapped in `progress::scope` when a

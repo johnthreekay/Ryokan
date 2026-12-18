@@ -1223,7 +1223,7 @@ fn every_automatic_grab_path_marks_its_grab() {
         ("src/handlers/webhook/autobrr.rs", "automatic: true,"),
         (
             "src/handlers/library/search/auto_search.rs",
-            "automatic: asked == nyaa::Asked::Automatically,",
+            "let automatic = asked == nyaa::Asked::Automatically || upgrades.ryokans_pick;",
         ),
     ] {
         let source = read(automatic);

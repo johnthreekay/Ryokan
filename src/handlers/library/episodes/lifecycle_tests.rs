@@ -1078,21 +1078,6 @@ async fn removing_a_series_leaves_source_paths_it_cannot_show_are_its_own() {
     assert!(!imported.exists(), "the imported usenet source stayed");
 }
 
-#[tokio::test]
-async fn mark_failed_leaves_its_replacement_to_the_upgrade_check() {
-    // The replacement counted as a person's pick, so a worse release
-    // than the file on disk was imported over it.
-    let db = in_memory_pool().await;
-    let series_id = seed_series(&db, 9040, "Lifecycle Show").await;
-    let found = pending_grab(&db, series_id, &[3], UPGRADE, HASH_B).await;
-    let other = pending_grab(&db, series_id, &[3], "Picked by hand - 03", HASH_A).await;
-
-    super::mark_replacement_automatic(&db, series_id, 3, &[UPGRADE]).await;
-
-    assert!(grabbed_torrents::is_automatic(&db, found).await);
-    assert!(!grabbed_torrents::is_automatic(&db, other).await);
-}
-
 // ─── A download Ryokan cannot reach or cannot tell ──────────────────
 
 /// A grab recorded with no hash is followed by name, and its row is
