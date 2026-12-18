@@ -3318,6 +3318,18 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         }
     }
 
+    // The tag row a grab replaced, kept so a grab that ends without
+    // importing can put it back (`episode_tags::restore_displaced_tags`).
+    sqlx::query("ALTER TABLE episode_quality_tags ADD COLUMN displaced_tag TEXT")
+        .execute(db)
+        .await
+        .ok();
+    // Rows earlier versions left wrong when a grab ended. A failure
+    // here is retried on the next start.
+    crate::models::episode_tags::repair_tags_of_ended_grabs(db)
+        .await
+        .ok();
+
     Ok(())
 }
 

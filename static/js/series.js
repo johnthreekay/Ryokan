@@ -64,12 +64,16 @@ function updateEpisodeRow(epNum, state, group) {
     syncDeleteFileButton(epNum);
 }
 
-// Keep the modal-footer Cancel-Pending button visibility in sync with
-// the episode row's `ep-row-queued` class. Called from showEpisodeDetail
-// (initial open), updateEpisodeRow, and refreshEpisodeRows after they
-// mutate the row. Bails when the modal is closed or showing a different
-// episode so callers don't have to gate. The modal starts with
-// `style="display:none"`, opens to `flex`, closes back to `none`.
+// Keep the modal-footer Cancel download button in step with whether
+// something is downloading for the episode: the row is drawn as queued
+// (`ep-row-queued`), or the progress poll's last answer holds a download
+// under way for it. A row with a file is never drawn as queued, so by
+// the row alone an upgrade in flight could not be cancelled from the
+// dialog. Called from showEpisodeDetail (initial open), updateEpisodeRow,
+// refreshEpisodeRows after they change the row, and every poll. Bails
+// when the modal is closed or showing a different episode so callers
+// don't have to gate. The modal starts with `style="display:none"`,
+// opens to `flex`, closes back to `none`.
 function syncCancelPendingButton(epNum) {
     const modal = document.getElementById('ep-detail-modal');
     if (!modal || modal.style.display !== 'flex') return;
@@ -84,6 +88,8 @@ function syncCancelPendingButton(epNum) {
         isPending = row.classList.contains('ep-row-queued');
         break;
     }
+    const item = (dlPoll.lastItems || {})[epNum];
+    if (item && !item.imported) isPending = true;
     cancelBtn.style.display = isPending ? '' : 'none';
 }
 
@@ -794,8 +800,10 @@ function pollDownloadProgress() {
                 }
             }
 
-            // The open episode modal's grab history shows the same item.
+            // The open episode modal's grab history shows the same item,
+            // and its Cancel download button follows it.
             const modalWatching = typeof syncGrabHistoryState === 'function' && syncGrabHistoryState(_currentEpNum);
+            syncCancelPendingButton(_currentEpNum);
 
             if (needsRefresh) {
                 refreshEpisodeRows();

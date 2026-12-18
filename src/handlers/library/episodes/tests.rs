@@ -221,6 +221,7 @@ async fn d2_d3_cancel_pending_deletes_from_client() {
     let (status, body) = cancel_pending_episode(
         axum::extract::State(state.clone()),
         axum::extract::Path((anilist_id, 1)),
+        axum::extract::Query(Default::default()),
     )
     .await;
     assert_eq!(
@@ -435,7 +436,12 @@ mod episodes_ci {
     async fn cancel_pending_episode_returns_400_for_unknown_series() {
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
-        let (status, body) = cancel_pending_episode(State(state), Path((99_999, 1))).await;
+        let (status, body) = cancel_pending_episode(
+            State(state),
+            Path((99_999, 1)),
+            axum::extract::Query(Default::default()),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body.0["ok"], false);
         assert!(
@@ -455,7 +461,12 @@ mod episodes_ci {
         let _ = seed_series(&db, anilist_id, "Tracked, no grabs").await;
         let state = build_test_app_state(db, None);
 
-        let (status, body) = cancel_pending_episode(State(state), Path((anilist_id, 5))).await;
+        let (status, body) = cancel_pending_episode(
+            State(state),
+            Path((anilist_id, 5)),
+            axum::extract::Query(Default::default()),
+        )
+        .await;
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
@@ -492,7 +503,12 @@ mod episodes_ci {
         .await;
         let state = build_test_app_state(db.clone(), None);
 
-        let (status, body) = cancel_pending_episode(State(state), Path((anilist_id, 3))).await;
+        let (status, body) = cancel_pending_episode(
+            State(state),
+            Path((anilist_id, 3)),
+            axum::extract::Query(Default::default()),
+        )
+        .await;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -1493,7 +1509,12 @@ mod cancel_pending_sab_e2e {
         let grab_id = seed_sab_grab(&db, series_id, "SABnzbd_nzo_test123", 1).await;
         let state = app_state_with_sab(db.clone(), sab);
 
-        let (status, body) = cancel_pending_episode(State(state), Path((anilist_id, 1))).await;
+        let (status, body) = cancel_pending_episode(
+            State(state),
+            Path((anilist_id, 1)),
+            axum::extract::Query(Default::default()),
+        )
+        .await;
 
         assert_eq!(
             status,
@@ -1576,7 +1597,12 @@ mod cancel_pending_sab_e2e {
         seed_sab_grab(&db, series_id, "SABnzbd_nzo_imported456", 1).await;
         let state = app_state_with_sab(db.clone(), sab);
 
-        let (status, body) = cancel_pending_episode(State(state), Path((anilist_id, 1))).await;
+        let (status, body) = cancel_pending_episode(
+            State(state),
+            Path((anilist_id, 1)),
+            axum::extract::Query(Default::default()),
+        )
+        .await;
 
         assert_eq!(status, StatusCode::OK, "body={}", body.0);
         assert_eq!(body.0["cancelled"], 1);

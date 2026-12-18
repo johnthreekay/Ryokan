@@ -266,10 +266,25 @@ function renderGrabHistory(entries, epNum) {
     renderEpisodeFacts();
 }
 
+// The open dialog's grab history, fetched again and redrawn.
+function reloadGrabHistory(epNum) {
+    if (!SD.dbId) return;
+    fetch(`/api/series/${SD.id}/grab-history/${epNum}`)
+        .then(r => r.json())
+        .then(entries => { if (_currentEpNum === epNum) renderGrabHistory(entries, epNum); })
+        .catch(() => {});
+}
+
 function markEpisodeFailed(historyId, epNum, btn) {
+    // A pack is given up on whole, which the question has to say.
+    const entry = (_currentEntries || []).find(function(e) { return e.id === historyId; });
+    const isPack = !!(entry && entry.is_batch);
     window.ryokanConfirm({
         title: `Mark episode ${epNum}'s grab as failed`,
-        body: 'Ryokan gives up on this grab and searches for another release. The download itself is left in the download client.',
+        body: (isPack
+            ? 'Ryokan gives up on this pack, for every episode it holds, and searches for another release of this episode.'
+            : 'Ryokan gives up on this grab and searches for another release.')
+            + ' The download itself is left in the download client.',
         yesLabel: 'Mark failed',
         noLabel: 'Cancel',
         extras: [{id: 'blocklist', label: 'Also add this release to the blocklist', default: false}],
@@ -284,9 +299,11 @@ function markEpisodeFailed(historyId, epNum, btn) {
             body: JSON.stringify({ history_id: historyId, blocklist: addToBlocklist })
         })
         .then(async r => {
+            // A refusal is the server's own sentence, not JSON.
+            const text = await r.text();
             let data = {};
-            try { data = await r.json(); } catch (_) {}
-            if (!r.ok) throw new Error(data.message || 'Failed');
+            try { data = JSON.parse(text); } catch (_) {}
+            if (!r.ok) throw new Error(data.message || text || 'Failed');
             const grabbed = Array.isArray(data.grabbed) ? data.grabbed.length : 0;
             btn.textContent = grabbed > 0 ? 'Re-grabbed' : 'No result';
             if (grabbed > 0) {
@@ -301,20 +318,17 @@ function markEpisodeFailed(historyId, epNum, btn) {
                     body: first.release_title + (first.release_group ? ' (' + first.release_group + ')' : ''),
                 });
             } else {
+                // The grab is over either way: the row goes back to
+                // what the episode has.
+                refreshEpisodeRows({ force: true });
                 window.ryokanToast({
                     kind: 'warn',
                     category: 'auto_search',
                     title: `No replacement for episode ${epNum}`,
-                    body: 'Nothing on Nyaa matched after marking the current grab as failed.',
+                    body: 'No other release was found.',
                 });
             }
-            // Refresh the grab history in the modal
-            if (SD.dbId) {
-                fetch(`/api/series/${SD.id}/grab-history/${epNum}`)
-                    .then(r => r.json())
-                    .then(entries => renderGrabHistory(entries, epNum))
-                    .catch(() => {});
-            }
+            reloadGrabHistory(epNum);
         })
         .catch(err => {
             btn.disabled = false;
@@ -325,6 +339,8 @@ function markEpisodeFailed(historyId, epNum, btn) {
                 title: `Mark-failed error for episode ${epNum}`,
                 body: err && err.message ? err.message : 'Unknown error',
             });
+            // A grab that ended while the dialog was open loses its button.
+            reloadGrabHistory(epNum);
         });
     });
 }
@@ -411,30 +427,55 @@ if (!window.__ryokanSeriesListeners) {
     });
 }
 
-// Cancel an in-flight grab: removes the torrent from qBit (with its
-// partial/complete data), marks the grab 'removed' in the DB, clears
-// the episode's quality tag. Does NOT trigger a re-search — the user
-// wanted to drop this one, not find a replacement. The pending-grab
-// equivalent of the (now declarative) per-episode delete flow above.
+// Cancel the downloads under way for the open episode: each is removed
+// from its client with its data, its grab is marked removed and the rows
+// it wrote are undone, so an episode with a file goes back to that file.
+// Ryokan does not search again. A download can hold more than this
+// episode (a pack, maybe with files of another series) and goes whole,
+// so the server is asked first what the cancel would remove, and the
+// question names all of it.
+function cancelPendingBody(epNum, holds) {
+    const tail = ' Ryokan does not search for another release.';
+    if (!holds || !holds.whole_download_needed) {
+        return `Episode ${epNum}'s download is removed from the download client, with what it has downloaded so far.` + tail;
+    }
+    const episodes = (holds.episodes || []).join(', ');
+    let body = `Episode ${epNum} is part of a pack` + (episodes ? ` (${episodes})` : '')
+        + '. The whole pack is removed from the download client, with what it has downloaded so far.';
+    const others = (holds.other_series || []).map(function(s) { return s.title; }).filter(Boolean);
+    if (others.length) body += ` That includes its episodes of ${others.join(', ')}.`;
+    return body + tail;
+}
+
 async function cancelPendingEpisode() {
     const epNum = _currentEpNum;
     if (!epNum) return;
+    const url = `/api/series/${SD.id}/cancel-pending/${epNum}`;
+    let holds = null;
+    try {
+        const r = await fetch(url + '?preview=true', { method: 'POST' });
+        if (r.ok) holds = await r.json();
+    } catch (_) {}
+    if (_currentEpNum !== epNum) return;
     const confirmed = await window.ryokanConfirm({
         title: 'Cancel download',
-        body: `Episode ${epNum}'s download is removed from the download client, with what it has downloaded so far. Ryokan does not search for another release.`,
+        body: cancelPendingBody(epNum, holds),
         yesLabel: 'Cancel download',
         noLabel: 'Keep',
     });
     if (!confirmed.ok) return;
     const btn = document.getElementById('btn-cancel-pending');
     if (btn) { btn.disabled = true; btn.textContent = 'Canceling…'; }
-    fetch(`/api/series/${SD.id}/cancel-pending/${epNum}`, { method: 'POST', headers: {'Content-Type': 'application/json'} })
+    // An episode with a file keeps its row: only the download goes.
+    const deleteBtn = document.getElementById('btn-delete-file');
+    const hasFile = !!deleteBtn && deleteBtn.style.display !== 'none';
+    fetch(url + (holds && holds.whole_download_needed ? '?whole_download=true' : ''), { method: 'POST' })
         .then(async r => {
             let data = {};
             try { data = await r.json(); } catch (_) {}
             if (!r.ok) throw new Error(data.message || 'Cancel failed');
             window.ryokanModal.close('ep-detail-modal');
-            updateEpisodeRow(epNum, 'deleted');
+            if (!hasFile) updateEpisodeRow(epNum, 'deleted');
             refreshEpisodeRows({ force: true });
             window.ryokanToast({
                 kind: 'success',
@@ -453,4 +494,3 @@ async function cancelPendingEpisode() {
             });
         });
 }
-

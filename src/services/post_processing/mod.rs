@@ -4124,10 +4124,15 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                     "Marking as removed (not found in client)",
                 )
                 .await;
-                let _ = episode_tags::clear_tags_for_removal(
+                // Only the rows this grab wrote: by episode number alone
+                // this also cleared the tag and history of an earlier
+                // import of the episode and of another download of it
+                // still under way.
+                let _ = episode_tags::clear_rows_of_removed_grab(
                     &state.db,
+                    grab.id,
                     grab.series_id,
-                    &grab.episode_numbers,
+                    &grab.torrent_name,
                 )
                 .await;
             }

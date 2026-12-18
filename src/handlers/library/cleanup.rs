@@ -113,9 +113,11 @@ impl SeriesCleanupReport {
 /// 1. List grabs for the series; for each non-empty hash that doesn't
 ///    respect a still-active PT seed rule, resolve its download client
 ///    and call `client.delete(hash, with_files=true)`. After the client
-///    delete, replay the import-time-stamped source paths so SAB jobs
-///    whose `storage` field is the parent complete-dir get cleaned up
-///    (the client's own delete is unreliable for those).
+///    delete, unlink the import-time-stamped source paths of a usenet
+///    job whose `storage` field is the parent complete-dir (the client's
+///    own delete is unreliable for those), each only when
+///    `episodes::sources_to_unlink` can show it still holds a file of
+///    the series folder.
 /// 2. Drop the `grabbed_torrents` rows for the series so the table
 ///    doesn't accumulate stale references to hashes the client just
 ///    forgot.
@@ -227,6 +229,24 @@ async fn cleanup_files(
         .await
         .map_err(|e| format!("list_grabbed_torrents: {e}"))?;
 
+    // What each grab imported from, and the files now in the series
+    // folder, read before the folder goes: a stamped source path is
+    // unlinked only when `sources_to_unlink` can show it still holds
+    // one of those files.
+    let sources = grabbed_torrents::import_sources_for_series(&state.db, series_id)
+        .await
+        .unwrap_or_default();
+    let library = match media_root {
+        Some(root)
+            if !sources.is_empty()
+                && !root.trim().is_empty()
+                && crate::services::media::usable_folder_name(folder_name) =>
+        {
+            super::episodes::library_files(std::path::Path::new(root).join(folder_name)).await
+        }
+        _ => Vec::new(),
+    };
+
     for &(grab_id, ref hash, dc_id) in &hashes {
         if hash.is_empty() {
             continue;
@@ -265,10 +285,14 @@ async fn cleanup_files(
         // SAB stamped-source-path cleanup. Same rationale as
         // `delete_episode_file`: the client's delete is unreliable
         // for SAB jobs whose history `storage` field is the parent
-        // complete dir. Stamped paths are precise and mode-agnostic.
-        let stamped = grabbed_torrents::get_imported_source_paths(&state.db, grab_id).await;
-        if !stamped.is_empty() {
-            super::episodes::remove_stamped_source_paths(&stamped).await;
+        // complete dir. Every stamped path of every grab the series
+        // ever had used to be unlinked here, a torrent's and a long
+        // removed grab's included, whatever the path held by then.
+        if let Some(stamped) = sources.iter().find(|s| s.grab_id == grab_id) {
+            let safe = super::episodes::sources_to_unlink(state, stamped, &library).await;
+            if !safe.is_empty() {
+                super::episodes::remove_stamped_source_paths(&safe).await;
+            }
         }
     }
 

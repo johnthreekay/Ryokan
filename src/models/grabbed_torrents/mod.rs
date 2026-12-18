@@ -1159,6 +1159,77 @@ pub async fn mark_failed_if_pending(
     Ok(result.rows_affected() > 0)
 }
 
+/// Take a grab [`mark_failed_if_pending`] failed off the blocklist again
+/// without making it importable: `removed`. For a Mark failed whose
+/// "add to the blocklist" box was left unticked, once the search for
+/// another release is over.
+pub async fn release_failed_to_removed(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET state = 'removed' WHERE id = ? AND state = 'failed'")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// What a grab's import left behind in its download folder, and what
+/// says whether it is still there: see [`import_sources_for_series`].
+#[derive(Debug, Clone)]
+pub struct ImportSources {
+    pub grab_id: i64,
+    pub hash: String,
+    pub download_client_id: Option<i64>,
+    pub state: String,
+    /// `hardlink` / `copy` / `move`, `partial`, or empty for a row
+    /// imported before the column existed.
+    pub import_mode: String,
+    /// Set once the item left its client (Ryokan removed it, or it was
+    /// seen gone).
+    pub client_removed: bool,
+    /// When the import finished, as Unix seconds.
+    pub imported_at: Option<i64>,
+    /// The paths the import read from (`imported_source_paths`).
+    pub paths: Vec<String>,
+}
+
+/// Every grab of a series that stamped source paths at import, in any
+/// state, with the columns that say whether those paths can still be
+/// the files it imported. The episode delete and the series removal
+/// read it before unlinking anything under a download folder.
+pub async fn import_sources_for_series(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<Vec<ImportSources>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, hash, download_client_id, state, COALESCE(import_mode, '') AS import_mode, \
+                client_removed_at IS NOT NULL AS client_removed, imported_at, \
+                imported_source_paths \
+         FROM grabbed_torrents \
+         WHERE series_id = ? AND COALESCE(imported_source_paths, '') != ''",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| ImportSources {
+            grab_id: row.get("id"),
+            hash: row.get("hash"),
+            download_client_id: row.try_get("download_client_id").unwrap_or(None),
+            state: row.get("state"),
+            import_mode: row.get("import_mode"),
+            client_removed: row.get("client_removed"),
+            imported_at: row
+                .try_get::<Option<String>, _>("imported_at")
+                .ok()
+                .flatten()
+                .and_then(|at| crate::services::datetime::parse_sqlite(&at))
+                .map(|at| at.unix_timestamp()),
+            paths: serde_json::from_str(&row.get::<String, _>("imported_source_paths"))
+                .unwrap_or_default(),
+        })
+        .collect())
+}
+
 /// Flip a previously-imported grab to the `replaced` state and stamp
 /// `replaced_by_grab_id` with the id of the new grab that took its
 /// place. Called by post-processing when a higher-scoring upgrade
