@@ -1939,6 +1939,24 @@ if (!window.__ryokanConfirmBridgeBound) {
     }, true);
 }
 
+// A swapped page's scripts run in the order they are written, as they do
+// on a full load. htmx makes every `<script>` of an answer anew before it
+// swaps it in, and a script a script made runs as soon as it arrives,
+// whatever its `defer` says. In Firefox `series.js` now and then ran
+// before `series_helpers.js`, stopped at the first name it lacked, and
+// the page never asked how its downloads were doing.
+if (!window.__ryokanScriptsInOrder) {
+    window.__ryokanScriptsInOrder = true;
+    document.addEventListener('htmx:before:swap', function (ev) {
+        ((ev.detail && ev.detail.tasks) || []).forEach(function (task) {
+            if (!task.fragment || !task.fragment.querySelectorAll) return;
+            task.fragment.querySelectorAll('script[src]').forEach(function (script) {
+                script.async = false;
+            });
+        });
+    });
+}
+
 // The element an `htmx:after:swap` event swapped. htmx 4 dispatches
 // that event on the request's *source* element (re-pointed at the
 // target when the source was detached by an outerHTML swap of its own

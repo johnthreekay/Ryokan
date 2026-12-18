@@ -107,9 +107,11 @@ Each registration runs `check()` on every `htmx.onLoad` firing, calls `mount()` 
 
 **Per-page `<script>` tags belong in `{% block page_js %}`, not `{% block content %}`.**
 
-Per-page scripts call `window.ryokanRegisterPageInit` / `ryokanProgressToast` / `ryokanToast` defined in `page_lifecycle.js` + `base.js`. With `defer`, scripts execute in DOM-tree order — scripts inside `{% block content %}` run *before* base.html's bottom-of-body scripts, so the per-page script runs before its dependencies are defined → TypeError → silent script abort.
+Per-page scripts call `window.ryokanRegisterPageInit` / `ryokanProgressToast` / `ryokanToast` defined in `page_lifecycle.js` + `base.js`. With `defer`, scripts execute in DOM-tree order, so one inside `{% block content %}` runs *before* base.html's bottom-of-body scripts define what it needs → TypeError → silent script abort.
 
-Boost-nav users don't notice because the helpers stay loaded from a prior page; only direct-URL loads hit the bug. The `{% block page_js %}` placeholder is at end-of-body after `base.js`, so per-page scripts render LAST.
+On a boosted navigation `base.js` keeps the order (`async = false` on each script at `htmx:before:swap`): the scripts htmx makes anew otherwise run as they arrive, `defer` or not.
+
+Only direct-URL loads hit the bug: boosted ones still have the prior page's helpers. `{% block page_js %}` comes after `base.js`.
 
 ## Links inside forms that carry `hx-target`
 
