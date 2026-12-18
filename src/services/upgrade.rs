@@ -823,6 +823,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 },
             )
             .await;
+            // Removed while the sweep ran: nothing could record the grab.
+            if ahead.series_gone() {
+                continue 'series;
+            }
             match client
                 .add_torrent_returning_id(&url, &result.info_hash)
                 .await

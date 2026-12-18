@@ -34,7 +34,7 @@ use super::run_once::{
 /// happens while it answers, so a test can let "something else" write
 /// to the database between the pass reading its grabs and acting on
 /// one, as the misgrab sweep or a second request does in production.
-struct ScriptedClient {
+pub(super) struct ScriptedClient {
     items: Mutex<Vec<DownloadItem>>,
     files: HashMap<String, Vec<DownloadFile>>,
     deleted: Mutex<Vec<String>>,
@@ -50,7 +50,7 @@ struct ScriptedClient {
 }
 
 impl ScriptedClient {
-    fn new(items: Vec<DownloadItem>) -> Self {
+    pub(super) fn new(items: Vec<DownloadItem>) -> Self {
         Self {
             items: Mutex::new(items),
             files: HashMap::new(),
@@ -64,7 +64,7 @@ impl ScriptedClient {
         }
     }
 
-    fn with_files(mut self, hash: &str, names: &[&str]) -> Self {
+    pub(super) fn with_files(mut self, hash: &str, names: &[&str]) -> Self {
         self.files.insert(
             hash.to_string(),
             names.iter().map(|name| done_file(name)).collect(),
@@ -72,7 +72,7 @@ impl ScriptedClient {
         self
     }
 
-    fn deleted(&self) -> Vec<String> {
+    pub(super) fn deleted(&self) -> Vec<String> {
         self.deleted.lock().unwrap().clone()
     }
 
@@ -147,7 +147,7 @@ impl DownloadClient for ScriptedClient {
     }
 }
 
-fn done_file(name: &str) -> DownloadFile {
+pub(super) fn done_file(name: &str) -> DownloadFile {
     DownloadFile {
         name: name.to_string(),
         size: 13,
@@ -156,7 +156,7 @@ fn done_file(name: &str) -> DownloadFile {
     }
 }
 
-fn seeding(hash: &str, save_path: &Path) -> DownloadItem {
+pub(super) fn seeding(hash: &str, save_path: &Path) -> DownloadItem {
     DownloadItem {
         hash: hash.to_string(),
         name: format!("torrent-{hash}"),
@@ -174,7 +174,7 @@ fn seeding(hash: &str, save_path: &Path) -> DownloadItem {
 }
 
 /// The `.mkv` names under `<media root>/Show Title/Season 01`, sorted.
-fn landed(fx: &ImportFixture) -> Vec<String> {
+pub(super) fn landed(fx: &ImportFixture) -> Vec<String> {
     let season_dir = fx.media_root.path().join("Show Title").join("Season 01");
     let mut names: Vec<String> = std::fs::read_dir(season_dir)
         .into_iter()
@@ -189,7 +189,7 @@ fn landed(fx: &ImportFixture) -> Vec<String> {
 
 /// The cached AniList detail the import-time auto-expand retry and the
 /// misgrab verdict read for the fixture's series.
-async fn cache_detail(fx: &ImportFixture, episodes: i32) {
+pub(super) async fn cache_detail(fx: &ImportFixture, episodes: i32) {
     let detail = crate::services::anilist::AnimeDetail {
         is_adult: false,
         id: 1,
@@ -288,7 +288,7 @@ async fn a_pack_judged_a_misgrab_during_its_own_import_is_not_imported() {
 
 /// An imported grab of the fixture's series that an earlier pass left
 /// behind: `episodes` is what its row claims, whatever it really held.
-async fn seed_imported_grab(
+pub(super) async fn seed_imported_grab(
     fx: &ImportFixture,
     hash: &str,
     title: &str,
@@ -318,7 +318,7 @@ async fn seed_imported_grab(
 
 /// Puts a file for `episode` in the fixture's season folder, as an
 /// earlier import would have named it.
-fn write_library_episode(fx: &ImportFixture, episode: i32) -> std::path::PathBuf {
+pub(super) fn write_library_episode(fx: &ImportFixture, episode: i32) -> std::path::PathBuf {
     let season_dir = fx.media_root.path().join("Show Title").join("Season 01");
     std::fs::create_dir_all(&season_dir).unwrap();
     let path = season_dir.join(format!("Show Title - S01E{episode:02}.mkv"));
@@ -329,7 +329,7 @@ fn write_library_episode(fx: &ImportFixture, episode: i32) -> std::path::PathBuf
 /// What each `.mkv` in the season folder holds, in name order.
 /// `write_sources` writes "video content"; `write_library_episode`
 /// writes something else.
-fn library_bodies(fx: &ImportFixture) -> Vec<String> {
+pub(super) fn library_bodies(fx: &ImportFixture) -> Vec<String> {
     let season_dir = fx.media_root.path().join("Show Title").join("Season 01");
     landed(fx)
         .iter()
@@ -337,15 +337,19 @@ fn library_bodies(fx: &ImportFixture) -> Vec<String> {
         .collect()
 }
 
-const OLD_BODY: &str = "the file an earlier import left";
+pub(super) const OLD_BODY: &str = "the file an earlier import left";
 
-async fn grab_state(fx: &ImportFixture, id: i64) -> String {
+pub(super) async fn grab_state(fx: &ImportFixture, id: i64) -> String {
     state_and_reason(&fx.db, id).await.0
 }
 
 /// Runs one pass with a client that lists the fixture's own download
 /// and records what is deleted from it.
-async fn run_recording_deletes(fx: &ImportFixture, hash: &str, files: &[&str]) -> Vec<String> {
+pub(super) async fn run_recording_deletes(
+    fx: &ImportFixture,
+    hash: &str,
+    files: &[&str],
+) -> Vec<String> {
     let client =
         Arc::new(ScriptedClient::new(vec![seeding(hash, &fx.source_dir)]).with_files(hash, files));
     install_pool(
@@ -725,7 +729,7 @@ async fn worse_release_over_a_better_file(hash: &str, automatic: bool) -> (Impor
     (fx, old)
 }
 
-async fn tag_of_episode_1(fx: &ImportFixture) -> (String, String, String) {
+pub(super) async fn tag_of_episode_1(fx: &ImportFixture) -> (String, String, String) {
     sqlx::query_as(
         "SELECT state, quality_tag, release_title FROM episode_quality_tags \
          WHERE series_id = ? AND episode_number = 1",

@@ -825,6 +825,9 @@ async fn run_auto_search_targets_with_upgrades(
                 // The episodes this grab was recorded for (filled
                 // below once the grab row is written).
                 let mut queued_episodes: Vec<i32> = Vec::new();
+                // Set when the client took the release and no grab
+                // stands behind it for this series (below).
+                let mut unrecorded = false;
                 // The row first, then the client (`AheadGrab`): a
                 // process that dies between the two leaves a grab that
                 // is found again, not a download nobody knows about.
@@ -845,6 +848,38 @@ async fn run_auto_search_targets_with_upgrades(
                     }
                     None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
                 };
+                // The check at the top of the loop (#102) runs before
+                // this target's search, which takes seconds. A series
+                // removed in that time has nothing to record the grab
+                // against, and the release, once sent, sat in the
+                // client with no row.
+                if ahead.series_gone() {
+                    logger::info(
+                        &state.db,
+                        LogCategory::AutoSearch,
+                        &format!(
+                            "Auto search canceled for {}: series removed from library",
+                            title
+                        ),
+                        &format!("'{}' was not sent to the download client", result.title),
+                    )
+                    .await;
+                    progress::emit(
+                        "done",
+                        "warn",
+                        "Auto-search canceled",
+                        Some("Series was removed from the library".to_string()),
+                        true,
+                    )
+                    .await;
+                    return Ok(auto_search::AutoSearchReport {
+                        notes: notes.clone(),
+                        grabbed,
+                        skipped,
+                        quality_profile: cfg.quality_profile,
+                        cancelled: true,
+                    });
+                }
                 let selective_outcome: Result<(Option<Vec<usize>>, String), String> =
                     if wants_selective {
                         let detail_clone = detail.clone();
@@ -1019,7 +1054,22 @@ async fn run_auto_search_targets_with_upgrades(
                                 )
                                 .await;
                             }
-                            for ep_num in &ep_nums {
+                            // Tag rows only with a grab behind them:
+                            // this one's own row, or the pending grab
+                            // of this series the release already is. A
+                            // release downloading for another series
+                            // marked these episodes grabbed for good.
+                            let recorded = grab_id.is_some()
+                                || crate::models::grabbed_torrents::join_pending_grab(
+                                    &state.db,
+                                    &effective_hash,
+                                    sid,
+                                    &ep_nums,
+                                )
+                                .await
+                                .is_some();
+                            unrecorded = !recorded;
+                            for ep_num in ep_nums.iter().filter(|_| recorded) {
                                 let _ = episode_tags::record_grab_with_match(
                                     &state.db,
                                     sid,
@@ -1110,6 +1160,12 @@ async fn run_auto_search_targets_with_upgrades(
                 }
                 let queued_batch = result.is_batch;
                 queued_releases.insert(release_key);
+                if unrecorded {
+                    skipped.push(format!(
+                        "{label}: the release found is already downloading for another series"
+                    ));
+                    continue;
+                }
                 grabbed.push(auto_search::AutoSearchHit {
                     target_label: label.clone(),
                     release_title: result.title,

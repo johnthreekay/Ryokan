@@ -3294,6 +3294,18 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // Set when a pack's grab is handed to a sibling series because the
+    // series it was grabbed for is leaving
+    // (`grabbed_torrents::hand_shared_grabs_to_siblings`): only the
+    // files a route names are imported from then on. The rest were the
+    // departed series', and without this they fell back to the grab's
+    // own series, which is the sibling now.
+    sqlx::query(
+        "ALTER TABLE grabbed_torrents ADD COLUMN routed_files_only INTEGER NOT NULL DEFAULT 0",
+    )
+    .execute(db)
+    .await
+    .ok();
     // Before the switch, RSS refused every group off a non-empty
     // Preferred Group list. Turn the switch on once for an install that
     // has a list, so RSS goes on filtering; the other automatic paths

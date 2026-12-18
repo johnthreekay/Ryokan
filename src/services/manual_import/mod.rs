@@ -412,7 +412,16 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
         false,
     )
     .await;
-    match_groups(&mut groups).await;
+    // The scanning page's Cancel discards the session. Nothing told
+    // this job, so every remaining series was still searched (minutes
+    // of the shared AniList budget on a big folder), and the scan then
+    // ended in "Scan failed: preview session vanished".
+    let discarded = || !session::exists(&state.import_sessions, id);
+    match_groups(&mut groups, &discarded).await;
+    if discarded() {
+        scan_canceled(state, &session.root).await;
+        return Ok(());
+    }
     resolve_existing_all(&state.db, &mut groups).await;
 
     let cross_fs = if cfg.media_root.trim().is_empty() {
@@ -425,15 +434,18 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
     let group_count = groups.len();
     let file_count = stats.files;
     let unmatched_count = unmatched.len();
-    session::update(&state.import_sessions, id, |s| {
+    let stored = session::update(&state.import_sessions, id, |s| {
         s.walked_root = walked_root;
         s.stats = stats;
         s.cross_fs = cross_fs;
         s.groups = groups;
         s.unmatched_files = unmatched;
         s.status = SessionStatus::Ready;
-    })
-    .ok_or_else(|| "preview session vanished".to_string())?;
+    });
+    if stored.is_none() {
+        scan_canceled(state, &session.root).await;
+        return Ok(());
+    }
 
     logger::info(
         &state.db,
@@ -462,6 +474,19 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
     )
     .await;
     Ok(())
+}
+
+/// A scan whose session was discarded while it ran: a cancel, not a
+/// failure. A running session is never evicted (`session::evict`), so
+/// one that is gone was discarded by the user.
+async fn scan_canceled(state: &AppState, root: &Path) {
+    logger::info(
+        &state.db,
+        LogCategory::Library,
+        "Manual import scan canceled",
+        &format!("root={}", root.display()),
+    )
+    .await;
 }
 
 fn candidate_from_raw(f: walk::RawFile) -> CandidateFile {
@@ -545,9 +570,13 @@ pub fn group_files(files: Vec<CandidateFile>) -> (Vec<SeriesGroup>, Vec<Candidat
                 .map(|(y, _)| y);
             // Majority parsed season, season 1 included, for the TMDB
             // mapping; `season` above is the AniList-facing one that
-            // folds season 1 into "none".
+            // folds season 1 into "none". Season 0 is the specials',
+            // which share the group with the episodes and never stand
+            // for them: one `S00E01` in a folder whose episodes name no
+            // season made the folder's season 0, and every episode was
+            // sent through TMDB's Specials numbering into other series.
             let mut seasons: HashMap<i32, usize> = HashMap::new();
-            for sn in g.files.iter().filter_map(|f| f.season) {
+            for sn in g.files.iter().filter_map(|f| f.season).filter(|sn| *sn > 0) {
                 *seasons.entry(sn).or_default() += 1;
             }
             g.tmdb_season = seasons
@@ -639,11 +668,17 @@ pub async fn search_and_rank(group: &mut SeriesGroup, with_fallbacks: bool) {
 /// value (a closure returning an `async` block over `&mut` trips a
 /// higher-ranked lifetime error under `buffer_unordered`) and are
 /// put back in their original order afterwards.
-pub async fn match_groups(groups: &mut Vec<SeriesGroup>) {
+///
+/// `canceled` is asked before each group's search; once it says yes
+/// the groups not yet started come back as they were, unsearched.
+pub async fn match_groups(groups: &mut Vec<SeriesGroup>, canceled: &(dyn Fn() -> bool + Sync)) {
     let total = groups.len();
     let owned = std::mem::take(groups);
     let mut results = stream::iter(owned.into_iter().enumerate())
         .map(|(i, mut g)| async move {
+            if canceled() {
+                return (i, vec![g]);
+            }
             search_and_rank(&mut g, true).await;
             reread_with_pick(&mut g);
             // The TMDB mapping may split a season across AniList
@@ -1078,6 +1113,84 @@ mod tests {
         }
         assert_eq!(ImportMode::parse("HardLink"), Some(ImportMode::Hardlink));
         assert_eq!(ImportMode::parse("symlink"), None);
+    }
+
+    #[tokio::test]
+    async fn a_canceled_scan_searches_no_further_series() {
+        // No provider is asked for a group once the scan is canceled:
+        // each comes back exactly as it went in.
+        let files = vec![
+            cf("A/A - 01.mkv", Some("A"), None, Some(1), None),
+            cf("B/B - 01.mkv", Some("B"), None, Some(1), None),
+        ];
+        let (mut groups, _) = group_files(files);
+        match_groups(&mut groups, &|| true).await;
+        assert_eq!(groups.len(), 2);
+        for g in &groups {
+            assert!(g.candidates.is_empty());
+            assert_eq!(g.pick, None);
+            assert_eq!(g.search_error, None);
+        }
+    }
+
+    #[test]
+    fn a_specials_file_does_not_decide_the_folders_season() {
+        // A fansub folder with no season in its names plus one
+        // `S00E01` under `Specials/`. The special was the only file
+        // carrying a season, so the folder's season was 0 and every
+        // episode was sent through TMDB's Specials numbering: episode 1
+        // landed in the movie's series, episode 3 in an OVA's.
+        let mut special = cf(
+            "Cowboy Bebop/Specials/[Judas] Cowboy Bebop - S00E01 - Session XX.mkv",
+            Some("Cowboy Bebop"),
+            Some(0),
+            Some(1),
+            None,
+        );
+        special.special = true;
+        let files = vec![
+            cf(
+                "Cowboy Bebop/[Judas] Cowboy Bebop - 01.mkv",
+                Some("Cowboy Bebop"),
+                None,
+                Some(1),
+                None,
+            ),
+            cf(
+                "Cowboy Bebop/[Judas] Cowboy Bebop - 02.mkv",
+                Some("Cowboy Bebop"),
+                None,
+                Some(2),
+                None,
+            ),
+            special,
+        ];
+        let (groups, _) = group_files(files);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].tmdb_season, None);
+
+        // Beside files of a real season the season is that one.
+        let mut special = cf(
+            "Show/Specials/Show - S00E13.mkv",
+            Some("Show"),
+            Some(0),
+            Some(13),
+            None,
+        );
+        special.special = true;
+        let files = vec![
+            special.clone(),
+            special,
+            cf(
+                "Show/Season 1/Show - S01E01.mkv",
+                Some("Show"),
+                Some(1),
+                Some(1),
+                None,
+            ),
+        ];
+        let (groups, _) = group_files(files);
+        assert_eq!(groups[0].tmdb_season, Some(1));
     }
 
     #[test]

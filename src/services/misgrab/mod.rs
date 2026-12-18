@@ -94,6 +94,27 @@ pub fn aliases_from_detail(detail: &AnimeDetail, filenames: &[String]) -> AliasS
     }
 }
 
+/// Aliases from a provider detail with what only the series' row knows
+/// folded in: its alternate titles (the names the groups use when the
+/// provider's do not match) and its numbering offset, which the
+/// franchise is loaded with. Every verdict is reached with these; the
+/// auto-expand one read the bare detail, and a pack named by an
+/// alternate title was a misgrab there and verified everywhere else.
+pub async fn aliases_for_detail(
+    db: &SqlitePool,
+    row: Option<&series::Series>,
+    detail: AnimeDetail,
+    filenames: &[String],
+) -> AliasSet {
+    let alt = row.map(|r| r.alternate_titles.clone()).unwrap_or_default();
+    let detail = auto_search::with_alternate_titles(detail, &alt);
+    let offset = row.map_or(0, |r| r.cumulative_prior_episodes);
+    let alternates = row.map(|r| r.alternate_title_list()).unwrap_or_default();
+    let franchise =
+        crate::services::identify::load_franchise(db, &detail, offset, &alternates).await;
+    aliases_from_detail(&detail, filenames).with_franchise(franchise)
+}
+
 /// Aliases for a grab the sweep or the import path holds: the cached
 /// metadata when there is one, else the series row's own titles (no
 /// siblings, no season). `None` when the series row is gone.
@@ -103,20 +124,8 @@ pub async fn aliases_for_grab(
     filenames: &[String],
 ) -> Option<AliasSet> {
     let row = series::get_by_id(db, grab.series_id).await.ok().flatten();
-    let alt = row
-        .as_ref()
-        .map(|r| r.alternate_titles.clone())
-        .unwrap_or_default();
     if let Ok(Some(cached)) = metadata_cache::get_by_series_id(db, grab.series_id).await {
-        let detail = auto_search::with_alternate_titles(cached.detail, &alt);
-        let offset = row.as_ref().map_or(0, |r| r.cumulative_prior_episodes);
-        let alternates = row
-            .as_ref()
-            .map(|r| r.alternate_title_list())
-            .unwrap_or_default();
-        let franchise =
-            crate::services::identify::load_franchise(db, &detail, offset, &alternates).await;
-        return Some(aliases_from_detail(&detail, filenames).with_franchise(franchise));
+        return Some(aliases_for_detail(db, row.as_ref(), cached.detail, filenames).await);
     }
     let row = row?;
     let mut own = vec![
@@ -145,7 +154,7 @@ pub async fn assess_and_stamp(
     filenames: &[String],
     aliases: &AliasSet,
 ) -> Verdict {
-    if grabbed_torrents::is_whitelisted_hash(db, &grab.hash).await {
+    if grabbed_torrents::is_whitelisted_hash(db, &grab.hash, grab.series_id).await {
         let verdict = Verdict::Verified {
             matched_file: String::new(),
             matched_alias: "whitelisted by the user".to_string(),
@@ -285,6 +294,41 @@ fn older_than(grab: &GrabbedTorrent, age: Duration) -> bool {
     grab_age_secs(grab).is_some_and(|s| s >= age.as_secs() as i64)
 }
 
+/// The sweep's reasons for giving up on a grab it never saw a file
+/// list for. Stored as `unverifiable` like any verdict, so the sweep
+/// stops asking, but not a judgment of the files:
+/// [`reopen_verdict_given_without_files`] takes one back.
+const NO_CLIENT: &str = "no download client for this grab";
+const NO_METADATA: &str = "no metadata within the grace period";
+const CLIENT_ERROR: &str = "download client error";
+
+/// A grab the sweep gave up on before it could read a file list (a
+/// magnet whose metadata was slow, a client that was down) has a
+/// stored verdict nobody reached by looking at its files. The import
+/// judges only a grab with no verdict, so such a grab was imported
+/// unjudged; these are the old, poorly seeded releases most likely to
+/// be wrong. Called by the import once the file list is in hand: the
+/// give-up is taken back, and the import's own judging stamps the
+/// verdict the files earn. Returns whether a verdict was taken back.
+pub async fn reopen_verdict_given_without_files(db: &SqlitePool, grab_id: i64) -> bool {
+    if grabbed_torrents::get_verification(db, grab_id)
+        .await
+        .as_deref()
+        != Some("unverifiable")
+    {
+        return false;
+    }
+    let reason = grabbed_torrents::get_verification_detail(db, grab_id)
+        .await
+        .reason;
+    if ![NO_CLIENT, NO_METADATA, CLIENT_ERROR].contains(&reason.as_str()) {
+        return false;
+    }
+    grabbed_torrents::reopen_unverifiable(db, grab_id)
+        .await
+        .unwrap_or(false)
+}
+
 async fn stamp_unverifiable(
     db: &SqlitePool,
     grab: &GrabbedTorrent,
@@ -305,9 +349,7 @@ pub async fn verify_pending_grab(state: &AppState, grab: &GrabbedTorrent) -> Opt
         .await
     else {
         if older_than(grab, METADATA_GRACE) {
-            return Some(
-                stamp_unverifiable(&state.db, grab, "no download client for this grab").await,
-            );
+            return Some(stamp_unverifiable(&state.db, grab, NO_CLIENT).await);
         }
         return None;
     };
@@ -318,10 +360,7 @@ pub async fn verify_pending_grab(state: &AppState, grab: &GrabbedTorrent) -> Opt
     match client.get_files(&grab.hash).await {
         Ok(files) if files.is_empty() => {
             if older_than(grab, METADATA_GRACE) {
-                Some(
-                    stamp_unverifiable(&state.db, grab, "no metadata within the grace period")
-                        .await,
-                )
+                Some(stamp_unverifiable(&state.db, grab, NO_METADATA).await)
             } else {
                 None
             }
@@ -342,7 +381,7 @@ pub async fn verify_pending_grab(state: &AppState, grab: &GrabbedTorrent) -> Opt
                     &e,
                 )
                 .await;
-                Some(stamp_unverifiable(&state.db, grab, "download client error").await)
+                Some(stamp_unverifiable(&state.db, grab, CLIENT_ERROR).await)
             } else {
                 None
             }

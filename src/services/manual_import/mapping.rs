@@ -94,8 +94,14 @@ pub async fn apply_season_mapping(group: SeriesGroup) -> Vec<SeriesGroup> {
     let mut mapped: BTreeMap<usize, Vec<CandidateFile>> = BTreeMap::new();
     let mut unmapped: Vec<CandidateFile> = Vec::new();
     for f in &group.files {
+        // Only a file of the group's own season is numbered in it. A
+        // special, or a file naming another season, shares the group
+        // (season 0, 1 and none are one key) and not the numbering: a
+        // special's `13` is no episode 13 of the season.
+        let of_this_season = !f.special && f.season.is_none_or(|s| s == season);
         match f
             .episode
+            .filter(|_| of_this_season)
             .and_then(|e| anibridge::map_tmdb_episode(&spans, e).map(|m| (e, m)))
         {
             Some((e, (al, al_ep))) => {
@@ -300,6 +306,52 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .starts_with("Outside the TMDB mapping")
+        );
+        clear_cache_for_tests().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_of_another_season_is_not_mapped_through_the_groups() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        // TMDB s2: 1-12 are AniList 55, 13-24 are AniList 56. A special
+        // numbered 13 beside the season's files is no episode 13 of the
+        // season: it used to be renumbered into the second entry.
+        seed_tmdb_episode_spans_for_tests(&[(9, 2, 1, 12, 55, 1), (9, 2, 13, 24, 56, 1)]).await;
+        let mut special = file(Some(13));
+        special.season = Some(0);
+        special.special = true;
+        let mut other_season = file(Some(14));
+        other_season.season = Some(3);
+        let g = group(
+            vec![file(Some(3)), special, other_season],
+            vec![entry(55, "Show"), entry(56, "Show Part 2")],
+        );
+        let out = apply_season_mapping(g).await;
+        assert_eq!(
+            out.len(),
+            2,
+            "{:?}",
+            out.iter().map(|g| &g.mapping_note).collect::<Vec<_>>()
+        );
+        assert_eq!(out[0].picked().map(|e| e.id), Some(55));
+        assert_eq!(out[0].files.len(), 1);
+        assert_eq!(out[0].files[0].episode, Some(3));
+        let kept = &out[1];
+        assert!(
+            kept.mapping_note
+                .as_deref()
+                .unwrap()
+                .starts_with("Outside the TMDB mapping")
+        );
+        assert_eq!(kept.picked().map(|e| e.id), Some(55), "the search's pick");
+        let numbers: Vec<_> = kept
+            .files
+            .iter()
+            .map(|f| (f.season, f.episode, f.source_episode))
+            .collect();
+        assert_eq!(
+            numbers,
+            vec![(Some(0), Some(13), None), (Some(3), Some(14), None)]
         );
         clear_cache_for_tests().await;
     }

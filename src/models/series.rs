@@ -680,6 +680,26 @@ pub async fn set_tvdb_ids_if_unset(
 
 /// Remove a series by its database ID.
 pub async fn remove(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    remove_listing_live_grabs(db, id).await.map(|_| ())
+}
+
+/// [`remove`], answering with the live grabs (`pending` / `imported`)
+/// that went with the row, so a removal that also deletes downloads
+/// can take out of the client the ones recorded after it listed them.
+///
+/// Two things happen first. No grab for the series is left between its
+/// row and its client's answer (`grabbed_torrents::close_series_gate`;
+/// a grab that starts later finds the series gone and is not sent). And
+/// a pack that also feeds a sibling series is handed to the sibling
+/// (`grabbed_torrents::hand_shared_grabs_to_siblings`), since the
+/// cascade below would take the sibling's routes with the grab's row.
+pub async fn remove_listing_live_grabs(
+    db: &SqlitePool,
+    id: i64,
+) -> Result<Vec<crate::models::grabbed_torrents::DepartedGrab>, sqlx::Error> {
+    let _closed = crate::models::grabbed_torrents::close_series_gate(id).await;
+    crate::models::grabbed_torrents::hand_shared_grabs_to_siblings(db, id).await?;
+
     sqlx::query("DELETE FROM series_metadata_cache WHERE series_id = ?")
         .bind(id)
         .execute(db)
@@ -720,11 +740,17 @@ pub async fn remove(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
         .await
         .ok();
 
+    // The live grabs and the row in one transaction, so every grab the
+    // cascade takes is one the caller hears about.
+    let mut tx = db.begin().await?;
+    let departed = crate::models::grabbed_torrents::take_live_for_series(&mut tx, id).await?;
     sqlx::query("DELETE FROM series WHERE id = ?")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    tx.commit().await?;
+    crate::models::grabbed_torrents::forget_series_gate(id);
+    Ok(departed)
 }
 
 /// The title of another series stored with the same folder name as row

@@ -253,6 +253,18 @@ pub async fn get_by_hash(db: &SqlitePool, info_hash: &str) -> Result<Option<Pend
     .map_err(|e| format!("failed to read pending grab by hash: {}", e))
 }
 
+/// Every preview open for a series, error rows included: what a
+/// removal of the series has to close.
+pub async fn list_for_series(db: &SqlitePool, series_id: i64) -> Result<Vec<PendingGrab>, String> {
+    sqlx::query_as::<_, PendingGrab>(sqlx::AssertSqlSafe(format!(
+        "SELECT {SELECT_COLUMNS} FROM pending_grabs WHERE series_id = ?"
+    )))
+    .bind(series_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| format!("failed to list a series' pending grabs: {}", e))
+}
+
 /// Update only the `file_list_json` column — called once by the
 /// handler-side metadata-fetch task as soon as `wait_for_metadata`
 /// returns. A separate setter (rather than overloading

@@ -515,6 +515,10 @@ pub async fn webhook_autobrr(
         },
     )
     .await;
+    // Removed since the push was matched: nothing could record the grab.
+    if ahead.series_gone() {
+        return skipped("series is no longer in the library");
+    }
     let (add_outcome, canonical_id) = match client
         .add_torrent_returning_id(&download_url, &info_hash_lc)
         .await

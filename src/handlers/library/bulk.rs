@@ -630,7 +630,7 @@ async fn delete_one_series(
             // than the bare sqlx error and should land in the failure
             // modal regardless.
             let reason = report.partial_failure_reason();
-            if let Err(e) = series::remove(&state.db, series_id).await {
+            if let Err(e) = super::cleanup::remove_series_row(state, series_id, true).await {
                 return Err(DeleteFailure::kept(format!(
                     "{reason}; db remove after partial cleanup: {e}"
                 )));
@@ -644,7 +644,7 @@ async fn delete_one_series(
 
     // DB cascade. `series::remove` is the canonical path; it does
     // the rss_seen NULL-out + every other FK-cascading delete.
-    series::remove(&state.db, series_id)
+    super::cleanup::remove_series_row(state, series_id, delete_files)
         .await
         .map_err(|e| DeleteFailure::kept(format!("db remove: {e}")))
 }

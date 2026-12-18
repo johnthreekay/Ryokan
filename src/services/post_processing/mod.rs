@@ -24,7 +24,7 @@ use artwork_copy::{copy_series_and_season_poster, copy_series_banner_and_backdro
 pub use client_cleanup::{
     remove_stamped_source_paths, sweep_finished_seeds, sweep_finished_seeds_now,
 };
-pub(crate) use state::{claimed_ep_offset, fallback_ep_offset};
+pub(crate) use state::{ReleaseNames, claimed_ep_offset, fallback_ep_offset};
 pub use state::{grab_is_stale, scan_library_for_unclassified, scan_series_for_unclassified};
 
 /// `grabbed_torrents.failure_reason` written by the #205 stall timer, so
@@ -233,6 +233,63 @@ pub(crate) struct BatchPlan {
     /// series. They compete for no slot and land in the Specials
     /// folder, so `01` and `OVA 01` in one pack never collide.
     pub(crate) specials: HashSet<usize>,
+    /// File index → why the file is no episode of its target series
+    /// although its name reads as one (another season's tag, a run
+    /// past the series' last episode). The loop skips these with a
+    /// warning and never reads them again on its own.
+    pub(crate) skipped: HashMap<usize, &'static str>,
+}
+
+/// What the preflight knows about a target series besides its
+/// numbering and its names.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PackSeries {
+    /// The series' final episode count (`series.episodes`), 0 when the
+    /// provider gives none. Not the aired bound: a count that can be
+    /// behind is no ceiling.
+    pub(crate) episode_count: i32,
+    /// [`first_season_only`].
+    pub(crate) first_season_only: bool,
+}
+
+/// How many files past a series' last episode a pack may hold before
+/// they read as another entry's run. A disc release splits an episode
+/// in two, or numbers a bundled OVA on (`13` after twelve); a
+/// following season is a dozen.
+const OVERFLOW_ALLOWANCE: usize = 3;
+
+const SKIP_OTHER_SEASON: &str = "its name gives a later season, and this series is a first season";
+const SKIP_PAST_THE_END: &str =
+    "it is one of a run numbered past the series' last episode, another entry's";
+
+/// Whether the series can only be a first season: nothing comes before
+/// it (an offset that was worked out and is 0), none of its names
+/// carries a season, and no TVDB season other than the first is on
+/// record for it. A file tagged for a later season (`S02E01`) is then
+/// another season's, not this series' episode 1: a season 2 pack
+/// grabbed for the first season used to be filed over the first
+/// season's episodes. Anything less sure is not "first season only",
+/// and its tags count within their season as they always did (a sequel
+/// whose earlier entries are not TV, a row not refreshed yet).
+async fn first_season_only(db: &sqlx::SqlitePool, row: &series::Series) -> bool {
+    if row.cumulative_prior_episodes > 0 || row.cumulative_offset_season.is_some() {
+        return false;
+    }
+    if !matches!(
+        series::absolute_offset_if_known(db, row.id).await,
+        Ok(Some(0))
+    ) {
+        return false;
+    }
+    let alternates = row.alternate_title_list();
+    let names_a_season = [&row.title, &row.title_romaji, &row.title_english]
+        .into_iter()
+        .chain(alternates.iter())
+        .any(|name| crate::services::release_title::season_marker(name).is_some_and(|s| s > 1));
+    if names_a_season {
+        return false;
+    }
+    !matches!(series::tvdb_ids(db, row.id).await, Ok(Some((_, season))) if season > 1)
 }
 
 /// Validate every wanted video in a batch before the import loop performs
@@ -272,16 +329,18 @@ pub(crate) fn validate_batch_episode_map<N: Into<Numbering> + Copy>(
     files: &[(usize, i64, Option<i32>, N, String)],
     tv_series: &HashSet<i64>,
 ) -> Result<BatchPlan, String> {
-    validate_batch_episode_map_with_anchors(files, tv_series, &HashMap::new())
+    validate_batch_episode_map_with_anchors(files, tv_series, &HashMap::new(), &HashMap::new())
 }
 
 /// [`validate_batch_episode_map`] reading each file with its target
 /// series' names (`anchors`), so a number the name holds is never a
-/// file's episode (`Mob Psycho 100 (BD).mkv`).
+/// file's episode (`Mob Psycho 100 (BD).mkv`), and with what else is
+/// known of each series (`facts`; none for a series not listed).
 pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>(
     files: &[(usize, i64, Option<i32>, N, String)],
     tv_series: &HashSet<i64>,
     anchors: &HashMap<i64, crate::services::release_title::SeriesAnchors>,
+    facts: &HashMap<i64, PackSeries>,
 ) -> Result<BatchPlan, String> {
     struct Entry<'a> {
         file_idx: usize,
@@ -291,8 +350,21 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         resolved: ResolvedEpisode,
         name: &'a str,
     }
-    let mut entries: Vec<Entry<'_>> = Vec::new();
+    /// A file whose name reads as an episode, before its number is
+    /// resolved: the pack is read as a whole first.
+    struct Named<'a> {
+        file_idx: usize,
+        series_id: i64,
+        route_offset: Option<i32>,
+        numbering: Numbering,
+        span: media::EpisodeSpan,
+        name: &'a str,
+        lower: String,
+    }
+    let mut named: Vec<Named<'_>> = Vec::new();
     let mut specials: HashSet<usize> = HashSet::new();
+    let mut skipped: HashMap<usize, &'static str> = HashMap::new();
+    let no_anchors = crate::services::release_title::SeriesAnchors::default();
 
     for (file_idx, series_id, route_offset, numbering, name) in files {
         let filename = Path::new(name)
@@ -308,11 +380,15 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         // A special of a TV series takes no slot: the name says so
         // (`OVA 01`, a bare `- OVA` with no number at all), or the
         // pack keeps it in a `Specials/` subfolder whatever it is
-        // called there.
+        // called there, unless the name says it is an extra. Discs keep
+        // creditless openings and endings in `Specials/` too, and each
+        // was filed as a special: `NCOP`, `NCED` and the real `OVA`
+        // all came out `S00E01`, and the OVA found its slot taken.
         if tv_series.contains(series_id)
-            && (in_specials_folder
-                || parsed.is_some_and(|s| s.special)
-                || (parsed.is_none() && media::has_special_marker(&lower)))
+            && (parsed.is_some_and(|s| s.special)
+                || (parsed.is_none() && media::has_special_marker(&lower))
+                || (in_specials_folder
+                    && !name_is_an_extra(name, anchors.get(series_id).unwrap_or(&no_anchors))))
         {
             specials.insert(*file_idx);
             continue;
@@ -325,20 +401,105 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         let Some(span) = parsed else {
             continue;
         };
-        let Ok(resolved) = resolve_episode(span, *route_offset, (*numbering).into(), &[], 0) else {
+        // A later season's tag for a series that can only be a first
+        // season ([`first_season_only`]): another season's episode, not
+        // this series' (`S02E01` is no episode 1 here).
+        if span.season.is_some_and(|season| season > 1)
+            && facts.get(series_id).is_some_and(|f| f.first_season_only)
+        {
+            skipped.insert(*file_idx, SKIP_OTHER_SEASON);
+            continue;
+        }
+        named.push(Named {
+            file_idx: *file_idx,
+            series_id: *series_id,
+            route_offset: *route_offset,
+            numbering: (*numbering).into(),
+            span,
+            name: filename,
+            lower,
+        });
+    }
+
+    // A series whose bare numbers read either way (#30), and a pack
+    // that settles it. Read one file at a time, a number past the
+    // offset is absolute, so a sequel longer than everything before it
+    // lost its own pack: Mob Psycho 100 II's `01` to `13` after a
+    // twelve-episode first season had `13` at episode 1 beside `01`,
+    // and the whole pack failed. A pack holding a number at or below
+    // the offset is not numbered on from the earlier entries, and when
+    // every number in it is an episode the series has, the numbers are
+    // the series' own. Without the count nothing says so (both seasons
+    // numbered through look the same from below), and the per-file
+    // reading stands.
+    let reads_either = |n: &Named<'_>| {
+        n.route_offset.is_none()
+            && n.span.season.is_none()
+            && n.numbering.reading == crate::services::numbering::Reading::Either
+            && n.numbering.offset > 0
+            && n.span.first > 0
+    };
+    let mut own_numbered: HashSet<i64> = HashSet::new();
+    for n in named.iter().filter(|n| reads_either(n)) {
+        let count = facts.get(&n.series_id).map_or(0, |f| f.episode_count);
+        let of_series = || {
+            named
+                .iter()
+                .filter(|m| m.series_id == n.series_id && reads_either(m))
+        };
+        if count > 0
+            && of_series().any(|m| m.span.first <= m.numbering.offset)
+            && of_series().all(|m| m.span.last <= count)
+        {
+            own_numbered.insert(n.series_id);
+        }
+    }
+
+    let mut entries: Vec<Entry<'_>> = Vec::new();
+    for n in &named {
+        let route_offset = if own_numbered.contains(&n.series_id) && reads_either(n) {
+            Some(0)
+        } else {
+            n.route_offset
+        };
+        let Ok(resolved) = resolve_episode(n.span, route_offset, n.numbering, &[], 0) else {
             continue;
         };
         // No version token reads as v1 so `E05` + `E05v2` compare 1 vs 2.
-        let version = media::parse_release_version(&lower).unwrap_or(1);
+        let version = media::parse_release_version(&n.lower).unwrap_or(1);
         entries.push(Entry {
-            file_idx: *file_idx,
-            series_id: *series_id,
+            file_idx: n.file_idx,
+            series_id: n.series_id,
             version,
             single: !resolved.is_multi(),
             resolved,
-            name: filename,
+            name: n.name,
         });
     }
+
+    // More than a few files past the series' last episode are another
+    // entry's run (the season after it, numbered on), not this series'
+    // episodes: a II + III pack filed all of III under II as episodes
+    // 14 to 25. They are left where they are.
+    let past_the_end = |e: &Entry<'_>| {
+        facts
+            .get(&e.series_id)
+            .is_some_and(|f| f.episode_count > 0 && e.resolved.episode > f.episode_count)
+    };
+    let mut overflow: HashMap<i64, usize> = HashMap::new();
+    for e in entries.iter().filter(|e| past_the_end(e)) {
+        *overflow.entry(e.series_id).or_default() += 1;
+    }
+    entries.retain(|e| {
+        let another_entrys = past_the_end(e)
+            && overflow
+                .get(&e.series_id)
+                .is_some_and(|n| *n > OVERFLOW_ALLOWANCE);
+        if another_entrys {
+            skipped.insert(e.file_idx, SKIP_PAST_THE_END);
+        }
+        !another_entrys
+    });
 
     // Strongest claim first: highest version, then a single-episode file
     // over a multi-episode one, then file order so the error below names
@@ -354,6 +515,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
     });
     let mut plan = BatchPlan {
         specials,
+        skipped,
         ..BatchPlan::default()
     };
     let mut taken: HashMap<(i64, i32), usize> = HashMap::new();
@@ -384,6 +546,36 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
     }
 
     Ok(plan)
+}
+
+/// Whether a download's file is a sample: it sits in a `Sample` folder,
+/// or its name says so the way the picker reads it (the word at either
+/// end, or after the episode number: `handlers::grab::file_extra_tags`).
+fn is_sample_file(path: &str) -> bool {
+    let in_sample_folder = Path::new(path).parent().is_some_and(|parent| {
+        parent.components().any(|part| {
+            part.as_os_str().to_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("sample") || s.eq_ignore_ascii_case("samples")
+            })
+        })
+    });
+    in_sample_folder
+        || crate::handlers::grab::file_extra_tags(
+            path,
+            &crate::services::release_title::SeriesAnchors::default(),
+        )
+        .contains(&"sample")
+}
+
+/// Whether a download's file is an extra by its own name: an opening
+/// or ending, creditless or not, a preview, a trailer, a menu. The
+/// picker's reading (`handlers::grab::file_extra_tags`), so a file it
+/// leaves unticked as an extra is one the import does not file as a
+/// special either.
+fn name_is_an_extra(path: &str, anchors: &crate::services::release_title::SeriesAnchors) -> bool {
+    crate::handlers::grab::file_extra_tags(path, anchors)
+        .iter()
+        .any(|tag| matches!(*tag, "credits" | "promo"))
 }
 
 pub(crate) fn requires_episode_map_preflight(is_batch: bool, video_file_count: usize) -> bool {
@@ -943,23 +1135,6 @@ fn files_same_content(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// True when the grab's own release wrote the `grabbed` tag row for
-/// `ep`: the row to clear when the grab's file landed as a special.
-async fn grab_wrote_grabbed_tag(
-    state: &AppState,
-    grab: &grabbed_torrents::GrabbedTorrent,
-    ep: i32,
-) -> bool {
-    episode_tags::get_for_series(&state.db, grab.series_id)
-        .await
-        .ok()
-        .and_then(|tags| {
-            tags.get(&ep)
-                .map(|t| t.state == "grabbed" && t.release_title == grab.torrent_name)
-        })
-        .unwrap_or(false)
-}
-
 /// Place a special of a TV series (`OVA 01`, `SP1`) in the Specials
 /// folder as `S00Exx`. No tag row, no history row, no notification:
 /// the file is not an episode of the series. Two specials of one pass
@@ -1421,6 +1596,9 @@ struct SeriesImportCtx {
     /// each episode is written at most once, so later files can't
     /// depend on earlier files' writes landing in this map.
     existing_tags: HashMap<i32, episode_tags::EpisodeQualityTag>,
+    /// [`first_season_only`]: a file tagged for a later season is not
+    /// this series' episode.
+    first_season_only: bool,
 }
 
 impl SeriesImportCtx {
@@ -1442,6 +1620,17 @@ impl SeriesImportCtx {
             .or_else(|| self.ep_meta.keys().copied().filter_map(plausible).max())
             .unwrap_or(0)
     }
+}
+
+/// Whether the configured media root is a folder Ryokan can see right
+/// now. An import creates a series' folders below it and never the
+/// root itself: a root that is missing is a share that is not mounted,
+/// and one made in its place is on the wrong disk.
+async fn media_root_is_there(media_root: &str) -> bool {
+    let root = PathBuf::from(media_root);
+    tokio::task::spawn_blocking(move || root.is_dir())
+        .await
+        .unwrap_or(false)
 }
 
 /// Resolve the [`SeriesImportCtx`] for `series_id`: loads the series
@@ -1508,10 +1697,21 @@ async fn load_series_import_ctx(
 
     {
         let season_dir = season_dir.clone();
-        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&season_dir))
-            .await
-            .map_err(|e| format!("create season dir join: {}", e))?
-            .map_err(|e| format!("create season dir: {}", e))?;
+        let media_root = PathBuf::from(&cfg.media_root);
+        tokio::task::spawn_blocking(move || {
+            // Only the folders below the media root are this import's
+            // to create (`media_root_is_there`).
+            if !media_root.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("the media root {} is not there", media_root.display()),
+                ));
+            }
+            std::fs::create_dir_all(&season_dir)
+        })
+        .await
+        .map_err(|e| format!("create season dir join: {}", e))?
+        .map_err(|e| format!("create season dir: {}", e))?;
     }
 
     let ep_meta = local_metadata::get_episode_map_for_series(&state.db, series.id)
@@ -1539,6 +1739,7 @@ async fn load_series_import_ctx(
     let absolute_offset = series::absolute_offset_if_known(&state.db, series.id)
         .await
         .unwrap_or(None);
+    let first_season_only = first_season_only(&state.db, &series).await;
 
     Ok(SeriesImportCtx {
         series,
@@ -1550,6 +1751,7 @@ async fn load_series_import_ctx(
         cached_detail,
         runtime_minutes,
         existing_tags,
+        first_season_only,
     })
 }
 
@@ -1727,6 +1929,37 @@ async fn import_torrent(
         }
     }
 
+    // A sample shipped beside the episode (`Sample/<name>.sample.mkv`,
+    // `<name>-sample.mkv`; usual in usenet posts and some disc
+    // releases) is no file to import. It made a one-episode grab a pack
+    // of two, both names read as the same episode, and the tie failed
+    // the grab and blocklisted the release. Left out only while the
+    // download holds another video: a download that is one file called
+    // a sample is imported as it always was.
+    let is_wanted_video = |file: &crate::services::download_client::DownloadFile| {
+        file.wanted && is_video_file(&file.name)
+    };
+    let samples: Vec<usize> = files_for_readiness
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| is_wanted_video(file) && is_sample_file(&file.name))
+        .map(|(file_idx, _)| file_idx)
+        .collect();
+    let wanted_videos = files_for_readiness
+        .iter()
+        .filter(|file| is_wanted_video(file))
+        .count();
+    if !samples.is_empty() && samples.len() < wanted_videos {
+        for file_idx in samples {
+            tracing::debug!(
+                grab_id = grab.id,
+                file = %files[file_idx].name,
+                "import_torrent: leaving a sample out of the import"
+            );
+            files_for_readiness[file_idx].wanted = false;
+        }
+    }
+
     let wanted_video_indices = match ready_wanted_video_indices(&files_for_readiness) {
         Ok(indices) => indices,
         Err(reason) => {
@@ -1748,7 +1981,7 @@ async fn import_torrent(
             return Ok(ImportOutcome::NotReady);
         }
     };
-    let video_files: Vec<(usize, &crate::services::download_client::DownloadFile)> =
+    let mut video_files: Vec<(usize, &crate::services::download_client::DownloadFile)> =
         wanted_video_indices
             .iter()
             .map(|file_idx| (*file_idx, &files[*file_idx]))
@@ -1766,6 +1999,11 @@ async fn import_torrent(
     // such grab through. Once a verdict is stored it never becomes
     // `misgrab` later (`stamp_verification` writes a NULL only), so
     // nothing has to be read again further down.
+    //
+    // "Nobody has judged it" includes a grab the sweep gave up on with
+    // no file list to read (slow metadata, a client that was down):
+    // that give-up is taken back here, now that the files can be read.
+    crate::services::misgrab::reopen_verdict_given_without_files(&state.db, grab.id).await;
     if grabbed_torrents::get_verification(&state.db, grab.id)
         .await
         .is_none()
@@ -1837,6 +2075,36 @@ async fn import_torrent(
             }
             return Ok(ImportOutcome::NotReady);
         }
+    }
+
+    // The library's side of the same question. A media root that is
+    // not there is a share that is not mounted: `create_dir_all` below
+    // made the whole path on the local disk and the import landed in
+    // it (a full copy, the link crossing filesystems), in a folder the
+    // share hides as soon as it is back, with the download removed
+    // from the client in move mode. Nothing under a missing root is
+    // ever created. The import waits, and the stall timer gives up on
+    // it as for a download folder that is not there.
+    if !media_root_is_there(&cfg.media_root).await {
+        if logger::first_in_window(
+            &format!("import-media-root-missing:{}:{}", grab.id, grab.hash),
+            std::time::Duration::from_secs(6 * 3600),
+        ) {
+            logger::warn(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Import waiting for '{}': the media root is not there",
+                    grab.torrent_name
+                ),
+                &format!(
+                    "{} is not a folder Ryokan can see; check that the library is mounted. Retrying every tick. hash={}",
+                    cfg.media_root, grab.hash
+                ),
+            )
+            .await;
+        }
+        return Ok(ImportOutcome::NotReady);
     }
 
     // Phase 2: look up per-file routing rows written by the auto-expand
@@ -1967,6 +2235,19 @@ async fn import_torrent(
         })
         .collect();
 
+    // A pack handed to a sibling series when the series it was grabbed
+    // for left the library (`hand_shared_grabs_to_siblings`): the files
+    // no route names were that series'. They used to fall back to "the
+    // grab's series" below, which is the sibling now, and landed in
+    // its folder as its own episodes, or failed the preflight for the
+    // whole pack. They are nobody's, and are left where they are.
+    if grabbed_torrents::imports_routed_files_only(&state.db, grab.id).await {
+        video_files.retain(|(file_idx, _)| routes_by_file.contains_key(file_idx));
+        if video_files.is_empty() {
+            return Ok(ImportOutcome::NotReady);
+        }
+    }
+
     // Preserve the canonical qBit file index alongside each entry so
     // completed files can be correlated back to their route row. qBit
     // returns files in a deterministic order keyed by file index, so
@@ -1985,6 +2266,7 @@ async fn import_torrent(
     let batch_episode_plan = if requires_episode_map_preflight(grab.is_batch, video_files.len()) {
         let mut numbering_by_series = HashMap::new();
         let mut anchors_by_series = HashMap::new();
+        let mut facts_by_series: HashMap<i64, PackSeries> = HashMap::new();
         let mut tv_series: HashSet<i64> = HashSet::new();
         let mut batch_files = Vec::with_capacity(video_files.len());
         for (file_idx, file) in &video_files {
@@ -2007,6 +2289,18 @@ async fn import_torrent(
                         target_series_id,
                         crate::services::grab_commit::series_anchors(&row),
                     );
+                    facts_by_series.insert(
+                        target_series_id,
+                        PackSeries {
+                            episode_count: row
+                                .episodes
+                                .and_then(|n| {
+                                    crate::services::anilist::plausible_episode_count(n.into())
+                                })
+                                .unwrap_or(0),
+                            first_season_only: first_season_only(&state.db, &row).await,
+                        },
+                    );
                     let value = row.numbering();
                     numbering_by_series.insert(target_series_id, value);
                     value
@@ -2019,7 +2313,12 @@ async fn import_torrent(
                 file.name.clone(),
             ));
         }
-        validate_batch_episode_map_with_anchors(&batch_files, &tv_series, &anchors_by_series)?
+        validate_batch_episode_map_with_anchors(
+            &batch_files,
+            &tv_series,
+            &anchors_by_series,
+            &facts_by_series,
+        )?
     } else {
         BatchPlan::default()
     };
@@ -2285,21 +2584,34 @@ async fn import_torrent(
             continue;
         }
 
+        // A file the preflight read as an episode and found to be no
+        // episode of this series (another season's tag, a run past the
+        // series' end). Said here once, and not read again below.
+        if let Some(reason) = batch_episode_plan.skipped.get(file_idx) {
+            logger::warn(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!("Skipping '{}': {}", filename_only, reason),
+                &format!("series={}", ctx.series.title),
+            )
+            .await;
+            continue;
+        }
+
         // A special of a TV series (Sonarr's Season 0): the preflight
         // set it aside for a batch; the single-file path reads the
         // name here. It goes to the Specials folder as `S00Exx`, with
         // no tag or history row, and never fails the grab.
         let lower_name = filename_only.to_lowercase();
-        let name_span = media::parse_file_path_for(
-            &file.name,
-            &crate::services::grab_commit::series_anchors(&ctx.series),
-        );
+        let series_anchors = crate::services::grab_commit::series_anchors(&ctx.series);
+        let name_span = media::parse_file_path_for(&file.name, &series_anchors);
         let is_special = batch_episode_plan.specials.contains(file_idx)
             || (!preflight_ran
                 && media::is_tv_format(&ctx.series.format)
-                && (media::path_names_specials(Path::new(&file.name))
-                    || name_span.is_some_and(|s| s.special)
-                    || (name_span.is_none() && media::has_special_marker(&lower_name))));
+                && (name_span.is_some_and(|s| s.special)
+                    || (name_span.is_none() && media::has_special_marker(&lower_name))
+                    || (media::path_names_specials(Path::new(&file.name))
+                        && !name_is_an_extra(&file.name, &series_anchors))));
         if is_special {
             // The ownership rule the episode path applies below
             // (`grab_claims_episode`): a batch, a routed file, or a
@@ -2402,6 +2714,18 @@ async fn import_torrent(
                 .await;
                 continue;
             };
+            // The preflight's season rule for a lone file: a later
+            // season's tag is no episode of a first season.
+            if ctx.first_season_only && span.season.is_some_and(|season| season > 1) {
+                logger::warn(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &format!("Skipping '{}': {}", filename_only, SKIP_OTHER_SEASON),
+                    &format!("series={}", ctx.series.title),
+                )
+                .await;
+                continue;
+            }
             // The grab's list is in this series' numbering only when the
             // file belongs to the grab's own series.
             let claimed: &[i32] = if ctx.series.id == grab.series_id {
@@ -2582,58 +2906,82 @@ async fn import_torrent(
         let dest_video = ctx.season_dir.join(&episode_name.file_name);
         let dest_nfo = ctx.season_dir.join(format!("{}.nfo", episode_name.stem));
 
-        // Existing files for this episode slot (any extension). Matched
-        // by parsing each name back through `parse_episode_span`
-        // rather than by a fixed `SxxExx` substring, so the check works
-        // for every template the validator accepts (it requires the
-        // sample name to parse back) and still catches files named under
-        // an earlier template or an episode title that changed between
-        // grabs. A file whose span overlaps the incoming one counts
-        // (issue #246): `S01E05-E06` retires a lone `S01E06`, and a lone
-        // `S01E06` retires `S01E05-E06`, since either would leave the
-        // season folder with two files claiming the same episode.
-        // Walk the season directory off the runtime — a big season pack on
-        // an NFS mount can make the sync read_dir/stat calls block for
-        // hundreds of ms. The filter logic is cheap CPU, so we also move
-        // it into the spawned task.
+        // Existing files for this episode slot. Read by the scan the
+        // rest of the app counts the series' files with
+        // (`media::scan_series_folder`: each name parsed back through
+        // `parse_episode_span`, so it works for every template the
+        // validator accepts and for files named under an earlier one or
+        // by another tool), over the whole series folder. It used to be
+        // the one folder the season template names now, so the old file
+        // of a library kept flat, or under `Season 1`, or imported
+        // before the template was edited, was not seen: the new file
+        // landed beside it, nothing was retired, and the page went on
+        // showing the old one. A file whose span overlaps the incoming
+        // one counts (issue #246): `S01E05-E06` retires a lone `S01E06`,
+        // and a lone `S01E06` retires `S01E05-E06`, since either would
+        // leave two files claiming the same episode. Specials, extras
+        // and another season's files are not this episode's (the scan
+        // drops the first two, `is_own_season` the third); the `.nfo`
+        // and subtitles named after a file go with it through the
+        // recycle bin's companion sweep, never as entries of their own;
+        // a `.strm` stub (issue #287) is the episode's file to the
+        // scanner, so the upgrade retires it too.
         let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> = {
-            let season_dir = ctx.season_dir.clone();
-            tokio::task::spawn_blocking(move || -> Vec<(PathBuf, media::EpisodeSpan)> {
-                std::fs::read_dir(&season_dir)
+            let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
+            media::scan_series_folders_batch(
+                &cfg.media_root,
+                vec![(ctx.series.id, ctx.folder_name.clone())],
+            )
+            .await
+            .remove(&ctx.series.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| {
+                f.is_own_season() && f.episode_number <= ep_last && f.episode_last >= ep_num
+            })
+            .map(|f| (series_root.join(&f.filename), f.span()))
+            .collect()
+        };
+
+        // The file is in the library already: the same inode (a hard
+        // link of this download), or a byte-identical copy. A release
+        // grabbed again while its file was still there was taken for an
+        // upgrade of itself: the library's file went to the recycle bin
+        // as a deleted episode and was linked in again. It stays where
+        // it is, under the name it has, and the grab's bookkeeping runs
+        // for it as for a file that landed.
+        let already_there: Option<PathBuf> = {
+            let src = src.clone();
+            let candidates: Vec<PathBuf> = existing_for_ep
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect();
+            tokio::task::spawn_blocking(move || {
+                candidates
                     .into_iter()
-                    .flatten()
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter_map(|p| {
-                        // Episode files only: the `.nfo` and the
-                        // subtitles named after a file go with it
-                        // through the recycle bin's companion sweep,
-                        // never as entries of their own. A `.strm` stub
-                        // (issue #287) is the episode's file to the
-                        // scanner, so the upgrade retires it too rather
-                        // than leaving two files on one episode.
-                        let is_episode_file = p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| is_video_file(n) || media::is_stream_stub(n));
-                        if !is_episode_file {
-                            return None;
-                        }
-                        let span = p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .and_then(|n| media::parse_episode_span(&n.to_lowercase()))
-                            .filter(|s| {
-                                s.first <= ep_last
-                                    && s.last >= ep_num
-                                    && s.season.is_none_or(|n| n == season)
-                            })?;
-                        Some((p, span))
-                    })
-                    .collect()
+                    .find(|path| files_share_inode(&src, path) || files_same_content(&src, path))
             })
             .await
-            .unwrap_or_default()
+            .unwrap_or(None)
+        };
+        let (dest_video, dest_nfo) = match &already_there {
+            Some(held) => (held.clone(), held.with_extension("nfo")),
+            None => (dest_video, dest_nfo),
+        };
+        let existing_for_ep = if already_there.is_some() {
+            logger::info(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "{} of '{}' is in the library already. Nothing was replaced.",
+                    slot, ctx.series.title
+                ),
+                &format!("file={} grab_id={}", dest_video.display(), grab.id),
+            )
+            .await;
+            Vec::new()
+        } else {
+            existing_for_ep
         };
 
         // The other direction of the overlap rule (issue #246): a
@@ -2815,7 +3163,10 @@ async fn import_torrent(
         } else {
             dest_video.clone()
         };
-        let placed = do_file_op_reporting(&cfg.post_processing_mode, &src, &landing).await;
+        let placed = match &already_there {
+            Some(_) => Ok(None),
+            None => do_file_op_reporting(&cfg.post_processing_mode, &src, &landing).await,
+        };
 
         if placed.is_ok() && is_upgrade {
             // Check if this is an upgrade replacing a previously imported file.
@@ -3390,15 +3741,22 @@ async fn import_torrent(
         let mut claimed: Vec<i32> = special_claims.into_iter().flatten().collect();
         claimed.sort_unstable();
         claimed.dedup();
-        for ep in claimed {
-            if imported.contains(&ep) {
-                continue;
-            }
-            if grab_wrote_grabbed_tag(state, grab, ep).await {
-                let _ = episode_tags::clear_episode_tag(&state.db, grab.series_id, ep).await;
-                let _ =
-                    episode_tags::mark_grab_history_removed(&state.db, grab.series_id, ep).await;
-            }
+        claimed.retain(|ep| !imported.contains(ep));
+        // The grab's own rows for those episodes, by its release title:
+        // a `grabbed` row goes back to the file it displaced, or is
+        // deleted when there was none, and the grab's history row
+        // becomes `removed`. Clearing by episode number deleted the row
+        // of an episode whose file is on disk (a special picked from
+        // that episode's list took the row over at grab time) and
+        // marked that file's history removed.
+        if !claimed.is_empty() {
+            let _ = episode_tags::clear_grab_rows_for_removal(
+                &state.db,
+                grab.series_id,
+                &grab.torrent_name,
+                Some(&claimed),
+            )
+            .await;
         }
     }
     if imported_count == 0 {

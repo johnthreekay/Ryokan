@@ -863,6 +863,14 @@ pub async fn search_batch_releases(
                 }
                 None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
             };
+            // Removed while the search ran: nothing could record the grab.
+            if ahead.series_gone() {
+                let message = "This series is no longer in the library.".to_string();
+                if let Some(h) = &progress_handle {
+                    h.emit("done", "warn", &message, None, true).await;
+                }
+                return Err((axum::http::StatusCode::NOT_FOUND, message));
+            }
             // The id the client knows the download by: the info hash for
             // a torrent, SABnzbd's `nzo_id` for an NZB (which has no
             // hash). `add_torrent` drops it, and a Usenet batch was
@@ -953,6 +961,25 @@ pub async fn search_batch_releases(
                     .await
                     .ok()
                     .flatten();
+                // As in `grab::grab_batch_result`: an OK has a grab
+                // behind it.
+                if grab_id.is_none()
+                    && crate::models::grabbed_torrents::join_pending_grab(
+                        &state.db,
+                        &effective_hash,
+                        sid,
+                        &ep_nums,
+                    )
+                    .await
+                    .is_none()
+                {
+                    let message =
+                        "This release is already downloading for another series.".to_string();
+                    if let Some(h) = &progress_handle {
+                        h.emit("done", "warn", &message, None, true).await;
+                    }
+                    return Err((axum::http::StatusCode::CONFLICT, message));
+                }
                 // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
                 if let Some(gid) = grab_id {
                     let _ =

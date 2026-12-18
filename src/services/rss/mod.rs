@@ -1636,6 +1636,11 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             },
         )
         .await;
+        // Removed while the sync ran: nothing could record the grab.
+        if ahead.series_gone() {
+            skipped += 1;
+            continue;
+        }
         match client.add_torrent_returning_id(&grab_url, &info_hash).await {
             Ok((_outcome, canonical_id)) => {
                 grabbed += 1;

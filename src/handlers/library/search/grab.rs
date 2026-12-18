@@ -135,6 +135,13 @@ pub async fn grab_batch_result(
         }
         None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
     };
+    // Removed since the list was opened: nothing could record the grab.
+    if ahead.series_gone() {
+        return Err((
+            axum::http::StatusCode::NOT_FOUND,
+            "This series is no longer in the library.".to_string(),
+        ));
+    }
     type Added = (Option<Vec<usize>>, String);
     let added: Result<Added, (axum::http::StatusCode, String)> = async {
         Ok(if wants_selective {
@@ -253,6 +260,24 @@ pub async fn grab_batch_result(
             .await
             .ok()
             .flatten();
+        // No row of its own: the release is already downloading. For
+        // this series its grab takes these episodes on; for another
+        // series nothing stands behind an OK, and none is given.
+        if grab_id.is_none()
+            && crate::models::grabbed_torrents::join_pending_grab(
+                &state.db,
+                &effective_hash,
+                sid,
+                &ep_nums,
+            )
+            .await
+            .is_none()
+        {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                "This release is already downloading for another series.".to_string(),
+            ));
+        }
         // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
         if let Some(gid) = grab_id {
             let _ = crate::models::grabbed_torrents::set_source_url(&state.db, gid, &url).await;
@@ -467,6 +492,13 @@ pub async fn grab_interactive_result(
         }
         None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
     };
+    // Removed since the list was opened: nothing could record the grab.
+    if ahead.series_gone() {
+        return Err((
+            axum::http::StatusCode::NOT_FOUND,
+            "This series is no longer in the library.".to_string(),
+        ));
+    }
     type Added = (Option<Vec<usize>>, String);
     let added: Result<Added, (axum::http::StatusCode, String)> = async {
         Ok(if wants_selective {
@@ -576,6 +608,22 @@ pub async fn grab_interactive_result(
             .await
             .ok()
             .flatten();
+        // As in `grab_batch_result`: an OK has a grab behind it.
+        if grab_id.is_none()
+            && crate::models::grabbed_torrents::join_pending_grab(
+                &state.db,
+                &effective_hash,
+                sid,
+                &held,
+            )
+            .await
+            .is_none()
+        {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                "This release is already downloading for another series.".to_string(),
+            ));
+        }
         // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
         if let Some(gid) = grab_id {
             let _ = crate::models::grabbed_torrents::set_source_url(&state.db, gid, &url).await;

@@ -146,11 +146,14 @@ async fn expand(
         Some(_) => false,
         None => match grabbed_torrents::get_by_id(db, grab_id).await {
             Ok(Some(grab)) => {
-                let franchise =
-                    crate::services::identify::load_franchise(db, parent_detail, 0, &[]).await;
-                let aliases =
-                    crate::services::misgrab::aliases_from_detail(parent_detail, filenames)
-                        .with_franchise(franchise);
+                let row = series::get_by_id(db, parent_series_id).await.ok().flatten();
+                let aliases = crate::services::misgrab::aliases_for_detail(
+                    db,
+                    row.as_ref(),
+                    parent_detail.clone(),
+                    filenames,
+                )
+                .await;
                 crate::services::misgrab::assess_and_stamp(db, &grab, filenames, &aliases)
                     .await
                     .is_misgrab()
@@ -1489,6 +1492,81 @@ mod tests {
         .await;
         assert_eq!(
             grabbed_torrents::get_verification(&db, good_id)
+                .await
+                .as_deref(),
+            Some("verified")
+        );
+    }
+    #[tokio::test]
+    async fn the_verdict_knows_the_series_alternate_titles() {
+        // A pack named by the series' alternate title, the name the
+        // groups use when AniList's titles do not match. The verdict
+        // here read the bare provider detail, so the pack was a
+        // misgrab, while a single file of the same name was verified by
+        // the import path, which folds the alternates in.
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::models::migrate(&db).await.unwrap();
+        let (parent_id, _) = series::upsert(
+            &db,
+            series::SeriesCore {
+                anilist_id: 163134,
+                mal_id: None,
+                title: "Seitokai ni mo Ana wa Aru!",
+                title_romaji: "Seitokai ni mo Ana wa Aru!",
+                title_english: "",
+                title_native: "",
+                cover_url: "",
+                format: "TV",
+                status: "FINISHED",
+                episodes: Some(12),
+                season_year: Some(2026),
+                end_year: None,
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE series SET alternate_titles = 'Nama Anaru' WHERE id = ?")
+            .bind(parent_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let title = "[BH13] Nama Anaru (01-02)";
+        let grab_id = grabbed_torrents::record_grab(
+            &db,
+            "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+            title,
+            parent_id,
+            &[1, 2],
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let parent_detail = empty_anime_detail(163134, "Seitokai ni mo Ana wa Aru!", Some(12));
+        let filenames: Vec<String> = vec![
+            "[BH13] Nama Anaru (01-02)/[BH13] Nama Anaru - 01 [1080p].mkv".to_string(),
+            "[BH13] Nama Anaru (01-02)/[BH13] Nama Anaru - 02 [1080p].mkv".to_string(),
+        ];
+        let ctx = AutoExpandGrabContext {
+            classification: ClassificationResult::unknown(),
+            release_group: "BH13".to_string(),
+            size_bytes: 0,
+        };
+
+        expand_from_files(
+            &db,
+            &filenames,
+            &parent_detail,
+            parent_id,
+            &[1, 2],
+            grab_id,
+            title,
+            &ctx,
+        )
+        .await;
+
+        assert_eq!(
+            grabbed_torrents::get_verification(&db, grab_id)
                 .await
                 .as_deref(),
             Some("verified")

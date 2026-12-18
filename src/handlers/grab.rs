@@ -1856,7 +1856,7 @@ mod tests {
         .await;
         assert!(res.is_ok(), "confirm with unblock should succeed: {res:?}");
         assert!(
-            crate::models::grabbed_torrents::is_whitelisted_hash(&db, hash).await,
+            crate::models::grabbed_torrents::is_whitelisted_hash(&db, hash, series_id).await,
             "unblocking whitelists the hash"
         );
         let old_state: String =

@@ -120,6 +120,117 @@ impl LibraryClassifyReport {
     }
 }
 
+/// Which release each library file of a series came from, as far as
+/// the grab history says, for everything that classifies a file after
+/// the fact (the classify scan, Reclassify, a restore from the recycle
+/// bin, the import's own refusals).
+///
+/// A library file carries Ryokan's name, which has no source in it, so
+/// a file from a grab is classified under the release's title. It used
+/// to be looked up by episode alone, falling back to the series'
+/// newest imported grab: a file Ryokan never grabbed took another
+/// episode's release (three hand-placed web episodes came out BD-1080p
+/// beside one BD grab), a file put back by Undo took its neighbor's,
+/// and a file that replaced the grabbed one was read under the old
+/// grab's name. The history row knows the file each import left
+/// (`FileRecord::file_name`), and that is what ties a release to a file.
+pub(crate) struct ReleaseNames {
+    records: HashMap<i32, Vec<episode_tags::FileRecord>>,
+    imported_grabs: Vec<(String, Vec<i32>)>,
+}
+
+fn stem_of(name: &str) -> &str {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    Path::new(base)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(base)
+}
+
+impl ReleaseNames {
+    pub(crate) async fn load(db: &sqlx::SqlitePool, series_id: i64) -> Self {
+        ReleaseNames {
+            records: episode_tags::file_records_for_series(db, series_id)
+                .await
+                .unwrap_or_default(),
+            imported_grabs: grabbed_torrents::imported_grabs_for_series(db, series_id)
+                .await
+                .unwrap_or_default(),
+        }
+    }
+
+    fn records(&self, episode: i32) -> &[episode_tags::FileRecord] {
+        self.records.get(&episode).map_or(&[], Vec::as_slice)
+    }
+
+    /// The file an import left for the episode and that Ryokan still
+    /// counts as its file: the newest `completed` row.
+    pub(crate) fn imported_file(&self, episode: i32) -> Option<&episode_tags::FileRecord> {
+        self.records(episode)
+            .iter()
+            .find(|r| r.state == "completed" && !r.file_name.is_empty())
+    }
+
+    /// A history row that names this very file (by stem: a script may
+    /// have changed its container since).
+    fn names(&self, file: &media::EpisodeFile) -> Option<&episode_tags::FileRecord> {
+        let stem = stem_of(&file.filename);
+        self.records(file.episode_number)
+            .iter()
+            .find(|r| !r.release_title.is_empty() && stem_of(&r.file_name) == stem)
+    }
+
+    /// True when the file Ryokan imported for the episode is known to
+    /// be another one than `file`: nothing in the history names
+    /// `file`, and the imported file's size, known exactly for a
+    /// single-file grab, is not this file's. A file renamed by hand
+    /// keeps its size and is still the same file; a batch's rows hold
+    /// the pack's size, which says nothing either way.
+    pub(crate) fn another_file_took_its_place(&self, file: &media::EpisodeFile) -> bool {
+        if self.names(file).is_some() {
+            return false;
+        }
+        self.imported_file(file.episode_number).is_some_and(|r| {
+            !r.is_batch
+                && r.size_bytes > 0
+                && file.size_bytes > 0
+                && r.size_bytes as u64 != file.size_bytes
+        })
+    }
+
+    /// The release title `file` is classified under, `None` for its own
+    /// name:
+    ///
+    /// 1. the release of the history row that names this file;
+    /// 2. else the release of the file Ryokan imported for the episode,
+    ///    unless that is known to be another file
+    ///    ([`Self::another_file_took_its_place`]);
+    /// 3. else, only for an episode with no history at all (rows from
+    ///    before the history existed), the imported grab that lists the
+    ///    episode, or the newest one that lists none (a batch recorded
+    ///    before grabs listed theirs: the series' files came from it).
+    ///
+    /// Never the release of another episode's grab.
+    pub(crate) fn release_of(&self, file: &media::EpisodeFile) -> Option<&str> {
+        if let Some(row) = self.names(file) {
+            return Some(&row.release_title);
+        }
+        let episode = file.episode_number;
+        if let Some(row) = self.imported_file(episode) {
+            return (!self.another_file_took_its_place(file) && !row.release_title.is_empty())
+                .then_some(row.release_title.as_str());
+        }
+        if !self.records(episode).is_empty() {
+            return None;
+        }
+        self.imported_grabs
+            .iter()
+            .find(|(_, eps)| eps.contains(&episode))
+            .or_else(|| self.imported_grabs.iter().find(|(_, eps)| eps.is_empty()))
+            .map(|(name, _)| name.as_str())
+    }
+}
+
 /// One file queued up by the lock-held enumeration phase, carried over
 /// into the unlocked classification phase of `scan_library_for_unclassified`.
 struct PendingClassification {
@@ -231,41 +342,41 @@ async fn scan_for_unclassified(
                 continue;
             }
             let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
+            let series_root = Path::new(&cfg.media_root).join(&row.folder_name);
+            let mut existing = episode_tags::get_for_series(&state.db, row.id)
+                .await
+                .unwrap_or_default();
+            if disk_files.is_empty() && !existing.values().any(|t| t.state == "completed") {
+                continue;
+            }
+
+            // One read of the series' history and imported grabs, used
+            // for every file below (it was a pair of queries per file,
+            // inside the held POST_PROC_LOCK: ~4800 round-trips per
+            // pass on a 100-series, 24-ep library).
+            let names = ReleaseNames::load(&state.db, row.id).await;
+
+            // An imported episode whose file is no longer in the folder
+            // (deleted by hand, by the media server, with a lost disk).
+            // Its `completed` row went on counting as the file: the
+            // library card, Wanted and the calendar all read the
+            // episode as downloaded, and nothing searched for it again.
+            let gone = forget_files_that_are_gone(
+                state,
+                row,
+                &series_root,
+                &disk_files,
+                &existing,
+                &names,
+            )
+            .await;
+            for episode in gone {
+                existing.remove(&episode);
+            }
             if disk_files.is_empty() {
                 continue;
             }
             report.series_scanned += 1;
-
-            let existing = episode_tags::get_for_series(&state.db, row.id)
-                .await
-                .unwrap_or_default();
-
-            // One bulk fetch of imported grabs for this series, used
-            // by every file in the inner loop below to look up the
-            // unsanitized torrent name. Replaces a pair of per-file
-            // queries (find_imported_for_episode + a fallback
-            // most_recent_imported_torrent_name_for_series) that ran
-            // inside the held POST_PROC_LOCK — that was ~4800
-            // round-trips per pass on a 100-series, 24-ep library.
-            let imported_grabs = grabbed_torrents::imported_grabs_for_series(&state.db, row.id)
-                .await
-                .unwrap_or_default();
-            // Per-episode lookup; first occurrence (DESC by grabbed_at)
-            // wins, so each episode maps to its most recent grab. This
-            // matches the prior find_imported_for_episode .next()
-            // semantics on a DESC-sorted result set.
-            let mut grab_name_for_episode: HashMap<i32, String> = HashMap::new();
-            for (name, eps) in &imported_grabs {
-                for ep in eps {
-                    grab_name_for_episode
-                        .entry(*ep)
-                        .or_insert_with(|| name.clone());
-                }
-            }
-            let most_recent_grab_name: Option<&str> =
-                imported_grabs.first().map(|(n, _)| n.as_str());
-
-            let series_root = Path::new(&cfg.media_root).join(&row.folder_name);
 
             for file in &disk_files {
                 report.files_scanned += 1;
@@ -326,7 +437,26 @@ async fn scan_for_unclassified(
                         }
                     }
                 };
-                if !file.episodes().any(needs_row) {
+                // The row describes a file that is no longer the one
+                // on disk: the imported file is gone and this one, put
+                // in by hand, holds the episode. The row is the old
+                // file's (its release, its quality), so it is written
+                // again from this file. Pinned rows are the user's and
+                // stay.
+                let pinned = |ep: i32| existing.get(&ep).is_some_and(|t| t.manual_override);
+                let replaced_by_hand = file.is_own_season()
+                    && !file.episodes().any(pinned)
+                    && existing
+                        .get(&file.episode_number)
+                        .is_some_and(|t| t.state == "completed")
+                    && names.another_file_took_its_place(file)
+                    && !names
+                        .imported_file(file.episode_number)
+                        .is_some_and(|recorded| {
+                            let stem = stem_of(&recorded.file_name);
+                            disk_files.iter().any(|f| stem_of(&f.filename) == stem)
+                        });
+                if !replaced_by_hand && !file.episodes().any(needs_row) {
                     continue;
                 }
 
@@ -347,22 +477,20 @@ async fn scan_for_unclassified(
                     .unwrap_or(&file.filename)
                     .to_string();
 
-                // Look up the grab that covers this episode so we can
-                // classify against the unsanitized torrent name. The
-                // pre-built `grab_name_for_episode` map and
-                // `most_recent_grab_name` fallback come from the
-                // single bulk fetch above — both lookups are now
-                // pure-Rust and don't touch the DB inside the held
-                // POST_PROC_LOCK. The fallback exists for old batch
-                // grabs recorded with `episode_numbers = []` before
-                // the grab-time episode-range fix; for a single-series
-                // batch the most-recent grab is by definition the one
-                // these files came from.
-                let original_torrent_name = grab_name_for_episode
-                    .get(&file.episode_number)
-                    .cloned()
-                    .or_else(|| most_recent_grab_name.map(|s| s.to_string()))
-                    .unwrap_or_default();
+                // The release this file came from, when the history
+                // says so (`ReleaseNames::release_of`): the library
+                // name has no release tags left in it. Empty for a file
+                // Ryokan did not import, which is classified by its own
+                // name, never by another episode's grab.
+                let original_torrent_name = names.release_of(file).unwrap_or_default().to_string();
+
+                if replaced_by_hand {
+                    for ep in file.episodes() {
+                        let _ = episode_tags::clear_episode_tag(&state.db, row.id, ep).await;
+                        let _ =
+                            episode_tags::mark_file_history_removed(&state.db, row.id, ep).await;
+                    }
+                }
 
                 pending.push(PendingClassification {
                     series_id: row.id,
@@ -375,8 +503,10 @@ async fn scan_for_unclassified(
                     original_torrent_name,
                     episodes_to_write: file
                         .episodes()
-                        .filter(|ep| needs_row(*ep))
-                        .map(|ep| (ep, existing.contains_key(&ep)))
+                        .filter(|ep| replaced_by_hand || needs_row(*ep))
+                        // The rows of a file replaced by hand were
+                        // cleared just above.
+                        .map(|ep| (ep, !replaced_by_hand && existing.contains_key(&ep)))
                         .collect(),
                 });
             }
@@ -518,6 +648,96 @@ async fn scan_for_unclassified(
     .await;
 
     report
+}
+
+/// Whether every folder under `dir` could be listed, as far down as the
+/// library scan reads. Only then does "the scan did not find it" mean a
+/// file is not there: the scan itself skips what it cannot read.
+fn folder_read_whole(dir: &Path, depth: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let is_dir = match entry.file_type() {
+            Ok(t) if t.is_dir() => true,
+            // A link is followed as the scan follows it; one that leads
+            // nowhere may be a mount that dropped.
+            Ok(t) if t.is_symlink() => match std::fs::metadata(entry.path()) {
+                Ok(target) => target.is_dir(),
+                Err(_) => return false,
+            },
+            Ok(_) => false,
+            Err(_) => return false,
+        };
+        if is_dir && depth < 6 && !folder_read_whole(&entry.path(), depth + 1) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Clear the `completed` rows of episodes whose imported file is no
+/// longer in the series folder, and say which they were.
+///
+/// Only what can be shown: the row came from an import into the library
+/// (the history names the file it left; a download that finished with
+/// post-processing off has a `completed` row and no library file by
+/// design), no file in the folder holds the episode under any name or
+/// season, and the folder was read whole. A folder that is not there,
+/// or that could not be listed, says nothing (a share that is not
+/// mounted looks the same), and the rows stay. A pinned row keeps its
+/// classification and loses only its state (`clear_episode_tag`). The
+/// grab's own row is left alone: its download may still be seeding.
+async fn forget_files_that_are_gone(
+    state: &AppState,
+    row: &series::Series,
+    series_root: &Path,
+    disk_files: &[media::EpisodeFile],
+    existing: &HashMap<i32, episode_tags::EpisodeQualityTag>,
+    names: &ReleaseNames,
+) -> Vec<i32> {
+    let mut gone: Vec<i32> = existing
+        .iter()
+        .filter(|(ep, tag)| {
+            tag.state == "completed"
+                && names.imported_file(**ep).is_some()
+                && !disk_files.iter().any(|f| f.holds(**ep))
+        })
+        .map(|(ep, _)| *ep)
+        .collect();
+    if gone.is_empty() {
+        return gone;
+    }
+    let root = series_root.to_path_buf();
+    let read_whole = tokio::task::spawn_blocking(move || folder_read_whole(&root, 0))
+        .await
+        .unwrap_or(false);
+    if !read_whole {
+        return Vec::new();
+    }
+    gone.sort_unstable();
+    for ep in &gone {
+        let _ = episode_tags::clear_episode_tag(&state.db, row.id, *ep).await;
+        let _ = episode_tags::mark_file_history_removed(&state.db, row.id, *ep).await;
+    }
+    logger::info(
+        &state.db,
+        LogCategory::Library,
+        &format!(
+            "{} episode(s) of '{}' are no longer on disk",
+            gone.len(),
+            row.title
+        ),
+        &format!(
+            "series_id={} episodes={:?}; their files were deleted outside Ryokan, so they count as missing again",
+            row.id, gone
+        ),
+    )
+    .await;
+    gone
 }
 
 impl PendingClassification {

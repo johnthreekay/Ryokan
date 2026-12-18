@@ -21,11 +21,13 @@
 
 mod batch_import_live;
 mod batch_preflight;
+mod classify_scan;
 mod client_cleanup;
 mod file_ops;
 mod filenames;
 mod grab_claims_episode;
 mod import_guards;
+mod import_places;
 mod lock;
 mod run_once;
 mod walk_video_files;

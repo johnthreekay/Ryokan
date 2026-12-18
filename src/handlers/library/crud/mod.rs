@@ -474,7 +474,7 @@ pub async fn remove_series(
     // Remove the DB tracking rows. This is the irreversible step, so
     // do it last — if filesystem cleanup blew up the operator can
     // still inspect the half-cleaned state via the Library page.
-    if let Err(e) = series::remove(&state.db, series_id).await {
+    if let Err(e) = super::cleanup::remove_series_row(&state, series_id, delete_files).await {
         return Err(fail_with(&state.db, series_id, "delete_series", e.to_string()).await);
     }
     if let Some(snapshot) = exclusion {
@@ -1799,18 +1799,14 @@ pub(crate) async fn reclassify_on_disk_episode(
         ));
     }
 
-    // Same L1-title precedence as `scan_library_for_unclassified`:
-    // prefer the original torrent name so release tags stripped from
-    // the post-import filename still feed the filename layer, fall
-    // back to the on-disk name for externally-imported files.
-    let imported_grabs = grabbed_torrents::imported_grabs_for_series(&state.db, series_id)
+    // Same title as `scan_library_for_unclassified`: the release the
+    // history says this file came from, so the tags stripped from the
+    // library name still feed the filename layer, else the file's own
+    // name. Never another episode's grab (`ReleaseNames::release_of`).
+    let classify_title = crate::services::post_processing::ReleaseNames::load(&state.db, series_id)
         .await
-        .unwrap_or_default();
-    let classify_title = imported_grabs
-        .iter()
-        .find(|(_, eps)| eps.contains(&episode_number))
-        .map(|(name, _)| name.clone())
-        .or_else(|| imported_grabs.first().map(|(n, _)| n.clone()))
+        .release_of(file)
+        .map(str::to_string)
         .unwrap_or_else(|| file.filename.clone());
 
     let is_batch = grabbed_torrents::get_is_batch_by_name(&state.db, series_id, &classify_title)

@@ -202,12 +202,18 @@ impl Resolution {
     /// cropped content — NTSC DVD (480), PAL DVD (576), and all the common
     /// anamorphic 720p variants land inside the same brackets, so no separate
     /// exact-dimension fallbacks are needed.
-    pub fn from_dimensions(_width: u32, height: u32) -> Self {
-        if height >= 2000 {
+    ///
+    /// The three HD tiers are reached by width as well, as Sonarr's are:
+    /// a 2.39:1 film cut from a 1080p disc is 1920 wide and about 800
+    /// high, and by height alone it was 720p. A width of 0 (a height read
+    /// off a title) decides nothing. Below 720p the width says little
+    /// (DVDs are 720 wide at every shape), so those stay on the height.
+    pub fn from_dimensions(width: u32, height: u32) -> Self {
+        if height >= 2000 || width >= 3200 {
             Resolution::R2160p
-        } else if height >= 1000 {
+        } else if height >= 1000 || width >= 1800 {
             Resolution::R1080p
-        } else if height >= 700 {
+        } else if height >= 700 || width >= 1200 {
             Resolution::R720p
         } else if height >= 560 {
             Resolution::R576p
@@ -708,6 +714,23 @@ mod tests {
         // Boundary case: exactly the threshold.
         assert_eq!(Resolution::from_dimensions(0, 460), Resolution::R480p);
         assert_eq!(Resolution::from_dimensions(0, 459), Resolution::Unknown);
+    }
+
+    #[test]
+    fn a_cropped_wide_picture_is_graded_by_its_width() {
+        // A 2.39:1 film from a 1080p disc is 1920 pixels wide and about
+        // 800 high. Read by height alone it was 720p: below a 1080p
+        // cutoff for good, and every 1080p release of the film an
+        // "upgrade" of the file it had made.
+        assert_eq!(Resolution::from_dimensions(1920, 816), Resolution::R1080p);
+        assert_eq!(Resolution::from_dimensions(1920, 800), Resolution::R1080p);
+        assert_eq!(Resolution::from_dimensions(3840, 1600), Resolution::R2160p);
+        assert_eq!(Resolution::from_dimensions(1280, 536), Resolution::R720p);
+        // Narrow pictures are still graded by their height.
+        assert_eq!(Resolution::from_dimensions(1440, 1080), Resolution::R1080p);
+        assert_eq!(Resolution::from_dimensions(960, 720), Resolution::R720p);
+        assert_eq!(Resolution::from_dimensions(1024, 576), Resolution::R576p);
+        assert_eq!(Resolution::from_dimensions(854, 480), Resolution::R480p);
     }
 
     // ── ClassificationResult::label ──────────────────────────────────

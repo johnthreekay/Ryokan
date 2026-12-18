@@ -325,6 +325,34 @@ fn truncation_respects_char_boundaries() {
 }
 
 #[test]
+fn a_shortened_episode_name_leaves_room_for_ryokans_own_suffixes() {
+    // Cut to exactly 255 bytes, a name could be made by a hard link or
+    // a rename and by nothing else: a copy writes `<name>.ryokan-tmp`
+    // first and an upgrade stages `.<name>.ryokan-new`, both past the
+    // limit, so the import failed with "File name too long" and the
+    // release was blocklisted.
+    for title in ["A".repeat(300), "葬送のフリーレン".repeat(20)] {
+        let mut s = sample_context();
+        s.series_title = title;
+        s.episode_title = "B".repeat(200);
+        let r = render(TemplateKind::EpisodeFile, DEFAULT_EPISODE_FILE_FORMAT, &s).unwrap();
+        assert!(r.truncated);
+        let staged = format!(".{}.ryokan-new", r.name);
+        let copying = format!("{}.ryokan-tmp", r.name);
+        assert!(staged.len() <= MAX_COMPONENT_BYTES, "{}", staged.len());
+        assert!(copying.len() <= MAX_COMPONENT_BYTES, "{}", copying.len());
+        // A subtitle named after the episode fits beside it too.
+        let subtitle = r.name.replace(".mkv", ".en.forced.ass");
+        assert!(subtitle.len() <= MAX_COMPONENT_BYTES, "{}", subtitle.len());
+    }
+    // A folder is only ever made under its own name.
+    let mut s = sample_context();
+    s.series_title = "A".repeat(300);
+    let r = render(TemplateKind::SeriesFolder, DEFAULT_SERIES_FOLDER_FORMAT, &s).unwrap();
+    assert_eq!(r.name.len(), MAX_COMPONENT_BYTES);
+}
+
+#[test]
 fn short_names_are_never_marked_truncated() {
     let r = render(
         TemplateKind::EpisodeFile,

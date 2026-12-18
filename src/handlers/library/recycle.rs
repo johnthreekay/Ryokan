@@ -296,6 +296,34 @@ async fn retag_restored_episode(state: &AppState, series_id: i64, final_path: &s
     }
 }
 
+/// The name of a file in the series folder that holds an episode of the
+/// entry being restored, if there is one. The restore itself only
+/// checks that nothing sits at the old name, so an episode deleted and
+/// then filled again under another name (a re-grab after the episode
+/// title changed, a file an upgrade put there) ended up with two files,
+/// and the re-tag took whichever the scan found first. `None` when the
+/// series is gone, the name reads as no episode, or nothing holds it.
+async fn file_holding_its_episode(
+    state: &AppState,
+    media_root: &str,
+    entry: &RecycleEntry,
+) -> Option<String> {
+    let series_id = entry.manifest.series_id?;
+    let row = crate::models::series::get_by_id(&state.db, series_id)
+        .await
+        .ok()
+        .flatten()?;
+    let original = std::path::Path::new(&entry.manifest.original_path);
+    let name = original.file_name()?.to_str()?;
+    let span = media::parse_episode_span(&name.to_lowercase())?;
+    let own_season = span.season.is_none_or(|s| s == 1);
+    media::scan_series_folder(media_root, &row.folder_name)
+        .await
+        .into_iter()
+        .find(|f| f.is_own_season() == own_season && span.episodes().any(|ep| f.holds(ep)))
+        .map(|f| f.filename)
+}
+
 /// Best-effort Jellyfin rescan so a restored folder or file shows up
 /// without waiting for the next library refresh.
 async fn nudge_jellyfin(state: &AppState) {
@@ -326,9 +354,22 @@ pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>
     };
     // Read the manifest before the move so the re-tag step knows which
     // series the file belongs to once it's back.
-    let series_id = match recycle::find_entry(&bin, &entry_id).await {
-        Ok(Some(entry)) if entry.manifest.kind == RecycleKind::Episode => entry.manifest.series_id,
-        Ok(_) => None,
+    let (series_id, restored_folder_of) = match recycle::find_entry(&bin, &entry_id).await {
+        Ok(Some(entry)) if entry.manifest.kind == RecycleKind::Episode => {
+            if let Some(holder) = file_holding_its_episode(&state, &media_root, &entry).await {
+                return json_err(
+                    axum::http::StatusCode::CONFLICT,
+                    &format!(
+                        "Another file holds this episode now: {holder}. Move or delete it first."
+                    ),
+                );
+            }
+            (entry.manifest.series_id, None)
+        }
+        // A series folder: its series, when that is still in the
+        // library ("Delete files" keeps the series), is scanned below.
+        Ok(Some(entry)) => (None, entry.manifest.series_id),
+        Ok(None) => (None, None),
         Err(e) => return json_err(status_for(&e), &e),
     };
     // Placement in the library is the importers' job, under their locks,
@@ -350,6 +391,26 @@ pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>
         Ok(RestoreOutcome::Restored { final_path }) => {
             if let Some(series_id) = series_id {
                 retag_restored_episode(&state, series_id, &final_path).await;
+            }
+            // A whole folder back under a series that is still there:
+            // its tags were cleared with the files, so the episodes
+            // read as on disk with no quality until the six-hourly
+            // sweep. The scan waits for the import lock this restore
+            // holds, so it is started and not waited for.
+            if let Some(series_id) = restored_folder_of
+                && matches!(
+                    crate::models::series::get_by_id(&state.db, series_id).await,
+                    Ok(Some(_))
+                )
+            {
+                let scan_state = state.clone();
+                tokio::spawn(async move {
+                    crate::services::post_processing::scan_series_for_unclassified(
+                        &scan_state,
+                        series_id,
+                    )
+                    .await;
+                });
             }
             logger::info(
                 &state.db,
@@ -375,7 +436,7 @@ pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>
         ),
         Ok(RestoreOutcome::OriginalLocationMissing) => json_err(
             axum::http::StatusCode::CONFLICT,
-            "The original folder no longer exists. Re-add the series first, then restore.",
+            "The folder this was in no longer exists. Restore the series folder first, or create the folder by hand.",
         ),
         Ok(RestoreOutcome::OutsideMediaRoot) => json_err(
             axum::http::StatusCode::CONFLICT,
@@ -508,6 +569,129 @@ mod tests {
         let resp = restore(State(state), Path("0123abcd".to_string())).await;
         assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
         assert!(body_string(resp).await.contains("import is running"));
+    }
+
+    #[tokio::test]
+    async fn a_restored_series_folder_is_tagged_again() {
+        // "Delete files" for a series that stays clears its tags and
+        // recycles the folder. Restoring the folder put the files back
+        // and left every episode with no quality until the next
+        // six-hourly sweep: only an episode entry was re-tagged.
+        let db = in_memory_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("recycle");
+        let folder = tmp.path().join("media").join("Show");
+        std::fs::create_dir_all(folder.join("Season 01")).unwrap();
+        std::fs::write(
+            folder
+                .join("Season 01")
+                .join("[G] Show - 07 (BD 1080p).mkv"),
+            b"bytes",
+        )
+        .unwrap();
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: tmp.path().join("media").display().to_string(),
+                recycle_bin_path: bin.display().to_string(),
+                recycle_bin_age_days: 30,
+                ..config::Config::default()
+            },
+        )
+        .await
+        .unwrap();
+        let series_id = crate::test_support::seed_series(&db, 77, "Show").await;
+        let outcome = recycle::recycle(
+            &db,
+            bin.to_str().unwrap(),
+            RecycleKind::SeriesFolder,
+            Some(series_id),
+            "Show",
+            &folder,
+        )
+        .await
+        .unwrap();
+        let recycle::RecycleOutcome::Recycled { entry_id } = outcome else {
+            panic!("expected Recycled");
+        };
+        let state = build_test_app_state(db.clone(), None);
+
+        let resp = restore(State(state), Path(entry_id)).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+        // The scan runs once the restore has let go of the import lock.
+        let mut tagged = false;
+        for _ in 0..100 {
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM episode_quality_tags \
+                 WHERE series_id = ? AND episode_number = 7 AND state = 'completed'",
+            )
+            .bind(series_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            if rows == 1 {
+                tagged = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(tagged, "the restored files were left untagged");
+    }
+
+    #[tokio::test]
+    async fn an_episode_is_not_restored_beside_another_file_for_it() {
+        // Episode 7 was deleted, and a new file for it arrived under
+        // another name. The only check was "nothing at the old name",
+        // so the restore left two files for the episode and re-tagged
+        // it from whichever the scan found first.
+        let db = in_memory_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("recycle");
+        let season = tmp.path().join("media").join("Show").join("Season 01");
+        std::fs::create_dir_all(&season).unwrap();
+        let old = season.join("Show - S01E07.mkv");
+        std::fs::write(&old, b"old").unwrap();
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: tmp.path().join("media").display().to_string(),
+                recycle_bin_path: bin.display().to_string(),
+                recycle_bin_age_days: 30,
+                ..config::Config::default()
+            },
+        )
+        .await
+        .unwrap();
+        let series_id = crate::test_support::seed_series(&db, 78, "Show").await;
+        let recycle::RecycleOutcome::Recycled { entry_id } = recycle::recycle(
+            &db,
+            bin.to_str().unwrap(),
+            RecycleKind::Episode,
+            Some(series_id),
+            "Show",
+            &old,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Recycled");
+        };
+        let newer = season.join("Show - S01E07 - A New Title.mkv");
+        std::fs::write(&newer, b"new").unwrap();
+        let state = build_test_app_state(db.clone(), None);
+
+        let resp = restore(State(state.clone()), Path(entry_id.clone())).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
+        assert!(
+            !old.exists(),
+            "restored beside the file that holds the episode"
+        );
+
+        // With that file out of the way the restore goes through.
+        std::fs::remove_file(&newer).unwrap();
+        let resp = restore(State(state), Path(entry_id)).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(old.exists());
     }
 
     #[tokio::test]

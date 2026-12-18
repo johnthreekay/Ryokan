@@ -1228,6 +1228,44 @@ pub async fn mark_file_history_removed(
     Ok(())
 }
 
+/// One history row as the library scan reads it: which release a file
+/// of the episode came from, and what the file was called once
+/// imported. `file_name` holds the release title until the import
+/// writes the library file's name over it, so only a row that reached
+/// `completed` names a file that was on disk.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct FileRecord {
+    pub episode_number: i32,
+    pub release_title: String,
+    pub file_name: String,
+    /// The imported file's own size for a single-file grab; the whole
+    /// download's for a batch.
+    pub size_bytes: i64,
+    pub is_batch: bool,
+    pub state: String,
+}
+
+/// Every history row of a series by episode, newest first.
+pub async fn file_records_for_series(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<std::collections::HashMap<i32, Vec<FileRecord>>, sqlx::Error> {
+    let rows: Vec<FileRecord> = sqlx::query_as(
+        "SELECT episode_number, release_title, file_name, size_bytes, \
+                COALESCE(is_batch, 0) AS is_batch, state \
+         FROM episode_grab_history WHERE series_id = ? \
+         ORDER BY grabbed_at DESC, id DESC",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await?;
+    let mut by_episode: std::collections::HashMap<i32, Vec<FileRecord>> = Default::default();
+    for row in rows {
+        by_episode.entry(row.episode_number).or_default().push(row);
+    }
+    Ok(by_episode)
+}
+
 /// Whether an episode's tag row describes a file that landed
 /// (`completed`), rather than a grab under way or one that failed.
 pub async fn is_completed(db: &SqlitePool, series_id: i64, episode_number: i32) -> bool {

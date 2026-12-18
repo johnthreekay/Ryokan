@@ -26,3 +26,15 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
 - **The mode and its rows are written under `monitoring::MONITOR_LOCK`**, as one step. Write a mode through `monitoring::set_mode`, not `series::update_monitor_mode*` followed by a recompute.
 - **An add is not a mode change.** `POST /api/library/add` applies `monitor_mode` to a series the request creates and leaves one that was already here as it is, mode, pin and rows. The Sonarr / Radarr shims follow the same rule through `monitoring::apply_request`.
 - **Rows in a database from before these rules are left as they are.** No pass re-decides them, since a hand-set row cannot be told from one the old rule wrote and monitoring a backlog starts downloads nobody asked for. Choosing the mode again applies it.
+
+## Removing a series
+
+- **The row goes through `cleanup::remove_series_row`**, never `series::remove` directly, and a grab asks `AheadGrab::series_gone()` before it sends (`tests/grab_paths_audit.rs`). A series is not removed while a grab for it is between its row and its client's answer (`grabbed_torrents::SERIES_GATES`, one in-memory `RwLock` per series id: `AheadGrab::write` holds the read side until `sent` / `refused`, `series::remove_listing_live_grabs` the write side around the delete). The removal then answers with the live grabs that went with the row, and with "delete files" the ones recorded after the cleanup listed the series' downloads are taken out of their client by the cleanup's own rules. A grab written after the removal finds the series gone and is not sent. Without this a search that outlived the removal, or a click in another tab, left a download in the client with no row and no series.
+- **A pack that also feeds a sibling series is handed to the sibling** (`hand_shared_grabs_to_siblings`, before the cleanup clears the series' rows and again in `series::remove`): the grab's row is what ties the download to the sibling's routes, and it used to go with the series it was grabbed for while the pack stayed in the client. Live grabs only; a failed one is the departing series' blocklist entry.
+- **The downloads asked for are the ones that can still be there** (`get_all_for_series`: `pending`, `imported` and `failed`, not stamped `client_removed_at`). A `removed` or `replaced` row's hash is whatever sits in the client under it now.
+- **An open file picker for the series is closed** (`close_open_pickers`, the picker's own cancel rule): its Confirm could no longer record a grab and answered OK.
+- **A second grab of a release that is already downloading** joins it for the same series (`join_pending_grab`: the pending row takes the episodes on) and is a 409 for another series. `record_grab` leaves a pending row alone whoever asks, so the handlers write tag rows only with a grab behind them.
+
+## Restoring from the recycle bin
+
+- An episode is not restored beside another file that holds it now (409, `file_holding_its_episode`), and a series folder restored under a series that is still in the library is scanned for its tags (started, not waited for: the scan wants the import lock the restore holds).

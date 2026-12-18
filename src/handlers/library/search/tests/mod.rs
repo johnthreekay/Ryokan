@@ -2189,6 +2189,119 @@ mod handler_endpoints {
         assert_eq!(tag_count, 0);
     }
 
+    /// A series with a cached detail and a client that takes anything.
+    async fn grab_fixture(db: &sqlx::SqlitePool, anilist_id: i64, title: &str) -> i64 {
+        let series_id = crate::test_support::seed_series(db, anilist_id, title).await;
+        let detail = empty_anime_detail(anilist_id, title);
+        crate::models::metadata_cache::upsert(db, series_id, anilist_id, None, &detail)
+            .await
+            .unwrap();
+        series_id
+    }
+
+    const SHARED_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    async fn grab_shared_release(
+        state: &crate::AppState,
+        anilist_id: i64,
+        episode: i32,
+    ) -> Result<axum::response::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+        let body = serde_json::json!({
+            "url": format!("magnet:?xt=urn:btih:{SHARED_HASH}"),
+            "title": "[Group] Collection Pack (1080p)",
+            "group": "Group",
+            "resolution": "1080p",
+            "info_hash": SHARED_HASH,
+            "size_bytes": 1_400_000_000_i64,
+        });
+        super::super::grab::grab_interactive_result(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((anilist_id, episode)),
+            axum::extract::Json(body),
+        )
+        .await
+    }
+
+    async fn grabbed_tag_episodes(db: &sqlx::SqlitePool, series_id: i64) -> Vec<i32> {
+        sqlx::query_scalar(
+            "SELECT episode_number FROM episode_quality_tags \
+             WHERE series_id = ? AND state = 'grabbed' ORDER BY episode_number",
+        )
+        .bind(series_id)
+        .fetch_all(db)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_release_already_downloading_takes_on_another_episode_of_its_series() {
+        // The same release picked from episode 2's list while it
+        // downloads for episode 1. The answer was OK and episode 2 was
+        // marked grabbed, but the grab's row went on claiming episode 1
+        // alone: the import skipped episode 2's file, and nothing ever
+        // cleared its tag.
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        let series_id = grab_fixture(&db, 810, "Joined Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        install_grab_pool(&state, Arc::new(GrabRecordingClient::new())).await;
+
+        let _ = grab_shared_release(&state, 810, 1)
+            .await
+            .expect("first grab");
+        let _ = grab_shared_release(&state, 810, 2)
+            .await
+            .expect("second grab");
+
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT series_id, episode_numbers FROM grabbed_torrents WHERE hash = ?",
+        )
+        .bind(SHARED_HASH)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(rows, vec![(series_id, "[1,2]".to_string())]);
+        assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_release_downloading_for_another_series_is_not_answered_with_ok() {
+        // The same release grabbed on a second series while it
+        // downloads for the first. The one row is the first series';
+        // the answer was OK all the same, and the second series'
+        // episode read as downloading with no grab behind it.
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        let first = grab_fixture(&db, 811, "First Show").await;
+        let second = grab_fixture(&db, 812, "Second Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        install_grab_pool(&state, Arc::new(GrabRecordingClient::new())).await;
+
+        let _ = grab_shared_release(&state, 811, 9)
+            .await
+            .expect("first grab");
+        let refused = grab_shared_release(&state, 812, 9).await;
+
+        match refused {
+            Err((status, message)) => {
+                assert_eq!(status, axum::http::StatusCode::CONFLICT);
+                assert!(message.contains("already downloading"), "{message}");
+            }
+            Ok(_) => panic!("answered OK with no grab recorded"),
+        }
+        assert_eq!(grabbed_tag_episodes(&db, second).await, Vec::<i32>::new());
+        assert_eq!(grabbed_tag_episodes(&db, first).await, vec![9]);
+        let owner: Vec<i64> =
+            sqlx::query_scalar("SELECT series_id FROM grabbed_torrents WHERE hash = ?")
+                .bind(SHARED_HASH)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(owner, vec![first]);
+    }
+
     #[tokio::test]
     async fn interactive_batch_rows_mark_unnumbered_packs_and_force_the_picker() {
         // The batch collector offers a title that names no episodes

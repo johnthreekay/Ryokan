@@ -953,9 +953,9 @@ async fn whitelist_by_hash_marks_all_rows_for_hash() {
         .unwrap()
         .unwrap();
     assert_ne!(old, fresh);
-    assert!(!is_whitelisted_hash(&db, "cccc").await);
+    assert!(!is_whitelisted_hash(&db, "cccc", sid).await);
     assert_eq!(whitelist_by_hash(&db, "cccc", Some(sid)).await.unwrap(), 2);
-    assert!(is_whitelisted_hash(&db, "cccc").await);
+    assert!(is_whitelisted_hash(&db, "cccc", sid).await);
     assert_eq!(
         get_verification(&db, fresh).await.as_deref(),
         Some("whitelisted")
@@ -1509,4 +1509,239 @@ async fn the_guarded_writes_change_a_pending_grab_only() {
         .unwrap();
     assert!(mark_removed_if_pending(&db, id).await.unwrap());
     assert_eq!(state_of(&db, id).await.0, "removed");
+}
+
+// ── a grab and the removal of its series ──
+
+/// A series under an id no other test's database uses, so the gate
+/// (process-wide, by id) is this test's alone under plain `cargo test`.
+async fn gated_series(db: &SqlitePool, id: i64) -> i64 {
+    sqlx::query(
+        "INSERT INTO series (id, anilist_id, title, title_romaji, folder_name) \
+         VALUES (?, ?, 'Gated', 'Gated', 'Gated')",
+    )
+    .bind(id)
+    .bind(id)
+    .execute(db)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn a_grab_for_a_series_that_is_gone_is_not_written_and_says_so() {
+    // A search that outlived the removal of its series: the release
+    // must not be sent, since nothing could record it.
+    let db = crate::test_support::in_memory_pool().await;
+    let series_id = gated_series(&db, 918_001).await;
+    let there = AheadGrab::write(&db, ahead_spec("abc", series_id)).await;
+    assert!(!there.series_gone());
+    there.refused().await;
+
+    series::remove(&db, series_id).await.unwrap();
+
+    for hash in ["abc", ""] {
+        let ahead = AheadGrab::write(&db, ahead_spec(hash, series_id)).await;
+        assert!(ahead.series_gone(), "hash {hash:?}");
+        assert_eq!(ahead.id(), None);
+    }
+    assert!(rows(&db).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_series_is_not_removed_while_a_grab_for_it_is_being_sent() {
+    // The removal waits for the client's answer, so the grab it then
+    // takes with the series is one whose download is in the client.
+    let db = crate::test_support::in_memory_pool().await;
+    let series_id = gated_series(&db, 918_002).await;
+    let ahead = AheadGrab::write(&db, ahead_spec("abc", series_id)).await;
+
+    let removal = {
+        let db = db.clone();
+        tokio::spawn(async move { series::remove_listing_live_grabs(&db, series_id).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!removal.is_finished(), "removed under a grab in flight");
+
+    let id = ahead
+        .sent("abc", "[G] Show - 03", series_id, &[3], false)
+        .await
+        .unwrap()
+        .expect("recorded");
+    let departed = removal.await.unwrap().unwrap();
+    assert_eq!(departed.len(), 1);
+    assert_eq!((departed[0].id, departed[0].hash.as_str()), (id, "abc"));
+    assert_eq!(departed[0].download_client_id, Some(7));
+    assert!(rows(&db).await.is_empty());
+}
+
+#[tokio::test]
+async fn only_a_live_grab_is_handed_to_a_sibling() {
+    // A failed pack is the removed series' blocklist entry, not a
+    // download the sibling is waiting for.
+    let db = crate::test_support::in_memory_pool().await;
+    let parent = crate::test_support::seed_series(&db, 31, "Parent").await;
+    let sibling = crate::test_support::seed_series(&db, 32, "Sibling").await;
+    let mut ids = Vec::new();
+    for (hash, state) in [("live", "imported"), ("dead", "failed")] {
+        let id = record_grab(&db, hash, "[G] Pack", parent, &[1, 2], true)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE grabbed_torrents SET state = ? WHERE id = ?")
+            .bind(state)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        record_grab_series_routes(
+            &db,
+            &[GrabSeriesRoute {
+                grab_id: id,
+                series_id: sibling,
+                file_indices: vec![2],
+                episode_numbers: vec![7],
+                matched_subtitle: String::new(),
+                episode_offset: 0,
+            }],
+        )
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+
+    assert_eq!(hand_shared_grabs_to_siblings(&db, parent).await.unwrap(), 1);
+
+    let live = get_by_id(&db, ids[0]).await.unwrap().unwrap();
+    assert_eq!((live.series_id, live.state.as_str()), (sibling, "imported"));
+    assert_eq!(live.episode_numbers, vec![7]);
+    assert!(imports_routed_files_only(&db, ids[0]).await);
+    let dead = get_by_id(&db, ids[1]).await.unwrap().unwrap();
+    assert_eq!(dead.series_id, parent);
+    assert!(!imports_routed_files_only(&db, ids[1]).await);
+}
+
+// ── a hash grabbed again ──
+
+#[tokio::test]
+async fn a_regrab_for_another_series_starts_with_no_verdict_and_no_routes() {
+    // An imported release grabbed again, for another series: the row
+    // is the same one, reactivated. It kept the verdict its files got
+    // for the first series ("file names DEATH NOTE"), so the import
+    // never judged them for the second, and the routes of the first
+    // series' pack went on sending files to its siblings.
+    let db = crate::test_support::in_memory_pool().await;
+    let first = crate::test_support::seed_series(&db, 41, "First").await;
+    let second = crate::test_support::seed_series(&db, 42, "Second").await;
+    let id = record_grab(&db, "regrab", "[G] First - 04", first, &[4], true)
+        .await
+        .unwrap()
+        .unwrap();
+    stamp_verification(&db, id, "verified", r#"{"reason":"file names \"First\""}"#)
+        .await
+        .unwrap();
+    record_grab_series_routes(
+        &db,
+        &[GrabSeriesRoute {
+            grab_id: id,
+            series_id: first,
+            file_indices: vec![0],
+            episode_numbers: vec![4],
+            matched_subtitle: String::new(),
+            episode_offset: 0,
+        }],
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE grabbed_torrents SET routed_files_only = 1 WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    mark_imported(&db, id).await.unwrap();
+
+    let again = record_grab(&db, "regrab", "[G] First - 04", second, &[4], false)
+        .await
+        .unwrap();
+
+    assert_eq!(again, Some(id), "the imported row is reactivated");
+    assert_eq!(get_verification(&db, id).await, None, "judged afresh");
+    assert_eq!(get_verification_detail(&db, id).await.reason, "");
+    assert!(get_series_routes(&db, id).await.unwrap().is_empty());
+    assert!(!imports_routed_files_only(&db, id).await);
+}
+
+#[tokio::test]
+async fn a_whitelist_is_for_the_series_it_was_given_for() {
+    // Restore says "this release is series A's". A later grab of the
+    // same release for series B was stamped `whitelisted` on sight and
+    // never judged.
+    let db = crate::test_support::in_memory_pool().await;
+    let a = crate::test_support::seed_series(&db, 51, "A").await;
+    let b = crate::test_support::seed_series(&db, 52, "B").await;
+    let of_a = record_grab(&db, "wl", "[G] Pack", a, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    mark_failed_by_hash_with_reason(&db, "wl", "misgrab")
+        .await
+        .unwrap();
+    // B's earlier grab of the release, long over.
+    let of_b = record_grab(&db, "wl", "[G] Pack", b, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    mark_removed(&db, of_b).await.unwrap();
+
+    whitelist_by_hash(&db, "wl", Some(a)).await.unwrap();
+
+    assert_eq!(
+        get_verification(&db, of_a).await.as_deref(),
+        Some("whitelisted")
+    );
+    assert_eq!(get_verification(&db, of_b).await, None);
+    assert!(is_whitelisted_hash(&db, "wl", a).await);
+    assert!(!is_whitelisted_hash(&db, "wl", b).await);
+}
+
+#[tokio::test]
+async fn a_series_removal_asks_only_for_downloads_that_can_still_be_there() {
+    // Every row the series ever had used to be sent to the client for
+    // deletion with its data: a grab cancelled long ago, one an upgrade
+    // replaced, one the client cleanup had already taken out. On a
+    // client that faults on an unknown hash each read as a cleanup
+    // failure, and whatever sat in the client under an old cancelled
+    // hash (a torrent the user re-added by hand) was deleted.
+    let db = crate::test_support::in_memory_pool().await;
+    let series_id = crate::test_support::seed_series(&db, 61, "Show").await;
+    for (hash, state) in [
+        ("live", "pending"),
+        ("landed", "imported"),
+        ("blocked", "failed"),
+        ("cancelled", "removed"),
+        ("upgraded", "replaced"),
+        ("swept", "imported"),
+    ] {
+        let id = record_grab(&db, hash, "[G] Show", series_id, &[1], false)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE grabbed_torrents SET state = ? WHERE id = ?")
+            .bind(state)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        if hash == "swept" {
+            stamp_client_removed(&db, id).await.unwrap();
+        }
+    }
+    let mut hashes: Vec<String> = get_all_for_series(&db, series_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, hash, _)| hash)
+        .collect();
+    hashes.sort();
+    assert_eq!(hashes, vec!["blocked", "landed", "live"]);
 }
