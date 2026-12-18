@@ -148,6 +148,20 @@ fn read_disk_cache_unconditional() -> Option<Vec<u8>> {
 ///
 /// Uses RwLock for concurrent reads + Mutex to serialize downloads (no TOCTOU race).
 static CACHE: LazyLock<RwLock<Option<CacheState>>> = LazyLock::new(|| RwLock::new(None));
+
+/// Set by a process that loads the mappings ([`expect_mappings`]). In
+/// one, tables that are not in yet are on their way or could not be
+/// fetched, and what they would say is not known
+/// ([`tvdb_placements_if_loaded`]). A process that never loads them (a
+/// test, a one-shot command) has none to wait for.
+static EXPECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say that this process loads the mappings. `main.rs` calls it before
+/// it starts the load and the background tasks, which tick at once
+/// beside it.
+pub fn expect_mappings() {
+    EXPECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 static DOWNLOAD_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// When the last download failed. With no usable copy at all, every
@@ -582,6 +596,38 @@ pub async fn tvdb_placements(anilist_id: i64) -> Vec<TvdbPlacement> {
         .as_ref()
         .and_then(|c| c.data.anilist_tvdb_placements.get(&anilist_id).cloned())
         .unwrap_or_default()
+}
+
+/// [`tvdb_placements`] for a caller that must tell "not in the mappings"
+/// from "the mappings are not loaded": `None` in a process that loads
+/// them, from its start until they are in, and for as long as the
+/// download fails with no copy on disk. `services::own_season` reads a
+/// file's season by it, and an empty list for both made a sequel's
+/// `S02E05` the series' own, or another season's, for those seconds.
+pub async fn tvdb_placements_if_loaded(anilist_id: i64) -> Option<Vec<TvdbPlacement>> {
+    let cache = CACHE.read().await;
+    placements_if_loaded(
+        cache.as_ref().map(|c| &c.data),
+        EXPECTED.load(std::sync::atomic::Ordering::Relaxed),
+        anilist_id,
+    )
+}
+
+fn placements_if_loaded(
+    loaded: Option<&MappingCache>,
+    expected: bool,
+    anilist_id: i64,
+) -> Option<Vec<TvdbPlacement>> {
+    match loaded {
+        Some(data) => Some(
+            data.anilist_tvdb_placements
+                .get(&anilist_id)
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        None if expected => None,
+        None => Some(Vec::new()),
+    }
 }
 
 /// The TVDB season the mappings place `anilist_id` `offset` episodes
@@ -1723,6 +1769,32 @@ fn parse_provider_id(key: &str, provider: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "Not in the mappings" and "the mappings are not loaded" are two
+    /// answers for a process that loads them. One that never does has
+    /// none to wait for.
+    #[test]
+    fn placements_tell_not_loaded_from_not_listed() {
+        let mut loaded = MappingCache::default();
+        loaded.anilist_tvdb_placements.insert(
+            7,
+            vec![TvdbPlacement {
+                tvdb_id: 70,
+                season: 2,
+                episode_offset: Some(0),
+            }],
+        );
+        for expected in [false, true] {
+            let listed = placements_if_loaded(Some(&loaded), expected, 7).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(
+                placements_if_loaded(Some(&loaded), expected, 8),
+                Some(Vec::new())
+            );
+        }
+        assert_eq!(placements_if_loaded(None, true, 7), None);
+        assert_eq!(placements_if_loaded(None, false, 7), Some(Vec::new()));
+    }
     use serde_json::json;
 
     // ─── parse_provider_id ────────────────────────────────────────

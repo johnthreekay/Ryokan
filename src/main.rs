@@ -1847,6 +1847,9 @@ async fn async_main() {
     // Pre-load anibridge mappings so the first Seerr request doesn't block on download.
     // #303 — Once they are in, store the split offset of any library
     // series that continues its MAL entry (a cache-only pass).
+    // Until they are in, a library file's later-season tag is unclear
+    // (`services::own_season`), which is said before any task starts.
+    services::anibridge::expect_mappings();
     {
         let db = db.clone();
         tokio::spawn(async move {

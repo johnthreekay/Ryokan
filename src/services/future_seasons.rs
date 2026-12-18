@@ -68,10 +68,11 @@ const MAX_CHAIN_ENTRIES: usize = 48;
 /// AniList's words and in the Jikan-shaped ones a fallback refresh
 /// stores. Cancelled is finished: nothing more of it is coming.
 fn not_finished(status: &str) -> bool {
-    matches!(
-        status.trim().to_ascii_uppercase().as_str(),
-        "NOT_YET_RELEASED" | "RELEASING" | "HIATUS" | "NOT_YET_AIRED" | "CURRENTLY_AIRING"
-    )
+    crate::models::local_metadata::not_started(status)
+        || matches!(
+            status.trim().to_ascii_uppercase().as_str(),
+            "RELEASING" | "HIATUS" | "CURRENTLY_AIRING"
+        )
 }
 
 /// A relation edge that names the next part of the story as an anime.

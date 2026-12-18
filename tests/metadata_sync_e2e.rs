@@ -850,6 +850,64 @@ async fn refresh_series_metadata_movie_falls_back_to_native_when_english_and_rom
     anilist::reset_state_for_tests();
 }
 
+/// A request that adds several series (a Seerr request for a show of
+/// several seasons) asks AniList for their air dates once, and for the
+/// kept year only when one of them can have a slot in it
+/// (`airing_refresh::past_to_ask`). Each series used to be asked for by
+/// itself, five stretches of the year each.
+#[tokio::test]
+async fn the_air_dates_of_one_request_s_series_are_asked_for_together() {
+    use ryokan::services::airing_refresh;
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("airingSchedules"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "Page": { "pageInfo": { "hasNextPage": false }, "airingSchedules": [] } }
+        })))
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    let mut ids = Vec::new();
+    for (anilist_id, status, end_year) in [
+        (71001, "FINISHED", Some(2015)),
+        (71002, "FINISHED", Some(2016)),
+        (71003, "NOT_YET_RELEASED", None),
+        // Held under MyAnimeList alone: AniList has no schedule for it.
+        (-71004, "CURRENTLY_AIRING", None),
+    ] {
+        let id =
+            ryokan::test_support::seed_series(&db, anilist_id, &format!("S{anilist_id}")).await;
+        sqlx::query("UPDATE series SET status = ?, end_year = ? WHERE id = ?")
+            .bind(status)
+            .bind(end_year)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    // Two seasons that ended years ago and one that has not started:
+    // nothing of theirs is in the kept year, so the usual stretch is all
+    // there is to ask, once for the three of them.
+    airing_refresh::refresh_for_added(&db, &ids).await.unwrap();
+    let asked = mock.received_requests().await.unwrap();
+    assert_eq!(asked.len(), 1);
+    let body = String::from_utf8_lossy(&asked[0].body).to_string();
+    assert!(body.contains("71001") && body.contains("71002") && body.contains("71003"));
+    assert!(!body.contains("71004"), "{body}");
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+}
+
 #[tokio::test]
 async fn refresh_all_series_metadata_skips_when_anilist_is_unreachable() {
     // Drives `run_metadata_sweep` end-to-end with one tracked series

@@ -25,6 +25,16 @@
 //! ([`SeriesFiles::present_episodes`]): not knowing whose it is must not
 //! download the episode again. And it is never replaced: an import only
 //! takes the place of an own file.
+//!
+//! **While the mappings are not loaded** (the first seconds after a
+//! start, and for as long as their download fails with no copy on disk)
+//! what they would say is not known, and they can take any season away.
+//! Every later season's tag is then unclear: neither replaced as the
+//! series' own nor dropped as another's, which downloaded its episode
+//! again. A season the series' names or stored ids give it is still on
+//! the pages for that time ([`OwnSeason::unconfirmed`]), so a library
+//! kept under season folders does not lose its files there at every
+//! start.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -44,6 +54,9 @@ pub struct OwnSeason {
     own: BTreeSet<i32>,
     /// Later seasons whose tags may be the series' or not.
     unclear: BTreeSet<i32>,
+    /// Later seasons that would be `own` once the mappings bear them
+    /// out, while they are not loaded. Unclear, and still shown.
+    unconfirmed: BTreeSet<i32>,
     /// A split part's season and the episodes of the earlier parts in it
     /// (`Numbering::tag_season`): `S06E07` is Steel Ball Run 2nd - 3rd
     /// STAGE's episode 6.
@@ -87,6 +100,17 @@ impl OwnSeason {
     }
 
     async fn of(db: &SqlitePool, row: &series::Series) -> Self {
+        let placements = anibridge::tvdb_placements_if_loaded(row.anilist_id).await;
+        Self::of_placed(db, row, placements).await
+    }
+
+    /// `placements` is where the mappings put the entry, `None` while
+    /// they are not loaded.
+    async fn of_placed(
+        db: &SqlitePool,
+        row: &series::Series,
+        placements: Option<Vec<anibridge::TvdbPlacement>>,
+    ) -> Self {
         let mut names = vec![
             row.title.clone(),
             row.title_romaji.clone(),
@@ -126,14 +150,24 @@ impl OwnSeason {
             own.remove(&season);
             unclear.insert(season);
         }
+        let numbering = row.numbering();
+        let split = numbering
+            .tag_season
+            .filter(|season| *season > 1 && numbering.reading == Reading::Absolute)
+            .map(|season| (season, numbering.offset));
         // The mappings only take certainty away: an entry they place in a
         // later season (Suzumiya Haruhi (2009) is in two) may well have
-        // that tag on its files.
-        let placements: Vec<_> = anibridge::tvdb_placements(row.anilist_id)
-            .await
-            .into_iter()
-            .filter(|p| p.season > 0)
-            .collect();
+        // that tag on its files. Not loaded, they may take any of it.
+        let Some(placements) = placements else {
+            return Self {
+                own: BTreeSet::new(),
+                unclear,
+                unconfirmed: own,
+                split,
+                known: false,
+            };
+        };
+        let placements: Vec<_> = placements.into_iter().filter(|p| p.season > 0).collect();
         for placed in placements.iter().filter(|p| p.season > 1) {
             let from_its_start = placed.episode_offset.unwrap_or(0) == 0
                 && placements
@@ -146,11 +180,6 @@ impl OwnSeason {
                 unclear.insert(placed.season);
             }
         }
-        let numbering = row.numbering();
-        let split = numbering
-            .tag_season
-            .filter(|season| *season > 1 && numbering.reading == Reading::Absolute)
-            .map(|season| (season, numbering.offset));
         let known = split.is_some()
             || tvdb_season.is_some()
             || !named.is_empty()
@@ -158,6 +187,7 @@ impl OwnSeason {
         Self {
             own,
             unclear,
+            unconfirmed: BTreeSet::new(),
             split,
             known,
         }
@@ -204,7 +234,15 @@ impl OwnSeason {
                     file.episode_last = last;
                     read.own.push(file);
                 }
-                Owner::Unclear => read.unclear.push(file),
+                Owner::Unclear => {
+                    if file
+                        .season_number
+                        .is_some_and(|season| self.unconfirmed.contains(&season))
+                    {
+                        read.unconfirmed.push(file.clone());
+                    }
+                    read.unclear.push(file);
+                }
                 Owner::OtherSeason if read.shows_all => read.unclear.push(file),
                 Owner::OtherSeason => {}
             }
@@ -257,6 +295,9 @@ pub struct SeriesFiles {
     pub own: Vec<EpisodeFile>,
     /// Files whose season may be the series' or another's.
     pub unclear: Vec<EpisodeFile>,
+    /// The unclear files that are the series' own by its names or stored
+    /// ids, read while the mappings were not loaded: shown as before.
+    unconfirmed: Vec<EpisodeFile>,
     shows_all: bool,
 }
 
@@ -266,6 +307,7 @@ impl SeriesFiles {
         self.own
             .iter()
             .chain(self.unclear.iter().filter(|_| self.shows_all))
+            .chain(self.unconfirmed.iter().filter(|_| !self.shows_all))
     }
 
     /// The episodes the pages call on disk: the series page, the library
@@ -466,6 +508,91 @@ mod tests {
         assert_eq!(fifth_of(&db, spread, 2).await, Owner::Unclear);
         assert_eq!(fifth_of(&db, spread, 3).await, Owner::OtherSeason);
         anibridge::clear_cache_for_tests().await;
+    }
+
+    /// The mappings are not in for the first seconds after a start, and
+    /// for as long as their download fails with no copy on disk. What
+    /// they would say was read as "the entry is not in them": a sequel
+    /// TVDB has seven episodes into its season 2 had `S02E05` as its own
+    /// episode 5 (an upgrade target, replaced by an import), and one TVDB
+    /// files as season 4 had `S04E05` as another season's, so its
+    /// episode 5 was missing and downloaded again.
+    #[tokio::test]
+    async fn until_the_mappings_load_a_later_season_s_tag_is_unclear() {
+        let db = in_memory_pool().await;
+        let part_way = seed_series(&db, 7_100_071, "Demon Show Season 2").await;
+        let filed_as_four = seed_series(&db, 7_100_072, "Ghoul Show:re 2nd Season").await;
+        let first = seed_series(&db, 7_100_073, "Frieren").await;
+        set(&db, first, "cumulative_offset_known = 1").await;
+        let placed = |season, offset| {
+            Some(vec![anibridge::TvdbPlacement {
+                tvdb_id: 910,
+                season,
+                episode_offset: Some(offset),
+            }])
+        };
+        let read = |id: i64, placements| {
+            let db = db.clone();
+            async move {
+                let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+                OwnSeason::of_placed(&db, &row, placements).await
+            }
+        };
+        // With the mappings in.
+        assert_eq!(
+            read(part_way, placed(2, 7)).await.owner(Some(2), 5, 5),
+            Owner::Unclear
+        );
+        assert_eq!(
+            read(filed_as_four, placed(4, 0)).await.owner(Some(4), 5, 5),
+            Owner::Unclear
+        );
+        assert_eq!(
+            read(first, Some(Vec::new())).await.owner(Some(2), 5, 5),
+            Owner::OtherSeason
+        );
+        // Before they are: no later season's tag is the series' own, and
+        // none is another's.
+        for (id, season) in [(part_way, 2), (filed_as_four, 4), (first, 2)] {
+            let unloaded = read(id, None).await;
+            assert_eq!(unloaded.owner(Some(season), 5, 5), Owner::Unclear, "{id}");
+            // Ryokan's own naming is the series' either way.
+            assert_eq!(unloaded.owner(Some(1), 5, 5), OWN);
+            assert_eq!(unloaded.owner(None, 5, 5), OWN);
+        }
+    }
+
+    /// A library kept under season folders is still on its pages while
+    /// the mappings load: a season the series' own names give it is
+    /// shown, and is neither replaced nor counted as missing. A season
+    /// its names do not give stays off the page, as it is once they are
+    /// in.
+    #[tokio::test]
+    async fn until_the_mappings_load_a_named_season_s_files_stay_on_the_page() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 7_100_081, "Jujutsu Kaisen Season 2").await;
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let files = vec![
+            file(Some(1), 1, 1),
+            file(Some(2), 2, 3),
+            file(Some(3), 4, 4),
+        ];
+        let read = OwnSeason::of_placed(&db, &row, None)
+            .await
+            .read(files.clone(), 12);
+        assert_eq!(read.shown_episodes(), HashSet::from([1, 2, 3]));
+        assert_eq!(read.present_episodes(), HashSet::from([1, 2, 3, 4]));
+        // Only the file Ryokan named itself may be replaced.
+        assert_eq!(read.own.len(), 1);
+        assert_eq!(read.unclear_episodes(), HashSet::from([2, 3, 4]));
+
+        // Once they are in and do not place the entry elsewhere.
+        let read = OwnSeason::of_placed(&db, &row, Some(Vec::new()))
+            .await
+            .read(files, 12);
+        assert_eq!(read.shown_episodes(), HashSet::from([1, 2, 3]));
+        assert_eq!(read.present_episodes(), HashSet::from([1, 2, 3]));
+        assert_eq!(read.own.len(), 2);
     }
 
     #[tokio::test]

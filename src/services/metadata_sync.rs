@@ -383,7 +383,7 @@ async fn merge_episode_cache(
     // what has aired, so its last episode is the count. Not Kitsu's
     // list, which runs past what has aired, and not for an entry that
     // has not started.
-    let ep_count = if ep_count == 0 && detail.status != "NOT_YET_RELEASED" {
+    let ep_count = if ep_count == 0 && !local_metadata::not_started(&detail.status) {
         jikan_eps
             .keys()
             .copied()
@@ -1592,7 +1592,7 @@ async fn write_own_episode_lists(
 /// True for an entry that has started and whose detail gives neither
 /// an episode count nor a next episode to count back from.
 fn count_unknown(detail: &anilist::AnimeDetail) -> bool {
-    detail.effective_episode_count() == 0 && detail.status != "NOT_YET_RELEASED"
+    detail.effective_episode_count() == 0 && !local_metadata::not_started(&detail.status)
 }
 
 /// True when `detail` is the entry `tracked` names by its MAL id: a

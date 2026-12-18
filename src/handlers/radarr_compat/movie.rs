@@ -243,7 +243,7 @@ pub async fn add_movie(
     // air date and the classify scan.
     let hydrated = match series::get_by_id(&state.db, id).await {
         Ok(Some(row)) if created => Some(crate::services::library_add::start_hydration_tracked(
-            &state, &row, true,
+            &state, &row,
         )),
         _ => None,
     };

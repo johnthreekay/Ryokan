@@ -1475,6 +1475,16 @@ async fn install_recording_default_torrent_client(
 async fn seed_series_with_cache(state: &AppState, anilist_id: i64, title: &str) -> i64 {
     let series_id = ryokan::test_support::seed_series(&state.db, anilist_id, title).await;
     let detail = detail_for(anilist_id, title);
+    // The row says what its entry says, as a refreshed row does. A
+    // series search gives every episode with no monitor row the one its
+    // mode says, and with no status the default mode cannot tell that
+    // nothing of a finished series is still ahead.
+    sqlx::query("UPDATE series SET status = ? WHERE id = ?")
+        .bind(&detail.status)
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
     ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, None, &detail)
         .await
         .unwrap();
@@ -5879,6 +5889,124 @@ async fn a_show_with_no_count_on_a_break_is_searched() {
         dump_logs(&state.db).await
     );
     assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_series_that_has_not_started_is_not_searched_whatever_its_provider_calls_that() {
+    // A series held under MyAnimeList alone stores MAL's word for "not
+    // started", and Kitsu has three of its own. Only AniList's was read,
+    // so such a series had aired in full: it was on Wanted and searched
+    // episode by episode, and for a remake the release found is the older
+    // show's.
+    let _gate = ENV_LOCK.lock().await;
+    let nyaa = nyaa_listing(&[("[Grp] Unaired Show - 01 (1080p) [WEB].mkv", 0x8f01)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9990, "Unaired Show", &[], default_config()).await;
+    for episode in 1..=3 {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+    for status in ["NOT_YET_RELEASED", "NOT_YET_AIRED", "UPCOMING"] {
+        sqlx::query("UPDATE series SET status = ?, episodes = 12 WHERE id = ?")
+            .bind(status)
+            .bind(series_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let detail = AnimeDetail {
+            status: status.into(),
+            end_year: None,
+            ..detail_for(9990, "Unaired Show")
+        };
+        ryokan::models::metadata_cache::upsert(&state.db, series_id, 9990, None, &detail)
+            .await
+            .unwrap();
+        assert!(
+            !wanted_page(&state, "missing").await.contains("E01"),
+            "{status}: on Wanted"
+        );
+        let report = search_series(&state, series_id).await;
+        assert!(report.grabbed.is_empty(), "{status}: {report:?}");
+        assert!(
+            received_queries(&nyaa).await.is_empty(),
+            "{status}: Nyaa was asked"
+        );
+    }
+    assert!(client.add_calls().is_empty());
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_series_search_gives_an_episode_that_has_just_aired_its_row_first() {
+    // Missing Episodes writes no row for an episode until it has aired,
+    // and the row came from an RSS pass or a view of the series. A search
+    // started before either (a Seerr request made as the episode aired)
+    // read the rows as they stood and found nothing to look for.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Grp] Returning Show - 02 (1080p) [WEB].mkv", 0x8f11)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9991, "Returning Show", &[], default_config()).await;
+    sqlx::query("UPDATE series SET status = 'RELEASING', episodes = 3 WHERE id = ?")
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let detail = AnimeDetail {
+        status: "RELEASING".into(),
+        episodes: Some(3),
+        end_year: None,
+        ..detail_for(9991, "Returning Show")
+    };
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, 9991, None, &detail)
+        .await
+        .unwrap();
+    let slot = |offset: i64| {
+        let db = state.db.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO episode_airings (series_id, episode, airing_at) \
+                 VALUES (?, 2, unixepoch() + ?) \
+                 ON CONFLICT(series_id, episode) DO UPDATE SET airing_at = excluded.airing_at",
+            )
+            .bind(series_id)
+            .bind(offset)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    };
+    slot(3600).await;
+    ryokan::services::monitoring::apply_monitor_mode(
+        &state.db,
+        series_id,
+        ryokan::models::monitoring::MonitorMode::Missing,
+    )
+    .await
+    .unwrap();
+    // The first episode is one its owner does not want.
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, false)
+        .await
+        .unwrap();
+    // The second airs. No page, no RSS pass.
+    slot(-60).await;
+
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        ["[Grp] Returning Show - 02 (1080p) [WEB].mkv"],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    // The row set by hand is as it was.
+    assert_eq!(
+        ryokan::models::monitoring::get_monitored_episode_numbers(&state.db, series_id)
+            .await
+            .unwrap(),
+        [2]
+    );
     unset_nyaa_base();
 }
 

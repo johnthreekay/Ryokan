@@ -193,7 +193,7 @@ pub async fn add_series(
 
     let tracked = series::get_by_id(&state.db, id).await.ok().flatten();
     if let Some(tracked) = tracked.as_ref().filter(|_| !already_there) {
-        let hydrated = library_add::start_hydration_tracked(&state, tracked, added.created);
+        let hydrated = library_add::start_hydration_tracked(&state, tracked);
         // The add's search (and for the sync choice the list pass
         // before it) waits for the hydration: what is monitored is
         // only known once the episode count and the air dates are.
@@ -643,16 +643,15 @@ pub async fn set_folder(
     }
 
     let db_error = |e: sqlx::Error| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    if series::get_by_id(&state.db, form.series_id)
+    let Some(row) = series::get_by_id(&state.db, form.series_id)
         .await
         .map_err(db_error)?
-        .is_none()
-    {
+    else {
         return Err((
             axum::http::StatusCode::NOT_FOUND,
             "Series not found".to_string(),
         ));
-    }
+    };
     // Two series naming one folder read each other's files, and a
     // delete or an upgrade of one then recycles the other's episodes:
     // what `series::upsert` picks a unique folder to prevent.
@@ -666,10 +665,14 @@ pub async fn set_folder(
         ));
     }
 
+    // Another folder is not another mode: only the episodes that are in
+    // one folder and not in the other are decided again
+    // (`monitoring::folder_changed`).
+    let before = monitoring_service::episodes_on_disk(&state.db, &row).await;
     series::update_folder(&state.db, form.series_id, &sanitized)
         .await
         .map_err(db_error)?;
-    let _ = monitoring_service::recompute_series_monitoring(&state.db, form.series_id).await;
+    let _ = monitoring_service::folder_changed(&state.db, form.series_id, &before).await;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
@@ -1033,7 +1036,7 @@ pub(crate) async fn apply_monitor_choice(
 
 /// What follows the Add New dialog's choice on a series the request
 /// created, once its hydration has finished (`hydrated` is the
-/// metadata task, which ends on a monitoring recompute with the
+/// metadata task, which ends once the monitor rows are written with the
 /// episode count and air dates in hand): for the sync choice the
 /// watch-list pass that gives the series its mode, then the add's
 /// search of whatever is monitored. It used to be decided at request

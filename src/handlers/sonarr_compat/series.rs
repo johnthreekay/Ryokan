@@ -639,16 +639,20 @@ pub async fn add_series(
     // air dates and the classify scan. Without it a requested series
     // had no cached detail (so RSS matched it by its bare titles), no
     // episode list and no place on the calendar until the 12-hour
-    // sweeps reached it. After the monitoring, which the metadata task
-    // applies again once the count and air dates are in.
+    // sweeps reached it. After the monitoring: the metadata task gives
+    // the episodes it brings their rows once the count and air dates
+    // are in.
+    // The new series of one request are hydrated as a group: one
+    // question for their air dates, and one franchise walk they share.
+    let created: Vec<series::Series> = processed
+        .iter()
+        .filter(|s| created_ids.contains(&s.id))
+        .cloned()
+        .collect();
     let mut hydrating: std::collections::HashMap<i64, tokio::task::JoinHandle<()>> =
-        std::collections::HashMap::new();
-    for s in processed.iter().filter(|s| created_ids.contains(&s.id)) {
-        hydrating.insert(
-            s.id,
-            crate::services::library_add::start_hydration_tracked(&state, s, true),
-        );
-    }
+        crate::services::library_add::start_hydration_group(&state, &created)
+            .into_iter()
+            .collect();
 
     if newly_added > 0 {
         let primary_title = &processed[0].title;

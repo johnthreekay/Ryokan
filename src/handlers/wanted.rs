@@ -85,8 +85,9 @@ impl WantedRow {
 /// Missing rows from the library-wide inputs. Pure, so the rule is
 /// testable without a database: a series is included when its monitor
 /// mode is not `none`; an episode when it is monitored, has aired
-/// (`aired` count, else the series' episode total, none for a series
-/// not yet released), is not on disk (the series' own files, and one
+/// (`aired` count, where a count of 0 is none; with no count the series'
+/// episode total, and none for a series that has not started:
+/// `local_metadata::aired_bound`), is not on disk (the series' own files, and one
 /// whose season is unclear: `services::own_season`, as the searches this
 /// list feeds read it), is not a completed tag row, and is
 /// not a `grabbed` tag row (downloading). Titles follow
@@ -392,7 +393,14 @@ async fn rows_for_series(
             local_metadata::aired_episode_count(&state.db, series.id),
             monitoring::get_monitored_episode_numbers(&state.db, series.id),
         );
-        let aired = HashMap::from([(series.id, aired.unwrap_or(0))]);
+        // In the map only when something counts for the series, as in
+        // the library-wide one.
+        let aired: HashMap<i64, i64> = aired
+            .ok()
+            .flatten()
+            .map(|counted| (series.id, counted))
+            .into_iter()
+            .collect();
         let mut tag_rows: Vec<(i64, i32, String)> = tags
             .values()
             .filter(|t| t.state == "completed" || t.state == "grabbed")

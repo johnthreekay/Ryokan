@@ -150,28 +150,63 @@ fn back_window(whole_past: bool) -> i64 {
 /// on AL failures — the background task will pick the series up on
 /// its next sweep.
 pub async fn refresh_for_series(db: &SqlitePool, series_id: i64) -> Result<RefreshSummary, String> {
-    let row: Option<i64> =
-        sqlx::query_scalar("SELECT anilist_id FROM series WHERE id = ? AND anilist_id > 0")
-            .bind(series_id)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| format!("series lookup: {e}"))?;
-    let Some(anilist_id) = row else {
-        // Series doesn't exist or is a Jikan-fallback (negative AL
-        // id sentinel). Either way there's nothing to fetch — AL
-        // can't serve airings for these, and the caller treats this
-        // as a soft no-op.
-        return Ok(RefreshSummary::default());
-    };
-    refresh_inner(
-        db,
-        &[SeriesRef {
-            id: series_id,
+    refresh_for_added(db, &[series_id]).await
+}
+
+/// [`refresh_for_series`] for every series one request added, in one
+/// question to AniList for all of them. A Seerr request for a show of
+/// seven seasons asked for each season by itself, five stretches of the
+/// kept year each: 35 requests on an endpoint limited to 30 a minute.
+/// The past is asked for only when one of the series can have a slot in
+/// it ([`past_to_ask`]).
+pub async fn refresh_for_added(
+    db: &SqlitePool,
+    series_ids: &[i64],
+) -> Result<RefreshSummary, String> {
+    let mut series = Vec::new();
+    let mut back_days = BACKWARD_WINDOW_DAYS;
+    let now = crate::services::datetime::now_unix();
+    for series_id in series_ids {
+        // A series that doesn't exist or is a Jikan-fallback (negative
+        // AL id sentinel) is left out: AL can't serve airings for it,
+        // and the caller treats this as a soft no-op.
+        let row: Option<(i64, String, Option<i32>)> = sqlx::query_as(
+            "SELECT anilist_id, status, end_year FROM series WHERE id = ? AND anilist_id > 0",
+        )
+        .bind(series_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| format!("series lookup: {e}"))?;
+        let Some((anilist_id, status, end_year)) = row else {
+            continue;
+        };
+        series.push(SeriesRef {
+            id: *series_id,
             anilist_id: anilist_id as i32,
-        }],
-        back_window(true),
-    )
-    .await
+        });
+        back_days = back_days.max(past_to_ask(&status, end_year, now));
+    }
+    if series.is_empty() {
+        return Ok(RefreshSummary::default());
+    }
+    refresh_inner(db, &series, back_days).await
+}
+
+/// How many days back a newly added series' schedule is asked for: the
+/// kept year, except for a series that can have no slot in it. One that
+/// has not started has aired nothing, and one that ended before the kept
+/// year began aired nothing in it. Each stretch of the past is one more
+/// request.
+fn past_to_ask(status: &str, end_year: Option<i32>, now: i64) -> i64 {
+    let kept_from =
+        crate::services::datetime::from_unix(now - RETAIN_PAST_DAYS * 86_400).map(|at| at.year());
+    let ended = matches!(
+        status.trim().to_ascii_uppercase().as_str(),
+        "FINISHED" | "FINISHED_AIRING" | "CANCELLED"
+    );
+    let ended_before =
+        ended && matches!((end_year, kept_from), (Some(ended), Some(kept)) if ended < kept);
+    back_window(!(crate::models::local_metadata::not_started(status) || ended_before))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -356,7 +391,7 @@ async fn remove_unlisted_by_entry(db: &SqlitePool, series: &SeriesRef, window: &
     let Some(read_at) = crate::services::datetime::parse_sqlite(&cached.cached_at) else {
         return 0;
     };
-    let nothing_aired = cached.detail.status == "NOT_YET_RELEASED";
+    let nothing_aired = crate::models::local_metadata::not_started(&cached.detail.status);
     match episode_airings::delete_ahead_of(
         db,
         series.id,
@@ -406,6 +441,41 @@ mod tests {
         assert_eq!(summary.series_scanned, 0);
         assert_eq!(summary.airings_upserted, 0);
         assert_eq!(summary.al_failures, 0);
+    }
+
+    /// The past is asked for when a new series can have a slot in the
+    /// kept year: not one that has not started, in any provider's words,
+    /// and not one that ended before that year began.
+    #[test]
+    fn the_past_is_asked_for_only_where_a_slot_can_be() {
+        let now = crate::services::datetime::now_unix();
+        let kept_from = crate::services::datetime::from_unix(now - RETAIN_PAST_DAYS * 86_400)
+            .unwrap()
+            .year();
+        for status in ["NOT_YET_RELEASED", "NOT_YET_AIRED", "UPCOMING"] {
+            assert_eq!(
+                past_to_ask(status, None, now),
+                BACKWARD_WINDOW_DAYS,
+                "{status}"
+            );
+        }
+        assert_eq!(
+            past_to_ask("FINISHED", Some(kept_from - 1), now),
+            BACKWARD_WINDOW_DAYS
+        );
+        // Ended in the kept year, or nobody says when: it may have aired
+        // in it.
+        assert_eq!(
+            past_to_ask("FINISHED", Some(kept_from), now),
+            RETAIN_PAST_DAYS
+        );
+        assert_eq!(past_to_ask("FINISHED", None, now), RETAIN_PAST_DAYS);
+        // A long-runner's end year is not its last episode's.
+        assert_eq!(
+            past_to_ask("RELEASING", Some(kept_from - 5), now),
+            RETAIN_PAST_DAYS
+        );
+        assert_eq!(past_to_ask("HIATUS", None, now), RETAIN_PAST_DAYS);
     }
 
     #[tokio::test]

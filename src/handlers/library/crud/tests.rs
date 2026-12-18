@@ -138,6 +138,138 @@ mod crud_ci {
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
     }
 
+    async fn monitored(db: &sqlx::SqlitePool, series_id: i64) -> Vec<i32> {
+        crate::models::monitoring::get_monitored_episode_numbers(db, series_id)
+            .await
+            .unwrap()
+    }
+
+    async fn move_to(state: &AppState, series_id: i64, folder_name: &str) {
+        let form = super::super::SetFolderForm {
+            series_id,
+            folder_name: folder_name.to_string(),
+        };
+        let _ = ok_json(set_folder(State(state.clone()), AxumJson(form)).await).await;
+    }
+
+    /// Another folder is not another mode. Picking one used to apply
+    /// the series' mode again: an episode turned off by hand came back,
+    /// and Future Episodes dropped the episode it had been waiting for
+    /// once that had aired.
+    #[tokio::test]
+    async fn set_folder_keeps_the_monitor_rows_of_a_mode_that_is_not_the_folder_s() {
+        use crate::models::monitoring::MonitorMode;
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let by_hand = seed_series(&db, 13, "Hand Set").await;
+        sqlx::query("UPDATE series SET status = 'FINISHED', episodes = 12 WHERE id = ?")
+            .bind(by_hand)
+            .execute(&db)
+            .await
+            .unwrap();
+        monitoring_service::apply_monitor_mode(&db, by_hand, MonitorMode::All)
+            .await
+            .unwrap();
+        crate::models::monitoring::set_episode_monitored(&db, by_hand, 3, false)
+            .await
+            .unwrap();
+        move_to(&state, by_hand, "Hand Set 2").await;
+        assert!(!monitored(&db, by_hand).await.contains(&3));
+
+        let weekly = seed_series(&db, 14, "Weekly").await;
+        sqlx::query("UPDATE series SET status = 'RELEASING', episodes = 12 WHERE id = ?")
+            .bind(weekly)
+            .execute(&db)
+            .await
+            .unwrap();
+        let slot = |episode: i32, offset: i64| {
+            let db = db.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO episode_airings (series_id, episode, airing_at)
+                     VALUES (?, ?, unixepoch() + ?)
+                     ON CONFLICT(series_id, episode) DO UPDATE SET airing_at = excluded.airing_at",
+                )
+                .bind(weekly)
+                .bind(episode)
+                .bind(offset)
+                .execute(&db)
+                .await
+                .unwrap();
+            }
+        };
+        for episode in 1..=12 {
+            slot(episode, i64::from(episode - 5) * 7 * 86_400 + 3600).await;
+        }
+        monitoring_service::apply_monitor_mode(&db, weekly, MonitorMode::Future)
+            .await
+            .unwrap();
+        assert_eq!(monitored(&db, weekly).await, (5..=12).collect::<Vec<_>>());
+        // The fifth airs, and is not downloaded yet.
+        slot(5, -86_400).await;
+        move_to(&state, weekly, "Weekly 2").await;
+        assert_eq!(monitored(&db, weekly).await, (5..=12).collect::<Vec<_>>());
+    }
+
+    /// The episodes that are in one folder and not in the other are the
+    /// ones a new folder decides again, as the mode reads it: Existing
+    /// Episodes takes the ones that are there now, Missing Episodes
+    /// leaves them. Every other row stands, the ones set by hand too.
+    #[tokio::test]
+    async fn set_folder_decides_again_only_the_episodes_the_folders_differ_in() {
+        use crate::models::monitoring::MonitorMode;
+        let db = in_memory_pool().await;
+        let root = tempfile::tempdir().unwrap();
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: root.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        let folder = root.path().join("Where It Is");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Show - S01E02.mkv"), b"x").unwrap();
+
+        let existing = seed_series(&db, 15, "On Disk").await;
+        let missing = seed_series(&db, 16, "Not On Disk").await;
+        for (id, mode) in [
+            (existing, MonitorMode::Existing),
+            (missing, MonitorMode::Missing),
+        ] {
+            sqlx::query("UPDATE series SET status = 'FINISHED', episodes = 4 WHERE id = ?")
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+            monitoring_service::apply_monitor_mode(&db, id, mode)
+                .await
+                .unwrap();
+        }
+        assert!(monitored(&db, existing).await.is_empty());
+        assert_eq!(monitored(&db, missing).await, [1, 2, 3, 4]);
+        // By hand: one on that Existing leaves off, one off that Missing
+        // takes.
+        crate::models::monitoring::set_episode_monitored(&db, existing, 4, true)
+            .await
+            .unwrap();
+        crate::models::monitoring::set_episode_monitored(&db, missing, 3, false)
+            .await
+            .unwrap();
+
+        move_to(&state, existing, "Where It Is").await;
+        assert_eq!(monitored(&db, existing).await, [2, 4]);
+        // One folder for one series: the other gets its own copy.
+        let other = root.path().join("Where It Is Too");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("Show - S01E02.mkv"), b"x").unwrap();
+        move_to(&state, missing, "Where It Is Too").await;
+        assert_eq!(monitored(&db, missing).await, [1, 4]);
+    }
+
     // ─── set_monitoring ──────────────────────────────────────
 
     #[tokio::test]

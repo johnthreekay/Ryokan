@@ -54,6 +54,10 @@ fn map_status_releasing_to_announced() {
     // "announced" / "released" rather than "continuing" / "ended".
     assert_eq!(map_status("RELEASING"), "announced");
     assert_eq!(map_status("NOT_YET_RELEASED"), "announced");
+    // A film held under MyAnimeList alone, or refreshed from Kitsu:
+    // their words for "not started" used to read as released.
+    assert_eq!(map_status("NOT_YET_AIRED"), "announced");
+    assert_eq!(map_status("UPCOMING"), "announced");
 }
 
 #[test]

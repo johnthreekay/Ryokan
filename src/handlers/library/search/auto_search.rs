@@ -1579,26 +1579,30 @@ pub(crate) enum SearchScope {
 /// How many of a library series' episodes a search may look for: the
 /// Wanted page's bound (`local_metadata::aired_bound`), with the
 /// detail's count standing in when the row has none. With no count and
-/// no air date at all there is nothing to go by, and the search is not
-/// bounded.
+/// nothing to say how far the series has aired there is nothing to go
+/// by, and the search is not bounded. A series that has not started, or
+/// whose first episode is still ahead, has aired none and is not
+/// searched.
 async fn aired_bound_for_search(
     db: &SqlitePool,
     tracked: &series::Series,
     detail: &anilist::AnimeDetail,
 ) -> i64 {
+    use crate::models::local_metadata::{self, Aired};
     let total = i64::from(
         tracked
             .episodes
             .unwrap_or(0)
             .max(detail.effective_episode_count()),
     );
-    let aired = crate::models::local_metadata::aired_episode_count(db, tracked.id)
+    let counted = local_metadata::aired_episode_count(db, tracked.id)
         .await
-        .unwrap_or(0);
-    if total <= 0 && aired <= 0 && tracked.status != "NOT_YET_RELEASED" {
-        return i64::MAX;
+        .unwrap_or(None);
+    match local_metadata::aired_state(&tracked.status, total, counted) {
+        Aired::Through(aired) => aired,
+        Aired::Unknown if total <= 0 => i64::MAX,
+        Aired::Unknown => total,
     }
-    crate::models::local_metadata::aired_bound(&tracked.status, total, Some(aired))
 }
 
 /// [`auto_search_series`] for a given [`SearchScope`].
@@ -1659,6 +1663,14 @@ pub(crate) async fn search_series(
     let existing_eps: Vec<i32> = files.present_episodes().into_iter().collect();
 
     let monitored_eps = if let Some(ref tracked_series) = tracked {
+        // An episode that has aired since the series' rows were last
+        // looked at gets its row first, as on the Wanted page. Under
+        // Missing Episodes it has none until it airs, and a search that
+        // ran before any page or RSS pass (a Seerr request made as the
+        // episode aired) found nothing monitored.
+        let _ =
+            crate::services::monitoring::ensure_series_monitoring_rows(&state.db, tracked_series)
+                .await;
         monitoring::get_monitored_episode_numbers(&state.db, tracked_series.id)
             .await
             .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1709,6 +1721,12 @@ pub(crate) async fn search_series(
             let bound = aired_bound_for_search(&state.db, tracked_series, &detail).await;
             let wanted = auto_search::searchable_episodes(&monitored_eps, bound, &downloading);
             auto_search::build_monitored_targets(&detail, &existing_eps, &wanted, known_total)
+        }
+        // An entry that has not started has aired nothing to look for.
+        (SearchScope::Monitored, None)
+            if crate::models::local_metadata::not_started(&detail.status) =>
+        {
+            Vec::new()
         }
         (SearchScope::Monitored, None) => {
             auto_search::build_missing_targets(&detail, &existing_eps)

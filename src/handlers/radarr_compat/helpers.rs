@@ -287,8 +287,12 @@ pub(super) async fn build_radarr_movie_from_tracked(
 }
 
 pub(super) fn map_status(anilist_status: &str) -> String {
+    // A film that has not started, in any provider's words.
+    if crate::models::local_metadata::not_started(anilist_status) {
+        return "announced".to_string();
+    }
     match anilist_status.to_uppercase().as_str() {
-        "RELEASING" | "NOT_YET_RELEASED" => "announced".to_string(),
+        "RELEASING" => "announced".to_string(),
         "FINISHED" | "FINISHED_AIRING" | "CANCELLED" => "released".to_string(),
         _ => "released".to_string(),
     }

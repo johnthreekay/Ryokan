@@ -1237,6 +1237,7 @@ pub(super) async fn build_episodes(
             i64::from(ep_count),
             detail.next_airing_episode,
         )
+        .or_total(i64::from(ep_count))
     });
     let before_next_airing = detail.next_airing_episode.map(|n| i64::from(n) - 1);
 
