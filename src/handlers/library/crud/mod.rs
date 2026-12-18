@@ -1713,8 +1713,7 @@ pub(crate) async fn reclassify_on_disk_episode(
     {
         return Err((
             axum::http::StatusCode::CONFLICT,
-            "episode is pinned via manual override — clear the override first to re-classify"
-                .to_string(),
+            "This episode has a manual override. Clear it to classify the file again.".to_string(),
         ));
     }
 
@@ -1748,7 +1747,7 @@ pub(crate) async fn reclassify_on_disk_episode(
         .ok_or((
             axum::http::StatusCode::NOT_FOUND,
             format!(
-                "no file on disk for episode {} — import or download it first",
+                "No file on disk for episode {}. Import or download it first.",
                 episode_number
             ),
         ))?;

@@ -1074,7 +1074,7 @@ pub async fn grab_confirm(
         goes away: only Confirm grabs.",
     request_body = GrabCancelForm,
     responses(
-        (status = 200, description = "Cancelled", body = serde_json::Value),
+        (status = 200, description = "Canceled", body = serde_json::Value),
         (status = 404, description = "Preview not found"),
         (status = 500, description = "Download client error"),
     ),

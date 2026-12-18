@@ -44,7 +44,7 @@ Two badges are worth checking:
 
 ### The file table
 
-Click the line under each row, for example "12 files (38 GB): 2 to import, 10 already have.", to list its files and what the import would do with each:
+Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 already have.", to list its files and what the import would do with each:
 
 | Action | Meaning |
 |---|---|

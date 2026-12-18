@@ -367,6 +367,46 @@ fn validate_resolution_falls_back_to_default_on_garbage() {
     assert_eq!(validate_resolution("540p", "1080"), "1080");
 }
 
+// ── an address naming a section that does not exist ──────────────
+
+/// `/settings?tab=api` showed General under that address. It goes on
+/// to the address of the section shown: a 303 for a plain request, an
+/// `HX-Redirect` for a boosted one. A real section, and no `tab` at
+/// all, answer with the page.
+#[tokio::test]
+async fn an_unknown_section_goes_on_to_the_one_shown() {
+    use crate::test_support::{build_test_app_state, in_memory_pool};
+    let state = build_test_app_state(in_memory_pool().await, None);
+    let ask = |uri: &'static str, is_htmx: bool| {
+        let state = state.clone();
+        async move {
+            let uri: axum::http::Uri = uri.parse().unwrap();
+            let query = Query::<SettingsQuery>::try_from_uri(&uri).unwrap();
+            settings_page(
+                State(state),
+                HxRequest(is_htmx),
+                axum::http::HeaderMap::new(),
+                query,
+            )
+            .await
+        }
+    };
+
+    let plain = ask("/settings?tab=api", false).await;
+    assert_eq!(plain.status(), StatusCode::SEE_OTHER);
+    assert_eq!(plain.headers()["location"], "/settings?tab=general");
+
+    let boosted = ask("/settings?tab=custom", true).await;
+    assert_eq!(boosted.status(), StatusCode::OK);
+    assert_eq!(boosted.headers()["hx-redirect"], "/settings?tab=general");
+
+    for shown in ["/settings?tab=api_keys", "/settings"] {
+        let page = ask(shown, false).await;
+        assert_eq!(page.status(), StatusCode::OK, "{shown}");
+        assert!(page.headers().get("location").is_none(), "{shown}");
+    }
+}
+
 // ── normalize_settings_tab ───────────────────────────────────────
 
 #[test]

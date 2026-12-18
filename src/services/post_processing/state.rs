@@ -99,6 +99,27 @@ pub struct LibraryClassifyReport {
     pub files_needing_review: usize,
 }
 
+impl LibraryClassifyReport {
+    /// The run in words, for System → Scheduled Tasks' Result column,
+    /// whether the schedule or Run now started it. The scheduled run
+    /// wrote `series=46, files_scanned=630, classified=0,
+    /// needs_review=0` there.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} series checked, {} {} scanned, {} classified, {} to review",
+            self.series_scanned,
+            self.files_scanned,
+            if self.files_scanned == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            self.files_classified,
+            self.files_needing_review,
+        )
+    }
+}
+
 /// One file queued up by the lock-held enumeration phase, carried over
 /// into the unlocked classification phase of `scan_library_for_unclassified`.
 struct PendingClassification {

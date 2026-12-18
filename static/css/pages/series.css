@@ -1176,10 +1176,6 @@ html:not([data-ep-hide]) .ep-col-size {
     padding: 0;
 }
 
-.ep-action-placeholder {
-    opacity: 0.45;
-}
-
 /* Force svg to block so the button's flex center aligns on the
  * svg's own box rather than its inline-text baseline. Without this
  * the svg gets vertically shifted by the parent span's font-metric

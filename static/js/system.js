@@ -729,7 +729,7 @@ var bindBackupTab = function () {
         }
         button.disabled = true;
         out.hidden = false;
-        out.textContent = 'Uploading ' + file.name + ' (' + Math.round(file.size / 1048576) + ' MB)...';
+        out.textContent = 'Uploading ' + file.name + ' (' + Math.round(file.size / 1048576) + ' MiB)...';
         try {
             const r = await fetch('/api/restore/upload', {
                 method: 'POST',

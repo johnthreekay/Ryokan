@@ -5,6 +5,7 @@ use axum::{
     http::StatusCode,
     response::{Html, IntoResponse, Json, Response},
 };
+use axum_htmx::HxRequest;
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
@@ -256,6 +257,21 @@ pub(crate) fn normalize_system_tab_for_test(tab: Option<String>) -> String {
     normalize_system_tab(tab)
 }
 
+/// A section's name as the sidebar lists it, for the page toolbar and
+/// the browser tab's title. `tab` is a normalized section.
+pub fn section_name(tab: &str) -> &'static str {
+    match tab {
+        "rss" => "RSS",
+        "tasks" => "Scheduled Tasks",
+        "backup" => "Backup",
+        "review" => "Needs Review",
+        "misgrabs" => "Misgrabs",
+        "notifications" => "Notifications",
+        "debug" => "Debug",
+        _ => "Logs",
+    }
+}
+
 /// Apply the `+1-fetch` cursor pagination contract: the model fetched
 /// `page_size + 1` rows, this helper truncates the extra one and
 /// returns its now-last entry's id as the cursor for the next page.
@@ -284,10 +300,20 @@ fn truncate_to_page<T, F: Fn(&T) -> i64>(
 
 pub async fn system_page(
     State(state): State<AppState>,
+    HxRequest(is_htmx): HxRequest,
     headers: axum::http::HeaderMap,
     Query(mut params): Query<SystemQuery>,
-) -> Html<String> {
+) -> Response {
     let tab = normalize_system_tab(params.tab.clone());
+    // An address that names a section System does not have
+    // (`?tab=general`, or a retired one from an old bookmark) goes on
+    // to the address of the section it would show, as on Settings.
+    if params.tab.as_deref().is_some_and(|asked| asked != tab) {
+        return crate::handlers::responses::htmx_aware_redirect(
+            is_htmx,
+            &format!("/system?tab={tab}"),
+        );
+    }
     // Only Ryokan's own redirects may put text in the banner.
     if !crate::handlers::auth::flash_allowed(&headers) {
         params.message = None;
@@ -562,7 +588,7 @@ pub async fn system_page(
         notification_providers,
         notification_event_toggles,
     };
-    Html(template.render().unwrap_or_default())
+    Html(template.render().unwrap_or_default()).into_response()
 }
 
 pub async fn debug_settings_submit(
@@ -860,7 +886,7 @@ pub async fn api_rebuild_cached_metadata(
                 let st = if failed > 0 { "warn" } else { "ok" };
                 (
                     st,
-                    format!("rebuilt={rebuilt}, skipped={skipped}, failed={failed}"),
+                    format!("{rebuilt} series rebuilt, {skipped} skipped, {failed} failed"),
                     Some(Ok((rebuilt, skipped, failed))),
                 )
             }
@@ -1345,7 +1371,7 @@ pub async fn api_force_metadata_refresh(
                 }
             };
         let status = if failed > 0 { "warn" } else { "ok" };
-        let detail = format!("refreshed={}, failed={}", refreshed, failed);
+        let detail = format!("{refreshed} series refreshed, {failed} failed");
         let _ =
             scheduled_tasks::mark_finished(&state.db, "metadata_refresh", status, &detail).await;
         // As after the scheduled sweep (`main.rs`).
@@ -1612,8 +1638,13 @@ pub async fn api_force_library_classify(
             report.files_classified,
             report.files_needing_review,
         );
-        let _ =
-            scheduled_tasks::mark_finished(&state.db, "library_classify", "ok", &message).await;
+        let _ = scheduled_tasks::mark_finished(
+            &state.db,
+            "library_classify",
+            "ok",
+            &report.summary(),
+        )
+        .await;
         Ok(Json(serde_json::json!({
             "ok": true,
             "message": message,

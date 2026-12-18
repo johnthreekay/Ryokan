@@ -38,19 +38,14 @@ struct QueueTorrentView {
     is_paused: bool,
 }
 
+/// A size as the rest of the app writes one: counted in 1024s and named
+/// that way (`GiB`, `MiB`), through the formatter Recycle Bin and
+/// Library Import use. The queue said `GB` for the same number.
 fn format_size(bytes: i64) -> String {
     if bytes <= 0 {
         return "0 B".to_string();
     }
-    let units = ["B", "KB", "MB", "GB", "TB"];
-    let i = ((bytes as f64).ln() / 1024f64.ln()).floor() as usize;
-    let i = i.min(units.len() - 1);
-    let val = bytes as f64 / 1024f64.powi(i as i32);
-    if i == 0 {
-        format!("{} {}", val as i64, units[i])
-    } else {
-        format!("{:.1} {}", val, units[i])
-    }
+    crate::services::recycle::human_bytes(bytes as u64)
 }
 
 fn format_speed(bps: i64) -> String {
@@ -283,16 +278,24 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
     // Interface-voice summary: identify the failing client(s) by
     // configured name AND kind — with a multi-client pool a bare row
     // name like "qbit" is ambiguous — and say whether the rest of the
-    // queue still rendered. The raw transport error (reqwest URL,
-    // connect detail) goes to the DB log instead of the page; it's
-    // diagnostic material, not direction.
+    // queue still rendered. A client named after its kind is said
+    // once: `"Deluge" (Deluge)` read as a stutter. The raw transport
+    // error (reqwest URL, connect detail) goes to the DB log instead
+    // of the page; it's diagnostic material, not direction.
     let rows = crate::models::download_clients::list_all(&state.db)
         .await
         .unwrap_or_default();
     let describe = |id: i64| {
         rows.iter()
             .find(|r| r.id == id)
-            .map(|r| format!("\"{}\" ({})", r.name, client_kind_display(&r.kind)))
+            .map(|r| {
+                let kind = client_kind_display(&r.kind);
+                if r.name.trim().eq_ignore_ascii_case(kind) {
+                    format!("\"{}\"", r.name)
+                } else {
+                    format!("\"{}\" ({})", r.name, kind)
+                }
+            })
             .unwrap_or_else(|| format!("download client #{}", id))
     };
     let names_of = |ids: &[i64]| {
@@ -1052,23 +1055,20 @@ mod tests {
 
     #[test]
     fn format_size_unit_boundaries_round_to_one_decimal() {
-        // 1 KB = 1024 → "1.0 KB" (note: KB unit-string, decimal on).
-        assert_eq!(format_size(1024), "1.0 KB");
-        // 1 MB.
-        assert_eq!(format_size(1024 * 1024), "1.0 MB");
-        // 1 GB.
-        assert_eq!(format_size(1024i64.pow(3)), "1.0 GB");
-        // 1 TB — top unit, larger values stay in TB.
-        assert_eq!(format_size(1024i64.pow(4)), "1.0 TB");
+        // 1024 bytes is "1.0 KiB": the binary unit's name, decimal on.
+        assert_eq!(format_size(1024), "1.0 KiB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_size(1024i64.pow(3)), "1.0 GiB");
+        // The top unit: larger values stay in TiB.
+        assert_eq!(format_size(1024i64.pow(4)), "1.0 TiB");
     }
 
     #[test]
     fn format_size_clamps_at_top_unit() {
-        // Beyond TB (1024^4), the index is capped at 4 (TB) so a
-        // hypothetical PB-sized torrent doesn't underflow into an
-        // empty unit slot.
+        // Beyond TiB (1024^4) the unit stays TiB, so a hypothetical
+        // PiB-sized torrent doesn't run off the end of the unit list.
         let huge = 1024i64.pow(5);
-        assert!(format_size(huge).ends_with(" TB"), "{}", format_size(huge));
+        assert!(format_size(huge).ends_with(" TiB"), "{}", format_size(huge));
     }
 
     // ── format_speed ─────────────────────────────────────────────────
@@ -1083,8 +1083,8 @@ mod tests {
 
     #[test]
     fn format_speed_appends_per_second_to_size() {
-        assert_eq!(format_speed(1024), "1.0 KB/s");
-        assert_eq!(format_speed(2 * 1024 * 1024), "2.0 MB/s");
+        assert_eq!(format_speed(1024), "1.0 KiB/s");
+        assert_eq!(format_speed(2 * 1024 * 1024), "2.0 MiB/s");
     }
 
     // ── format_eta ───────────────────────────────────────────────────

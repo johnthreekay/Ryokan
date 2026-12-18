@@ -341,26 +341,28 @@ pub async fn index(
             // none of them is), then complete (split by whether the
             // series is still airing).
             let ended = series_has_ended(&s.status);
+            // A film's count is one: "1 episode", never "1 episodes".
+            let episodes = if aired == 1 { "episode" } else { "episodes" };
             let (card_state, label) = if downloading && aired == 0 {
                 // A grab ahead of the first air date: no count to give.
                 ("downloading", "Downloading".to_string())
             } else if downloading {
                 (
                     "downloading",
-                    format!("Downloading: {downloaded} of {aired} aired episodes on disk"),
+                    format!("Downloading: {downloaded} of {aired} aired {episodes} on disk"),
                 )
             } else if wanted_missing > 0 {
                 (
                     "missing",
                     format!(
-                        "Missing episodes, monitored: {downloaded} of {aired} aired episodes downloaded"
+                        "Missing episodes, monitored: {downloaded} of {aired} aired {episodes} downloaded"
                     ),
                 )
             } else if downloaded < aired {
                 (
                     "missing-unmonitored",
                     format!(
-                        "Missing episodes, not monitored: {downloaded} of {aired} aired episodes downloaded"
+                        "Missing episodes, not monitored: {downloaded} of {aired} aired {episodes} downloaded"
                     ),
                 )
             } else if aired == 0 {
@@ -379,12 +381,20 @@ pub async fn index(
             } else if ended {
                 (
                     "ended",
-                    format!("Ended: all {aired} episodes downloaded"),
+                    if aired == 1 {
+                        "Ended: 1 episode downloaded".to_string()
+                    } else {
+                        format!("Ended: all {aired} episodes downloaded")
+                    },
                 )
             } else {
                 (
                     "continuing",
-                    format!("Continuing: all {aired} aired episodes downloaded"),
+                    if aired == 1 {
+                        "Continuing: 1 aired episode downloaded".to_string()
+                    } else {
+                        format!("Continuing: all {aired} aired episodes downloaded")
+                    },
                 )
             };
             let progress = super::CardProgress {

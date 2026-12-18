@@ -246,7 +246,7 @@ async fn emit_auto_search_terminal(
     match result {
         Ok(report) => {
             // PR #104 review: the cascade-stop path (issue #102 fix)
-            // emits its own terminal "Auto-search cancelled" toast
+            // emits its own terminal "Auto-search canceled" toast
             // before returning the partial report. Without this
             // short-circuit, the wrapper would emit ANOTHER terminal
             // event (`Nothing to search` / `Grabbed N`) that
@@ -472,7 +472,7 @@ async fn run_auto_search_targets_with_upgrades(
                 &state.db,
                 LogCategory::AutoSearch,
                 &format!(
-                    "Auto search cancelled for {}: series removed from library",
+                    "Auto search canceled for {}: series removed from library",
                     title
                 ),
                 &format!(
@@ -484,7 +484,7 @@ async fn run_auto_search_targets_with_upgrades(
             progress::emit(
                 "done",
                 "warn",
-                "Auto-search cancelled",
+                "Auto-search canceled",
                 Some("Series was removed from the library".to_string()),
                 true,
             )

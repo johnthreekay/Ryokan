@@ -834,7 +834,7 @@ pub async fn run_import(
         &state.db,
         LogCategory::Library,
         if report.cancelled {
-            "Manual import cancelled"
+            "Manual import canceled"
         } else {
             "Manual import complete"
         },
@@ -858,7 +858,7 @@ pub async fn run_import(
     }
 
     let (kind, title) = if report.cancelled {
-        ("warn", "Import cancelled")
+        ("warn", "Import canceled")
     } else if report.files_failed > 0 {
         ("warn", "Import finished with errors")
     } else {

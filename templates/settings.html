@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {# Per-page CSS now bundled in base.html — see comment there. #}
 
-{% block title %} - Settings{% endblock %}
+{% block title %} - Settings - {{ crate::handlers::settings::section_name(tab.as_str()) }}{% endblock %}
 
 {% block content %}
 {# One column inside `.content`. The section list is in the app
@@ -15,7 +15,7 @@
    their own "Save Settings" button. The button belongs to its form by
    `form=`, since it stands outside it. #}
 <div class="page-toolbar settings-toolbar">
-    <h2>{% if tab == "integrations" %}Connections{% else if tab == "downloads" %}Download Clients{% else if tab == "indexers" %}Indexers{% else if tab == "quality" %}Quality &amp; Releases{% else if tab == "custom_formats" %}Custom Formats{% else if tab == "groups" %}Release Groups{% else if tab == "api_keys" %}API Keys{% else if tab == "general" %}General{% else %}Settings{% endif %}</h2>
+    <h2>{{ crate::handlers::settings::section_name(tab.as_str()) }}</h2>
     {% if tab == "integrations" || tab == "quality" || tab == "general" %}
     <div class="page-toolbar-end">
         {# While the form holds something Save has not been pressed

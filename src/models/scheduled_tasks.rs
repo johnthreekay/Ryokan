@@ -106,7 +106,7 @@ pub async fn recover_stuck_running(db: &SqlitePool) -> Result<u64, sqlx::Error> 
         r#"UPDATE scheduled_task_runs
            SET last_status = 'error',
                last_finished_at = CURRENT_TIMESTAMP,
-               last_detail = 'Task interrupted by process restart. Click Run now to retry.',
+               last_detail = 'Task interrupted by process restart.',
                updated_at = CURRENT_TIMESTAMP
            WHERE last_status = 'running'"#,
     )

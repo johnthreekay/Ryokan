@@ -281,7 +281,6 @@ fn event_description(kind: &str) -> &'static str {
         "ExternalSyncReLinkRequired" => {
             "The linked AniList or MyAnimeList account stopped working."
         }
-        "Health" => "What Send test sends.",
         _ => "",
     }
 }

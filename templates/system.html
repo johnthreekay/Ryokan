@@ -2,7 +2,7 @@
 {% import "ui.html" as ui %}
 {# Per-page CSS now bundled in base.html — see comment there. #}
 
-{% block title %} - System{% endblock %}
+{% block title %} - System - {{ crate::handlers::system::section_name(tab.as_str()) }}{% endblock %}
 
 {% block content %}
 {# The same shape as Settings (settings.html): a page toolbar that
@@ -12,7 +12,7 @@
    `nav_system_sub` block at the end of this file includes
    partials/system/sidebar.html. #}
 <div class="page-toolbar settings-toolbar">
-    <h2>{% if tab == "logs" %}Logs{% else if tab == "rss" %}RSS{% else if tab == "tasks" %}Scheduled Tasks{% else if tab == "backup" %}Backup{% else if tab == "review" %}Needs Review{% else if tab == "misgrabs" %}Misgrabs{% else if tab == "notifications" %}Notifications{% else if tab == "debug" %}Debug{% else %}System{% endif %}</h2>
+    <h2>{{ crate::handlers::system::section_name(tab.as_str()) }}</h2>
     {% if tab == "logs" %}
     {# The Logs tools, as flat buttons like every page toolbar's. They
        stood in the content as outlined buttons with a menu of their
@@ -254,7 +254,7 @@
                     {% for entry in rss_recent %}
                     <tr data-rss-decision="{{ entry.decision }}" data-rss-text="{{ entry.series_title }} {{ entry.title }} {{ entry.group_name }} {{ entry.reason }}">
                         <td>{{ entry.created_at }}</td>
-                        <td>{% if entry.series_title.is_empty() %}—{% else %}{{ entry.series_title }}{% endif %}</td>
+                        <td>{{ entry.series_title }}</td>
                         <td class="stack-first">
                             <div>{{ entry.title }}</div>
                             <div class="rss-release-meta">{% if !entry.group_name.is_empty() %}[{{ entry.group_name }}]{% endif %}{% if entry.is_batch %} batch{% endif %}</div>
@@ -310,7 +310,7 @@
                         {# One relative time; the exact UTC stamp is the
                            tooltip. A task that has started but not
                            finished shows when it started. #}
-                        <td class="task-last">{% if let Some(finished) = task.last_finished_at %}<span class="task-time nowrap" title="Finished {{ finished }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(finished) }}</span>{% else if let Some(started) = task.last_started_at %}<span class="task-time nowrap" title="Started {{ started }} UTC">since {{ crate::services::relative_time::humanize_sqlite_short_now(started) }}</span>{% else %}<span class="task-time">never</span>{% endif %}</td>
+                        <td class="task-last">{% if let Some(finished) = task.last_finished_at %}<span class="task-time nowrap" title="Finished {{ finished }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(finished) }}</span>{% else if let Some(started) = task.last_started_at %}<span class="task-time nowrap" title="Started {{ started }} UTC">since {{ crate::services::relative_time::humanize_sqlite_short_now(started) }}</span>{% else %}<span class="task-time">Never</span>{% endif %}</td>
                         <td class="task-detail-cell" title="{{ task.last_detail }}">{% if task.last_status == "error" %}<span class="pill pill-err">Failed</span>{% else if task.last_status == "warn" %}<span class="pill pill-warn">Warning</span>{% else if task.last_status == "running" %}<span class="pill pill-info">Running</span>{% endif %}<div class="task-detail-text">{{ task.last_detail }}</div></td>
                         <td class="task-action"><button type="button" class="btn btn-secondary btn-sm task-run-btn" onclick="forceRunTask(this, '{{ task.task_key }}')">Run now</button></td>
                     </tr>

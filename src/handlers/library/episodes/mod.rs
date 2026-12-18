@@ -721,7 +721,7 @@ fn episode_delete_trigger(
         ("episode_number" = i32, Path, description = "Episode number"),
     ),
     responses(
-        (status = 200, description = "Pending grab cancelled", body = serde_json::Value),
+        (status = 200, description = "Pending grab canceled", body = serde_json::Value),
         (status = 400, description = "Series not in library"),
         (status = 404, description = "No pending grab found for this episode"),
     ),
@@ -885,7 +885,7 @@ pub async fn cancel_pending_episode(
     logger::info(
         &state.db,
         LogCategory::Library,
-        &format!("Cancelled pending grab for episode {}", episode_number),
+        &format!("Canceled pending grab for episode {}", episode_number),
         &format!(
             "series_id={}, cancelled={}, qbit_failures={}",
             tracked.id,

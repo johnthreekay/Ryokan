@@ -52,7 +52,7 @@ test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
     // CSS mask).
     expect(await swapped.getAttribute('aria-pressed')).toBe('false');
     expect(await swapped.getAttribute('class')).toContain('ep-mon-no');
-    expect(await swapped.getAttribute('title')).toBe('Not monitored. Click to monitor.');
+    expect(await swapped.getAttribute('title')).toBe('Not monitored');
     expect((await swapped.textContent()).trim()).toBe('');
     // The partial carries no htmx attributes: the listener sends the
     // next click too.

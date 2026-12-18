@@ -185,7 +185,7 @@
     <div class="import-summary-main">
         <span class="import-summary-root" title="{{ root }}"><code>{{ root }}</code></span>
         <span class="import-summary-line">
-            {% if report.cancelled %}<strong>Import cancelled.</strong> Everything below had already landed.{% else if report.files_failed > 0 %}<strong>Import finished with errors.</strong>{% else %}<strong>Import complete.</strong>{% endif %}
+            {% if report.cancelled %}<strong>Import canceled.</strong> Everything below had already landed.{% else if report.files_failed > 0 %}<strong>Import finished with errors.</strong>{% else %}<strong>Import complete.</strong>{% endif %}
         </span>
         <span class="import-summary-counts">
             <span class="import-count import-count-new"><strong>{{ report.files_written }}</strong> imported</span>

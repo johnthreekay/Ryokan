@@ -33,7 +33,7 @@ function monitorBookmarkSvg(filled) {
 function setEpisodePill(btn, monitored) {
     const cls = 'ep-mon-btn ' + (monitored ? 'ep-mon-yes' : 'ep-mon-no');
     const pressed = monitored ? 'true' : 'false';
-    const title = monitored ? 'Monitored. Click to stop monitoring.' : 'Not monitored. Click to monitor.';
+    const title = monitored ? 'Monitored' : 'Not monitored';
     if (btn.className !== cls) btn.className = cls;
     if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
     if (btn.title !== title) btn.title = title;

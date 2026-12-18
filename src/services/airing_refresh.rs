@@ -77,10 +77,20 @@ pub struct RefreshSummary {
 }
 
 impl RefreshSummary {
+    /// The run in words, for the Result column: it read
+    /// `series=49, upserted=167, pruned=1, failures=0`.
     pub fn detail(&self) -> String {
         format!(
-            "series={}, upserted={}, pruned={}, failures={}",
-            self.series_scanned, self.airings_upserted, self.airings_pruned, self.al_failures,
+            "{} series checked, {} air {} saved, {} removed, {} failed",
+            self.series_scanned,
+            self.airings_upserted,
+            if self.airings_upserted == 1 {
+                "date"
+            } else {
+                "dates"
+            },
+            self.airings_pruned,
+            self.al_failures,
         )
     }
 }
@@ -348,6 +358,18 @@ mod tests {
             airings_pruned: 3,
             al_failures: 1,
         };
-        assert_eq!(s.detail(), "series=17, upserted=42, pruned=3, failures=1");
+        assert_eq!(
+            s.detail(),
+            "17 series checked, 42 air dates saved, 3 removed, 1 failed"
+        );
+        let one = RefreshSummary {
+            airings_upserted: 1,
+            ..s
+        };
+        assert!(
+            one.detail().contains("1 air date saved"),
+            "{}",
+            one.detail()
+        );
     }
 }

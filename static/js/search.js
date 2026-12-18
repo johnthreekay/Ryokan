@@ -320,7 +320,7 @@ function cancelGrabbedRelease(hash, btn) {
     if (!hash) return;
     const doDelete = function (deleteFiles) {
         btn.disabled = true;
-        btn.textContent = 'Cancelling...';
+        btn.textContent = 'Canceling…';
         fetch('/api/downloads/delete', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
@@ -348,7 +348,7 @@ function cancelGrabbedRelease(hash, btn) {
             if (window.ryokanToast) {
                 window.ryokanToast({
                     kind: 'success',
-                    title: 'Cancelled',
+                    title: 'Canceled',
                     body: 'Removed from download client',
                     category: 'grab',
                 });

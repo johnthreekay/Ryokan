@@ -3893,7 +3893,7 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                     &state.db,
                     LogCategory::PostProcess,
                     &format!(
-                        "Partial import for '{}' — {} episode(s) failed",
+                        "Partial import for '{}': {} episode(s) failed",
                         grab.torrent_name,
                         failed_episodes.len()
                     ),
@@ -3918,7 +3918,7 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                     &state.db,
                     LogCategory::PostProcess,
                     &format!(
-                        "Import failed for '{}' — every file errored",
+                        "Import failed for '{}': every file errored",
                         grab.torrent_name
                     ),
                     &format!(

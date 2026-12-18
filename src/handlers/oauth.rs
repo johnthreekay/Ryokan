@@ -203,12 +203,12 @@ pub async fn anilist_submit(
     // but trivially cheap defense in depth.
     let attempt = oauth_state::take(&state.oauth_state, PROVIDER_ANILIST).ok_or((
         StatusCode::BAD_REQUEST,
-        "No pending AniList authorization — start the link flow again.".into(),
+        "No AniList link in progress. Press Link AniList again.".into(),
     ))?;
     if !constant_time_eq(pasted_state.as_bytes(), attempt.state.as_bytes()) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "AniList state nonce mismatch — start the link flow again.".into(),
+            "The state doesn't match this link. Press Link AniList again.".into(),
         ));
     }
 
@@ -278,12 +278,12 @@ pub async fn mal_submit(
 
     let attempt = oauth_state::take(&state.oauth_state, PROVIDER_MAL).ok_or((
         StatusCode::BAD_REQUEST,
-        "No pending MyAnimeList authorization — start the link flow again.".into(),
+        "No MyAnimeList link in progress. Press Link MyAnimeList again.".into(),
     ))?;
     if !constant_time_eq(pasted_state.as_bytes(), attempt.state.as_bytes()) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "MyAnimeList state nonce mismatch — start the link flow again.".into(),
+            "The state doesn't match this link. Press Link MyAnimeList again.".into(),
         ));
     }
     let verifier = attempt.verifier;
@@ -972,7 +972,7 @@ mod tests {
         };
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
         assert!(
-            msg.to_lowercase().contains("state nonce mismatch"),
+            msg.contains("state doesn't match"),
             "error must call out the CSRF check, got: {msg}"
         );
 
@@ -992,8 +992,8 @@ mod tests {
         };
         assert_eq!(status_2, axum::http::StatusCode::BAD_REQUEST);
         assert!(
-            msg_2.to_lowercase().contains("no pending"),
-            "second attempt must surface 'no pending authorization', got: {msg_2}"
+            msg_2.contains("link in progress"),
+            "second attempt must say no link is in progress, got: {msg_2}"
         );
     }
 
@@ -1055,7 +1055,7 @@ mod tests {
             Ok(_) => panic!("must reject"),
         };
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-        assert!(msg.to_lowercase().contains("no pending"));
+        assert!(msg.contains("link in progress"));
     }
 
     #[tokio::test]
@@ -1108,7 +1108,7 @@ mod tests {
             Ok(_) => panic!("must reject mismatched state"),
         };
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-        assert!(msg.to_lowercase().contains("state nonce mismatch"));
+        assert!(msg.contains("state doesn't match"));
     }
 
     // ── unlink ──────────────────────────────────────────────────────

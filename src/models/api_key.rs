@@ -93,8 +93,9 @@ impl ApiKey {
         format_unix_ts(self.created_at)
     }
 
-    /// Same shape as [`created_at_display`] but with a `"never"`
-    /// fallback for keys that have never been used. Treats `Some(0)`
+    /// Same shape as [`created_at_display`] but with a `"Never"`
+    /// fallback for keys that have never been used (capitalized, as
+    /// the linked account's last sync writes it). Treats `Some(0)`
     /// as "never" too — `touch_last_used` always writes a real epoch
     /// timestamp, but a restored backup or a hand-edited row could
     /// still produce that shape and "Jan 01, 1970 00:00" reads as a
@@ -102,7 +103,7 @@ impl ApiKey {
     pub fn last_used_display(&self) -> String {
         match self.last_used_at {
             Some(ts) if ts > 0 => format_unix_ts(ts),
-            _ => "never".to_string(),
+            _ => "Never".to_string(),
         }
     }
 }

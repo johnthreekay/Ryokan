@@ -907,6 +907,21 @@ fn normalize_settings_tab(tab: Option<String>) -> String {
     }
 }
 
+/// A section's name as the sidebar lists it, for the page toolbar and
+/// the browser tab's title. `tab` is a normalized section.
+pub fn section_name(tab: &str) -> &'static str {
+    match tab {
+        "integrations" => "Connections",
+        "downloads" => "Download Clients",
+        "indexers" => "Indexers",
+        "quality" => "Quality & Releases",
+        "custom_formats" => "Custom Formats",
+        "groups" => "Release Groups",
+        "api_keys" => "API Keys",
+        _ => "General",
+    }
+}
+
 /// Load every CF row and annotate each one with its parsed spec count
 /// (or the parse error string, if compilation fails). Used by the
 /// Custom Formats tab to surface broken rows in the list view so the
@@ -1159,9 +1174,23 @@ async fn build_settings_template(
 
 pub async fn settings_page(
     State(state): State<AppState>,
+    HxRequest(is_htmx): HxRequest,
     headers: axum::http::HeaderMap,
     Query(params): Query<SettingsQuery>,
-) -> Html<String> {
+) -> Response {
+    // An address that names a section Settings does not have
+    // (`?tab=api`) goes on to the address of the section it would
+    // show. It used to show General under the wrong address, which a
+    // bookmark or a shared link then kept.
+    if let Some(asked) = params.tab.as_deref() {
+        let shown = normalize_settings_tab(Some(asked.to_string()));
+        if shown != asked {
+            return crate::handlers::responses::htmx_aware_redirect(
+                is_htmx,
+                &format!("/settings?tab={shown}"),
+            );
+        }
+    }
     // Only Ryokan's own redirects may put text in the banner.
     let (msg, err) = if crate::handlers::auth::flash_allowed(&headers) {
         (params.msg, params.err)
@@ -1170,7 +1199,7 @@ pub async fn settings_page(
     };
     let template =
         build_settings_template(&state, params.tab, params.edit_id, msg, err, None, None).await;
-    Html(template.render().unwrap_or_default())
+    Html(template.render().unwrap_or_default()).into_response()
 }
 
 /// The Sonarr / Radarr keys are whatever the user types; a short one

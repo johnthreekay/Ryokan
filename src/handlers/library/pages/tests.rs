@@ -1181,12 +1181,18 @@ async fn episode_rows_and_cards_carry_one_title_in_the_saved_language() {
         assert_eq!(rows, vec!["Stored 2", want_ep], "{lang}: episode rows");
 
         let library = library_page(&state, None).await;
+        // The tooltip is the title the card shows, in that language
+        // too. It was the stored title whatever the setting said.
         let cards = texts_after(
             &library,
-            "<p class=\"series-title\" title=\"Stored Title\">",
+            &format!("<p class=\"series-title\" title=\"{want}\">"),
             "</p>",
         );
         assert_eq!(cards, vec![want], "{lang}: library card");
+        assert!(
+            !library.contains("title=\"Stored Title\""),
+            "{lang}: tooltip"
+        );
         assert!(!library.contains("title-option"), "{lang}: library page");
     }
 }

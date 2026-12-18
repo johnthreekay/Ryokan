@@ -644,7 +644,7 @@ async fn api_force_metadata_refresh_with_empty_library_reports_zero_zero() {
     .unwrap();
     let (status, detail) = row.expect("scheduled_task_runs row written");
     assert_eq!(status, "ok");
-    assert!(detail.contains("refreshed=0"), "detail: {detail}");
+    assert!(detail.contains("0 series refreshed"), "detail: {detail}");
 }
 
 // ── api_force_post_processing ────────────────────────────────────
@@ -903,9 +903,17 @@ async fn a_link_from_another_site_never_puts_text_in_the_banner() {
             let mut headers = axum::http::HeaderMap::new();
             headers.insert("sec-fetch-site", site.parse().unwrap());
             let query = axum::extract::Query::<SystemQuery>::try_from_uri(&uri).unwrap();
-            system_page(axum::extract::State(state), headers, query)
+            let resp = system_page(
+                axum::extract::State(state),
+                axum_htmx::HxRequest(false),
+                headers,
+                query,
+            )
+            .await;
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
                 .await
-                .0
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
         }
     };
     assert!(!page("cross-site").await.contains("evil.example"));
@@ -918,4 +926,43 @@ async fn a_link_from_another_site_never_puts_text_in_the_banner() {
         page("same-origin").await.contains("evil.example"),
         "Ryokan's own redirect"
     );
+}
+
+// ── an address naming a section that does not exist ──────────────
+
+/// `/system?tab=general` showed Logs under that address. It goes on
+/// to the address of the section shown: a 303 for a plain request, an
+/// `HX-Redirect` for a boosted one. A real section, and no `tab` at
+/// all, answer with the page.
+#[tokio::test]
+async fn an_unknown_section_goes_on_to_the_one_shown() {
+    let state = build_test_app_state(in_memory_pool().await, None);
+    let ask = |uri: &'static str, is_htmx: bool| {
+        let state = state.clone();
+        async move {
+            let uri: axum::http::Uri = uri.parse().unwrap();
+            let query = axum::extract::Query::<SystemQuery>::try_from_uri(&uri).unwrap();
+            system_page(
+                axum::extract::State(state),
+                axum_htmx::HxRequest(is_htmx),
+                axum::http::HeaderMap::new(),
+                query,
+            )
+            .await
+        }
+    };
+
+    let plain = ask("/system?tab=general", false).await;
+    assert_eq!(plain.status(), StatusCode::SEE_OTHER);
+    assert_eq!(plain.headers()["location"], "/system?tab=logs");
+
+    let boosted = ask("/system?tab=scoring", true).await;
+    assert_eq!(boosted.status(), StatusCode::OK);
+    assert_eq!(boosted.headers()["hx-redirect"], "/system?tab=logs");
+
+    for shown in ["/system?tab=tasks", "/system"] {
+        let page = ask(shown, false).await;
+        assert_eq!(page.status(), StatusCode::OK, "{shown}");
+        assert!(page.headers().get("location").is_none(), "{shown}");
+    }
 }

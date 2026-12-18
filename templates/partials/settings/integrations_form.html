@@ -11,11 +11,11 @@
 {%- let link_field_label %}{{ link_field }}{% endlet -%}
 {% call ui::modal(link_dialog_id, link_heading, box_class = "modal-sm") %}
 <div class="modal-body" style="padding:18px">
-    <p class="form-hint" style="margin-top:0">Approve in the {{ link_site }} tab. The {{ link_noun }} and state fill in here on their own once the callback page loads, so there is usually nothing to paste. If your popup blocker stopped the tab from opening, copy both values from the callback page and paste them below.</p>
+    <p class="form-hint" style="margin-top:0">Approve in the {{ link_site }} tab, then press <strong>Send {{ link_noun }}</strong> there.</p>
     {% call ui::field(link_field_label, for_id = link_value_id) %}
         <textarea id="{{ link_value_id }}" data-ext-paste-value rows="3" style="width:100%;font-family:var(--font-mono);font-size:12px"></textarea>
     {% endcall %}
-    {% call ui::field("State", for_id = link_state_id, field_hint = "CSRF nonce. Required. Both fields appear on the callback page.") %}
+    {% call ui::field("State", for_id = link_state_id) %}
         <input id="{{ link_state_id }}" data-ext-paste-state type="text" style="width:100%;font-family:var(--font-mono);font-size:12px">
     {% endcall %}
     <div class="form-hint" data-ext-paste-error style="color:var(--red)" role="alert" hidden></div>

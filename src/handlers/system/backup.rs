@@ -604,11 +604,11 @@ pub async fn restore_cancel(
             logger::info(
                 &state.db,
                 LogCategory::System,
-                "Staged restore cancelled",
+                "Staged restore canceled",
                 "",
             )
             .await;
-            "/system?tab=backup&message=Restore+cancelled.+Nothing+was+changed.".to_string()
+            "/system?tab=backup&message=Restore+canceled.+Nothing+was+changed.".to_string()
         }
         Ok(false) => "/system?tab=backup&message=No+restore+was+staged.".to_string(),
         Err(e) => format!("/system?tab=backup&error={}", urlencoding::encode(&e)),

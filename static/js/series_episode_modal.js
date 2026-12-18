@@ -212,7 +212,7 @@ function renderGrabHistory(entries, epNum) {
     if (!el) return;
     _currentEntries = entries || [];
     if (!entries || !entries.length) {
-        el.textContent = _currentFacts.library ? 'Nothing was grabbed for this file.' : 'Nothing has been grabbed for this episode.';
+        el.textContent = _currentFacts.library ? 'No grab history for this file.' : 'Nothing has been grabbed for this episode.';
         return;
     }
     // One row a grab, newest first: the release, what it was read as,
@@ -427,7 +427,7 @@ async function cancelPendingEpisode() {
     });
     if (!confirmed.ok) return;
     const btn = document.getElementById('btn-cancel-pending');
-    if (btn) { btn.disabled = true; btn.textContent = 'Cancelling…'; }
+    if (btn) { btn.disabled = true; btn.textContent = 'Canceling…'; }
     fetch(`/api/series/${SD.id}/cancel-pending/${epNum}`, { method: 'POST', headers: {'Content-Type': 'application/json'} })
         .then(async r => {
             let data = {};
@@ -439,7 +439,7 @@ async function cancelPendingEpisode() {
             window.ryokanToast({
                 kind: 'success',
                 category: 'library',
-                title: `Episode ${epNum} cancelled`,
+                title: `Episode ${epNum} canceled`,
                 body: `${data.cancelled || 0} pending grab(s) removed.`,
             });
         })

@@ -1987,7 +1987,7 @@ async fn async_main() {
                                 {
                                     Ok((refreshed, failed)) => (
                                         if failed > 0 { "warn" } else { "ok" },
-                                        format!("refreshed={}, failed={}", refreshed, failed),
+                                        format!("{refreshed} series refreshed, {failed} failed"),
                                     ),
                                     Err(busy) => ("warn", busy),
                                 };
@@ -2601,18 +2601,11 @@ async fn async_main() {
                         )
                         .await;
                         drop(_guard);
-                        let detail = format!(
-                            "series={}, files_scanned={}, classified={}, needs_review={}",
-                            report.series_scanned,
-                            report.files_scanned,
-                            report.files_classified,
-                            report.files_needing_review,
-                        );
                         let _ = models::scheduled_tasks::mark_finished(
                             &classify_state.db,
                             "library_classify",
                             "ok",
-                            &detail,
+                            &report.summary(),
                         )
                         .await;
                         tokio::time::sleep(period).await;

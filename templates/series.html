@@ -125,7 +125,7 @@
         <div class="detail-tags">
             <span class="tag tag-res">{% if !detail.format.is_empty() %}{{ detail.format.replace("_", " ") }}{% else %}TBA{% endif %}</span>
             <span class="tag tag-status-{{ detail.status|lowercase }}">{{ detail.status_display }}</span>
-            {% if let Some(eps) = detail.episodes %}<span class="tag tag-res">{{ eps }} eps</span>{% endif %}
+            {% if let Some(eps) = detail.episodes %}<span class="tag tag-res">{{ eps }} {% if *eps == 1 %}ep{% else %}eps{% endif %}</span>{% endif %}
             {% if let Some(dur) = detail.duration %}<span class="tag tag-res">{{ dur }} min</span>{% endif %}
             {% if let Some(year) = detail.season_year %}
             <span class="tag tag-res">{% if !detail.season.is_empty() %}{{ detail.season }} {% endif %}{{ year }}</span>
@@ -244,7 +244,7 @@
                 </p>
                 <div class="relation-card-meta">
                     <span class="tag tag-res">{% if !card.format.is_empty() %}{{ card.format.replace("_", " ") }}{% else %}TBA{% endif %}</span>
-                    {% if let Some(eps) = card.episodes %}<span class="tag tag-res">{{ eps }} eps</span>{% endif %}
+                    {% if let Some(eps) = card.episodes %}<span class="tag tag-res">{{ eps }} {% if *eps == 1 %}ep{% else %}eps{% endif %}</span>{% endif %}
                 </div>
             </div>
         </a>
@@ -527,8 +527,6 @@
                         <button class="icon-btn btn-episode-isearch" title="Interactive search episode {{ ep.number }}"></button>
                         {#- -#}
                         <button class="icon-btn btn-episode-override{% if ep.manual_override %} is-manual-override{% endif %}"{% if !ep.class_source.is_empty() %} data-class="{{ ep.class_source }}|{{ ep.class_resolution }}|{{ ep.class_is_remux }}|{{ ep.class_is_bdmv }}|{{ ep.class_web_kind }}"{% endif %} title="{% if ep.manual_override %}Edit pinned tag{% else %}Override tag{% endif %}" aria-label="{% if ep.manual_override %}Edit pinned source/resolution tag for episode {{ ep.number }}{% else %}Override source/resolution tag for episode {{ ep.number }}{% endif %}"></button>
-                        {%- else -%}
-                        <span class="ep-action-placeholder">—</span>
                         {%- endif -%}
                     </td>
                     {#- -#}

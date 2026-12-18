@@ -8,15 +8,16 @@ You link accounts under **Settings → Connections**.
 
 1. In Ryokan, go to **Settings → Connections** and click **Link AniList**.
 2. AniList opens in a new tab. Sign in if you need to, then click **Approve**.
-3. Return to Ryokan. You can close the AniList tab.
+3. The tab asks **Is this your Ryokan?** and shows an address. If it's yours, click **Send token**.
+4. Return to Ryokan. The tab closes on its own.
 
-If your browser blocked the new tab, allow pop-ups for Ryokan and click **Link AniList** again. If the tab opened but Ryokan still shows the linking box, copy the token and state from the page AniList sent you to and paste them into that box.
+If your browser blocked the new tab, allow pop-ups for Ryokan and click **Link AniList** again. If the tab opened but Ryokan still shows the linking box, click **Copy by hand instead** in the tab and paste the token and state into that box. They only work in the box that's still open. If you closed it, click **Link AniList** again to start over.
 
 An AniList link lasts about a year. After that Ryokan asks you to link again.
 
 ## Linking MAL
 
-The steps are the same: click **Link MyAnimeList**, approve, and return to Ryokan.
+The steps are the same: click **Link MyAnimeList**, approve, click **Send code**, and return to Ryokan.
 
 A MAL link renews itself until you remove Ryokan from your MAL apps or change your MAL password.
 

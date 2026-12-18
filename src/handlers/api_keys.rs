@@ -69,7 +69,7 @@ pub struct ApiKeyView {
     /// JS-rendered cards (post-create, post-toggle) match the
     /// server-rendered ones.
     pub created_display: String,
-    /// Same shape, with a `"never"` fallback when the key has never
+    /// Same shape, with a `"Never"` fallback when the key has never
     /// been used.
     pub last_used_display: String,
 }
