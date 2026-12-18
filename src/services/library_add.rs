@@ -347,18 +347,43 @@ fn mal_lookup_error(mal: i64, e: String) -> LookupError {
 /// at once; each part logs its own failure and none is load-bearing
 /// (the periodic sweeps do the same work later).
 pub fn start_hydration(state: &AppState, tracked: &series::Series) {
-    drop(start_hydration_tracked(state, tracked));
+    drop(start_hydration_tracked(state, tracked, true));
 }
 
 /// The same, handing back the metadata task: it ends once the series'
 /// metadata is cached and its monitoring recomputed from it, which is
 /// what a caller that wants to search the monitored episodes has to
 /// wait for (the Add New handler).
+///
+/// `new_series` is false for a series that was in the library before
+/// this add (the Add New page's details posted for it again): its
+/// metadata is fetched afresh, and its monitor rows are not rebuilt.
 pub fn start_hydration_tracked(
     state: &AppState,
     tracked: &series::Series,
+    new_series: bool,
 ) -> tokio::task::JoinHandle<()> {
     let id = tracked.id;
+
+    // Stamp upcoming episode air dates inline so the calendar's
+    // local-DB read returns this series on the very next request
+    // rather than waiting for the next 12h `airing_refresh` tick. One
+    // AL roundtrip (single mediaId_in element), negligible against the
+    // 30/min budget. Quiet on failure; the supervised task will pick
+    // it up later.
+    let airing_db = state.db.clone();
+    let airing_title = tracked.title.clone();
+    let airings = tokio::spawn(async move {
+        if let Err(err) = airing_refresh::refresh_for_series(&airing_db, id).await {
+            logger::warn(
+                &airing_db,
+                LogCategory::AniList,
+                &format!("Failed to stamp airings for {}", airing_title),
+                &err,
+            )
+            .await;
+        }
+    });
 
     let meta_state = state.clone();
     let meta_row = tracked.clone();
@@ -382,15 +407,24 @@ pub fn start_hydration_tracked(
                     ),
                 )
                 .await;
-                // Re-derive monitoring now that the episode map (with
-                // aired dates) is populated. `load_episode_info` is
-                // cache-only by design (no blocking Jikan walk inside
-                // the request handlers), so the recompute the caller
-                // ran against an empty map used the degraded heuristic
-                // for the aired-date-aware modes (Missing / Future).
-                // Quiet on failure; the next monitor-mode change or
-                // series-page render recomputes.
-                let _ = monitoring::recompute_series_monitoring(db, id).await;
+                // Apply the mode again now that the count and the air
+                // dates are cached: the rows the request wrote were
+                // decided from the search result's card, which knows
+                // neither, so Missing and Future had nothing to split
+                // on. Only for a series this add created. One that was
+                // here already keeps its rows and gains any it lacks.
+                // Quiet on failure; the next series-page view or RSS
+                // pass adds what is missing.
+                // After the air dates are stamped, which say exactly how
+                // far the series has aired. Not waited for long: with
+                // AniList throttled the stamp can take minutes, and the
+                // cached detail's next episode is a bound of its own.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(30), airings).await;
+                if new_series {
+                    let _ = monitoring::recompute_series_monitoring(db, id).await;
+                } else if let Ok(Some(row)) = series::get_by_id(db, id).await {
+                    let _ = monitoring::ensure_series_monitoring_rows(db, &row).await;
+                }
                 // The relations are cached now, which is what the
                 // sequel check reads.
                 let mode = series::get_by_id(db, id)
@@ -411,26 +445,6 @@ pub fn start_hydration_tracked(
                 )
                 .await;
             }
-        }
-    });
-
-    // Stamp upcoming episode air dates inline so the calendar's
-    // local-DB read returns this series on the very next request
-    // rather than waiting for the next 12h `airing_refresh` tick. One
-    // AL roundtrip (single mediaId_in element), negligible against the
-    // 30/min budget. Quiet on failure; the supervised task will pick
-    // it up later.
-    let airing_db = state.db.clone();
-    let airing_title = tracked.title.clone();
-    tokio::spawn(async move {
-        if let Err(err) = airing_refresh::refresh_for_series(&airing_db, id).await {
-            logger::warn(
-                &airing_db,
-                LogCategory::AniList,
-                &format!("Failed to stamp airings for {}", airing_title),
-                &err,
-            )
-            .await;
         }
     });
 

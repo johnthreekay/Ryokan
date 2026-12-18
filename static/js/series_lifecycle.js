@@ -28,9 +28,12 @@ function addSeries() {
         })
     })
     .then(async r => {
+        // The handler's errors are plain text, as add_series.js reads
+        // them. Read as JSON, every refusal showed as "Add failed".
+        const text = await r.text();
+        if (!r.ok) throw new Error(text.trim() || 'The server answered ' + r.status + '.');
         let data = {};
-        try { data = await r.json(); } catch (_) {}
-        if (!r.ok) throw new Error(data.message || 'Add failed');
+        try { data = JSON.parse(text); } catch (_) {}
         return data;
     })
     .then(data => {

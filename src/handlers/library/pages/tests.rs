@@ -840,6 +840,87 @@ async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() 
     std::fs::remove_dir_all(&media_root).ok();
 }
 
+/// A late-night episode airs on the UTC day before its date in Japan.
+/// The schedule has its exact time, so once that has passed the episode
+/// is missing, not unaired; and an evening episode dated today is still
+/// unaired until its slot comes.
+#[tokio::test]
+async fn an_airing_slot_decides_before_the_provider_date() {
+    let db = sqlx::SqlitePool::connect("sqlite::memory:")
+        .await
+        .expect("in-memory sqlite");
+    crate::models::migrate(&db).await.expect("migrate");
+    let (series_id, _) = series::upsert(
+        &db,
+        series::SeriesCore {
+            anilist_id: 152678,
+            mal_id: None,
+            title: "Late Show",
+            title_romaji: "Late Show",
+            title_english: "Late Show",
+            title_native: "",
+            cover_url: "",
+            format: "TV",
+            status: "RELEASING",
+            episodes: Some(4),
+            season_year: Some(2026),
+            end_year: None,
+        },
+    )
+    .await
+    .expect("series upsert");
+    // Episode 2 aired an hour ago and is dated tomorrow. Episode 3 is
+    // dated today and airs in two hours.
+    for (ep, days, offset) in [
+        (1, -7, -608_400_i64),
+        (2, 1, -3_600),
+        (3, 0, 7_200),
+        (4, 7, 612_000),
+    ] {
+        sqlx::query(
+            "INSERT INTO series_episode_metadata (series_id, episode_number, title, aired, source)
+             VALUES (?, ?, 'e', date('now', ? || ' days'), 'jikan')",
+        )
+        .bind(series_id)
+        .bind(ep)
+        .bind(days)
+        .execute(&db)
+        .await
+        .expect("episode row");
+        sqlx::query(
+            "INSERT INTO episode_airings (series_id, episode, airing_at)
+             VALUES (?, ?, unixepoch() + ?)",
+        )
+        .bind(series_id)
+        .bind(ep)
+        .bind(offset)
+        .execute(&db)
+        .await
+        .expect("airing row");
+    }
+    let media_root = unique_media_root("slot_before_date");
+    std::fs::create_dir_all(&media_root).expect("media root");
+    let mut detail = empty_anime_detail(152678, "Late Show", Some(4));
+    detail.status = "RELEASING".to_string();
+    let (episodes, ..) = build_episodes(
+        &db,
+        &detail,
+        Some(series_id),
+        "Late Show",
+        media_root.to_str().expect("media root str"),
+        false,
+    )
+    .await;
+    let mut unaired: Vec<i32> = episodes
+        .iter()
+        .filter(|e| e.unaired)
+        .map(|e| e.number)
+        .collect();
+    unaired.sort_unstable();
+    assert_eq!(unaired, [3, 4]);
+    std::fs::remove_dir_all(&media_root).ok();
+}
+
 // ── The library grid ──
 
 async fn library_page(state: &crate::AppState, sort: Option<&str>) -> String {

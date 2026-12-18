@@ -68,6 +68,46 @@ pub async fn upsert_for_series(
     tx.commit().await
 }
 
+/// The highest episode the schedule lists for a series, aired or not.
+/// For a series with no episode count this is how far ahead its
+/// episodes are known.
+pub async fn last_scheduled_episode(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT MAX(episode) FROM episode_airings WHERE series_id = ?")
+        .bind(series_id)
+        .fetch_one(db)
+        .await
+}
+
+/// Remove a series' slots inside `from..to` (both exclusive, the
+/// bounds the schedule was asked with) for every episode not in
+/// `listed`: the slots AniList stopped listing. The caller answers for
+/// the answer being whole; a slot outside the stretch is never touched.
+pub async fn delete_unlisted(
+    db: &SqlitePool,
+    series_id: i64,
+    from: i64,
+    to: i64,
+    listed: &[i32],
+) -> Result<u64, sqlx::Error> {
+    let placeholders = vec!["?"; listed.len()].join(", ");
+    let sql = format!(
+        "DELETE FROM episode_airings \
+         WHERE series_id = ? AND airing_at > ? AND airing_at < ? \
+           AND episode NOT IN ({placeholders})"
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(series_id)
+        .bind(from)
+        .bind(to);
+    for episode in listed {
+        query = query.bind(episode);
+    }
+    Ok(query.execute(db).await?.rows_affected())
+}
+
 /// Drop airings whose `airing_at` is more than `older_than_secs`
 /// seconds in the past. Called from the refresh task to keep the
 /// table from growing unbounded — there's no value in retaining

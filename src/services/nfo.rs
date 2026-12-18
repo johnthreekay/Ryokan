@@ -421,14 +421,22 @@ pub async fn write_multi_episode_nfo(
              \x20\x20<title>{title}</title>\n\
              \x20\x20<showtitle>{show}</showtitle>\n\
              \x20\x20<season>{season}</season>\n\
-             \x20\x20<episode>{episode}</episode>\n\
-             \x20\x20<aired>{aired}</aired>\n",
+             \x20\x20<episode>{episode}</episode>\n",
             title = xml_escape(&display_title),
             show = xml_escape(showtitle),
             season = season,
             episode = entry.episode,
-            aired = entry.aired,
         ));
+        // Only a real date, written as the date: the cached value can
+        // be a provider's date-time, or Kitsu's `-` for an episode with
+        // no date, which went into the file as it was.
+        if let Some(date) = entry
+            .aired
+            .get(..10)
+            .filter(|d| crate::services::datetime::parse_date(d).is_some())
+        {
+            xml.push_str(&format!("  <aired>{}</aired>\n", xml_escape(date)));
+        }
         if let Some(runtime) = runtime_minutes
             && runtime > 0
         {
@@ -691,6 +699,41 @@ mod tests {
         assert!(xml.contains("<title>Five</title>"));
         assert!(xml.contains("<title>Episode 6</title>"));
         assert_eq!(xml.matches("<runtime>24</runtime>").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn episode_nfo_writes_an_air_date_only_when_it_is_one() {
+        // Kitsu's placeholder for an undated episode is `-`, and it
+        // went into the file as the air date. A provider's date-time
+        // is written as its date.
+        let path = unique_temp_path("ep_aired.nfo");
+        let entry = |episode: i32, aired: &str| EpisodeNfoEntry {
+            episode,
+            title: String::new(),
+            aired: aired.to_string(),
+        };
+        write_multi_episode_nfo(
+            &path,
+            "Show",
+            1,
+            &[
+                entry(1, "2024-03-01T00:00:00+00:00"),
+                entry(2, "-"),
+                entry(3, ""),
+                entry(4, "Not <b>yet</b> & aired"),
+            ],
+            None,
+        )
+        .await
+        .expect("write nfo");
+        let xml = std::fs::read_to_string(&path).expect("read nfo");
+        std::fs::remove_file(&path).ok();
+        if let Some(parent) = path.parent() {
+            std::fs::remove_dir(parent).ok();
+        }
+        assert_eq!(xml.matches("<aired>").count(), 1, "{xml}");
+        assert!(xml.contains("<aired>2024-03-01</aired>"), "{xml}");
+        assert!(!xml.contains("<b>"), "{xml}");
     }
 
     #[tokio::test]

@@ -477,6 +477,52 @@ async fn a_series_already_in_the_library_is_found_without_asking_anyone() {
     assert_eq!(count_series(&fx.db).await, 2);
 }
 
+/// An add is not a mode change. A script that posts its whole list with
+/// a mode on every run used to reset each series to that mode, pin it,
+/// and with "auto-grab on add" start a search of the whole series.
+#[tokio::test]
+async fn adding_a_series_that_is_there_leaves_its_monitoring_alone() {
+    let fx = fixture().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&fx.mock)
+        .await;
+    let id = seed_series(&fx.db, 41020, "Chosen Before").await;
+    sqlx::query("UPDATE series SET episodes = 3, monitor_mode = 'none' WHERE id = ?")
+        .bind(id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    ryokan::services::monitoring::recompute_series_monitoring(&fx.db, id)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&fx.db, id, 2, true)
+        .await
+        .unwrap();
+
+    let Json(answer) = add_series(
+        State(fx.state.clone()),
+        form(json!({ "anilist_id": 41020, "monitor_mode": "all" })),
+    )
+    .await
+    .expect("an add of a series that is there");
+    assert_eq!(answer["created"], false);
+    assert_eq!(answer["monitor_mode"], "none");
+    assert_eq!(answer["monitored_count"], 1);
+
+    let row = series::get_by_id(&fx.db, id).await.unwrap().unwrap();
+    assert_eq!(row.monitor_mode, "none");
+    assert!(!row.monitor_mode_manual_override, "nothing was pinned");
+    assert_eq!(
+        ryokan::models::monitoring::get_monitored_episode_numbers(&fx.db, id)
+            .await
+            .unwrap(),
+        [2],
+        "the episode set by hand is still the only one"
+    );
+}
+
 // ─── Through the handler ────────────────────────────────────────────
 
 #[tokio::test]

@@ -211,6 +211,13 @@ struct SearchAnime {
     /// `AnimeEntry::average_score` (Option<i32> on the AL 0-100
     /// scale) so both providers feed the same downstream sink.
     score: Option<f64>,
+    /// The year of a TV premiere. A search result carries it as the
+    /// detail does; for a film or an OVA it is null and `aired.from`
+    /// has the date.
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(default)]
+    aired: Option<AiredInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -392,7 +399,12 @@ pub async fn search_anime(query: &str) -> Result<Vec<AnimeEntry>, String> {
                 episodes: anime
                     .episodes
                     .and_then(|n| crate::services::anilist::plausible_episode_count(n.into())),
-                season_year: None, // Jikan search results don't include year
+                // The Add New page sends this with the add, and the
+                // series folder is named from it then (`{series.year}`,
+                // or the year that tells two same-titled series apart).
+                season_year: anime.year.or_else(|| {
+                    parse_air_year(anime.aired.as_ref().and_then(|a| a.from.as_deref()))
+                }),
                 source: "mal".to_string(),
                 // MAL ships a 0-10 float; AnimeEntry stores 0-100 to
                 // match AL's `averageScore` shape. `(s * 10.0).round()`

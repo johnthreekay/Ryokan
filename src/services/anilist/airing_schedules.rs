@@ -210,14 +210,13 @@ async fn fetch_page(
     let arr = match page_obj["airingSchedules"].as_array() {
         Some(a) => a,
         None => {
-            // Schema mismatch — log and return empty for this page so
-            // the caller can still serve a stale-cache or empty
-            // calendar instead of erroring out the whole feed.
-            tracing::warn!(
-                target: "ryokan::anilist::airing",
-                "Page.airingSchedules missing in response — schema mismatch?"
+            // Schema mismatch. An error, not an empty page: the
+            // refresh removes slots a whole answer no longer lists,
+            // and an answer cut short here would read as "AniList
+            // dropped every slot from this page on".
+            return Err(
+                "AniList unavailable: Page.airingSchedules missing in the response".to_string(),
             );
-            return Ok((Vec::new(), false));
         }
     };
 

@@ -1139,24 +1139,22 @@ pub(super) async fn build_episodes(
         }
     };
 
-    // For an episode with no air date: how many episodes the airing
-    // schedule says have aired, else the detail's next airing episode.
-    let scheduled_aired_fut = async move {
+    // How far a library series has aired, by its cached dates and the
+    // airing schedule: `local_metadata::aired_through`, the answer
+    // monitoring, Wanted and the library card give.
+    let aired_count_fut = async move {
         match db_id {
-            Some(id) => local_metadata::scheduled_aired_bound(db, id)
-                .await
-                .ok()
-                .flatten(),
+            Some(id) => local_metadata::aired_episode_count(db, id).await.ok(),
             None => None,
         }
     };
 
-    let (disk_files, mut cached_eps, monitored_lookup, quality_tags, scheduled_aired) = tokio::join!(
+    let (disk_files, mut cached_eps, monitored_lookup, quality_tags, aired_count) = tokio::join!(
         disk_files_fut,
         cached_eps_fut,
         monitored_fut,
         quality_tags_fut,
-        scheduled_aired_fut,
+        aired_count_fut,
     );
     let cached_matches_force =
         !force_kitsu_fallback || cached_eps.values().any(|ep| ep.source == "kitsu");
@@ -1245,8 +1243,15 @@ pub(super) async fn build_episodes(
     // For the unaired-vs-missing split below. Date-only, UTC: provider
     // air dates are calendar dates, not timestamps.
     let today = crate::services::datetime::today();
-    let scheduled_aired =
-        scheduled_aired.or_else(|| detail.next_airing_episode.map(|n| i64::from(n) - 1));
+    let aired_through = aired_count.map(|counted| {
+        local_metadata::aired_through_from(
+            counted,
+            &detail.status,
+            i64::from(ep_count),
+            detail.next_airing_episode,
+        )
+    });
+    let before_next_airing = detail.next_airing_episode.map(|n| i64::from(n) - 1);
 
     let disk_by_episode = disk_files_by_episode(&disk_files, ep_count);
     for ep_num in 1..=ep_count.max(0) {
@@ -1416,26 +1421,33 @@ pub(super) async fn build_episodes(
         if downloaded {
             downloaded_count += 1;
         }
-        // Unaired-vs-missing split (display only). Date-only compare:
-        // an episode whose air date is today counts as aired. Unknown
-        // air date defers to the airing schedule (a provider with no
-        // episode list leaves every date blank, and a season in
-        // progress then read as wholly unaired), and with no schedule
-        // to the series status: a still-airing or upcoming series
-        // usually lacks dates for episodes providers haven't seen yet,
-        // while a finished series with missing dates has certainly
-        // aired everything. `quality_state.is_empty()`
+        // Unaired-vs-missing split (display only). A library series
+        // asks the one aired rule, where the airing schedule's exact
+        // time beats the provider's date: read from the date first, a
+        // late-night episode stayed "Unaired" until midnight UTC, hours
+        // after the calendar and Wanted had it as missing. A series
+        // that is not in the library has no schedule rows, so its
+        // episodes go by their own date (date-only: one airing today
+        // counts as aired), then the detail's next airing episode,
+        // then the status: an unfinished series usually lacks dates
+        // for what providers haven't seen yet, and a finished one has
+        // certainly aired everything. `quality_state.is_empty()`
         // keeps failed grabs red: a failed grab on an unaired episode
         // means someone grabbed a release for it, so "actionable" is
         // the right read.
         let unaired = !downloaded
             && quality_state.is_empty()
-            && match crate::services::datetime::parse_date(ep_aired.get(..10).unwrap_or("")) {
-                Some(d) => d > today,
-                None => match scheduled_aired {
-                    Some(aired) => i64::from(ep_num) > aired,
-                    None => !detail.is_finished(),
-                },
+            && match aired_through {
+                Some(aired) => i64::from(ep_num) > aired,
+                None => {
+                    match crate::services::datetime::parse_date(ep_aired.get(..10).unwrap_or("")) {
+                        Some(d) => d > today,
+                        None => match before_next_airing {
+                            Some(aired) => i64::from(ep_num) > aired,
+                            None => !detail.is_finished(),
+                        },
+                    }
+                }
             };
         episodes.push(Episode {
             number: ep_num,

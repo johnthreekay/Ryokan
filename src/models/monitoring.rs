@@ -176,6 +176,49 @@ pub async fn state_counts(db: &SqlitePool, series_id: i64) -> Result<(i64, i64),
     .await
 }
 
+/// How many of a series' episodes `1..=through` have a monitor row, and
+/// how many of all its rows are monitored. The first is what tells
+/// `services::monitoring` whether an episode is still waiting for one.
+pub async fn rows_within(
+    db: &SqlitePool,
+    series_id: i64,
+    through: i32,
+) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COALESCE(SUM(episode_number BETWEEN 1 AND ?), 0), COALESCE(SUM(monitored != 0), 0) \
+         FROM episode_monitor_state WHERE series_id = ?",
+    )
+    .bind(through)
+    .bind(series_id)
+    .fetch_one(db)
+    .await
+}
+
+/// Add rows for episodes that have none. A row already there is left
+/// as it is, whoever wrote it: this is the write for an episode that
+/// became known after the mode was applied, and never a second opinion
+/// on one that was decided.
+pub async fn add_states(
+    db: &SqlitePool,
+    series_id: i64,
+    states: &[EpisodeMonitorState],
+) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    for state in states {
+        sqlx::query(
+            "INSERT INTO episode_monitor_state (series_id, episode_number, monitored) VALUES (?, ?, ?) \
+             ON CONFLICT(series_id, episode_number) DO NOTHING",
+        )
+        .bind(series_id)
+        .bind(state.episode_number)
+        .bind(if state.monitored { 1 } else { 0 })
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn set_episode_monitored(
     db: &SqlitePool,
     series_id: i64,

@@ -22,6 +22,8 @@ Each series has a monitoring mode, which you pick when you add it. You can chang
 
 To monitor or unmonitor a single episode, click the bookmark at the left of its row.
 
+A mode is applied when you pick it. Episodes that get listed later follow it, and an episode you set by hand stays as you set it until you pick a mode again. With **Missing Episodes**, an episode is picked up once it has aired. With **Future Episodes**, an episode stays monitored after it airs.
+
 ### Future Seasons
 
 On AniList, each new season is a separate entry linked to the previous one as its sequel. A series set to **Future Seasons** watches for those.

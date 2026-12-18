@@ -849,7 +849,7 @@ pub async fn ical_feed(
     // already showing, return 304 with empty body.
     if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH)
         && let Ok(s) = if_none_match.to_str()
-        && s == etag.as_str()
+        && if_none_match_names(s, etag.as_str())
     {
         return (
             StatusCode::NOT_MODIFIED,
@@ -907,7 +907,22 @@ pub async fn ical_feed(
 /// spoof it for someone else's calendar feed) and default the
 /// scheme to `http`.
 fn extract_host_and_scheme(headers: &HeaderMap) -> Option<(String, &'static str)> {
-    let trust = *crate::handlers::auth::TRUST_PROXY_HEADERS;
+    host_and_scheme(headers, *crate::handlers::auth::TRUST_PROXY_HEADERS)
+}
+
+/// Whether an `If-None-Match` value names `etag`. The header is a list
+/// (RFC 9110), `*` matches anything, and the comparison is the weak
+/// one: a proxy that compressed the feed hands the validator back as
+/// `W/"..."`. Compared as one exact string, any of those cost a full
+/// download of an unchanged feed.
+fn if_none_match_names(value: &str, etag: &str) -> bool {
+    value.split(',').map(str::trim).any(|candidate| {
+        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+    })
+}
+
+/// [`extract_host_and_scheme`] with the proxy trust passed in.
+fn host_and_scheme(headers: &HeaderMap, trust: bool) -> Option<(String, &'static str)> {
     let host = if trust {
         headers
             .get("x-forwarded-host")
@@ -915,7 +930,12 @@ fn extract_host_and_scheme(headers: &HeaderMap) -> Option<(String, &'static str)
     } else {
         headers.get(header::HOST)
     }
-    .and_then(|h| h.to_str().ok())?
+    .and_then(|h| h.to_str().ok())
+    // A chain of proxies sends a list. The first entry is the address
+    // the user asked for, as for the scheme below.
+    .and_then(|h| h.split(',').next())
+    .map(str::trim)
+    .filter(|h| !h.is_empty())?
     .to_string();
     let scheme = if trust {
         match headers
@@ -1127,6 +1147,45 @@ fn push_folded_line(out: &mut String, line: &str) {
 mod tests {
     use super::*;
     use time::macros::date;
+
+    /// `If-None-Match` is a list, and a validator may come back weak:
+    /// a proxy that compressed the feed marks it `W/`, and a client
+    /// that kept several copies sends them all.
+    #[test]
+    fn if_none_match_is_read_as_a_list_of_validators() {
+        let etag = "\"a44c\"";
+        assert!(if_none_match_names("\"a44c\"", etag));
+        assert!(if_none_match_names("\"a44c\", \"x\"", etag));
+        assert!(if_none_match_names("\"x\" ,  \"a44c\"", etag));
+        assert!(if_none_match_names("W/\"a44c\"", etag));
+        assert!(if_none_match_names("*", etag));
+        assert!(!if_none_match_names("\"x\", \"y\"", etag));
+        assert!(!if_none_match_names("", etag));
+        assert!(!if_none_match_names("a44c", etag));
+    }
+
+    /// A chain of proxies sends `X-Forwarded-Host` as a list, the
+    /// address the user typed first. The whole list went into every
+    /// event's link.
+    #[test]
+    fn the_events_link_takes_the_first_forwarded_host() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "internal:8978".parse().unwrap());
+        headers.insert(
+            "x-forwarded-host",
+            "ryokan.example.com, internal:8978".parse().unwrap(),
+        );
+        headers.insert("x-forwarded-proto", "https, http".parse().unwrap());
+        assert_eq!(
+            host_and_scheme(&headers, true),
+            Some(("ryokan.example.com".to_string(), "https"))
+        );
+        // Without proxy trust the forwarded headers are not read.
+        assert_eq!(
+            host_and_scheme(&headers, false),
+            Some(("internal:8978".to_string(), "http"))
+        );
+    }
 
     fn ep(
         series_id: i64,

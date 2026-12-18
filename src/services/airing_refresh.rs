@@ -218,10 +218,14 @@ async fn refresh_inner(
     // is still written: rows are upserted one by one, so a part of
     // the answer is safe to keep.
     let ids: Vec<i32> = series.iter().map(|s| s.anilist_id).collect();
-    let mut schedules = Vec::new();
+    let mut answered = Vec::new();
     for (from, to) in windows(crate::services::datetime::now_unix(), back_days) {
         match airing_schedules::fetch_airing_schedules(&ids, from, to).await {
-            Ok(mut found) => schedules.append(&mut found),
+            Ok(schedules) => answered.push(Answered {
+                from,
+                to,
+                schedules,
+            }),
             Err(e) => {
                 summary.al_failures = 1;
                 tracing::warn!(target: "ryokan::airing_refresh", "airingSchedules fetch failed: {e}");
@@ -229,12 +233,44 @@ async fn refresh_inner(
             }
         }
     }
+    store(db, series, &answered, &mut summary).await;
 
+    summary.airings_pruned += prune(db).await.unwrap_or(0);
+    Ok(summary)
+}
+
+/// One stretch of time AniList was asked about (both bounds exclusive,
+/// as in the query) and answered whole, every page of it.
+struct Answered {
+    from: i64,
+    to: i64,
+    schedules: Vec<airing_schedules::AiringSchedule>,
+}
+
+/// Write what AniList answered for `series` into `episode_airings`,
+/// and take out the slots it no longer lists.
+///
+/// A slot goes only when the stretch it sits in was answered whole
+/// without it: a show postponed with no new date, a planned thirteenth
+/// episode dropped, a slot moved past the window. Left in, it showed on
+/// the calendar on a day nothing aired and counted as aired once its
+/// old time had passed. A stretch whose fetch failed is not in
+/// `answered`, so nothing in it is touched, and an answer with no slot
+/// for any series is taken for a short one, since every airing show of
+/// a library losing its schedule at once is less likely than a bad
+/// answer. (So the refresh of one series never removes its last slots;
+/// the sweep of the whole library does.)
+async fn store(
+    db: &SqlitePool,
+    series: &[SeriesRef],
+    answered: &[Answered],
+    summary: &mut RefreshSummary,
+) {
     // Group the flat schedule list by AL id so we can run one
     // upsert transaction per series.
     use std::collections::HashMap;
     let mut by_anilist_id: HashMap<i32, Vec<EpisodeAiring>> = HashMap::new();
-    for s in schedules {
+    for s in answered.iter().flat_map(|a| &a.schedules) {
         // Map AL id back to Ryokan series_id. Drop schedules for
         // ids we didn't ask about (defensive — `mediaId_in` should
         // restrict, but AL has surprised us before).
@@ -252,11 +288,11 @@ async fn refresh_inner(
             });
     }
 
-    for (al_id, rows) in by_anilist_id {
+    for (al_id, rows) in &by_anilist_id {
         // The first row carries the series_id; all rows for one al
         // id share it.
         let series_id = rows[0].series_id;
-        match episode_airings::upsert_for_series(db, series_id, &rows).await {
+        match episode_airings::upsert_for_series(db, series_id, rows).await {
             Ok(()) => summary.airings_upserted += rows.len(),
             Err(e) => {
                 summary.al_failures += 1;
@@ -268,8 +304,26 @@ async fn refresh_inner(
         }
     }
 
-    summary.airings_pruned = prune(db).await.unwrap_or(0);
-    Ok(summary)
+    // After the upserts, so a slot that moved has its new time and is
+    // judged where it now sits. An episode listed in any stretch of
+    // this refresh is kept in all of them.
+    for window in answered.iter().filter(|w| !w.schedules.is_empty()) {
+        for s in series {
+            let listed: Vec<i32> = by_anilist_id
+                .get(&s.anilist_id)
+                .map(|rows| rows.iter().map(|r| r.episode).collect())
+                .unwrap_or_default();
+            match episode_airings::delete_unlisted(db, s.id, window.from, window.to, &listed).await
+            {
+                Ok(removed) => summary.airings_pruned += removed,
+                Err(e) => tracing::warn!(
+                    target: "ryokan::airing_refresh",
+                    "removing unlisted slots failed for series_id={}: {e}",
+                    s.id
+                ),
+            }
+        }
+    }
 }
 
 async fn prune(db: &SqlitePool) -> Result<u64, String> {
@@ -318,6 +372,130 @@ mod tests {
         // No AL fetch, no upsert, no failure.
         assert_eq!(summary.airings_upserted, 0);
         assert_eq!(summary.al_failures, 0);
+    }
+
+    fn slot(media_id: i32, episode: i32, airing_at: i64) -> airing_schedules::AiringSchedule {
+        airing_schedules::AiringSchedule {
+            episode,
+            airing_at,
+            media_id,
+            duration_minutes: Some(24),
+            title_romaji: String::new(),
+            title_english: String::new(),
+            title_native: String::new(),
+        }
+    }
+
+    async fn stamped(pool: &SqlitePool, series_id: i64) -> Vec<(i32, i64)> {
+        sqlx::query_as(
+            "SELECT episode, airing_at FROM episode_airings WHERE series_id = ? ORDER BY episode",
+        )
+        .bind(series_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn two_series(pool: &SqlitePool) -> Vec<SeriesRef> {
+        let mut out = Vec::new();
+        for anilist_id in [501_i32, 502] {
+            let id = crate::test_support::seed_series(pool, anilist_id.into(), "Show").await;
+            out.push(SeriesRef { id, anilist_id });
+        }
+        out
+    }
+
+    const DAY: i64 = 86_400;
+
+    /// A slot AniList no longer lists (the episode was postponed with
+    /// no new date, or a planned thirteenth was dropped) goes when the
+    /// window it sat in is answered without it. A slot outside the
+    /// window asked about stays.
+    #[tokio::test]
+    async fn a_slot_anilist_dropped_is_removed() {
+        let pool = pool().await;
+        let series = two_series(&pool).await;
+        let (a, b) = (series[0], series[1]);
+        let now = 1_800_000_000;
+        let rows = |id: i64, eps: std::ops::RangeInclusive<i32>| -> Vec<EpisodeAiring> {
+            eps.map(|episode| EpisodeAiring {
+                series_id: id,
+                episode,
+                airing_at: now + i64::from(episode - 4) * 7 * DAY,
+                duration_minutes: 24,
+            })
+            .collect()
+        };
+        episode_airings::upsert_for_series(&pool, a.id, &rows(a.id, 3..=8))
+            .await
+            .unwrap();
+        episode_airings::upsert_for_series(&pool, b.id, &rows(b.id, 5..=6))
+            .await
+            .unwrap();
+
+        // AniList pulled A's episodes 7 and 8 and moved 6 by a day.
+        let answered = [Answered {
+            from: now - DAY,
+            to: now + 90 * DAY,
+            schedules: vec![
+                slot(a.anilist_id, 4, now),
+                slot(a.anilist_id, 5, now + 7 * DAY),
+                slot(a.anilist_id, 6, now + 15 * DAY),
+                slot(b.anilist_id, 5, now + 7 * DAY),
+                slot(b.anilist_id, 6, now + 14 * DAY),
+            ],
+        }];
+        let mut summary = RefreshSummary::default();
+        store(&pool, &series, &answered, &mut summary).await;
+
+        // Episode 3 aired a week before the window and is kept.
+        assert_eq!(
+            stamped(&pool, a.id).await,
+            [
+                (3, now - 7 * DAY),
+                (4, now),
+                (5, now + 7 * DAY),
+                (6, now + 15 * DAY)
+            ]
+        );
+        assert_eq!(stamped(&pool, b.id).await.len(), 2);
+        assert_eq!(summary.airings_pruned, 2);
+    }
+
+    /// Nothing is removed on the strength of an answer that is missing
+    /// or empty: a window whose fetch failed is not in the list at all,
+    /// and an answer with no slot for anyone is taken for a short one.
+    #[tokio::test]
+    async fn a_failed_or_empty_answer_removes_nothing() {
+        let pool = pool().await;
+        let series = two_series(&pool).await;
+        let now = 1_800_000_000;
+        for s in &series {
+            episode_airings::upsert_for_series(
+                &pool,
+                s.id,
+                &[EpisodeAiring {
+                    series_id: s.id,
+                    episode: 9,
+                    airing_at: now + DAY,
+                    duration_minutes: 24,
+                }],
+            )
+            .await
+            .unwrap();
+        }
+        let mut summary = RefreshSummary::default();
+        store(&pool, &series, &[], &mut summary).await;
+        let empty = [Answered {
+            from: now - DAY,
+            to: now + 90 * DAY,
+            schedules: Vec::new(),
+        }];
+        store(&pool, &series, &empty, &mut summary).await;
+        for s in &series {
+            assert_eq!(stamped(&pool, s.id).await, [(9, now + DAY)]);
+        }
+        assert_eq!(summary.airings_pruned, 0);
     }
 
     #[test]

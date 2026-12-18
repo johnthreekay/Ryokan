@@ -190,6 +190,11 @@ async fn fetch_live_detail_for_ids(
     // are the user's own library not getting fully refreshed; we'd
     // rather leave the previous AL data in place than overwrite it with
     // a MAL approximation.
+    // Why each provider gave no answer, in the order they were asked.
+    // When none does, the error is the first one's with the others
+    // after it: reported as the last fallback's alone, an outage of all
+    // three read "Kitsu returned no matching anime".
+    let mut failures: Vec<String> = Vec::new();
     if provider_id > 0 && !force_mal_fallback {
         if anilist::anilist_cooldown_active() {
             return Err(format!(
@@ -218,6 +223,7 @@ async fn fetch_live_detail_for_ids(
                     error = %err,
                     "AniList detail fetch failed; falling back to MAL/Kitsu"
                 );
+                failures.push(err);
             }
         }
     }
@@ -234,6 +240,11 @@ async fn fetch_live_detail_for_ids(
                     error = %err,
                     "Jikan/MAL detail fetch failed; falling back to Kitsu"
                 );
+                failures.push(if failures.is_empty() {
+                    err
+                } else {
+                    format!("MyAnimeList did not answer either: {err}")
+                });
             }
         }
 
@@ -276,7 +287,16 @@ async fn fetch_live_detail_for_ids(
     }
 
     if !title_candidates.is_empty() {
-        return kitsu::get_anime_detail_by_titles(title_candidates, None, episode_count).await;
+        return kitsu::get_anime_detail_by_titles(title_candidates, None, episode_count)
+            .await
+            .map_err(|err| {
+                failures.push(if failures.is_empty() {
+                    err
+                } else {
+                    format!("Kitsu had no answer either: {err}")
+                });
+                failures.join(". ")
+            });
     }
 
     anilist::get_anime_detail_with_options(provider_id, mal_id, force_mal_fallback).await
@@ -356,6 +376,23 @@ async fn merge_episode_cache(
     // title and air date).
     let mut jikan_eps =
         shift_mal_episodes(mal_eps, split, |e: &mut jikan::EpisodeInfo| &mut e.title);
+
+    // AniList gives a show on a break neither a count nor a next
+    // episode, which read as no episodes at all: the list was built
+    // empty over the one stored, with MAL's list in hand. MAL lists
+    // what has aired, so its last episode is the count. Not Kitsu's
+    // list, which runs past what has aired, and not for an entry that
+    // has not started.
+    let ep_count = if ep_count == 0 && detail.status != "NOT_YET_RELEASED" {
+        jikan_eps
+            .keys()
+            .copied()
+            .filter(|n| anilist::plausible_episode_count((*n).into()).is_some())
+            .max()
+            .unwrap_or(0)
+    } else {
+        ep_count
+    };
 
     let should_try_kitsu = ep_count > 1
         && (force_kitsu_fallback
@@ -944,7 +981,7 @@ async fn hydrate_relation_tree(
     force_kitsu_fallback: bool,
     rebuild: bool,
     sweep_cached: &mut HashSet<i64>,
-) {
+) -> bool {
     // Trees stay strictly separate. AL mode walks AL's relation graph
     // (positive AL IDs only); MAL mode walks MAL's, where Jikan stamps
     // each card with `id = -mal_id` as a "no AL mapping" sentinel. Mode
@@ -970,10 +1007,14 @@ async fn hydrate_relation_tree(
     const MAX_HYDRATION_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_secs(300);
 
     if root_provider_id == 0 {
-        return;
+        return true;
     }
 
     let mal_mode = force_mal_fallback || root_detail.id < 0;
+    // False once a relative could not be read from the provider the
+    // walk is on: the relation rows are then short of the tree, and so
+    // is anything summed over them.
+    let mut whole = true;
 
     let mut seen: HashSet<i64> = HashSet::new();
     let mut queue: VecDeque<(i64, Option<i64>)> = VecDeque::new();
@@ -1083,11 +1124,32 @@ async fn hydrate_relation_tree(
                         // terminal by the time this returns.
                         if anilist::is_rate_limit_error(&err) && !mal_mode {
                             deferred.push_back((provider_id, mal_id));
+                        } else {
+                            whole = false;
                         }
                         continue;
                     }
                 }
             };
+
+            // On AniList's tree, an answer that is not AniList's: it
+            // failed for this one entry and MAL or Kitsu stood in. The
+            // answer's relations are that provider's, which name no
+            // AniList entry, so written under the AniList id they cut
+            // every walk through this entry short (a third season's
+            // offset fell to the second's count alone). An AniList
+            // copy already cached stays, relations and all.
+            if fetched && !mal_mode && provider_id > 0 && detail.id != provider_id {
+                whole = false;
+                let own_copy = metadata_cache::get_by_provider_id(db, provider_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.detail.id == provider_id);
+                if own_copy {
+                    continue;
+                }
+            }
 
             processed += 1;
             if fetched {
@@ -1130,6 +1192,7 @@ async fn hydrate_relation_tree(
             // up. We don't substitute MAL on rate-limit (would mix trees
             // and downgrade fidelity).
             if !deferred.is_empty() {
+                whole = false;
                 tracing::warn!(
                     target: "ryokan::metadata_sync",
                     root_provider_id,
@@ -1162,6 +1225,7 @@ async fn hydrate_relation_tree(
         queue.append(&mut deferred);
         al_round += 1;
     }
+    whole
 }
 
 /// `sweep_cached`: the entries the running sweep has cached
@@ -1227,7 +1291,14 @@ async fn refresh_series_metadata_inner(
     // MAL-sourced row was whatever answered, Kitsu's own id included.
     let stored_anilist_id = tracked.anilist_id;
 
-    if trustworthy_write || allow_degraded_cache_rebuild {
+    // The rebuild also writes a fallback provider's answer that is not
+    // the series' own detail, when it was looked up by the series' MAL
+    // id. Never Kitsu's title search: the rebuild flag used to let that
+    // through whole, and the match (a sequel, the specials) replaced
+    // the row's title, format and count, its relations, and the
+    // AniList entry's cached copy.
+    let exact_fallback = answers_for_mal_id(tracked, &detail);
+    if trustworthy_write || (allow_degraded_cache_rebuild && exact_fallback) {
         let primary_title = if !detail.title_english.trim().is_empty() {
             &detail.title_english
         } else {
@@ -1317,7 +1388,7 @@ async fn refresh_series_metadata_inner(
             sweep_cached,
         )
         .await?;
-        hydrate_relation_tree(
+        let whole_tree = hydrate_relation_tree(
             db,
             stored_anilist_id,
             &detail,
@@ -1364,15 +1435,19 @@ async fn refresh_series_metadata_inner(
             .is_some();
         let stored_split = numbering::OffsetSource::from_str(&tracked.cumulative_offset_source)
             == numbering::OffsetSource::Split;
+        // The same holds for a tree a relative is missing from: the
+        // split and the walk sum over relation rows that are short of
+        // it, and their answer does not replace a known offset.
+        let offset_authoritative = authoritative_detail && whole_tree;
         let write =
-            match plan_offset_write(decision, authoritative_detail, stored_known, stored_split) {
+            match plan_offset_write(decision, offset_authoritative, stored_known, stored_split) {
                 OffsetPlan::Keep => None,
                 OffsetPlan::Write(cumulative, source) => Some((cumulative, source)),
                 OffsetPlan::Walk => Some(anime_relations::walk_only(db, stored_anilist_id).await),
             };
         if let Some((cumulative, offset_source)) = write {
             let offset_known = matches!(offset_source, anime_relations::OffsetSource::Rule(_))
-                || authoritative_detail;
+                || offset_authoritative;
             if let Err(err) = series::update_cumulative_prior_episodes(
                 db,
                 tracked.id,
@@ -1465,11 +1540,20 @@ async fn refresh_series_metadata_inner(
             ),
         )
         .await;
-        let merged =
-            build_episode_cache(db, stored_anilist_id, &detail, force_kitsu_fallback).await;
-        local_metadata::replace_episode_metadata(db, tracked.id, &merged)
-            .await
-            .map_err(|e| e.to_string())?;
+        // The episode list is rebuilt only from the series' own entry
+        // under another provider's name. A title match's list is that
+        // match's: its count, and no title or air date, since it has
+        // no MAL id to ask for them. It replaced the stored list, and
+        // Missing and Future Episodes are decided from those dates.
+        if exact_fallback {
+            let merged =
+                build_episode_cache(db, stored_anilist_id, &detail, force_kitsu_fallback).await;
+            if !(merged.is_empty() && count_unknown(&detail)) {
+                local_metadata::replace_episode_metadata(db, tracked.id, &merged)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
     }
 
     Ok(detail)
@@ -1486,6 +1570,12 @@ async fn write_own_episode_lists(
     merged: &[local_metadata::CachedEpisodeMetadata],
     sweep_cached: &mut HashSet<i64>,
 ) -> Result<(), String> {
+    // No count from the detail and no list from MAL: nothing is known,
+    // which is no reason to drop the list stored before. Monitoring
+    // counts a series with no count by that list.
+    if merged.is_empty() && count_unknown(detail) {
+        return Ok(());
+    }
     if stored_anilist_id != 0 {
         local_metadata::replace_episode_metadata_for_provider(db, stored_anilist_id, merged)
             .await
@@ -1497,6 +1587,22 @@ async fn write_own_episode_lists(
     local_metadata::replace_episode_metadata(db, series_id, merged)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// True for an entry that has started and whose detail gives neither
+/// an episode count nor a next episode to count back from.
+fn count_unknown(detail: &anilist::AnimeDetail) -> bool {
+    detail.effective_episode_count() == 0 && detail.status != "NOT_YET_RELEASED"
+}
+
+/// True when `detail` is the entry `tracked` names by its MAL id: a
+/// fallback provider's answer to a lookup by that id (Kitsu's mapping),
+/// as opposed to Kitsu's title search, whose match carries no MAL id
+/// and may be the show's sequel or its specials.
+fn answers_for_mal_id(tracked: &series::Series, detail: &anilist::AnimeDetail) -> bool {
+    detail
+        .id_mal
+        .is_some_and(|mid| mid > 0 && tracked.mal_id == Some(mid))
 }
 
 pub async fn refresh_series_metadata(
@@ -2094,6 +2200,88 @@ mod tests {
             user_score: None,
             added_at: String::new(),
         }
+    }
+
+    fn mal_list(len: i32) -> HashMap<i32, jikan::EpisodeInfo> {
+        (1..=len)
+            .map(|n| {
+                (
+                    n,
+                    jikan::EpisodeInfo {
+                        title: format!("Listed {n}"),
+                        aired: "2024-01-01".to_string(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// AniList drops `nextAiringEpisode` for a show on a break while
+    /// its count stays null. The count then read as zero and the list
+    /// was built empty, with MAL's twenty episodes in hand.
+    #[tokio::test]
+    async fn an_entry_with_no_count_takes_the_episodes_mal_lists() {
+        let db = crate::test_support::in_memory_pool().await;
+        let mut detail = detail_fixture(101184);
+        detail.format = "TV".to_string();
+        detail.status = "HIATUS".to_string();
+        let merged = merge_episode_cache(&db, &detail, false, mal_list(20), 0).await;
+        assert_eq!(merged.len(), 20);
+        assert_eq!(merged[19].title, "Listed 20");
+
+        // An entry that has not started has no episodes, whatever a
+        // provider lists for it.
+        detail.status = "NOT_YET_RELEASED".to_string();
+        let merged = merge_episode_cache(&db, &detail, false, mal_list(3), 0).await;
+        assert!(merged.is_empty());
+    }
+
+    /// With no count and no list from anywhere there is nothing to
+    /// write, and the list stored before stays.
+    #[tokio::test]
+    async fn an_empty_list_for_an_entry_with_no_count_keeps_the_stored_one() {
+        let db = crate::test_support::in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 101185, "On A Break").await;
+        let stored: Vec<local_metadata::CachedEpisodeMetadata> = (1..=4)
+            .map(|n| local_metadata::CachedEpisodeMetadata {
+                episode_number: n,
+                title: format!("Kept {n}"),
+                title_romaji: String::new(),
+                title_english: String::new(),
+                title_native: String::new(),
+                aired: "2024-01-01".to_string(),
+                source: "jikan".to_string(),
+            })
+            .collect();
+        local_metadata::replace_episode_metadata(&db, series_id, &stored)
+            .await
+            .unwrap();
+        let mut detail = detail_fixture(101185);
+        detail.status = "RELEASING".to_string();
+        write_own_episode_lists(&db, series_id, 101185, &detail, &[], &mut HashSet::new())
+            .await
+            .unwrap();
+        let kept = local_metadata::get_episode_map_for_series(&db, series_id)
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), 4);
+
+        // A count of its own is an answer: a list that long is written.
+        detail.episodes = Some(1);
+        write_own_episode_lists(
+            &db,
+            series_id,
+            101185,
+            &detail,
+            &stored[..1],
+            &mut HashSet::new(),
+        )
+        .await
+        .unwrap();
+        let kept = local_metadata::get_episode_map_for_series(&db, series_id)
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), 1);
     }
 
     fn detail_fixture(id: i64) -> anilist::AnimeDetail {

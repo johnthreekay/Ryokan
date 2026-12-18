@@ -76,7 +76,7 @@ use super::{
     path = "/api/library/add",
     tag = "Library",
     summary = "Add series to library",
-    description = "Add an anime series to the tracked library. The body is either an id alone (`anilist_id`, `mal_id`, or both), which Ryokan looks up itself, or the series\' details as the Add New page sends them: `anilist_id` with `title`, `title_romaji`, `title_english`, `title_native`, `cover_url`, `format` and `status`, all seven or none. By id: with `anilist_id` the entry comes from AniList (`mal_id` beside it is used only while AniList cannot be reached); with `mal_id` alone it is the AniList entry of that MyAnimeList id, or a MyAnimeList series when AniList has none or cannot be reached. A series already in the library is answered with `created: false` and nothing is fetched. With details, an existing entry is updated. `monitor_mode` takes what a monitor picker sends (`all`, `future`, `missing`, `existing`, `sync`, `future_seasons`, `none`) and applies it in the same request; left out, a new series gets the default for its airing status. Besides the login session, this endpoint takes a key from Settings → API Keys with the `library:write` or `admin` scope, in the `X-Api-Key` header or as `?apikey=`.",
+    description = "Add an anime series to the tracked library. The body is either an id alone (`anilist_id`, `mal_id`, or both), which Ryokan looks up itself, or the series\' details as the Add New page sends them: `anilist_id` with `title`, `title_romaji`, `title_english`, `title_native`, `cover_url`, `format` and `status`, all seven or none. By id: with `anilist_id` the entry comes from AniList (`mal_id` beside it is used only while AniList cannot be reached); with `mal_id` alone it is the AniList entry of that MyAnimeList id, or a MyAnimeList series when AniList has none or cannot be reached. A series already in the library is answered with `created: false` and nothing is fetched. With details, an existing entry is updated. `monitor_mode` takes what a monitor picker sends (`all`, `future`, `missing`, `existing`, `sync`, `future_seasons`, `none`) and applies it to a series the request adds; left out, a new series gets the default for its airing status. A series already in the library keeps its mode either way. Besides the login session, this endpoint takes a key from Settings → API Keys with the `library:write` or `admin` scope, in the `X-Api-Key` header or as `?apikey=`.",
     request_body = AddSeriesForm,
     responses(
         (status = 200, description = "Series added/updated", body = serde_json::Value),
@@ -176,21 +176,23 @@ pub async fn add_series(
         .as_deref()
         .map(str::trim)
         .filter(|c| !c.is_empty());
-    let chosen = match choice {
+    //
+    // Only for a series this request created. One that was already
+    // here keeps its mode: an add is not a mode change (that is
+    // `POST /api/library/monitoring`). Applied to an existing series,
+    // a script posting its whole list with a mode on every run reset
+    // each series' mode, pinned it, and with "auto-grab on add" started
+    // a search of the whole series each time.
+    let chosen = match choice.filter(|_| added.created) {
         Some(choice) => {
-            let origin = if added.created {
-                ChoiceOrigin::NewSeries
-            } else {
-                ChoiceOrigin::Change { auto_grab: true }
-            };
-            Some(apply_monitor_choice(&state, id, choice, origin).await)
+            Some(apply_monitor_choice(&state, id, choice, ChoiceOrigin::NewSeries).await)
         }
         None => None,
     };
 
     let tracked = series::get_by_id(&state.db, id).await.ok().flatten();
     if let Some(tracked) = tracked.as_ref().filter(|_| !already_there) {
-        let hydrated = library_add::start_hydration_tracked(&state, tracked);
+        let hydrated = library_add::start_hydration_tracked(&state, tracked, added.created);
         // The add's search (and for the sync choice the list pass
         // before it) waits for the hydration: what is monitored is
         // only known once the episode count and the air dates are.
@@ -208,17 +210,29 @@ pub async fn add_series(
     // warning on an add that happened, not a failed add: answered as
     // an error it read "Series not added" over a series that was.
     let mut warning: Option<String> = None;
+    // With no choice written, a new series gets its default mode's
+    // rows. A series that was already here keeps the rows it has: an
+    // add is not a mode change, and rebuilding them undid every
+    // episode the user had set by hand.
+    let rows_as_they_stand = async {
+        match tracked.as_ref() {
+            Some(tracked) if !added.created => {
+                monitoring_service::ensure_series_monitoring_rows(&state.db, tracked)
+                    .await
+                    .ok()
+            }
+            _ => monitoring_service::recompute_series_monitoring(&state.db, id)
+                .await
+                .ok(),
+        }
+    };
     let monitor = match chosen {
         Some(Ok(outcome)) => Some(outcome.summary),
         Some(Err((_, message))) => {
             warning = Some(format!("Its monitor mode could not be saved: {message}"));
-            monitoring_service::recompute_series_monitoring(&state.db, id)
-                .await
-                .ok()
+            rows_as_they_stand.await
         }
-        None => monitoring_service::recompute_series_monitoring(&state.db, id)
-            .await
-            .ok(),
+        None => rows_as_they_stand.await,
     };
 
     Ok(Json(serde_json::json!({
@@ -538,6 +552,9 @@ pub async fn remove_series(
     request_body = SetFolderForm,
     responses(
         (status = 200, description = "Folder updated", body = serde_json::Value),
+        (status = 400, description = "Not a usable folder name"),
+        (status = 404, description = "No such series"),
+        (status = 409, description = "Another series uses that folder"),
         (status = 500, description = "Database error"),
     ),
 )]
@@ -554,9 +571,33 @@ pub async fn set_folder(
         ));
     }
 
+    let db_error = |e: sqlx::Error| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    if series::get_by_id(&state.db, form.series_id)
+        .await
+        .map_err(db_error)?
+        .is_none()
+    {
+        return Err((
+            axum::http::StatusCode::NOT_FOUND,
+            "Series not found".to_string(),
+        ));
+    }
+    // Two series naming one folder read each other's files, and a
+    // delete or an upgrade of one then recycles the other's episodes:
+    // what `series::upsert` picks a unique folder to prevent.
+    if let Some(other) = series::other_series_in_folder(&state.db, form.series_id, &sanitized)
+        .await
+        .map_err(db_error)?
+    {
+        return Err((
+            axum::http::StatusCode::CONFLICT,
+            format!("{other} already uses that folder."),
+        ));
+    }
+
     series::update_folder(&state.db, form.series_id, &sanitized)
         .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(db_error)?;
     let _ = monitoring_service::recompute_series_monitoring(&state.db, form.series_id).await;
     Ok(Json(serde_json::json!({"ok": true})))
 }
@@ -792,24 +833,27 @@ pub(crate) async fn apply_monitor_choice(
     let db_error = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let new_series = origin == ChoiceOrigin::NewSeries;
 
+    let service_error = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
     if choice == MONITOR_MODE_SYNC_SENTINEL {
-        if new_series {
-            series::update_monitor_mode_with_override(
+        let summary = if new_series {
+            monitoring_service::set_mode(
                 &state.db,
                 series_id,
-                monitoring::MonitorMode::None.as_str(),
-                false,
+                monitoring::MonitorMode::None,
+                Some(false),
             )
             .await
-            .map_err(db_error)?;
+            .map_err(service_error)?
         } else {
+            // The mode stays what it was until the list answers, so
+            // the rows stay too: only the pin goes.
             series::update_monitor_mode_manual_override(&state.db, series_id, false)
                 .await
                 .map_err(db_error)?;
-        }
-        let summary = monitoring_service::recompute_series_monitoring(&state.db, series_id)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            monitoring_service::summary(&state.db, series_id)
+                .await
+                .map_err(service_error)?
+        };
         logger::info(
             &state.db,
             LogCategory::Library,
@@ -832,14 +876,11 @@ pub(crate) async fn apply_monitor_choice(
     }
 
     let mode = monitoring::MonitorMode::from_str(choice);
-    series::update_monitor_mode_with_override(&state.db, series_id, mode.as_str(), true)
+    // The mode, the pin and the rows in one step: two choices made at
+    // once used to leave one's mode over the other's rows.
+    let summary = monitoring_service::set_mode(&state.db, series_id, mode, Some(true))
         .await
-        .map_err(db_error)?;
-    // Idempotent on `episode_monitor_state`; running it twice is
-    // harmless.
-    let summary = monitoring_service::recompute_series_monitoring(&state.db, series_id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(service_error)?;
 
     logger::info(
         &state.db,
@@ -978,22 +1019,17 @@ pub(crate) async fn apply_monitor_mode(
     }
 
     if mode_str == MONITOR_MODE_SYNC_SENTINEL {
+        // The pin goes and the mode stays until the list answers, so
+        // the rows are left as they are.
         series::update_monitor_mode_manual_override(db, series_id, false)
             .await
             .map_err(|e| format!("Failed to clear monitor override: {e}"))?;
     } else {
         let mode = monitoring::MonitorMode::from_str(mode_str);
-        series::update_monitor_mode_with_override(db, series_id, mode.as_str(), true)
+        monitoring_service::set_mode(db, series_id, mode, Some(true))
             .await
             .map_err(|e| format!("Failed to set monitor mode: {e}"))?;
     }
-    // Best-effort recompute. A failure here means the per-episode
-    // monitor flags are stale until the next sync tick, but the
-    // primary write succeeded; report success to the caller and
-    // let the supervised loop fix the per-episode rows on its
-    // next pass. Same posture as the existing `set_monitoring`
-    // handler, which logs the recompute error and returns 200.
-    let _ = monitoring_service::recompute_series_monitoring(db, series_id).await;
     Ok(())
 }
 
@@ -1128,11 +1164,13 @@ pub async fn set_episode_monitoring(
     // `recompute_series_monitoring` re-applies the mode and would undo
     // the very toggle that was just made. The page's "(N monitored)"
     // note and its Monitor-all button follow these without a reload.
-    let states = monitoring::get_series_states(&state.db, form.series_id)
+    // The total is the series' episodes, not its rows: under Missing
+    // Episodes an episode has no row until it has aired.
+    let summary = monitoring_service::summary(&state.db, form.series_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let total_count = states.len();
-    let monitored_count = states.iter().filter(|s| s.monitored).count();
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let total_count = summary.total_count;
+    let monitored_count = summary.monitored_count;
     let all_monitored = total_count > 0 && monitored_count >= total_count;
     // HTMX migration (issue #129) — the per-episode monitor button on
     // the series detail page is swapped out whole (`outerHTML`, by the

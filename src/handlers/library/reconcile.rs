@@ -208,7 +208,7 @@ pub(super) async fn maybe_hydrate_cumulative_offset(
     // AniList walk, and it fires even when AniList lists no TV
     // prequel (that gap is what the rules are for). The rule's source
     // entry is cached so the search can read franchise aliases.
-    if let Some(rule) = anime_relations::offset_for(t.anilist_id, t.mal_id) {
+    if let Some(rule) = anime_relations::offset_for_entry(db, t.anilist_id, t.mal_id).await {
         return match series::update_cumulative_prior_episodes(
             db,
             t.id,
@@ -238,10 +238,13 @@ pub(super) async fn maybe_hydrate_cumulative_offset(
     // #303 — A prequel AniList split out of the same MAL entry (Steel
     // Ball Run 1st STAGE for 2nd - 3rd STAGE, both ONA) can set the
     // offset too; the refresh's decision point checks it.
+    // A TV prequel that aired after the series (story order, not air
+    // order) adds nothing, as in the walk.
     let has_offset_prequel = detail.relations.iter().any(|r| {
         r.relation_type == "PREQUEL"
             && r.media_type == "ANIME"
-            && (r.format == "TV"
+            && ((r.format == "TV"
+                && !crate::models::local_metadata::aired_later(r.season_year, detail.season_year))
                 || (r.id > 0
                     && r.id != t.anilist_id
                     && t.mal_id.is_some_and(|m| m > 0 && r.id_mal == Some(m))))
@@ -304,12 +307,34 @@ async fn resolve_series_request(
         return Ok((row, request_id));
     }
     if let Some(row) = series::get_by_id(db, request_id).await? {
-        Ok((Some(row.clone()), row.anilist_id))
-    } else if let Some(row) = series::get_by_anilist_id(db, request_id).await? {
-        Ok((Some(row.clone()), row.anilist_id))
-    } else {
-        Ok((None, request_id))
+        return Ok((Some(row.clone()), row.anilist_id));
     }
+    // An unmarked id that is no library id is read as an AniList id,
+    // for the calls an untracked series page makes without the marker.
+    // Not when the library once gave that number to a series: see
+    // `was_a_library_id`.
+    if !was_a_library_id(db, request_id).await?
+        && let Some(row) = series::get_by_anilist_id(db, request_id).await?
+    {
+        return Ok((Some(row.clone()), row.anilist_id));
+    }
+    Ok((None, request_id))
+}
+
+/// True when the library has given `id` to a series at some point: it
+/// is at or below the highest id `series` ever issued (SQLite keeps
+/// that for an AUTOINCREMENT table, removed rows included). Such an id
+/// with no row is a series that was removed, and a request carrying it
+/// comes from a page left open on that series. Read as an AniList id it
+/// found whichever series had that number: library ids are small and so
+/// are the AniList ids of the classics (One Piece is 21), so a grab or
+/// a delete from the stale page landed on another series.
+async fn was_a_library_id(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
+    let highest: Option<i64> =
+        sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'series'")
+            .fetch_optional(db)
+            .await?;
+    Ok(id > 0 && highest.is_some_and(|highest| id <= highest))
 }
 
 /// Lean version of [`resolve_series_context`] for polling endpoints that
@@ -325,8 +350,9 @@ async fn resolve_series_request(
 /// unnecessary DB round-trips per poll per open tab add up fast.
 ///
 /// This path does exactly one or two `series::get_by_*` queries (by
-/// internal ID first, then by AniList ID as a fallback) and returns the
-/// row. Callers that don't find a tracked row can treat it as "not in
+/// internal ID first, then by AniList ID as a fallback, unless the id
+/// is a removed series': `was_a_library_id`) and returns the row.
+/// Callers that don't find a tracked row can treat it as "not in
 /// library" without any further fallback.
 pub(super) async fn resolve_tracked_series(
     db: &SqlitePool,
@@ -334,6 +360,9 @@ pub(super) async fn resolve_tracked_series(
 ) -> Result<Option<series::Series>, sqlx::Error> {
     if let Some(row) = series::get_by_id(db, request_id).await? {
         return Ok(Some(row));
+    }
+    if was_a_library_id(db, request_id).await? {
+        return Ok(None);
     }
     series::get_by_anilist_id(db, request_id).await
 }
@@ -791,6 +820,59 @@ mod series_id_kind_tests {
             Some(first),
             "unmarked ids stay internal-first"
         );
+    }
+}
+
+#[cfg(test)]
+mod removed_id_tests {
+    use super::*;
+
+    /// A page left open on a series that was then removed keeps sending
+    /// its library id. Library ids are small numbers and so are the
+    /// AniList ids of the classics: read as an AniList id, the request
+    /// grabbed into, or deleted from, whichever series had that number.
+    #[tokio::test]
+    async fn a_removed_series_id_is_never_read_as_an_anilist_id() {
+        let db = crate::test_support::in_memory_pool().await;
+        let removed = crate::test_support::seed_series(&db, 500, "Removed Show").await;
+        let classic = crate::test_support::seed_series(&db, removed, "Classic").await;
+        sqlx::query("DELETE FROM series WHERE id = ?")
+            .bind(removed)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        assert!(
+            resolve_tracked_series(&db, removed)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (row, provider_id) = resolve_series_request(&db, removed, false).await.unwrap();
+        assert!(row.is_none(), "no library series answers a removed id");
+        assert_eq!(provider_id, removed);
+
+        // A link that says it carries an AniList id still finds it.
+        let (row, _) = resolve_series_request(&db, removed, true).await.unwrap();
+        assert_eq!(row.map(|s| s.id), Some(classic));
+    }
+
+    /// A number the library never gave out as an id can only be an
+    /// AniList id, and finds its series as before.
+    #[tokio::test]
+    async fn a_number_that_was_never_a_library_id_is_an_anilist_id() {
+        let db = crate::test_support::in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, 9000, "Far Away").await;
+        assert_eq!(
+            resolve_tracked_series(&db, 9000)
+                .await
+                .unwrap()
+                .map(|s| s.id),
+            Some(id)
+        );
+        let (row, provider_id) = resolve_series_request(&db, 9000, false).await.unwrap();
+        assert_eq!(row.map(|s| s.id), Some(id));
+        assert_eq!(provider_id, 9000);
     }
 }
 

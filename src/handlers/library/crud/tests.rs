@@ -84,6 +84,46 @@ mod crud_ci {
     }
 
     #[tokio::test]
+    async fn set_folder_refuses_a_folder_another_series_has() {
+        // Two series naming one folder read each other's files, and a
+        // delete or an upgrade of one recycles the other's episodes.
+        let db = in_memory_pool().await;
+        let first = seed_series(&db, 13, "Show").await;
+        let second = seed_series(&db, 14, "Show Again").await;
+        let state = build_test_app_state(db.clone(), None);
+        let form = super::super::SetFolderForm {
+            series_id: second,
+            folder_name: "show".to_string(),
+        };
+        let err = set_folder(State(state), AxumJson(form))
+            .await
+            .expect_err("the folder is taken");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let folders: Vec<String> =
+            sqlx::query_scalar("SELECT folder_name FROM series WHERE id IN (?, ?) ORDER BY id")
+                .bind(first)
+                .bind(second)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(folders, ["Show", "Show Again"]);
+    }
+
+    #[tokio::test]
+    async fn set_folder_answers_404_for_a_series_that_is_not_there() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db, None);
+        let form = super::super::SetFolderForm {
+            series_id: 99_999,
+            folder_name: "Nobody".to_string(),
+        };
+        let err = set_folder(State(state), AxumJson(form))
+            .await
+            .expect_err("no such series");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn set_folder_rejects_empty_name() {
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 12, "Show").await;

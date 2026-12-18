@@ -203,7 +203,7 @@ Static `LazyLock`s crossing request boundaries — inventory:
 - `services::anilist::rate_limit::*` — throttle state. Deep dive: `src/services/anilist/AGENTS.md`.
 - `services::anilist::DETAIL_CACHE` — per-AL-id memoization; partial-recovery paths read from it after a failed batch fetch.
 - `services::jikan::DETAIL_CACHE` — per-MAL-id memoization (parallel to AL's).
-- `services::jikan::JIKAN_COOLDOWN_UNTIL` — Jikan's equivalent of AL's rate-limit machine. When Jikan 429s, sets "unavailable until Instant" so subsequent calls return a clean cooldown error instead of hammering and piling up more 429s. **60s default, 300s max.** Honors the response's `Retry-After` when present.
+- `services::jikan::JIKAN_COOLDOWN_UNTIL` — Jikan's cooldown after a 429: **60s default, 300s max**, or the response's `Retry-After`. **`src/services/anilist/AGENTS.md`**.
 - `services::kitsu::MAL_TO_KITSU` — MAL → Kitsu id for the episode-title fallback (7 days, "no mapping" 3; failures not stored; 4,096 ids).
 - `services::media::READING_CACHE` — file name → parsed episode span, read once per name; cleared whole at 65,536.
 - `services::source_description::LAST_FETCH` — one live Nyaa description fetch a second, process-wide. **`src/services/source/AGENTS.md`**.
@@ -236,6 +236,7 @@ Static `LazyLock`s crossing request boundaries — inventory:
 - `services::theme::CURRENT` (`RwLock<Arc<Theme>>`) — the theme every page's shell is drawn in, as a snapshot `theme::current()` hands to the templates (a template has no database to ask). Set at start from `config.theme` and by the General form's save; a custom theme's first-paint colors are read again whenever its file is served. **`src/services/AGENTS.md`** ("Themes").
 - `services::shutdown::GLOBAL` (`LazyLock<Shutdown>`) — the process's stop flag and its live holds ("Stopping" above).
 - `services::crypto::ENCRYPTION_KEY` — the AEAD key. Crashing at LazyLock force is intentional.
+- `services::monitoring::MONITOR_LOCK` — one writer of a series' monitor rows at a time, the mode's write included. **`src/handlers/library/AGENTS.md`**.
 - `models::series::UPSERT_LOCK` (`tokio::sync::Mutex<()>`) — serializes `series::upsert`, whose lookup, `unique_series_folder` pick and insert are only correct with no other upsert in between: two interleaved adds of one AniList id failed the second insert on `UNIQUE(anilist_id)` (a raw SQL 500 on a double click), and concurrent adds of same-titled series all took one folder. Held for the whole call; nothing inside it takes another lock.
 - `handlers::settings::CONFIG_WRITE_LOCK` (`tokio::sync::Mutex<()>`) — serializes handler-level read-modify-write of `Config`. Multi-process deployment (which Ryokan doesn't support) would need DB-level locking instead.
 - `handlers::auth::LOGIN_FAILURES` — per-IP throttle map. See `src/handlers/auth/AGENTS.md`.

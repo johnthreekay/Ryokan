@@ -1,16 +1,46 @@
-use std::collections::{HashMap, HashSet};
+//! Which of a series' episodes are monitored: the rows of
+//! `episode_monitor_state`, and the two ways they are written.
+//!
+//! **A mode is applied when it is chosen** ([`set_mode`],
+//! [`recompute_series_monitoring`]): every row is rebuilt from the mode,
+//! the files on disk and how far the series has aired. That is the
+//! only write that replaces a row.
+//!
+//! **An episode that becomes known later gets a row of its own**
+//! ([`ensure_series_monitoring_rows`], run by every RSS pass and every
+//! series page view): the count grew, the schedule lists next week's
+//! episode, or under Missing Episodes an episode has now aired. The
+//! rows already there are not decided again, so a choice made by hand
+//! holds, and so does an episode that was monitored before it aired.
+//! Before, any change in the count rebuilt every row from the mode: a
+//! long-runner's hand-set episodes came back every week, and Future
+//! Episodes dropped each episode the moment it had aired.
+//!
+//! "Aired" is `local_metadata::aired_through`, the answer the Wanted
+//! page, the library cards and the series page give.
+
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use sqlx::SqlitePool;
-use time::Date;
 
 use crate::{
     models::{
-        config, local_metadata, metadata_cache,
+        config, episode_airings, local_metadata, metadata_cache,
         monitoring::{self, EpisodeMonitorState, MonitorMode},
         series,
     },
-    services::{anilist, jikan, media},
+    services::{anilist, media},
 };
+
+/// Held across "write the mode, then the rows computed from it", and
+/// across every other write of the rows. Two picker choices made at the
+/// same moment used to interleave (each read its mode, walked the
+/// folder, then wrote), leaving All Episodes over rows that monitored
+/// nothing. One lock for the process: the writes are short, and the
+/// read that finds nothing to do never takes it.
+static MONITOR_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[derive(Debug, Clone)]
 pub struct MonitoringSummary {
@@ -24,16 +54,92 @@ pub async fn apply_monitor_mode(
     series_id: i64,
     mode: MonitorMode,
 ) -> Result<MonitoringSummary, String> {
-    series::update_monitor_mode(db, series_id, mode.as_str())
-        .await
-        .map_err(|e| e.to_string())?;
-    recompute_series_monitoring(db, series_id).await
+    set_mode(db, series_id, mode, None).await
 }
 
+/// Write a series' mode, and with `manual_override` its pin too, then
+/// rebuild its rows from it, as one step no other writer of either
+/// comes between.
+pub async fn set_mode(
+    db: &SqlitePool,
+    series_id: i64,
+    mode: MonitorMode,
+    manual_override: Option<bool>,
+) -> Result<MonitoringSummary, String> {
+    let _guard = MONITOR_LOCK.lock().await;
+    match manual_override {
+        Some(flag) => {
+            series::update_monitor_mode_with_override(db, series_id, mode.as_str(), flag).await
+        }
+        None => series::update_monitor_mode(db, series_id, mode.as_str()).await,
+    }
+    .map_err(|e| e.to_string())?;
+    recompute_locked(db, series_id).await
+}
+
+/// What a request from another app does to a series' monitoring: an
+/// add or an update through the Sonarr / Radarr shims, where all that
+/// is said is "monitored" or not.
+///
+/// - A series the request created takes All Episodes or None.
+/// - A series that was here already and monitors its own episodes is
+///   left as it is, mode and rows. Sonarr's series flag does not touch
+///   its episodes' either, and flattening the series to All Episodes
+///   undid the mode the user had chosen and every episode set by hand.
+/// - A series that monitors none of its own (None, Future Seasons)
+///   becomes All Episodes when asked for: that is what the request is.
+/// - "Not monitored" turns an existing series off only when `explicit`
+///   (an update that says so). On an add it is a default the request
+///   carries, not a wish about a series it did not add.
+///
+/// The mode is written with the pin, like a picker's choice: the
+/// request is a choice, and the watch-list sync must not undo it.
+pub async fn apply_request(
+    db: &SqlitePool,
+    series_id: i64,
+    created: bool,
+    monitored: bool,
+    explicit: bool,
+) -> Result<(), String> {
+    let mode = if monitored {
+        MonitorMode::All
+    } else {
+        MonitorMode::None
+    };
+    if !created {
+        let Some(row) = series::get_by_id(db, series_id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Err("Series not found".to_string());
+        };
+        let monitors_own = row.monitor_mode_enum().monitors_own_episodes();
+        let leave = if monitored {
+            monitors_own
+        } else {
+            !explicit || row.monitor_mode_enum() == MonitorMode::None
+        };
+        if leave {
+            return Ok(());
+        }
+    }
+    set_mode(db, series_id, mode, Some(true)).await.map(|_| ())
+}
+
+/// Apply the series' mode afresh: every row rebuilt. For a mode that
+/// was just chosen, and for a new series once its metadata has arrived.
+/// Not for a series whose count changed: see
+/// [`ensure_series_monitoring_rows`].
 pub async fn recompute_series_monitoring(
     db: &SqlitePool,
     series_id: i64,
 ) -> Result<MonitoringSummary, String> {
+    let _guard = MONITOR_LOCK.lock().await;
+    recompute_locked(db, series_id).await
+}
+
+async fn recompute_locked(db: &SqlitePool, series_id: i64) -> Result<MonitoringSummary, String> {
+    // Read under the lock, so the mode is the one the rows are for.
     let Some(row) = series::get_by_id(db, series_id)
         .await
         .map_err(|e| e.to_string())?
@@ -42,10 +148,12 @@ pub async fn recompute_series_monitoring(
     };
 
     let mode = row.monitor_mode_enum();
-    let total = effective_episode_count(db, &row, None).await;
-    let episode_numbers: Vec<i32> = (1..=total).collect();
-
-    if episode_numbers.is_empty() {
+    // With the cached detail: its next airing episode says how far the
+    // series has aired when nothing else does yet (a series added a
+    // moment ago, before its air dates are stamped).
+    let cached = cached_detail(db, row.id).await;
+    let known = known_episodes(db, &row, cached.as_ref()).await;
+    if known.total <= 0 {
         monitoring::replace_series_states(db, row.id, &[])
             .await
             .map_err(|e| e.to_string())?;
@@ -56,23 +164,15 @@ pub async fn recompute_series_monitoring(
         });
     }
 
-    let cfg = config::get_config(db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-
-    let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
-    let existing_eps: HashSet<i32> = disk_files.iter().flat_map(|f| f.episodes()).collect();
-    let episode_info = load_episode_info(db, &row).await;
-    let monitored_eps =
-        resolve_monitored_episodes(&row, &episode_numbers, &existing_eps, &episode_info, mode);
-
-    let states: Vec<EpisodeMonitorState> = episode_numbers
-        .iter()
-        .map(|ep| EpisodeMonitorState {
-            episode_number: *ep,
-            monitored: monitored_eps.contains(ep),
+    let facts = Facts::load(db, &row, mode, &known).await;
+    let states: Vec<EpisodeMonitorState> = (1..=known.total)
+        .filter_map(|ep| {
+            facts
+                .decide(ep, false)
+                .map(|monitored| EpisodeMonitorState {
+                    episode_number: ep,
+                    monitored,
+                })
         })
         .collect();
 
@@ -82,8 +182,8 @@ pub async fn recompute_series_monitoring(
 
     Ok(MonitoringSummary {
         mode,
-        monitored_count: monitored_eps.len(),
-        total_count: episode_numbers.len(),
+        monitored_count: states.iter().filter(|s| s.monitored).count(),
+        total_count: known.total as usize,
     })
 }
 
@@ -97,45 +197,139 @@ pub async fn ensure_series_monitoring_rows(
 /// [`ensure_series_monitoring_rows`] for a caller that already holds the
 /// series' `series_metadata_cache` detail (the series page): the episode
 /// count is taken from it instead of reading and parsing the row again.
+///
+/// Gives every episode that has no row yet the one its mode says, and
+/// touches no row that exists. Most calls find nothing missing and only
+/// count.
 pub async fn ensure_series_monitoring_rows_with_detail(
     db: &SqlitePool,
     tracked: &series::Series,
     cached_detail: Option<&anilist::AnimeDetail>,
 ) -> Result<MonitoringSummary, String> {
-    let total = effective_episode_count(db, tracked, cached_detail).await;
-    let total_count = total.max(0) as usize;
-    let (row_count, monitored) = monitoring::state_counts(db, tracked.id)
+    let mode = tracked.monitor_mode_enum();
+    let known = known_episodes(db, tracked, cached_detail).await;
+    let due = rows_due(db, tracked, mode, &known).await;
+    let (have, monitored) = monitoring::rows_within(db, tracked.id, due)
+        .await
+        .map_err(|e| e.to_string())?;
+    if have >= i64::from(due) {
+        return Ok(MonitoringSummary {
+            mode,
+            monitored_count: monitored as usize,
+            total_count: known.total.max(0) as usize,
+        });
+    }
+
+    let _guard = MONITOR_LOCK.lock().await;
+    // Again under the lock: a mode chosen meanwhile has rebuilt the
+    // rows, and what is added here has to be that mode's.
+    let Some(row) = series::get_by_id(db, tracked.id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("Series not found".to_string());
+    };
+    let mode = row.monitor_mode_enum();
+    // The rows are decided with the cached detail in hand, as a mode
+    // choice decides them.
+    let read = match cached_detail {
+        Some(_) => None,
+        None => self::cached_detail(db, row.id).await,
+    };
+    let known = known_episodes(db, &row, cached_detail.or(read.as_ref())).await;
+    let existing: Vec<i32> = monitoring::get_series_states(db, row.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|s| s.episode_number)
+        .collect();
+    let had: HashSet<i32> = existing.iter().copied().collect();
+    // An episode past every row the series had came to be known after
+    // its mode was applied.
+    let last_row = existing.iter().copied().max();
+    let facts = Facts::load(db, &row, mode, &known).await;
+    let new: Vec<EpisodeMonitorState> = (1..=known.total)
+        .filter(|ep| !had.contains(ep))
+        .filter_map(|ep| {
+            let late = last_row.is_some_and(|last| ep > last);
+            facts.decide(ep, late).map(|monitored| EpisodeMonitorState {
+                episode_number: ep,
+                monitored,
+            })
+        })
+        .collect();
+    monitoring::add_states(db, row.id, &new)
         .await
         .map_err(|e| e.to_string())?;
 
-    // Recompute from scratch whenever the row count diverges from the
-    // effective episode count. `recompute_series_monitoring` uses a single
-    // transaction to DELETE + INSERT, which avoids the 1157-round-trip cost
-    // that a naive insert loop would pay for something like One Piece.
-    if row_count != total_count as i64 {
-        return recompute_series_monitoring(db, tracked.id).await;
-    }
-
+    let (_, monitored) = monitoring::rows_within(db, row.id, known.total)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(MonitoringSummary {
-        mode: tracked.monitor_mode_enum(),
+        mode,
         monitored_count: monitored as usize,
-        total_count,
+        total_count: known.total.max(0) as usize,
     })
 }
 
-/// Returns the effective episode count for a tracked series, preferring the
+/// A series' monitored and total episode counts as its rows stand, for
+/// a caller that changed one row by hand and must not have the mode
+/// applied over it.
+pub async fn summary(db: &SqlitePool, series_id: i64) -> Result<MonitoringSummary, String> {
+    let Some(row) = series::get_by_id(db, series_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("Series not found".to_string());
+    };
+    let known = known_episodes(db, &row, None).await;
+    let (rows, monitored) = monitoring::state_counts(db, row.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(MonitoringSummary {
+        mode: row.monitor_mode_enum(),
+        monitored_count: monitored as usize,
+        // The episodes, not the rows: under Missing Episodes an episode
+        // has no row until it has aired. The rows when they are more
+        // (a count that is no longer known).
+        total_count: i64::from(known.total).max(rows) as usize,
+    })
+}
+
+async fn cached_detail(db: &SqlitePool, series_id: i64) -> Option<anilist::AnimeDetail> {
+    metadata_cache::get_by_series_id(db, series_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|cached| cached.detail)
+}
+
+/// The episodes a series is known to have.
+struct Known {
+    /// `1..=total` are its episodes. For a series with a count, the
+    /// count. For one without (a long-runner, a season whose length is
+    /// not announced) the episodes aired so far and the ones the
+    /// schedule already lists, so next week's episode has a row before
+    /// it airs.
+    total: i32,
+    /// The cached detail's next airing episode, when the detail was at
+    /// hand.
+    next_airing: Option<i32>,
+}
+
+/// The episodes a tracked series is known to have, preferring the
 /// AniList-reported `episodes` field and falling back through cached
-/// metadata (`next_airing_episode - 1`) and the cached episode map. This
-/// matters for currently-airing long-runners like One Piece where AniList
-/// reports `episodes: null` — without the fallback, monitoring recomputes
-/// against zero episodes and the per-episode Monitor buttons have nothing
-/// to toggle. `cached_detail` is the series' `series_metadata_cache`
-/// detail when the caller has already read it.
-async fn effective_episode_count(
+/// metadata (`next_airing_episode - 1`) and the cached episode map.
+/// This matters for currently-airing long-runners like One Piece where
+/// AniList reports `episodes: null`: without the fallback, monitoring
+/// recomputes against zero episodes and the per-episode Monitor buttons
+/// have nothing to toggle. `cached_detail` is the series'
+/// `series_metadata_cache` detail when the caller has already read it.
+async fn known_episodes(
     db: &SqlitePool,
     row: &series::Series,
     cached_detail: Option<&anilist::AnimeDetail>,
-) -> i32 {
+) -> Known {
     // Each source read through the provider bound: a row or blob
     // stored before it existed, or an airing schedule's episode number,
     // becomes the length of a `1..=n` vector below.
@@ -143,563 +337,248 @@ async fn effective_episode_count(
         .episodes
         .and_then(|n| anilist::plausible_episode_count(n.into()))
     {
-        return n;
+        return Known {
+            total: n,
+            next_airing: cached_detail.and_then(|d| d.next_airing_episode),
+        };
     }
-    let from_cache = match cached_detail {
-        Some(detail) => detail.effective_episode_count(),
-        None => match metadata_cache::get_by_series_id(db, row.id).await {
-            Ok(Some(cached)) => cached.detail.effective_episode_count(),
-            _ => 0,
-        },
+    let read;
+    let detail = match cached_detail {
+        Some(detail) => Some(detail),
+        None => {
+            read = self::cached_detail(db, row.id).await;
+            read.as_ref()
+        }
     };
-    if from_cache > 0 {
-        return from_cache;
+    let next_airing = detail.and_then(|d| d.next_airing_episode);
+    let from_cache = detail.map_or(0, |d| d.effective_episode_count());
+    let listed = if from_cache > 0 {
+        from_cache
+    } else {
+        match local_metadata::get_episode_map_for_series(db, row.id).await {
+            Ok(map) => map
+                .keys()
+                .copied()
+                .filter(|&n| anilist::plausible_episode_count(n.into()).is_some())
+                .max()
+                .unwrap_or(0),
+            Err(_) => 0,
+        }
+    };
+    if detail.is_some_and(|d| d.episodes.is_some_and(|n| n > 0)) {
+        // The cached detail has the count the row lacks.
+        return Known {
+            total: listed,
+            next_airing,
+        };
     }
-    if let Ok(map) = local_metadata::get_episode_map_for_series(db, row.id).await
-        && let Some(max) = map
-            .keys()
-            .copied()
-            .filter(|&n| anilist::plausible_episode_count(n.into()).is_some())
-            .max()
-    {
-        return max;
-    }
-    0
-}
-
-/// Aired-date map for monitoring decisions, read from the cached
-/// `local_metadata` episode rows only. `resolve_monitored_episodes`
-/// uses the `aired` field to split Missing (already aired, not on
-/// disk) from Future (not yet aired); the `title` field rides along
-/// but isn't used here.
-///
-/// **Deliberately cache-only — no live Jikan fetch.** `recompute_series_monitoring`
-/// runs on the request path for monitor-mode changes, the add-series
-/// flow, the bulk-monitor handler, and the series-detail page render.
-/// The pre-2026-05-12 version fell through to `jikan::fetch_episode_titles`
-/// when the cache was empty, which on a freshly-added series (cache not
-/// yet populated by the background `refresh_series_metadata` spawn)
-/// did a paginated Jikan walk with a 400ms-per-page sleep inside the
-/// handler — multi-second stall before `set_monitoring` could return
-/// its `HX-Refresh`, surfacing as "I have to refresh the page to see
-/// the new entry." The episode map is populated asynchronously by
-/// `refresh_series_metadata` regardless; for the add-series case,
-/// `add_series` re-runs `recompute_series_monitoring` once that spawn
-/// finishes so the aired-date-aware modes catch up off the request
-/// path. When the cache is empty here, `resolve_monitored_episodes`
-/// degrades to its disk-files + `is_finished` heuristics, which are
-/// already correct for finished series and self-heal for airing ones
-/// on the next recompute.
-async fn load_episode_info(
-    db: &SqlitePool,
-    row: &series::Series,
-) -> HashMap<i32, jikan::EpisodeInfo> {
-    match local_metadata::get_episode_map_for_series(db, row.id).await {
-        Ok(cached) => cached
-            .into_iter()
-            .map(|(num, ep)| {
-                (
-                    num,
-                    jikan::EpisodeInfo {
-                        title: ep.title,
-                        aired: ep.aired,
-                    },
-                )
-            })
-            .collect(),
-        Err(_) => HashMap::new(),
+    let scheduled = episode_airings::last_scheduled_episode(db, row.id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(anilist::plausible_episode_count)
+        .unwrap_or(0);
+    Known {
+        total: listed.max(next_airing.unwrap_or(0)).max(scheduled),
+        next_airing,
     }
 }
 
-fn resolve_monitored_episodes(
-    row: &series::Series,
-    episode_numbers: &[i32],
-    existing_eps: &HashSet<i32>,
-    episode_info: &HashMap<i32, jikan::EpisodeInfo>,
+fn has_ended(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_uppercase().as_str(),
+        "FINISHED" | "FINISHED_AIRING" | "CANCELLED"
+    )
+}
+
+/// How far the series has aired: `local_metadata::aired_through`, the
+/// cached dates and the airing schedule read together. Cache-only by
+/// design, like everything here: this runs on the request path for a
+/// monitor change, an add and a series page view, where a live provider
+/// fetch once stalled the handler for seconds.
+async fn aired_through(db: &SqlitePool, row: &series::Series, known: &Known) -> i64 {
+    local_metadata::aired_through(
+        db,
+        row.id,
+        row.status.trim().to_ascii_uppercase().as_str(),
+        i64::from(known.total),
+        known.next_airing,
+    )
+    .await
+}
+
+/// The last episode that is due a row. Every known episode, except
+/// under Missing Episodes on a series still airing, where an episode
+/// waits for its row until it has aired.
+async fn rows_due(db: &SqlitePool, row: &series::Series, mode: MonitorMode, known: &Known) -> i32 {
+    if mode != MonitorMode::Missing || has_ended(&row.status) || known.total <= 0 {
+        return known.total.max(0);
+    }
+    aired_through(db, row, known)
+        .await
+        .clamp(0, i64::from(known.total)) as i32
+}
+
+/// What a series' rows are decided from.
+struct Facts {
     mode: MonitorMode,
-) -> HashSet<i32> {
-    let today = crate::services::datetime::today();
-    let mut latest_aired_known = 0;
+    ended: bool,
+    /// Episodes at or below this have aired.
+    aired: i64,
+    on_disk: HashSet<i32>,
+}
 
-    for ep in episode_numbers {
-        if let Some(info) = episode_info.get(ep)
-            && let Some(aired) = parse_aired_date(&info.aired)
-            && aired <= today
-        {
-            latest_aired_known = latest_aired_known.max(*ep);
+impl Facts {
+    async fn load(db: &SqlitePool, row: &series::Series, mode: MonitorMode, known: &Known) -> Self {
+        let cfg = config::get_config(db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
+        Facts {
+            mode,
+            ended: has_ended(&row.status),
+            aired: aired_through(db, row, known).await,
+            on_disk: disk_files.iter().flat_map(|f| f.episodes()).collect(),
         }
     }
 
-    let max_existing = existing_eps.iter().copied().max().unwrap_or(0);
-    let is_finished = matches!(
-        row.status.trim().to_ascii_uppercase().as_str(),
-        "FINISHED" | "FINISHED_AIRING" | "CANCELLED"
-    );
-
-    episode_numbers
-        .iter()
-        .copied()
-        .filter(|ep| match mode {
-            MonitorMode::All => true,
-            MonitorMode::None => false,
-            // The entry's own episodes are not what this mode is
-            // for: `services::future_seasons` adds its sequels.
-            MonitorMode::FutureSeasons => false,
-            MonitorMode::Existing => existing_eps.contains(ep),
-            MonitorMode::Missing => {
-                if existing_eps.contains(ep) {
-                    return false;
-                }
-                if is_finished {
-                    return true;
-                }
-                if let Some(info) = episode_info.get(ep)
-                    && let Some(aired) = parse_aired_date(&info.aired)
-                {
-                    return aired <= today;
-                }
-                *ep <= latest_aired_known && latest_aired_known > 0
-            }
-            MonitorMode::Future => {
-                if existing_eps.contains(ep) {
-                    return false;
-                }
-                // A finished series has, by definition, nothing in the
-                // future — every episode has already aired. Without
-                // this short-circuit, a finished series with no aired-
-                // date metadata cached (a freshly-added show before
-                // its first metadata refresh) hits the
-                // `*ep > max_existing` fallback below: with no on-disk
-                // files, that's `ep > 0` for every episode →
-                // monitor everything, exactly the wrong answer. The
-                // aired-date branch above catches the case where
-                // metadata IS present (every aired date is in the
-                // past, so `aired > today` is false everywhere); the
-                // explicit `is_finished` gate covers the no-metadata
-                // case symmetrically.
-                if is_finished {
-                    return false;
-                }
-                if let Some(info) = episode_info.get(ep)
-                    && let Some(aired) = parse_aired_date(&info.aired)
-                {
-                    return aired > today;
-                }
-                if latest_aired_known > 0 {
-                    *ep > latest_aired_known
-                } else {
-                    *ep > max_existing
-                }
-            }
-        })
-        .collect()
+    fn decide(&self, episode: i32, late: bool) -> Option<bool> {
+        monitored_by_mode(
+            self.mode,
+            self.on_disk.contains(&episode),
+            i64::from(episode) <= self.aired,
+            self.ended,
+            late,
+        )
+    }
 }
 
-fn parse_aired_date(value: &str) -> Option<Date> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
+/// Whether a mode monitors an episode, or `None` when the episode gets
+/// no row yet. `late` is an episode that came to be known after the
+/// mode was applied to the series: one more aired, or the count grew.
+///
+/// - Missing Episodes is "aired and not on disk", so an episode that
+///   has not aired has no row, and gets one when it has. Deciding it
+///   early would leave next week's episode unmonitored for good.
+/// - Future Episodes is "not aired yet" at the moment the mode is
+///   applied. An episode that turns up later is one of those, whether
+///   or not it has aired by the time Ryokan hears of it. A series that
+///   has ended has nothing ahead, however late its count is corrected.
+fn monitored_by_mode(
+    mode: MonitorMode,
+    on_disk: bool,
+    aired: bool,
+    ended: bool,
+    late: bool,
+) -> Option<bool> {
+    match mode {
+        MonitorMode::All => Some(true),
+        MonitorMode::None => Some(false),
+        // The entry's own episodes are not what this mode is
+        // for: `services::future_seasons` adds its sequels.
+        MonitorMode::FutureSeasons => Some(false),
+        MonitorMode::Existing => Some(on_disk),
+        MonitorMode::Missing if on_disk => Some(false),
+        MonitorMode::Missing => aired.then_some(true),
+        MonitorMode::Future => Some(!on_disk && !ended && (!aired || late)),
     }
-    let date_part = trimmed.split('T').next().unwrap_or(trimmed);
-    crate::services::datetime::parse_date(date_part)
 }
 
 #[cfg(test)]
 mod tests {
-    //! `resolve_monitored_episodes` drives every "what should I grab?"
-    //! decision in Ryokan — five modes (`All`/`None`/`Existing`/
-    //! `Missing`/`Future`) crossed with finished/airing status and
-    //! whether per-episode aired-date metadata is present. The
-    //! function is pure (no async, no DB, no I/O), which makes
-    //! comprehensive coverage cheap and makes regressions in the
-    //! date-based fallbacks immediately visible.
-    //!
-    //! The "no episode info" tests are the load-bearing ones — most
-    //! tracked series eventually have aired-date metadata cached, but
-    //! a freshly-added series before its first metadata refresh has
-    //! none, and the fallback math in `Future` mode used to monitor
-    //! every episode of a finished series in that state. The fix
-    //! lives in the `is_finished` short-circuit at the top of the
-    //! Future arm.
+    //! `monitored_by_mode` drives every "what should I grab?" decision
+    //! in Ryokan: the modes crossed with on disk or not, aired or not,
+    //! ended or not, and whether the episode came to be known after the
+    //! mode was applied. It is pure, so the whole table is cheap to pin.
     use super::*;
-    use rstest::rstest;
 
-    /// Build a minimal `Series` with the fields `resolve_monitored_episodes`
-    /// reads (just `status`). Everything else gets cheap defaults so the
-    /// test bodies stay focused on the inputs that matter.
-    fn series_with_status(status: &str) -> series::Series {
-        series::Series {
-            is_adult: false,
-            id: 1,
-            anilist_id: 1,
-            mal_id: None,
-            title: String::new(),
-            title_romaji: String::new(),
-            title_english: String::new(),
-            title_native: String::new(),
-            cover_url: String::new(),
-            format: String::new(),
-            status: status.to_string(),
-            episodes: Some(12),
-            season_year: None,
-            end_year: None,
-            folder_name: String::new(),
-            monitor_mode: "all".to_string(),
-            allow_upgrades: true,
-            allow_pt_upgrades: false,
-            custom_query_tokens: String::new(),
-            restrict_to_uploader: String::new(),
-            alternate_titles: String::new(),
-            only_groups: String::new(),
-            cumulative_prior_episodes: 0,
-            cumulative_offset_source: String::new(),
-            cumulative_offset_season: None,
-            episode_numbering: String::new(),
-            monitor_mode_manual_override: false,
-            user_score: None,
-            added_at: String::new(),
+    /// `(on_disk, aired, ended, late)` for every combination.
+    fn every_case() -> Vec<(bool, bool, bool, bool)> {
+        let b = [false, true];
+        let mut out = Vec::new();
+        for on_disk in b {
+            for aired in b {
+                for ended in b {
+                    for late in b {
+                        out.push((on_disk, aired, ended, late));
+                    }
+                }
+            }
         }
-    }
-
-    /// Build episode-info entries with aired-dates relative to "today."
-    /// The function under test compares against `datetime::today()`,
-    /// so we have to use real wall-clock time rather than fixturing;
-    /// there is no seam to stub the clock. We build offsets that are
-    /// far enough from today that timezone drift around a date
-    /// boundary can't flip them.
-    fn aired(days_offset: i64) -> jikan::EpisodeInfo {
-        use crate::services::datetime;
-        let date = datetime::today()
-            .checked_add(time::SignedDuration::days(days_offset))
-            .unwrap_or(time::macros::date!(2000 - 01 - 01));
-        jikan::EpisodeInfo {
-            title: String::new(),
-            aired: datetime::format_date(date),
-        }
-    }
-
-    fn ep_set(eps: &[i32]) -> HashSet<i32> {
-        eps.iter().copied().collect()
-    }
-
-    // ── parse_aired_date ──────────────────────────────────────────────
-
-    #[rstest]
-    #[case("2024-04-25", true)]
-    #[case("2024-04-25T13:00:00+00:00", true)] // strips T-suffix
-    #[case("", false)]
-    #[case("not a date", false)]
-    #[case("2024-13-99", false)] // month 13 out of range
-    #[case("2024-04-25 13:00", false)] // space-separated datetime — only 'T' is stripped
-    fn parse_aired_date_handles_realistic_inputs(#[case] input: &str, #[case] should_parse: bool) {
-        let got = parse_aired_date(input);
-        assert_eq!(
-            got.is_some(),
-            should_parse,
-            "parse_aired_date({input:?}) → {got:?}"
-        );
-    }
-
-    // ── MonitorMode::All / None ───────────────────────────────────────
-
-    #[test]
-    fn all_mode_monitors_every_episode() {
-        let row = series_with_status("RELEASING");
-        let eps: Vec<i32> = (1..=5).collect();
-        let got = resolve_monitored_episodes(
-            &row,
-            &eps,
-            &HashSet::new(),
-            &HashMap::new(),
-            MonitorMode::All,
-        );
-        assert_eq!(got, ep_set(&[1, 2, 3, 4, 5]));
+        out
     }
 
     #[test]
-    fn none_mode_monitors_nothing() {
-        let row = series_with_status("RELEASING");
-        let eps: Vec<i32> = (1..=5).collect();
-        // Even with on-disk files, None means none.
-        let got = resolve_monitored_episodes(
-            &row,
-            &eps,
-            &ep_set(&[1, 2]),
-            &HashMap::new(),
-            MonitorMode::None,
-        );
-        assert!(got.is_empty());
-    }
-
-    #[test]
-    fn future_seasons_mode_monitors_none_of_the_entry_itself() {
-        // Airing or finished, with files or without, with air dates
-        // or without: the mode is about the sequels.
-        let eps: Vec<i32> = (1..=5).collect();
-        let mut info = HashMap::new();
-        info.insert(4, aired(7));
-        for status in ["RELEASING", "FINISHED", "NOT_YET_RELEASED"] {
-            let row = series_with_status(status);
-            let got = resolve_monitored_episodes(
-                &row,
-                &eps,
-                &ep_set(&[1, 2]),
-                &info,
-                MonitorMode::FutureSeasons,
-            );
-            assert!(got.is_empty(), "{status}: {got:?}");
+    fn all_none_and_future_seasons_do_not_look_at_the_episode() {
+        for (on_disk, aired, ended, late) in every_case() {
+            let ask = |mode| monitored_by_mode(mode, on_disk, aired, ended, late);
+            assert_eq!(ask(MonitorMode::All), Some(true));
+            assert_eq!(ask(MonitorMode::None), Some(false));
+            // The mode is about the sequels.
+            assert_eq!(ask(MonitorMode::FutureSeasons), Some(false));
         }
     }
-
-    // ── MonitorMode::Existing ─────────────────────────────────────────
 
     #[test]
     fn existing_mode_monitors_only_on_disk() {
-        let row = series_with_status("FINISHED");
-        let eps: Vec<i32> = (1..=10).collect();
-        let got = resolve_monitored_episodes(
-            &row,
-            &eps,
-            &ep_set(&[2, 5, 9]),
-            &HashMap::new(),
-            MonitorMode::Existing,
-        );
-        assert_eq!(got, ep_set(&[2, 5, 9]));
-    }
-
-    #[test]
-    fn existing_mode_with_empty_disk_set_returns_empty() {
-        let row = series_with_status("RELEASING");
-        let eps: Vec<i32> = (1..=5).collect();
-        let got = resolve_monitored_episodes(
-            &row,
-            &eps,
-            &HashSet::new(),
-            &HashMap::new(),
-            MonitorMode::Existing,
-        );
-        assert!(got.is_empty());
-    }
-
-    // ── MonitorMode::Missing ──────────────────────────────────────────
-
-    #[test]
-    fn missing_mode_finished_monitors_everything_not_on_disk() {
-        let row = series_with_status("FINISHED");
-        let eps: Vec<i32> = (1..=10).collect();
-        let got = resolve_monitored_episodes(
-            &row,
-            &eps,
-            &ep_set(&[1, 2, 3]),
-            &HashMap::new(),
-            MonitorMode::Missing,
-        );
-        assert_eq!(got, ep_set(&[4, 5, 6, 7, 8, 9, 10]));
-    }
-
-    #[test]
-    fn missing_mode_finished_aliases_count() {
-        // FINISHED / FINISHED_AIRING / CANCELLED all hit the same branch.
-        for status in ["FINISHED", "finished_airing", "Cancelled"] {
-            let row = series_with_status(status);
-            let eps = vec![1, 2, 3];
-            let got = resolve_monitored_episodes(
-                &row,
-                &eps,
-                &ep_set(&[]),
-                &HashMap::new(),
-                MonitorMode::Missing,
-            );
+        for (on_disk, aired, ended, late) in every_case() {
             assert_eq!(
-                got,
-                ep_set(&[1, 2, 3]),
-                "status {status:?} should be treated as finished",
+                monitored_by_mode(MonitorMode::Existing, on_disk, aired, ended, late),
+                Some(on_disk)
             );
         }
     }
 
     #[test]
-    fn missing_mode_airing_uses_aired_dates_when_present() {
-        // E1-E3 already aired, E4 airs tomorrow, E5 in a week.
-        // None on disk. Expect: monitor only the past-aired ones.
-        let row = series_with_status("RELEASING");
-        let mut info = HashMap::new();
-        info.insert(1, aired(-21));
-        info.insert(2, aired(-14));
-        info.insert(3, aired(-7));
-        info.insert(4, aired(1));
-        info.insert(5, aired(7));
-        let eps: Vec<i32> = (1..=5).collect();
-        let got =
-            resolve_monitored_episodes(&row, &eps, &HashSet::new(), &info, MonitorMode::Missing);
-        assert_eq!(got, ep_set(&[1, 2, 3]));
-    }
-
-    #[test]
-    fn missing_mode_airing_falls_back_to_latest_aired_known() {
-        // E1-E3 have aired-date metadata (in the past), E4-E5 don't.
-        // The fallback should monitor up to `latest_aired_known = 3`.
-        let row = series_with_status("RELEASING");
-        let mut info = HashMap::new();
-        info.insert(1, aired(-30));
-        info.insert(2, aired(-23));
-        info.insert(3, aired(-16));
-        // E4, E5 missing from info — date unknown.
-        let eps: Vec<i32> = (1..=5).collect();
-        let got =
-            resolve_monitored_episodes(&row, &eps, &HashSet::new(), &info, MonitorMode::Missing);
-        // E1-3 monitored via aired check; E4-5 NOT monitored because
-        // `*ep <= latest_aired_known(3)` is false for both.
-        assert_eq!(got, ep_set(&[1, 2, 3]));
-    }
-
-    #[test]
-    fn missing_mode_airing_with_no_info_at_all_returns_empty() {
-        // No episode_info, latest_aired_known = 0, no fallback signal
-        // for "aired or not." Conservative behavior: monitor nothing
-        // until the metadata sync populates aired dates.
-        let row = series_with_status("RELEASING");
-        let eps: Vec<i32> = (1..=5).collect();
-        let got = resolve_monitored_episodes(
-            &row,
-            &eps,
-            &HashSet::new(),
-            &HashMap::new(),
-            MonitorMode::Missing,
-        );
-        assert!(got.is_empty());
-    }
-
-    // ── MonitorMode::Future ───────────────────────────────────────────
-
-    #[test]
-    fn future_mode_airing_monitors_unaired_episodes() {
-        // E1-E2 already aired, E3-E5 in the future. None on disk.
-        let row = series_with_status("RELEASING");
-        let mut info = HashMap::new();
-        info.insert(1, aired(-14));
-        info.insert(2, aired(-7));
-        info.insert(3, aired(1));
-        info.insert(4, aired(8));
-        info.insert(5, aired(15));
-        let eps: Vec<i32> = (1..=5).collect();
-        let got =
-            resolve_monitored_episodes(&row, &eps, &HashSet::new(), &info, MonitorMode::Future);
-        assert_eq!(got, ep_set(&[3, 4, 5]));
-    }
-
-    #[test]
-    fn future_mode_airing_falls_back_to_latest_aired_known() {
-        // E1-3 aired-known (past), E4-E5 unknown. Fallback says
-        // "future = anything past the latest known aired episode."
-        let row = series_with_status("RELEASING");
-        let mut info = HashMap::new();
-        info.insert(1, aired(-30));
-        info.insert(2, aired(-23));
-        info.insert(3, aired(-16));
-        let eps: Vec<i32> = (1..=5).collect();
-        let got =
-            resolve_monitored_episodes(&row, &eps, &HashSet::new(), &info, MonitorMode::Future);
-        assert_eq!(got, ep_set(&[4, 5]));
-    }
-
-    #[test]
-    fn future_mode_finished_with_episode_info_monitors_nothing() {
-        // Every episode of a finished series has, by definition,
-        // already aired. With aired-date metadata this collapses
-        // correctly via the `aired > today` check.
-        let row = series_with_status("FINISHED");
-        let mut info = HashMap::new();
-        for ep in 1..=5 {
-            info.insert(ep, aired(-365));
+    fn missing_mode_is_aired_and_not_on_disk() {
+        for (on_disk, aired, ended, late) in every_case() {
+            let got = monitored_by_mode(MonitorMode::Missing, on_disk, aired, ended, late);
+            let want = match (on_disk, aired) {
+                (true, _) => Some(false),
+                (false, true) => Some(true),
+                // Not aired yet: no row until it has.
+                (false, false) => None,
+            };
+            assert_eq!(got, want, "on_disk={on_disk} aired={aired}");
         }
-        let eps: Vec<i32> = (1..=5).collect();
-        let got =
-            resolve_monitored_episodes(&row, &eps, &HashSet::new(), &info, MonitorMode::Future);
-        assert!(got.is_empty());
     }
 
     #[test]
-    fn future_mode_finished_without_episode_info_monitors_nothing() {
-        // The bug-pinning case. A finished series with no aired-date
-        // metadata used to fall through to `*ep > max_existing` (0)
-        // — which is `ep > 0` for every episode → monitor everything,
-        // exactly the wrong answer for Future mode on a show where
-        // nothing is in the future. The `is_finished` short-circuit
-        // at the top of the Future arm catches this.
-        let row = series_with_status("FINISHED");
-        let eps: Vec<i32> = (1..=5).collect();
-        let got = resolve_monitored_episodes(
-            &row,
-            &eps,
-            &HashSet::new(),
-            &HashMap::new(),
-            MonitorMode::Future,
-        );
-        assert!(
-            got.is_empty(),
-            "finished series + no episode info + no on-disk files \
-             must NOT monitor every episode in Future mode; got {got:?}"
-        );
-    }
-
-    #[test]
-    fn future_mode_existing_episodes_never_monitored() {
+    fn future_mode_monitors_what_had_not_aired_when_it_was_applied() {
+        let ask = |on_disk, aired, ended, late| {
+            monitored_by_mode(MonitorMode::Future, on_disk, aired, ended, late)
+        };
+        // Applied now: the unaired episodes, and not the backlog.
+        assert_eq!(ask(false, false, false, false), Some(true));
+        assert_eq!(ask(false, true, false, false), Some(false));
+        // An episode that turned up later was ahead when the mode was
+        // applied, even when it has aired by now.
+        assert_eq!(ask(false, true, false, true), Some(true));
+        assert_eq!(ask(false, false, false, true), Some(true));
         // Even a future-aired episode that's somehow on disk (manual
-        // import? grab landed early?) should NOT be monitored — it's
-        // already there, no point in re-grabbing.
-        let row = series_with_status("RELEASING");
-        let mut info = HashMap::new();
-        info.insert(1, aired(7)); // future-aired
-        let eps = vec![1];
-        let got = resolve_monitored_episodes(&row, &eps, &ep_set(&[1]), &info, MonitorMode::Future);
-        assert!(got.is_empty());
-    }
-
-    // ── Edge cases ────────────────────────────────────────────────────
-
-    #[test]
-    fn empty_episode_numbers_returns_empty_for_every_mode() {
-        let row = series_with_status("RELEASING");
-        for mode in [
-            MonitorMode::All,
-            MonitorMode::None,
-            MonitorMode::Existing,
-            MonitorMode::Missing,
-            MonitorMode::Future,
-            MonitorMode::FutureSeasons,
-        ] {
-            let got = resolve_monitored_episodes(&row, &[], &HashSet::new(), &HashMap::new(), mode);
-            assert!(got.is_empty(), "mode {mode:?} should return empty set");
+        // import? grab landed early?) is not monitored: it's already
+        // there, no point in re-grabbing.
+        for (_, aired, ended, late) in every_case() {
+            assert_eq!(ask(true, aired, ended, late), Some(false));
+        }
+        // A finished series has, by definition, nothing in the future,
+        // whether its air dates are cached or not, and however late
+        // its count is corrected.
+        for (on_disk, aired, _, late) in every_case() {
+            assert_eq!(ask(on_disk, aired, true, late), Some(false));
         }
     }
 
     #[test]
-    fn malformed_aired_date_treated_as_unknown() {
-        // A junk aired string (Jikan occasionally returns "Not yet
-        // aired" or similar non-date values) must NOT crash and must
-        // NOT count toward latest_aired_known.
-        let row = series_with_status("RELEASING");
-        let mut info = HashMap::new();
-        info.insert(
-            1,
-            jikan::EpisodeInfo {
-                title: String::new(),
-                aired: "Not yet aired".into(),
-            },
-        );
-        info.insert(2, aired(-7));
-        let eps = vec![1, 2, 3];
-        // Missing mode should treat E1 as unknown-aired, E2 as
-        // past-aired, E3 as unknown. latest_aired_known = 2, so
-        // E3 (unknown) doesn't pass `*ep <= latest_aired_known` since
-        // it would (3 ≤ 2 is false).
-        let got =
-            resolve_monitored_episodes(&row, &eps, &HashSet::new(), &info, MonitorMode::Missing);
-        // E1: no parseable date, falls through to fallback. 1 ≤ 2 → monitored.
-        // E2: aired ≤ today → monitored.
-        // E3: no info, fallback `3 ≤ 2` → not monitored.
-        assert_eq!(got, ep_set(&[1, 2]));
+    fn finished_statuses_from_every_provider_count_as_ended() {
+        for status in ["FINISHED", "finished_airing", " Cancelled "] {
+            assert!(has_ended(status), "{status:?}");
+        }
+        for status in ["RELEASING", "NOT_YET_RELEASED", "HIATUS", ""] {
+            assert!(!has_ended(status), "{status:?}");
+        }
     }
 }
 
@@ -774,11 +653,10 @@ mod ensure_tests {
         series::get_by_id(db, id).await.unwrap().unwrap()
     }
 
-    /// The rows are rebuilt only when their count is not the episode
-    /// count; otherwise the summary counts the monitored rows as they
-    /// stand.
+    /// With every episode's row in place, nothing is written: the
+    /// summary counts the monitored rows as they stand.
     #[tokio::test]
-    async fn ensure_recomputes_only_when_the_counts_differ() {
+    async fn ensure_only_counts_when_no_episode_lacks_a_row() {
         let db = in_memory_pool().await;
         let id = seed_series(&db, 41, "Twelve").await;
         set_series(&db, id, Some(12), "all").await;
@@ -789,8 +667,6 @@ mod ensure_tests {
         assert_eq!((summary.total_count, summary.monitored_count), (12, 12));
         assert_eq!(monitoring::state_counts(&db, id).await.unwrap(), (12, 12));
 
-        // Counts match: nothing is rebuilt, so the two unmonitored
-        // episodes stay unmonitored and are not counted.
         monitoring::set_episode_monitored(&db, id, 3, false)
             .await
             .unwrap();
@@ -802,14 +678,12 @@ mod ensure_tests {
             .unwrap();
         assert_eq!((summary.total_count, summary.monitored_count), (12, 10));
         assert_eq!(monitoring::state_counts(&db, id).await.unwrap(), (12, 10));
+        let read = summary_of(&db, id).await;
+        assert_eq!((read.total_count, read.monitored_count), (12, 10));
+    }
 
-        // Two more episodes: the counts differ and the rows are rebuilt.
-        set_series(&db, id, Some(14), "all").await;
-        let summary = ensure_series_monitoring_rows(&db, &row(&db, id).await)
-            .await
-            .unwrap();
-        assert_eq!((summary.total_count, summary.monitored_count), (14, 14));
-        assert_eq!(monitoring::state_counts(&db, id).await.unwrap(), (14, 14));
+    async fn summary_of(db: &SqlitePool, id: i64) -> MonitoringSummary {
+        summary(db, id).await.unwrap()
     }
 
     /// A series with no episode count of its own (One Piece) takes it
@@ -825,32 +699,317 @@ mod ensure_tests {
             .await
             .unwrap();
 
+        // Eight have aired and the ninth is the next: nine episodes
+        // are known.
         let tracked = row(&db, id).await;
         let read = ensure_series_monitoring_rows(&db, &tracked).await.unwrap();
         let passed = ensure_series_monitoring_rows_with_detail(&db, &tracked, Some(&cached))
             .await
             .unwrap();
-        assert_eq!(read.total_count, 8);
+        assert_eq!(read.total_count, 9);
         assert_eq!(passed.total_count, read.total_count);
         assert_eq!(passed.monitored_count, read.monitored_count);
 
-        // The cache is not read when a detail is handed over: ten rows
-        // match a detail saying ten episodes, where the cache's eight
-        // would have rebuilt them.
-        let ten: Vec<EpisodeMonitorState> = (1..=10)
-            .map(|n| EpisodeMonitorState {
-                episode_number: n,
-                monitored: true,
-            })
-            .collect();
-        monitoring::replace_series_states(&db, id, &ten)
-            .await
-            .unwrap();
+        // The cache is not read when a detail is handed over: a detail
+        // whose next episode is the eleventh makes eleven rows, where
+        // the cache's nine would have added none.
         let newer = detail(42, Some(11));
         let passed = ensure_series_monitoring_rows_with_detail(&db, &tracked, Some(&newer))
             .await
             .unwrap();
-        assert_eq!((passed.total_count, passed.monitored_count), (10, 10));
-        assert_eq!(monitoring::state_counts(&db, id).await.unwrap(), (10, 10));
+        assert_eq!((passed.total_count, passed.monitored_count), (11, 11));
+        assert_eq!(monitoring::state_counts(&db, id).await.unwrap(), (11, 11));
+    }
+}
+
+/// The rows a mode leaves behind, and what a later change in what is
+/// known of the series does to them.
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+    use crate::test_support::{in_memory_pool, seed_series};
+
+    fn detail(id: i64, next_airing_episode: Option<i32>) -> anilist::AnimeDetail {
+        anilist::AnimeDetail {
+            is_adult: false,
+            id,
+            id_mal: None,
+            title_romaji: "Show".to_string(),
+            title_english: "Show".to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            banner_url: String::new(),
+            format: "TV".to_string(),
+            status: "RELEASING".to_string(),
+            status_display: "Releasing".to_string(),
+            episodes: None,
+            duration: Some(24),
+            season: String::new(),
+            season_year: Some(1999),
+            end_year: None,
+            description: String::new(),
+            genres: Vec::new(),
+            average_score: None,
+            average_score_display: None,
+            score_is_ten_point: false,
+            score_class: String::new(),
+            next_airing_episode,
+            next_airing_at: None,
+            synonyms: Vec::new(),
+            streaming_episodes: Vec::new(),
+            relations: Vec::new(),
+        }
+    }
+
+    /// A releasing series in `mode` with `episodes` as its count.
+    async fn airing_series(db: &SqlitePool, anilist_id: i64, episodes: Option<i32>) -> i64 {
+        let id = seed_series(db, anilist_id, &format!("Show {anilist_id}")).await;
+        sqlx::query("UPDATE series SET episodes = ?, status = 'RELEASING' WHERE id = ?")
+            .bind(episodes)
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// The airing slot of an episode, `offset` seconds from now.
+    async fn slot(db: &SqlitePool, id: i64, episode: i32, offset: i64) {
+        sqlx::query(
+            "INSERT INTO episode_airings (series_id, episode, airing_at)
+             VALUES (?, ?, unixepoch() + ?)
+             ON CONFLICT(series_id, episode) DO UPDATE SET airing_at = excluded.airing_at",
+        )
+        .bind(id)
+        .bind(episode)
+        .bind(offset)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// A cached episode row: dated `days` from today, or Kitsu's `-`.
+    async fn dated(db: &SqlitePool, id: i64, episode: i32, days: Option<i64>) {
+        sqlx::query(
+            "INSERT INTO series_episode_metadata (series_id, episode_number, title, aired, source)
+             VALUES (?, ?, 'e', COALESCE(date('now', ? || ' days'), '-'), 'kitsu')",
+        )
+        .bind(id)
+        .bind(episode)
+        .bind(days)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn choose(db: &SqlitePool, id: i64, mode: MonitorMode) -> MonitoringSummary {
+        apply_monitor_mode(db, id, mode).await.unwrap()
+    }
+
+    async fn ensure(db: &SqlitePool, id: i64) -> MonitoringSummary {
+        let row = series::get_by_id(db, id).await.unwrap().unwrap();
+        ensure_series_monitoring_rows(db, &row).await.unwrap()
+    }
+
+    async fn monitored(db: &SqlitePool, id: i64) -> Vec<i32> {
+        monitoring::get_monitored_episode_numbers(db, id)
+            .await
+            .unwrap()
+    }
+
+    const DAY: i64 = 86_400;
+
+    /// One Piece: AniList gives no count, so the series' episodes are
+    /// the ones aired. Future Episodes has to reach the next one, or it
+    /// monitors nothing at all.
+    #[tokio::test]
+    async fn future_monitors_the_next_episode_of_a_series_with_no_count() {
+        let db = in_memory_pool().await;
+        let id = airing_series(&db, 21, None).await;
+        metadata_cache::upsert(&db, id, 21, None, &detail(21, Some(9)))
+            .await
+            .unwrap();
+        for ep in 1..=8 {
+            dated(&db, id, ep, Some(-7 * i64::from(9 - ep))).await;
+            slot(&db, id, ep, -7 * DAY * i64::from(9 - ep)).await;
+        }
+        slot(&db, id, 9, 2 * DAY).await;
+
+        let summary = choose(&db, id, MonitorMode::Future).await;
+        assert_eq!(monitored(&db, id).await, [9]);
+        assert_eq!((summary.monitored_count, summary.total_count), (1, 9));
+
+        // It airs, and the one after it is scheduled: episode 9 stays
+        // monitored and episode 10 joins it.
+        slot(&db, id, 9, -DAY).await;
+        slot(&db, id, 10, 6 * DAY).await;
+        dated(&db, id, 9, Some(-1)).await;
+        ensure(&db, id).await;
+        assert_eq!(monitored(&db, id).await, [9, 10]);
+    }
+
+    /// A new episode appearing leaves the rows already there alone: the
+    /// choices a person made by hand on a weekly show held for a week.
+    #[tokio::test]
+    async fn a_count_change_only_adds_rows_for_the_new_episodes() {
+        let db = in_memory_pool().await;
+        let id = airing_series(&db, 22, Some(12)).await;
+        choose(&db, id, MonitorMode::All).await;
+        monitoring::set_episode_monitored(&db, id, 3, false)
+            .await
+            .unwrap();
+        monitoring::set_episode_monitored(&db, id, 4, false)
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE series SET episodes = 14 WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let summary = ensure(&db, id).await;
+        assert_eq!((summary.total_count, summary.monitored_count), (14, 12));
+        let states = monitoring::get_series_states(&db, id).await.unwrap();
+        assert_eq!(states.len(), 14);
+        assert!(!states[2].monitored && !states[3].monitored);
+        assert!(states[12].monitored && states[13].monitored);
+
+        // A count that shrinks takes no row away either.
+        sqlx::query("UPDATE series SET episodes = 13 WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        ensure(&db, id).await;
+        assert_eq!(
+            monitoring::get_series_states(&db, id).await.unwrap().len(),
+            14
+        );
+    }
+
+    /// A season in progress whose provider dates stop short of what has
+    /// aired (Tenrai lags, Kitsu writes `-`): the airing schedule says
+    /// episode 10 aired, so Missing takes it and Future does not.
+    #[tokio::test]
+    async fn missing_and_future_read_the_airing_schedule() {
+        let db = in_memory_pool().await;
+        let id = airing_series(&db, 23, Some(12)).await;
+        for ep in 1..=9 {
+            dated(&db, id, ep, Some(-7 * i64::from(11 - ep))).await;
+        }
+        for ep in 10..=12 {
+            dated(&db, id, ep, None).await;
+        }
+        slot(&db, id, 10, -6 * DAY).await;
+        slot(&db, id, 11, DAY).await;
+
+        choose(&db, id, MonitorMode::Missing).await;
+        assert_eq!(monitored(&db, id).await, (1..=10).collect::<Vec<_>>());
+        choose(&db, id, MonitorMode::Future).await;
+        assert_eq!(monitored(&db, id).await, [11, 12]);
+    }
+
+    /// No provider date at all, as Kitsu leaves a season in progress:
+    /// Missing monitored nothing and Future the whole backlog.
+    #[tokio::test]
+    async fn an_undated_season_is_split_by_the_schedule_alone() {
+        let db = in_memory_pool().await;
+        let id = airing_series(&db, 24, Some(13)).await;
+        for ep in 1..=13 {
+            dated(&db, id, ep, None).await;
+            slot(&db, id, ep, i64::from(ep - 11) * 7 * DAY - DAY).await;
+        }
+        choose(&db, id, MonitorMode::Missing).await;
+        assert_eq!(monitored(&db, id).await, (1..=11).collect::<Vec<_>>());
+        choose(&db, id, MonitorMode::Future).await;
+        assert_eq!(monitored(&db, id).await, [12, 13]);
+    }
+
+    /// A series added a moment ago: its air dates are not stamped yet
+    /// and its provider lists none, but the cached detail says which
+    /// episode is next. The mode is split there, not at "everything has
+    /// aired", which left Future Episodes monitoring nothing for good.
+    #[tokio::test]
+    async fn the_cached_next_episode_splits_a_series_with_no_dates_yet() {
+        let db = in_memory_pool().await;
+        let id = airing_series(&db, 28, Some(12)).await;
+        metadata_cache::upsert(&db, id, 28, None, &detail(28, Some(5)))
+            .await
+            .unwrap();
+        choose(&db, id, MonitorMode::Future).await;
+        assert_eq!(monitored(&db, id).await, (5..=12).collect::<Vec<_>>());
+        choose(&db, id, MonitorMode::Missing).await;
+        assert_eq!(monitored(&db, id).await, [1, 2, 3, 4]);
+    }
+
+    /// Missing Episodes takes an episode once it has aired, and a row a
+    /// person set by hand is not decided again.
+    #[tokio::test]
+    async fn missing_takes_an_episode_when_it_airs() {
+        let db = in_memory_pool().await;
+        let id = airing_series(&db, 25, Some(6)).await;
+        for ep in 1..=6 {
+            slot(&db, id, ep, i64::from(ep - 3) * 7 * DAY - DAY).await;
+        }
+        choose(&db, id, MonitorMode::Missing).await;
+        assert_eq!(monitored(&db, id).await, [1, 2, 3]);
+        // Episode 2 is one the user does not want; 5 one they do.
+        monitoring::set_episode_monitored(&db, id, 2, false)
+            .await
+            .unwrap();
+
+        // A week on: episode 4 has aired.
+        for ep in 1..=6 {
+            slot(&db, id, ep, i64::from(ep - 4) * 7 * DAY - DAY).await;
+        }
+        let summary = ensure(&db, id).await;
+        assert_eq!(monitored(&db, id).await, [1, 3, 4]);
+        assert_eq!(summary.total_count, 6);
+        assert_eq!(summary.monitored_count, 3);
+    }
+
+    /// A finished series under Future Episodes has nothing ahead of it,
+    /// whenever its episodes come to be known.
+    #[tokio::test]
+    async fn a_finished_series_gains_no_monitored_episode_under_future() {
+        let db = in_memory_pool().await;
+        let id = airing_series(&db, 26, Some(14)).await;
+        sqlx::query("UPDATE series SET status = 'FINISHED' WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        choose(&db, id, MonitorMode::Future).await;
+        // AniList counts 28 where the fallback provider counted 14.
+        sqlx::query("UPDATE series SET episodes = 28 WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let summary = ensure(&db, id).await;
+        assert_eq!((summary.total_count, summary.monitored_count), (28, 0));
+    }
+
+    /// The mode and the rows computed from it are written as one step:
+    /// two choices made at the same moment leave one of them, whole.
+    #[tokio::test]
+    async fn two_mode_changes_at_once_leave_the_mode_and_the_rows_agreeing() {
+        let db = in_memory_pool().await;
+        let id = airing_series(&db, 27, Some(12)).await;
+        for _ in 0..40 {
+            let (a, b) = tokio::join!(
+                apply_monitor_mode(&db, id, MonitorMode::All),
+                apply_monitor_mode(&db, id, MonitorMode::None),
+            );
+            a.unwrap();
+            b.unwrap();
+            let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+            let want = if row.monitor_mode_enum() == MonitorMode::All {
+                12
+            } else {
+                0
+            };
+            assert_eq!(monitored(&db, id).await.len(), want, "{}", row.monitor_mode);
+        }
     }
 }

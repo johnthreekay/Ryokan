@@ -256,6 +256,45 @@ async fn update_series_flips_monitor_mode_to_all_when_monitored_true() {
 }
 
 #[tokio::test]
+async fn update_series_leaves_a_series_that_is_already_monitored() {
+    // "Monitored" is true of every mode that monitors the series' own
+    // episodes. An update saying so is no reason to flatten Missing
+    // Episodes, or the episodes set by hand, to All Episodes.
+    let db = in_memory_pool().await;
+    seed_sonarr_enabled(&db, KEY).await;
+    let series_id = seed_series(&db, 3004, "Show").await;
+    sqlx::query("UPDATE series SET monitor_mode = 'missing', episodes = 3 WHERE id = ?")
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    crate::models::monitoring::set_episode_monitored(&db, series_id, 2, false)
+        .await
+        .unwrap();
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+
+    let (status, _body) = put_json(
+        app,
+        "/api/v3/series",
+        json!({ "id": series_id, "monitored": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mode: String = sqlx::query_scalar("SELECT monitor_mode FROM series WHERE id = ?")
+        .bind(series_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(mode, "missing");
+    let states = crate::models::monitoring::get_series_states(&db, series_id)
+        .await
+        .unwrap();
+    assert_eq!(states.len(), 1, "no row was rebuilt");
+    assert!(!states[0].monitored);
+}
+
+#[tokio::test]
 async fn update_series_returns_404_for_unknown_id() {
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;

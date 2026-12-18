@@ -134,11 +134,13 @@ impl EpisodeState {
 
 /// Whether an episode with no row in `episode_monitor_state` is one
 /// the series' mode asks for. The rows cover the episodes Ryokan knows
-/// of (`monitoring::effective_episode_count`), and for a show with no
-/// episode count that is the ones aired so far, so next week's episode
-/// of a long-runner has none. All and Future take episodes as they
-/// come; Missing takes one once it has aired; Existing only what has a
-/// file, which is a state of its own.
+/// of (`monitoring::known_episodes`) and are added as episodes come to
+/// be known, so an episode the schedule has just listed may have none
+/// yet, and under Missing Episodes an episode has none until it has
+/// aired. All and Future take episodes as they come; Missing takes one
+/// once it has aired; Existing only what has a file, which is a state
+/// of its own. The same answers `monitoring::monitored_by_mode` writes
+/// into the row when it is made.
 fn monitored_without_row(monitor_mode: &str, aired: bool) -> bool {
     match monitor_mode {
         "all" | "future" => true,
