@@ -3,99 +3,141 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Ryokan, MyAnimeList</title>
+  <title>Ryokan - Link MyAnimeList</title>
   <meta name="robots" content="noindex">
   <link rel="stylesheet" href="../style.css">
 </head>
 <body>
   <main class="broker-shell">
-    <a class="broker-brand" href="https://github.com/johnthreekay/Ryokan">
-      <span class="kanji">旅館</span><span class="latin">Ryokan</span>
-    </a>
-    <div class="broker-eyebrow">MyAnimeList authorization</div>
+    <div class="broker-brand">
+      <svg class="brand-mark" viewBox="0 0 23 23" aria-hidden="true" focusable="false"><path fill="currentColor" d="M0 0h23v23h-3V3H8v20H5V3H3v20H0zM10 5h3v18h-3zM15 5h3v18h-3z"/></svg>
+      Ryokan
+    </div>
+    <p class="broker-sub">Link MyAnimeList</p>
 
-    <section id="handoff" class="broker-prose" hidden>
-      <h1 class="broker-heading">Send to your Ryokan?</h1>
-      <p>The page that opened this window is at the address below. Send it the code only if that is your own Ryokan, the tab where you clicked <em>Link MyAnimeList</em>. Any other page that opened this window would receive the code.</p>
-      <span class="broker-label">Ryokan address</span>
-      <code class="broker-value" id="handoff-origin"></code>
-      <button class="broker-btn" type="button" id="handoff-send">Send to this Ryokan</button>
+    <!-- The Ryokan tab that opened this window said hello: ask before sending it the code. -->
+    <section id="handoff" hidden>
+      <div id="handoff-ask">
+        <h1 class="broker-heading">Is this your Ryokan?</h1>
+        <code class="broker-value" id="handoff-origin"></code>
+        <p class="dim">Only send the code if this is the Ryokan where you started linking. Whoever gets it can use your MyAnimeList account.</p>
+        <button class="btn btn-primary btn-block" type="button" id="handoff-send">Send code</button>
+      </div>
+      <!-- After a send. A Ryokan that said it would answer gets Sent, and
+           the window closed, only once it has: with no answer the values
+           stay, open, under what to do with them. One from before the
+           answer gets Sent at once, as it always did. -->
+      <div id="handoff-sent" hidden>
+        <h1 class="broker-heading" id="sent-heading">Sent</h1>
+        <p id="sent-unconfirmed" hidden>Ryokan at <strong id="unconfirmed-origin"></strong> didn't answer. These only work in the <strong>Link MyAnimeList</strong> window you left open. If you closed it, press <strong>Link MyAnimeList</strong> again to start over.</p>
+        <p id="sent-confirmed">Return to Ryokan at <strong id="sent-origin"></strong> to finish.</p>
+      </div>
+      <!-- Outside the question, so it can stay on screen after a send. -->
+      <details class="broker-fallback" id="handoff-fallback">
+        <summary>Copy by hand instead</summary>
+        <div class="broker-field">
+          <span class="broker-label">Authorization code</span>
+          <div class="broker-copy-box">
+            <code class="broker-value" data-value="token"></code>
+            <button class="icon-btn" type="button" data-copy="token" title="Copy" aria-label="Copy authorization code"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+          </div>
+        </div>
+        <div class="broker-field">
+          <span class="broker-label">State</span>
+          <div class="broker-copy-box">
+            <code class="broker-value" data-value="state"></code>
+            <button class="icon-btn" type="button" data-copy="state" title="Copy" aria-label="Copy state"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+          </div>
+        </div>
+      </details>
     </section>
 
-    <div id="autofilled" hidden>
-      <div class="broker-success-banner">
-        <strong>Sent to Ryokan.</strong>
-        <div>The code and state were sent to <span id="sent-origin"></span>. Switch to that tab to confirm the link landed.</div>
-        <div class="broker-autoclose" id="autoclose-hint"></div>
-      </div>
-      <details class="broker-fallback-toggle">
-        <summary>Manual copy-paste fallback</summary>
-        <div class="fallback-prose">
-          Use these values if the auto-postback did not reach Ryokan (your Ryokan tab was closed, or a popup blocker interfered). Paste them into Settings, Integrations, External Accounts.
-        </div>
+    <!-- No Ryokan tab to send to: the values to paste. -->
+    <section id="success" hidden>
+      <h1 class="broker-heading">Paste these into Ryokan</h1>
+      <div class="broker-field">
         <span class="broker-label">Authorization code</span>
-        <code class="broker-value" id="code-fallback"></code>
-        <button class="broker-btn" type="button" id="copy-code-fallback">Copy code</button>
+        <div class="broker-copy-box">
+          <code class="broker-value" data-value="token"></code>
+          <button class="icon-btn" type="button" data-copy="token" title="Copy" aria-label="Copy authorization code"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+        </div>
+      </div>
+      <div class="broker-field">
         <span class="broker-label">State</span>
-        <code class="broker-value" id="state-fallback"></code>
-        <button class="broker-btn" type="button" id="copy-state-fallback">Copy state</button>
-      </details>
-    </div>
-
-    <section id="success" class="broker-prose" hidden>
-      <h1 class="broker-heading">Code issued</h1>
-      <p>MyAnimeList has issued an authorization code for Ryokan. Copy <strong>both</strong> the code and the state value, then paste them into Ryokan under <strong>Settings, Integrations, External Accounts</strong>.</p>
-
-      <span class="broker-label">Authorization code</span>
-      <code class="broker-value" id="code"></code>
-      <button class="broker-btn" type="button" id="copy-code">Copy code</button>
-
-      <span class="broker-label">State</span>
-      <code class="broker-value" id="state"></code>
-      <button class="broker-btn" type="button" id="copy-state">Copy state</button>
-
-      <p>The code is single-use and expires in a few minutes. The state value is a one-time CSRF nonce that proves this approval matches the link your Ryokan started; without it Ryokan rejects the submission. If Ryokan rejects either, come back and link again.</p>
+        <div class="broker-copy-box">
+          <code class="broker-value" data-value="state"></code>
+          <button class="icon-btn" type="button" data-copy="state" title="Copy" aria-label="Copy state"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+        </div>
+      </div>
+      <p class="dim">They only work in the <strong>Link MyAnimeList</strong> window you left open, and the code expires after a few minutes. If you closed the window, press <strong>Link MyAnimeList</strong> again to start over.</p>
     </section>
 
     <section id="error-block" hidden>
-      <div class="broker-error">
-        <strong>Authorization failed.</strong>
-        <div class="error-detail" id="error-msg"></div>
-      </div>
-      <p class="broker-prose">Go back to Ryokan, open <strong>Settings, Integrations, External Accounts</strong>, and try the link flow again.</p>
+      <div class="alert" id="error-msg"></div>
+      <p>To try again, press <strong>Link MyAnimeList</strong> in Ryokan.</p>
     </section>
 
-    <section id="no-code" class="broker-prose" hidden>
-      <h1 class="broker-heading">Nothing to display</h1>
-      <p>This page expects an authorization code in the URL. You probably opened it directly without going through MyAnimeList first.</p>
-      <p>Open Ryokan, go to <strong>Settings, Integrations, External Accounts</strong>, and click <em>Link MyAnimeList</em>.</p>
+    <section id="no-code" hidden>
+      <h1 class="broker-heading">Nothing to show here</h1>
+      <p>To link MyAnimeList, open Ryokan and go to <strong>Settings</strong>, then <strong>Connections</strong>.</p>
     </section>
-
-    <footer>
-      Part of <a href="https://github.com/johnthreekay/Ryokan">Ryokan</a>, a self-hosted anime PVR. This page receives the OAuth authorization code + state nonce from MyAnimeList and either sends them to your Ryokan tab once you confirm its address, or displays them for manual copy. Both stay in your browser. <a href="https://github.com/johnthreekay/Ryokan/blob/gh-pages/auth/mal/index.html">View source.</a>
-    </footer>
   </main>
 
   <script>
     (function () {
-      const params = new URLSearchParams(location.search);
-      const code = params.get('code');
-      const state = params.get('state');
-      const error = params.get('error');
-      const errorDesc = params.get('error_description');
+      // MyAnimeList uses the authorization code flow: the code arrives
+      // in the query string. Ryokan exchanges it (with its PKCE
+      // verifier) for a token.
+      var params = new URLSearchParams(location.search);
+      var token = params.get('code');
+      var state = params.get('state');
+      var error = params.get('error');
+      var errorDesc = params.get('error_description');
+      var values = { token: token || '', state: state || '' };
+      // The code is read: out of the address it goes, so it is not left
+      // in the address bar or the window's history.
+      if (token) {
+        try { history.replaceState(null, '', location.pathname); } catch (e) { /* ignore */ }
+      }
 
-      function bindCopy(buttonId, valueId, label) {
-        var btn = document.getElementById(buttonId);
-        if (!btn) return;
-        btn.addEventListener('click', async function () {
-          var text = document.getElementById(valueId).textContent;
-          try {
-            await navigator.clipboard.writeText(text);
-            btn.textContent = 'Copied';
-            setTimeout(function () { btn.textContent = label; }, 2000);
-          } catch (e) {
-            alert('Copy failed. Select the value and copy it manually.');
-          }
+      // Every value box and copy icon names its value; there are two of
+      // each (the copy view and the fallback under the question). A box
+      // copies on a click too, so it needs no aim.
+      var CHECK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+      async function copyValue(box, btn) {
+        var key = box.dataset.value;
+        try {
+          await navigator.clipboard.writeText(values[key]);
+        } catch (e) {
+          // No clipboard: select the value so it can be copied by hand.
+          var range = document.createRange();
+          range.selectNodeContents(box);
+          var sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          return;
+        }
+        if (!btn.dataset.icon) btn.dataset.icon = btn.innerHTML;
+        btn.innerHTML = CHECK;
+        btn.classList.add('is-copied');
+        clearTimeout(btn._reset);
+        btn._reset = setTimeout(function () {
+          btn.innerHTML = btn.dataset.icon;
+          btn.classList.remove('is-copied');
+        }, 1500);
+      }
+      function fillValues() {
+        document.querySelectorAll('.broker-copy-box').forEach(function (wrap) {
+          var box = wrap.querySelector('[data-value]');
+          var btn = wrap.querySelector('[data-copy]');
+          box.textContent = values[box.dataset.value];
+          btn.addEventListener('click', function () { copyValue(box, btn); });
+          box.addEventListener('click', function () {
+            // A drag to select part of it is not a click to copy.
+            var sel = window.getSelection();
+            if (String(sel) && sel.anchorNode && box.contains(sel.anchorNode)) return;
+            copyValue(box, btn);
+          });
         });
       }
 
@@ -109,6 +151,13 @@
       // sees it and clicks Send, and the code goes to that origin
       // only. Ryokan builds from before the hello never say it and get
       // the copy-paste view, which stays on screen until a send.
+      //
+      // A Ryokan that answers a hand-off it took says so in its hello
+      // (`receipt: true`), and for that one this page says Sent and
+      // closes only on the answer: it used to say so the moment it had
+      // posted, and a tab that had navigated away lost the code while
+      // this page claimed success and closed. A Ryokan from before the
+      // answer never gives one, so for it nothing changes.
       function offerHandoff(payload) {
         if (!window.opener) return;
         var offered = false;
@@ -121,59 +170,101 @@
           var origin = event.origin;
           var target = event.source;
           document.getElementById('handoff-origin').textContent = origin;
+          // One question on screen: the copy view folds away under it.
+          document.getElementById('success').hidden = true;
           document.getElementById('handoff').hidden = false;
-          document.getElementById('handoff-send').addEventListener('click', function () {
+          var answers = data.receipt === true;
+          var send = document.getElementById('handoff-send');
+          function showCopyView() {
+            document.getElementById('handoff').hidden = true;
+            document.getElementById('success').hidden = false;
+          }
+          send.addEventListener('click', function () {
+            // The Ryokan tab may have closed since it said hello: then
+            // nobody would get the code, so show it to copy instead.
+            if (target.closed) {
+              showCopyView();
+              return;
+            }
+            var settled = false;
+            var waiting = null;
+            function settle(confirmed) {
+              if (settled) return;
+              settled = true;
+              clearTimeout(waiting);
+              window.removeEventListener('message', onReceipt);
+              document.getElementById('handoff-ask').hidden = true;
+              if (confirmed) {
+                document.getElementById('handoff-fallback').hidden = true;
+                document.getElementById('sent-origin').textContent = origin;
+                document.getElementById('handoff-sent').hidden = false;
+                setTimeout(function () {
+                  try { window.close(); } catch (e) { /* ignore */ }
+                }, 3000);
+                return;
+              }
+              // No answer from a Ryokan that gives one: it did not take
+              // the code. The values stay, open, with no caption over
+              // them (the text says what they are), and the window stays.
+              document.getElementById('unconfirmed-origin').textContent = origin;
+              document.getElementById('sent-heading').hidden = true;
+              document.getElementById('sent-confirmed').hidden = true;
+              document.getElementById('sent-unconfirmed').hidden = false;
+              document.getElementById('handoff-sent').hidden = false;
+              var fold = document.getElementById('handoff-fallback');
+              fold.querySelector('summary').hidden = true;
+              fold.open = true;
+            }
+            // The answer counts only from the window and the origin the
+            // code went to. Listening starts before the send, so a fast
+            // one is not missed.
+            function onReceipt(event) {
+              var data = event.data || {};
+              if (event.source !== target || event.origin !== origin) return;
+              if (data.type !== 'ryokan-oauth-received' || data.provider !== 'mal') return;
+              settle(true);
+            }
+            if (answers) window.addEventListener('message', onReceipt);
             try {
               target.postMessage(payload, origin);
             } catch (e) {
+              // Nothing went out, so the code is still to be copied.
               console.warn('postMessage to opener failed:', e);
+              window.removeEventListener('message', onReceipt);
+              showCopyView();
               return;
             }
-            showSent(origin);
-          }, { once: true });
+            // One send: a second press must not post the code again.
+            send.disabled = true;
+            if (!answers) {
+              settle(true);
+              return;
+            }
+            waiting = setTimeout(function () { settle(false); }, 2000);
+          });
         });
       }
 
-      function showSent(origin) {
-        document.getElementById('handoff').hidden = true;
-        document.getElementById('success').hidden = true;
-        document.getElementById('sent-origin').textContent = origin;
-        document.getElementById('autofilled').hidden = false;
-        var closeIn = 5;
-        var hint = document.getElementById('autoclose-hint');
-        var tick = setInterval(function () {
-          closeIn -= 1;
-          if (hint) hint.textContent = 'Closing in ' + closeIn + 's.';
-          if (closeIn <= 0) {
-            clearInterval(tick);
-            try { window.close(); } catch (e) { /* ignore */ }
-          }
-        }, 1000);
-        if (hint) hint.textContent = 'Closing in ' + closeIn + 's.';
-      }
-
       if (error) {
+        var box = document.getElementById('error-msg');
+        if (error === 'access_denied') {
+          box.textContent = 'Linking canceled.';
+        } else {
+          box.textContent = "MyAnimeList couldn't link Ryokan. ";
+          var detail = document.createElement('code');
+          detail.textContent = errorDesc ? error + ': ' + errorDesc : error;
+          box.appendChild(detail);
+        }
         document.getElementById('error-block').hidden = false;
-        document.getElementById('error-msg').textContent = errorDesc
-          ? error + ': ' + errorDesc
-          : error;
-      } else if (code) {
+      } else if (token && !state) {
+        // Ryokan always sends a state with the link; without it Ryokan
+        // would refuse the code, so say so instead of showing an empty box.
+        document.getElementById('error-msg').textContent = "The link came back without its state, so Ryokan can't use it.";
+        document.getElementById('error-block').hidden = false;
+      } else if (token) {
+        fillValues();
         document.getElementById('success').hidden = false;
-        document.getElementById('code').textContent = code;
-        // State should always be present; Ryokan's /start always sets
-        // it. Display empty if missing so the user notices a
-        // Ryokan-side bug rather than silently submitting and failing
-        // the constant-time comparison there.
-        document.getElementById('state').textContent = state || '';
-
-        bindCopy('copy-code', 'code', 'Copy code');
-        bindCopy('copy-state', 'state', 'Copy state');
-
-        document.getElementById('code-fallback').textContent = code;
-        document.getElementById('state-fallback').textContent = state || '';
-        bindCopy('copy-code-fallback', 'code-fallback', 'Copy code');
-        bindCopy('copy-state-fallback', 'state-fallback', 'Copy state');
-        offerHandoff({ type: 'ryokan-oauth-mal', code: code, state: state || '' });
+        offerHandoff({ type: 'ryokan-oauth-mal', code: token, state: state || '' });
       } else {
         document.getElementById('no-code').hidden = false;
       }
