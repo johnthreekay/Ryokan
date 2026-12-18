@@ -124,6 +124,13 @@ if (!window.__ryokanIsearchListeners) {
 }
 
 function grabInteractiveResult(epNum, btn) {
+    // A pack whose title names no episodes is a batch grab from here
+    // too: as this episode's, the import took the one file and left the
+    // rest of the download.
+    if (btn.dataset.unnumbered === '1') {
+        grabInteractiveBatchResult(btn);
+        return;
+    }
     var result;
     try { result = JSON.parse(btn.dataset.result || '{}'); } catch (_) { result = null; }
     if (!result) return;

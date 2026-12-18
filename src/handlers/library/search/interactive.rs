@@ -22,7 +22,9 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags};
 use crate::services::{auto_search, logger, progress};
 
-use super::super::reconcile::{resolve_series_context, resolve_tracked_series};
+use super::super::reconcile::{
+    resolve_error_status, resolve_series_context, resolve_tracked_series,
+};
 use super::auto_search::{AutoSearchQuery, display_title_for_progress};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::group_filter::GroupFilter;
@@ -594,7 +596,7 @@ pub async fn interactive_search_episodes(
 
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let cfg = config::get_config(&state.db)
         .await
@@ -699,7 +701,7 @@ pub async fn search_batch_releases(
 
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let series_id_for_grab = tracked_row.as_ref().map(|s| s.id);
 
@@ -969,6 +971,7 @@ pub async fn search_batch_releases(
                         &effective_hash,
                         sid,
                         &ep_nums,
+                        true,
                     )
                     .await
                     .is_none()
@@ -1113,7 +1116,7 @@ pub async fn interactive_search_episode(
 
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let cfg = config::get_config(&state.db)
         .await
@@ -1213,7 +1216,7 @@ pub async fn interactive_search_batches(
 
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let cfg = config::get_config(&state.db)
         .await

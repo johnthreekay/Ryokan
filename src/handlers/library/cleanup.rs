@@ -102,6 +102,11 @@ impl SeriesCleanupReport {
     }
 }
 
+/// What the cleanup answers, with nothing touched, while a download is
+/// being imported into the series.
+pub const IMPORT_RUNNING: &str =
+    "A download of this series is being imported right now. Try again when it has finished.";
+
 /// Per-series cleanup pass shared by [`crud::remove_series`] and
 /// [`bulk::delete_one_series`]. Runs whenever the user asked for
 /// `delete_files=true`; callers that don't want filesystem cleanup
@@ -259,14 +264,9 @@ async fn close_open_pickers(state: &AppState, series_id: i64) {
             Some(id) => state.client_by_id(id).await,
             None => state.default_download_client().await,
         };
-        // Only a torrent this preview added, and never one that is a
-        // recorded grab (another series' by now, since this one's rows
-        // are gone).
-        if row.we_added_torrent
-            && !row.info_hash.is_empty()
-            && !grabbed_torrents::is_known_hash(&state.db, &row.info_hash).await
-            && let Some(client) = client
-            && let Err(err) = client.delete(&row.info_hash, true).await
+        if let Some(client) = client
+            && let Err(err) =
+                crate::handlers::grab::take_back_preview(&state.db, &*client, &row).await
         {
             tracing::warn!(
                 preview_id = %row.preview_id,
@@ -307,6 +307,11 @@ async fn cleanup_files(
         folder_detail: String::new(),
         jellyfin_status: "skipped",
     };
+
+    // An import under way files into the folder this would take from
+    // under it, and none begins until this is done.
+    let _deleting = crate::services::post_processing::deletes_files_of(series_id)
+        .ok_or_else(|| IMPORT_RUNNING.to_string())?;
 
     // 1. Per-grab download client cleanup. List-grabs failure is the
     //    one preflight DB error that bubbles to the caller; everything
@@ -706,6 +711,40 @@ mod tests {
                 "the removed series' own grab stays behind"
             );
         }
+    }
+
+    /// Mark failed with its blocklist box unticked leaves the grab
+    /// `removed` and its torrent in the client. Removing the series with
+    /// its files asks for the downloads that can still be there, and
+    /// took `removed` for gone.
+    #[tokio::test]
+    async fn a_download_given_up_with_mark_failed_goes_with_the_series() {
+        let db = in_memory_pool().await;
+        let series = seed_series(&db, 2103, "Given Up").await;
+        let given_up = async |hash: &str, episode: i32| {
+            let title = format!("[G] Given Up - {episode:02}");
+            let id = seed_grabbed_torrent(&db, series, hash, &title, &[episode]).await;
+            grabbed_torrents::mark_failed_if_pending(&db, id, "")
+                .await
+                .unwrap();
+            grabbed_torrents::release_failed_to_removed(&db, id)
+                .await
+                .unwrap();
+        };
+        given_up("hash-given-up", 1).await;
+        // This one was grabbed again and cancelled, which took the
+        // download out: what has the hash by now is not Ryokan's.
+        given_up("hash-cancelled-since", 2).await;
+        let again =
+            seed_grabbed_torrent(&db, series, "hash-cancelled-since", "[G] Again", &[2]).await;
+        grabbed_torrents::mark_removed(&db, again).await.unwrap();
+        let (state, client) = state_with(&db);
+
+        let _ = remove_series(State(state), AxumJson(form(series, true)))
+            .await
+            .expect("handler ok");
+
+        assert_eq!(client.deletes(), vec!["hash-given-up".to_string()]);
     }
 
     /// The other half of the hand-over: the files that were the

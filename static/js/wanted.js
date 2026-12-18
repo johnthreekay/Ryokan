@@ -412,7 +412,7 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
         }
         btn.disabled = true;
         btn.textContent = 'Grabbing…';
-        var endpoint = epNum === null
+        var endpoint = epNum === null || unnumbered
             ? '/api/series/' + isearch.seriesId + '/grab-batch'
             : '/api/series/' + isearch.seriesId + '/grab/' + epNum;
         fetch(endpoint, {

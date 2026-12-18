@@ -462,6 +462,39 @@ async fn no_match_when_al_search_empty() {
     teardown();
 }
 
+/// AniList and the MAL fallback both fail. That is not "no match": the
+/// show may well be on either, and grabbing again later links it.
+#[tokio::test]
+async fn search_failed_when_neither_provider_answers() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    unsafe {
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+    }
+    for verb in ["POST", "GET"] {
+        Mock::given(method(verb))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&mock)
+            .await;
+    }
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+
+    let outcome = resolve_or_add_series_for_grab(
+        &state,
+        "[SubsPlease] A Show Nobody Answers For - 01 [1080p].mkv",
+        false,
+    )
+    .await;
+
+    assert_eq!(outcome.tag(), "search_failed", "{outcome:?}");
+    unsafe {
+        std::env::remove_var("JIKAN_API_BASE");
+    }
+    teardown();
+}
+
 #[tokio::test]
 async fn a_mal_hit_shared_by_two_library_series_links_neither() {
     // #292: AniList down, the search falls back to MAL and finds MAL

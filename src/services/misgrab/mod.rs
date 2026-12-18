@@ -34,6 +34,9 @@ pub const MIN_AGE_SECS: i64 = 20;
 /// How long the sweep keeps asking the client for a file list before
 /// giving up on a grab as unverifiable.
 pub const METADATA_GRACE: Duration = Duration::from_secs(15 * 60);
+/// A held misgrab younger than this is not judged gone: the client can
+/// take a moment to list a torrent it has just been given.
+const HELD_MISGRAB_MIN_AGE: Duration = Duration::from_secs(60);
 
 /// The aliases a verdict is judged against.
 #[derive(Debug, Clone, Default)]
@@ -543,8 +546,77 @@ async fn schedule_research(state: &AppState, grab: &GrabbedTorrent) {
     crate::services::redownload::search_replacement(state, grab, "misgrab").await;
 }
 
+/// A misgrab held in its client (auto-remove off) whose torrent the
+/// user then deleted there, which says what Dismiss says: it was wrong.
+/// It ends as Dismiss ends it, on the blocklist. Nothing looked at a
+/// held misgrab again before, so its row stayed `pending` for good, its
+/// episode read as downloading, and a later grab of the release found
+/// the row in the way and was never recorded.
+///
+/// Only a client that answered can say a torrent is gone, and only the
+/// one the grab was sent to. Nothing is deleted from it here.
+async fn settle_held_misgrabs_that_left(state: &AppState) {
+    let held = grabbed_torrents::list_held_misgrabs(&state.db)
+        .await
+        .unwrap_or_default();
+    let mut listed: std::collections::HashMap<i64, Option<std::collections::HashSet<String>>> =
+        std::collections::HashMap::new();
+    for grab in &held {
+        let Some(client_id) = grab.download_client_id else {
+            continue;
+        };
+        if !older_than(grab, HELD_MISGRAB_MIN_AGE) {
+            continue;
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = listed.entry(client_id) {
+            let hashes = match state.client_by_id(client_id).await {
+                Some(client) => client.list_scoped().await.ok().map(|items| {
+                    items
+                        .into_iter()
+                        .map(|item| item.hash.to_lowercase())
+                        .collect()
+                }),
+                None => None,
+            };
+            slot.insert(hashes);
+        }
+        let Some(Some(hashes)) = listed.get(&client_id) else {
+            continue;
+        };
+        if hashes.contains(&grab.hash.to_lowercase())
+            || !grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "misgrab")
+                .await
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let _ = grabbed_torrents::set_misgrab_action(
+            &state.db,
+            grab.id,
+            MisgrabAction::Removed.as_str(),
+        )
+        .await;
+        let _ = episode_tags::mark_grab_failed_for_release(
+            &state.db,
+            grab.series_id,
+            &grab.torrent_name,
+        )
+        .await;
+        logger::info(
+            &state.db,
+            LogCategory::Grab,
+            &format!(
+                "Misgrab deleted in the download client, now blocklisted: '{}'",
+                grab.torrent_name
+            ),
+            &format!("series_id={}, hash={}", grab.series_id, grab.hash),
+        )
+        .await;
+    }
+}
+
 /// One tick: verify what has not been checked, remediate what has been
-/// detected. Split from the interval loop so tests can drive a single
+/// detected, settle what was held and has left its client. Split from the interval loop so tests can drive a single
 /// tick against a seeded database.
 pub async fn sweep_once(state: &AppState) -> Result<MisgrabSweepSummary, String> {
     sweep_once_with(state, true).await
@@ -586,6 +658,7 @@ pub async fn sweep_once_with(
             }
         }
     }
+    settle_held_misgrabs_that_left(state).await;
     Ok(summary)
 }
 
@@ -761,6 +834,8 @@ mod tests {
         files: Vec<DownloadFile>,
         files_error: bool,
         protocol: &'static str,
+        /// The hashes `list_scoped` answers with; `None` is an error.
+        listed: Mutex<Option<Vec<String>>>,
         delete_calls: Mutex<Vec<(String, bool)>>,
         /// When set, the grab's state as it stood each time the client
         /// was asked to delete.
@@ -782,6 +857,7 @@ mod tests {
                     .collect(),
                 files_error: false,
                 protocol: "torrent",
+                listed: Mutex::new(Some(Vec::new())),
                 delete_calls: Mutex::new(Vec::new()),
                 watch: None,
                 states_at_delete: Mutex::new(Vec::new()),
@@ -809,7 +885,25 @@ mod tests {
             Ok(SelectiveOutcome::FullDownload)
         }
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
+            let listed = self.listed.lock().unwrap().clone();
+            Ok(listed
+                .ok_or("simulated list error")?
+                .into_iter()
+                .map(|hash| DownloadItem {
+                    name: format!("torrent-{hash}"),
+                    hash,
+                    size: 1,
+                    progress: 1.0,
+                    dlspeed: 0,
+                    state: "stalledUP".to_string(),
+                    category: "anime".to_string(),
+                    eta: 0,
+                    save_path: String::new(),
+                    content_path: String::new(),
+                    state_kind: crate::services::download_client::DownloadItemState::Seeding,
+                    seeding_done: false,
+                })
+                .collect())
         }
         async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
             if self.files_error {
@@ -1108,6 +1202,78 @@ mod tests {
                 .status_label(),
             "Held in client, not imported"
         );
+    }
+
+    /// Auto-remove off: the misgrab is held. The user deletes the
+    /// torrent in the client instead of pressing Dismiss. Its row used
+    /// to stay `pending` for good, its episode `grabbed`, and a later
+    /// grab of the release was never recorded.
+    #[tokio::test]
+    async fn a_held_misgrab_deleted_in_the_client_is_over() {
+        let db = pool().await;
+        let cfg = config::Config {
+            misgrab_auto_remove: false,
+            ..Default::default()
+        };
+        config::save_config(&db, &cfg).await.unwrap();
+        let sid = seed(
+            &db,
+            21521,
+            "Kowaremono: Risa THE ANIMATION",
+            "Kowaremono: Risa THE ANIMATION",
+        )
+        .await;
+        let title = "[Xonline] Grisaia Phantom Trigger The Animation";
+        let id = seed_grab(&db, sid, title, 300).await;
+        grabbed_torrents::set_download_client(&db, id, Some(1))
+            .await
+            .unwrap();
+        episode_tags::record_grab(
+            &db,
+            sid,
+            1,
+            &crate::services::source::ClassificationResult::unknown(),
+            title,
+            "Xonline",
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        let client = Arc::new(FakeClient::with_files(GRISAIA_FILES));
+        *client.listed.lock().unwrap() = Some(vec![HASH.to_uppercase()]);
+        let state = state_with(db.clone(), client.clone()).await;
+        let row = || async { grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap() };
+
+        sweep_once_with(&state, false).await.unwrap();
+        assert_eq!(row().await.misgrab_action.as_deref(), Some("flagged"));
+        assert_eq!(row().await.state, "pending", "still in the client");
+
+        // A client that does not answer says nothing about it.
+        *client.listed.lock().unwrap() = None;
+        sweep_once_with(&state, false).await.unwrap();
+        assert_eq!(row().await.state, "pending");
+
+        *client.listed.lock().unwrap() = Some(Vec::new());
+        sweep_once_with(&state, false).await.unwrap();
+        assert_eq!(row().await.state, "failed", "it is over");
+        assert_eq!(row().await.misgrab_action.as_deref(), Some("removed"));
+        assert!(client.deletes().is_empty(), "nothing left to delete");
+        assert!(grabbed_torrents::is_blocklisted_release(&db, sid, HASH, "").await);
+        let grabbed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ? AND state = 'grabbed'",
+        )
+        .bind(sid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(grabbed, 0, "the episode no longer reads as downloading");
+
+        // The release grabbed again, by hand, is a grab of its own.
+        let again = grabbed_torrents::record_grab(&db, HASH, title, sid, &[1], false)
+            .await
+            .unwrap();
+        assert!(again.is_some_and(|new| new != id), "{again:?}");
     }
 
     #[tokio::test]

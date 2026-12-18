@@ -16,6 +16,7 @@ use tempfile::TempDir;
 
 use crate::services::post_processing::{
     CONTENT_COMPARE_CHUNK, do_file_op, do_file_op_reporting, files_same_content, mode_used,
+    staging_path,
 };
 
 fn write_src(dir: &TempDir, name: &str, body: &[u8]) -> PathBuf {
@@ -607,4 +608,37 @@ async fn a_hardlink_across_filesystems_reports_why_it_copied() {
     let link_error = link_error.expect("the link failed, so it copied");
     assert_eq!(link_error.kind(), std::io::ErrorKind::CrossesDevices);
     assert!(mode_used("hardlink", Some(&link_error)).contains("different filesystems"));
+}
+
+/// An episode name cut to fit leaves room for the longest name an
+/// import makes from it: the temp copy of an upgrade's staged file
+/// (`.<name>.ryokan-new.ryokan-tmp`). A copied upgrade of one failed
+/// with "File name too long", and its release was blocklisted.
+#[tokio::test]
+async fn a_copied_upgrade_of_a_shortened_name_fits() {
+    use crate::services::naming;
+    let name = naming::episode_file(
+        naming::DEFAULT_EPISODE_FILE_FORMAT,
+        &naming::NameContext {
+            series_title: "A".repeat(300),
+            series_year: None,
+            season_number: 1,
+            episode_number: 1,
+            episode_last: 1,
+            episode_absolute: None,
+            episode_title: "B".repeat(200),
+            quality_resolution: String::new(),
+            quality_source: String::new(),
+            release_group: String::new(),
+            ext: "mkv".to_string(),
+        },
+    );
+    assert!(name.truncated);
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src.mkv");
+    std::fs::write(&src, b"x").unwrap();
+    let landing = staging_path(&dir.path().join(&name.file_name));
+    do_file_op("copy", &src, &landing)
+        .await
+        .expect("the staged copy of a shortened name");
 }

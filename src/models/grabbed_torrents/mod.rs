@@ -201,11 +201,16 @@ pub async fn record_grab(
 /// For the paths a person waits on, after `sent` / [`record_grab`]
 /// answered `None`. [`record_grab`] itself leaves a pending row alone,
 /// whoever asks.
+///
+/// `by_hand` says a person picked the release. A grab Ryokan had begun
+/// by itself is theirs from then on ([`is_automatic`]): it lands over a
+/// file on disk whatever its quality.
 pub async fn join_pending_grab(
     db: &SqlitePool,
     hash: &str,
     series_id: i64,
     episodes: &[i32],
+    by_hand: bool,
 ) -> Option<i64> {
     if hash.is_empty() {
         return None;
@@ -220,6 +225,12 @@ pub async fn join_pending_grab(
     .await
     .ok()
     .flatten()?;
+    if by_hand {
+        let _ = sqlx::query("UPDATE grabbed_torrents SET automatic = 0 WHERE id = ?")
+            .bind(id)
+            .execute(db)
+            .await;
+    }
     let mut claimed: Vec<i32> = serde_json::from_str(&stored).unwrap_or_default();
     // An empty list is a row with no episodes named (a pack read by
     // its files, a row written ahead): it claims every file already.
@@ -240,6 +251,63 @@ pub async fn join_pending_grab(
     .ok()
     .filter(|done| done.rows_affected() == 1)
     .map(|_| id)
+}
+
+/// The hash of every download a live grab holds (lower case), and
+/// whether that grab is still `pending`. An imported grab counts while
+/// its item has not left the client: a hash seen there after that is a
+/// download added again.
+pub async fn live_hashes(
+    db: &SqlitePool,
+) -> Result<std::collections::HashMap<String, bool>, sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT hash, state FROM grabbed_torrents \
+         WHERE hash != '' \
+           AND (state = 'pending' OR (state = 'imported' AND client_removed_at IS NULL))",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(hash, state)| (hash.to_lowercase(), state == "pending"))
+        .collect())
+}
+
+/// Give a pending grab recorded with no hash the one its download was
+/// found under. An imported grab of the same torrent is over with that,
+/// as [`record_grab`] takes such a row over for a re-grab: only one live
+/// row can have a hash. Answers `false`, with nothing changed, when the
+/// grab is no longer pending or another pending grab has the hash.
+pub async fn adopt_hash(db: &SqlitePool, id: i64, hash: &str) -> Result<bool, sqlx::Error> {
+    let hash = hash.trim();
+    if hash.is_empty() {
+        return Ok(false);
+    }
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'replaced', replaced_by_grab_id = ? \
+         WHERE hash = ? COLLATE NOCASE AND state = 'imported'",
+    )
+    .bind(id)
+    .bind(hash)
+    .execute(&mut *tx)
+    .await?;
+    let adopted = sqlx::query(
+        "UPDATE OR IGNORE grabbed_torrents SET hash = ? \
+         WHERE id = ? AND state = 'pending' AND hash = ''",
+    )
+    .bind(hash)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if adopted {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(adopted)
 }
 
 /// What is known about a grab before the download client is asked.
@@ -988,6 +1056,18 @@ pub async fn stamp_completed_seen(db: &SqlitePool, id: i64) -> Result<(), sqlx::
     Ok(())
 }
 
+/// Forget when a grab was first seen complete, so the next tick stamps
+/// it anew: what kept its import waiting was not the download.
+pub async fn restart_stall_clock(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE grabbed_torrents SET completed_seen_at = NULL WHERE id = ? AND state = 'pending'",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// The `completed_seen_at` stamp (SQLite `CURRENT_TIMESTAMP` text), or
 /// `None` when no tick has seen the grab complete yet.
 pub async fn completed_seen_at(db: &SqlitePool, id: i64) -> Option<String> {
@@ -1161,6 +1241,40 @@ pub async fn is_known_hash(db: &SqlitePool, info_hash: &str) -> bool {
     .is_some()
 }
 
+/// Whether a hash is a live grab's, seen from a moment in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashGrabbed {
+    /// No `pending` or `imported` grab has it.
+    Never,
+    /// Only an `imported` grab recorded earlier than that.
+    Before,
+    /// A grab that is still `pending`, or one recorded since. Also the
+    /// answer when the table cannot be read: whoever asks is about to
+    /// delete a download.
+    Since,
+}
+
+/// Whose download `info_hash` is for a preview opened at `since` (unix
+/// seconds). `grabbed_at` is renewed when [`record_grab`] takes an
+/// imported row over, so a re-grab counts from then.
+pub async fn grabbed_since(db: &SqlitePool, info_hash: &str, since: i64) -> HashGrabbed {
+    let rows: Result<Vec<bool>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT state = 'pending' \
+             OR COALESCE(CAST(strftime('%s', grabbed_at) AS INTEGER) >= ?, 1) \
+         FROM grabbed_torrents \
+         WHERE hash = ? COLLATE NOCASE AND state IN ('pending', 'imported')",
+    )
+    .bind(since)
+    .bind(info_hash)
+    .fetch_all(db)
+    .await;
+    match rows {
+        Ok(rows) if rows.is_empty() => HashGrabbed::Never,
+        Ok(rows) if rows.iter().all(|since| !since) => HashGrabbed::Before,
+        _ => HashGrabbed::Since,
+    }
+}
+
 /// The state of the newest grab of each of `hashes`: `pending`,
 /// `imported` or `failed` (the blocklist), keyed by the hash in lower
 /// case. A hash the table has never held is left out, and so is one
@@ -1331,13 +1445,25 @@ pub async fn mark_failed_if_pending(
 /// without making it importable: `removed`. For a Mark failed whose
 /// "add to the blocklist" box was left unticked, once the search for
 /// another release is over.
+///
+/// Its download is still in the client, unlike any other `removed`
+/// grab's: Mark failed takes none out. [`GIVEN_UP`] on the row says so,
+/// and the removal of the series ([`get_all_for_series`]) takes it.
 pub async fn release_failed_to_removed(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE grabbed_torrents SET state = 'removed' WHERE id = ? AND state = 'failed'")
-        .bind(id)
-        .execute(db)
-        .await?;
+    sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'removed', failure_reason = ? \
+         WHERE id = ? AND state = 'failed'",
+    )
+    .bind(GIVEN_UP)
+    .bind(id)
+    .execute(db)
+    .await?;
     Ok(())
 }
+
+/// `grabbed_torrents.failure_reason` of a `removed` grab whose download
+/// was left in the client ([`release_failed_to_removed`]).
+const GIVEN_UP: &str = "given_up";
 
 /// What a grab's import left behind in its download folder, and what
 /// says whether it is still there: see [`import_sources_for_series`].
@@ -2044,16 +2170,22 @@ pub(crate) async fn take_live_for_series(
 /// with its data, whatever sat in the client under an old cancelled
 /// hash by then (a torrent the user had re-added by hand). A `failed`
 /// grab is listed: an import failure leaves its download in the client.
+/// So is a `removed` one that Mark failed gave up on ([`GIVEN_UP`]),
+/// until a later grab of the same release has spoken for the download.
 pub async fn get_all_for_series(
     db: &SqlitePool,
     series_id: i64,
 ) -> Result<Vec<(i64, String, Option<i64>)>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT id, hash, download_client_id FROM grabbed_torrents \
-         WHERE series_id = ? AND state IN ('pending', 'imported', 'failed') \
-           AND client_removed_at IS NULL",
+        "SELECT id, hash, download_client_id FROM grabbed_torrents AS g \
+         WHERE series_id = ? AND client_removed_at IS NULL \
+           AND (state IN ('pending', 'imported', 'failed') \
+                OR (state = 'removed' AND failure_reason = ? \
+                    AND NOT EXISTS (SELECT 1 FROM grabbed_torrents AS later \
+                                     WHERE later.hash = g.hash AND later.id > g.id)))",
     )
     .bind(series_id)
+    .bind(GIVEN_UP)
     .fetch_all(db)
     .await?;
 
@@ -2419,6 +2551,20 @@ pub async fn list_unhandled_misgrabs(db: &SqlitePool) -> Result<Vec<GrabbedTorre
         "SELECT {GRAB_COLS} FROM grabbed_torrents \
          WHERE verification = 'misgrab' AND misgrab_action IS NULL \
          ORDER BY verified_at ASC"
+    )))
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(row_to_grab).collect())
+}
+
+/// Misgrabs flagged and held in their client (auto-remove off) that
+/// nobody has decided about.
+pub async fn list_held_misgrabs(db: &SqlitePool) -> Result<Vec<GrabbedTorrent>, sqlx::Error> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {GRAB_COLS} FROM grabbed_torrents \
+         WHERE state = 'pending' AND verification = 'misgrab' \
+           AND misgrab_action = 'flagged' AND hash != '' \
+         ORDER BY grabbed_at ASC"
     )))
     .fetch_all(db)
     .await?;

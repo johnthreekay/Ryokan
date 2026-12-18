@@ -172,12 +172,19 @@ impl ReleaseNames {
     }
 
     /// A history row that names this very file (by stem: a script may
-    /// have changed its container since).
+    /// have changed its container since). Every release of an episode
+    /// lands under the same name, so a row still `completed` goes before
+    /// one whose file has been replaced or removed since.
     fn names(&self, file: &media::EpisodeFile) -> Option<&episode_tags::FileRecord> {
         let stem = stem_of(&file.filename);
-        self.records(file.episode_number)
-            .iter()
-            .find(|r| !r.release_title.is_empty() && stem_of(&r.file_name) == stem)
+        let naming = || {
+            self.records(file.episode_number)
+                .iter()
+                .filter(|r| !r.release_title.is_empty() && stem_of(&r.file_name) == stem)
+        };
+        naming()
+            .find(|r| r.state == "completed")
+            .or_else(|| naming().next())
     }
 
     /// True when the file Ryokan imported for the episode is known to
@@ -208,7 +215,8 @@ impl ReleaseNames {
     /// 3. else, only for an episode with no history at all (rows from
     ///    before the history existed), the imported grab that lists the
     ///    episode, or the newest one that lists none (a batch recorded
-    ///    before grabs listed theirs: the series' files came from it).
+    ///    before grabs listed theirs: the series' files came from it;
+    ///    a special lists none either, and no episode came from one).
     ///
     /// Never the release of another episode's grab.
     pub(crate) fn release_of(&self, file: &media::EpisodeFile) -> Option<&str> {
@@ -226,7 +234,11 @@ impl ReleaseNames {
         self.imported_grabs
             .iter()
             .find(|(_, eps)| eps.contains(&episode))
-            .or_else(|| self.imported_grabs.iter().find(|(_, eps)| eps.is_empty()))
+            .or_else(|| {
+                self.imported_grabs
+                    .iter()
+                    .find(|(name, eps)| eps.is_empty() && !media::is_special_release(name))
+            })
             .map(|(name, _)| name.as_str())
     }
 }

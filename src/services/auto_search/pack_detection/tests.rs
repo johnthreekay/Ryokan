@@ -331,6 +331,83 @@ fn detect_siblings_fallback_catches_bare_number_pack_single_word_arc() {
     assert_eq!(s.episode_offset, 24);
 }
 
+/// Mob Psycho 100 II, whose releases number it on from the first
+/// season's twelve episodes, with the third season and an OVA.
+fn mob_psycho_2() -> AnimeDetail {
+    let mut parent = detail_with_titles("Mob Psycho 100 II", "Mob Psycho 100 II");
+    parent.id = 101338;
+    parent.episodes = Some(13);
+    parent.relations = vec![
+        related(
+            21507,
+            "Mob Psycho 100",
+            "Mob Psycho 100",
+            "PREQUEL",
+            Some(12),
+        ),
+        related(
+            140439,
+            "Mob Psycho 100 III",
+            "Mob Psycho 100 III",
+            "SEQUEL",
+            Some(12),
+        ),
+        related(
+            108726,
+            "Mob Psycho 100 II: The First Spirits and Such Company Trip",
+            "Mob Psycho 100 II: Dai Ikkai Rei toka Soudansho Ian Ryokou",
+            "SIDE_STORY",
+            Some(1),
+        ),
+    ];
+    parent
+}
+
+fn mob_psycho_files(numbers: impl Iterator<Item = i32>) -> Vec<String> {
+    numbers
+        .map(|n| format!("[Hall_of_C] Mob Psycho 100 - {n:02} [1080p].mkv"))
+        .collect()
+}
+
+/// A II + III pack numbered through: `13` to `25` are the second
+/// season's, `26` to `37` the third's. Counted from 1, the second ended
+/// at `13`, two dozen files were left over for a twelve-episode season,
+/// and no sibling was found: the third was filed under the second.
+#[test]
+fn a_pack_numbered_on_from_the_first_season_gives_the_next_its_own_files() {
+    let files = mob_psycho_files(13..=37);
+    let siblings = detect_siblings_numbered_from(&files, &mob_psycho_2(), 12);
+    assert_eq!(siblings.len(), 1);
+    assert_eq!(siblings[0].anilist_id, 140439);
+    assert_eq!(siblings[0].file_indices, (13..=24).collect::<Vec<_>>());
+    assert_eq!(siblings[0].episode_offset, 25);
+}
+
+/// The second season alone, numbered on: all of it is the second's. Its
+/// `14` to `25` used to fit the third season and went there.
+#[test]
+fn a_pack_of_one_season_numbered_on_is_not_the_next_seasons() {
+    let files = mob_psycho_files(13..=25);
+    assert_eq!(
+        detect_sibling_entries_in_pack(&files, &mob_psycho_2())[0].anilist_id,
+        140439,
+        "what a count from 1 makes of it"
+    );
+    assert!(detect_siblings_numbered_from(&files, &mob_psycho_2(), 12).is_empty());
+}
+
+/// The third season's first episode is missing from the pack. The rest
+/// keep their own numbers; counted from the lowest file present, each
+/// was filed one episode too low.
+#[test]
+fn a_sibling_without_its_first_file_keeps_its_numbers() {
+    let files = mob_psycho_files((13..=25).chain(27..=37));
+    let siblings = detect_siblings_numbered_from(&files, &mob_psycho_2(), 12);
+    assert_eq!(siblings.len(), 1);
+    assert_eq!(siblings[0].file_indices.len(), 11);
+    assert_eq!(siblings[0].episode_offset, 25);
+}
+
 #[test]
 fn detect_siblings_fallback_rejects_ambiguous_two_sequels() {
     // Parent with two SEQUEL relations that both fit the overflow

@@ -36,7 +36,7 @@ pub use aliases::{
     with_alternate_titles,
 };
 pub use pack_detection::{
-    TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack,
+    TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack, detect_siblings_numbered_from,
     expand_parent_with_transitive_relations, is_transitive_walk_source,
 };
 pub use provenance::{
@@ -549,6 +549,16 @@ async fn find_all_for_target_with_probes(
         .await;
     }
 
+    // One episode of a series was asked for, and a release that names the
+    // show and nothing of what it holds is usually the whole series. It
+    // was listed as a single, above the episode's own releases, and its
+    // Grab downloaded the pack and imported the one episode. It is a
+    // batch here as it is in the batch list: tagged, scored below a
+    // single, and grabbed through the file picker.
+    if matches!(target, SearchTarget::Episode(_)) {
+        mark_unnumbered_packs(&mut candidates, gate.anchors());
+    }
+
     // Interactive search is user-driven — we want to *show* the
     // CF-filtered candidates even when they'd be dropped by an
     // auto-search path, so the minimum_score floor is suppressed here
@@ -615,6 +625,12 @@ async fn find_all_for_target_with_probes(
     // #330 — Releases the group filter refuses stay listed, below the rest.
     group_filter::sink_refused(&mut scored, &series_ctx.group_filter);
     scored
+}
+
+fn mark_unnumbered_packs(candidates: &mut [SearchResult], anchors: &release_title::SeriesAnchors) {
+    for c in candidates.iter_mut().filter(|c| !c.is_batch) {
+        c.is_batch = release_title::parse(&c.title).is_unnumbered_pack_for(anchors);
+    }
 }
 
 /// `memo`: the series' [`SearchMemo`] when the caller searches several
@@ -4979,6 +4995,30 @@ mod episode_set_tests {
         // A bare offset still reads both ways (#30).
         let either = select_episode_set_hits(releases(), &wanted, 1, &anchors);
         assert_eq!(either[1].episodes, vec![6, 7]);
+    }
+
+    /// Titles that name the show and nothing of what they hold, from the
+    /// list for Death Note's episode 1: whole-season packs of up to
+    /// 59 GB that were listed as singles above the episode's own
+    /// release.
+    #[test]
+    fn a_release_naming_no_episode_is_a_batch_in_an_episodes_list() {
+        let mut found = vec![
+            hit(
+                "[Arid] Death Note [Dual-Audio][BDRip 1280x720 x264 FLAC]",
+                0,
+                false,
+            ),
+            hit("[224] Death Note [BDRip 1080p x265 FLAC]", 0, false),
+            hit("[Group] Death Note - 01 [1080p]", 0, false),
+            hit("[Group] Death Note 01 [1080p].mkv", 0, false),
+            hit("[Group] Death Note - NCOP1 [1080p]", 0, false),
+            hit("[Group] Death Note Movie [1080p]", 0, false),
+            hit("[Group] Death Note (01-37) [Batch]", 0, true),
+        ];
+        mark_unnumbered_packs(&mut found, &SeriesAnchors::new(&["Death Note"]));
+        let batch: Vec<bool> = found.iter().map(|r| r.is_batch).collect();
+        assert_eq!(batch, [true, true, false, false, false, false, true]);
     }
 
     #[test]

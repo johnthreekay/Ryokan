@@ -200,10 +200,23 @@ pub(crate) fn file_extra_tags(
                     .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
             }) || versioned_credit(word)
         });
-        if glued || crate::services::release_title::parse(&lower).extra {
+        // And two shapes of file name the parser, which reads release
+        // titles, has no show's name to go by or no number to split off:
+        // the label alone (`PV2.mkv`, `[Group] OP1 [1080p].mkv`), and a
+        // numbered label it knows only without the number (`Trailer2`,
+        // `PV2v2`). Not where the name carries an episode of its own.
+        let label = lone_label(stem).or_else(|| {
+            words
+                .iter()
+                .filter_map(|word| extra_label(word))
+                .find(|label| label.numbered && label.tag == "promo")
+                .filter(|_| crate::services::media::parse_file_path_for(name, anchors).is_none())
+        });
+        if glued || label.is_some() || crate::services::release_title::parse(&lower).extra {
             // Which kind: the parser flags the name, not the word. An
             // opening or ending word, bare or numbered (`ED01`), wins.
             let credits = glued
+                || label.is_some_and(|label| label.tag == "credits")
                 || words.iter().any(|word| {
                     CREDITS.contains(&word.trim_end_matches(|c: char| c.is_ascii_digit()))
                 });
@@ -220,6 +233,64 @@ pub(crate) fn file_extra_tags(
         }
     }
     tags
+}
+
+/// A word that labels a file as an extra, as [`file_extra_tags`] tags it.
+#[derive(Clone, Copy)]
+struct ExtraLabel {
+    tag: &'static str,
+    /// It carries its number (`pv2`), with a version or without (`pv2v2`).
+    numbered: bool,
+}
+
+fn extra_label(word: &str) -> Option<ExtraLabel> {
+    const LABELS: [(&str, &str); 12] = [
+        ("ncop", "credits"),
+        ("nced", "credits"),
+        ("op", "credits"),
+        ("ed", "credits"),
+        ("opening", "credits"),
+        ("ending", "credits"),
+        ("pv", "promo"),
+        ("cm", "promo"),
+        ("trailer", "promo"),
+        ("teaser", "promo"),
+        ("preview", "promo"),
+        ("menu", "promo"),
+    ];
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    LABELS.iter().find_map(|&(label, tag)| {
+        let rest = word.strip_prefix(label)?;
+        let numbered = digits(rest)
+            || rest
+                .split_once('v')
+                .is_some_and(|(number, version)| digits(number) && digits(version));
+        (rest.is_empty() || numbered).then_some(ExtraLabel { tag, numbered })
+    })
+}
+
+/// The label of a file called nothing but that, its tags in brackets
+/// aside. `stem` is lower case.
+fn lone_label(stem: &str) -> Option<ExtraLabel> {
+    let mut depth = 0_i32;
+    let bare: String = stem
+        .chars()
+        .map(|c| match c {
+            '[' | '(' => {
+                depth += 1;
+                ' '
+            }
+            ']' | ')' => {
+                depth -= 1;
+                ' '
+            }
+            c if depth > 0 || !c.is_alphanumeric() => ' ',
+            c => c,
+        })
+        .collect();
+    let mut words = bare.split_whitespace();
+    let only = words.next()?;
+    words.next().is_none().then(|| extra_label(only))?
 }
 
 /// `sample` as a word after the one that reads as the episode (a bare
@@ -361,7 +432,7 @@ async fn link_report(
         LibraryLinkOutcome::AmbiguousMatch { al_title, .. }
         | LibraryLinkOutcome::AutoAddDisabled { al_title, .. }
         | LibraryLinkOutcome::DetailFetchFailed { al_title, .. } => Some(al_title.clone()),
-        LibraryLinkOutcome::NoMatch { .. } => None,
+        LibraryLinkOutcome::SearchFailed { .. } | LibraryLinkOutcome::NoMatch { .. } => None,
     };
     (outcome.tag().to_string(), title)
 }
@@ -1132,6 +1203,39 @@ pub async fn grab_confirm(
     }))
 }
 
+/// Take the torrent a preview added out of its client, for a preview
+/// that ends without a grab. Only a torrent the preview itself added,
+/// and not one that is a recorded grab by now: a confirm that committed
+/// and then failed to drop the preview's row (or the sweep committing
+/// it at the same moment) leaves that row behind a grab that is real,
+/// and the cancel the picker sends on close deleted its download,
+/// leaving the episodes marked grabbed with nothing coming.
+///
+/// A grab recorded before the preview opened is not that. Its torrent
+/// had left the client, or the preview would have found it there, and
+/// one added again and left behind was nobody's: never resumed, never
+/// imported, never removed. It goes, and only its files stay, since what
+/// lies in the download folder can be what that earlier grab left there.
+pub(crate) async fn take_back_preview(
+    db: &sqlx::SqlitePool,
+    client: &dyn crate::services::download_client::DownloadClient,
+    row: &pending_grabs::PendingGrab,
+) -> Result<(), String> {
+    use crate::models::grabbed_torrents::HashGrabbed;
+    if !row.we_added_torrent || row.info_hash.is_empty() {
+        return Ok(());
+    }
+    let delete_files =
+        match crate::models::grabbed_torrents::grabbed_since(db, &row.info_hash, row.created_at)
+            .await
+        {
+            HashGrabbed::Since => return Ok(()),
+            HashGrabbed::Before => false,
+            HashGrabbed::Never => true,
+        };
+    client.delete(&row.info_hash, delete_files).await
+}
+
 #[utoipa::path(
     post,
     path = "/api/grab/cancel",
@@ -1200,17 +1304,9 @@ pub async fn grab_cancel(
     // The pending_grabs row is still dropped either way so the modal-
     // state doesn't linger.
     //
-    // Nor when the release is already a recorded grab: a confirm that
-    // committed and then failed to drop this row (or the sweep
-    // committing it at the same moment) leaves the preview's row behind
-    // a grab that is real, and the cancel the picker sends on close
-    // deleted that grab's download, leaving its episodes marked grabbed
-    // with nothing coming.
-    let recorded = crate::models::grabbed_torrents::is_known_hash(&state.db, &row.info_hash).await;
-    if row.we_added_torrent
-        && !recorded
-        && let Some(client) = client_opt
-        && let Err(e) = client.delete(&row.info_hash, true).await
+    // Nor when the download is a recorded grab (`take_back_preview`).
+    if let Some(client) = client_opt
+        && let Err(e) = take_back_preview(&state.db, &*client, &row).await
     {
         tracing::warn!(
             target: "ryokan::handlers::grab",
@@ -2344,6 +2440,8 @@ mod tests {
     #[derive(Default)]
     struct DeleteRecordingClient {
         deletes: std::sync::Mutex<Vec<String>>,
+        /// Whether each of `deletes` took the files too.
+        with_files: std::sync::Mutex<Vec<bool>>,
     }
 
     #[async_trait]
@@ -2374,8 +2472,9 @@ mod tests {
         async fn resume(&self, _hash: &str) -> Result<(), String> {
             Ok(())
         }
-        async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
+        async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
             self.deletes.lock().unwrap().push(hash.to_string());
+            self.with_files.lock().unwrap().push(delete_files);
             Ok(())
         }
         async fn set_file_wanted(
@@ -2484,6 +2583,68 @@ mod tests {
                 "got {res:?}"
             );
         }
+    }
+
+    /// A release imported before, whose torrent has left the client
+    /// since: the preview adds it again. Closing the picker found the
+    /// old grab and left the torrent there, paused, with nothing to
+    /// resume, import or remove it.
+    #[tokio::test]
+    async fn cancel_takes_back_a_release_that_was_imported_before() {
+        let db = in_memory_pool().await;
+        let client = std::sync::Arc::new(DeleteRecordingClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        let series = crate::test_support::seed_series(&db, 1, "Show").await;
+        let old = crate::models::grabbed_torrents::record_grab(
+            &db,
+            VALID_HASH,
+            "[G] Show - 01-12",
+            series,
+            &[1, 2],
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        crate::models::grabbed_torrents::mark_imported(&db, old)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-3 days')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let cancel = |preview_id: String| {
+            grab_cancel(
+                State(state.clone()),
+                Json(GrabCancelForm {
+                    preview_id,
+                    info_hash: None,
+                }),
+            )
+        };
+
+        // The torrent was in the client already: not the picker's.
+        let preview_id = open_preview(&state).await;
+        pending_grabs::finish_add(&db, &preview_id, false)
+            .await
+            .unwrap();
+        let _ = cancel(preview_id).await.expect("cancel");
+        assert!(client.deletes.lock().unwrap().is_empty());
+
+        let _ = cancel(open_preview(&state).await).await.expect("cancel");
+        assert_eq!(*client.deletes.lock().unwrap(), [VALID_HASH]);
+        assert_eq!(
+            *client.with_files.lock().unwrap(),
+            [false],
+            "what the earlier grab left in the download folder stays"
+        );
+        let state_of_old: String =
+            sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+                .bind(old)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(state_of_old, "imported", "the history is left alone");
     }
 
     /// A preview's row can outlive its own commit (the confirm recorded

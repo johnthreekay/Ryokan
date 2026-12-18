@@ -973,3 +973,46 @@ fn an_extra_in_a_packs_specials_folder_is_no_special() {
     assert_eq!(plan.specials, HashSet::from([3, 4]));
     assert_eq!(plan.slots.keys().copied().collect::<Vec<_>>(), vec![5]);
 }
+
+/// The number glued onto the label, the label alone with no show's name
+/// beside it, and a version after the number: still extras.
+#[test]
+fn an_extra_with_a_glued_number_is_no_special_either() {
+    let extras = [
+        "Specials/[Judas] Sousou no Frieren - PV2.mkv",
+        "Specials/PV2.mkv",
+        "Specials/[Judas] PV2 [1080p].mkv",
+        "Specials/PV.mkv",
+        "Specials/OP1.mkv",
+        "Specials/CM01v2 (1080p).mkv",
+        "Specials/Sousou no Frieren - PV2v2.mkv",
+        "Specials/Sousou no Frieren - Trailer2.mkv",
+        "Specials/Sousou no Frieren - TV-CM2.mkv",
+    ];
+    let files: Vec<_> = extras
+        .iter()
+        .enumerate()
+        .map(|(i, name)| tagged(i, name))
+        .collect();
+    let plan = plan_with(&files, count(28)).unwrap();
+    assert_eq!(
+        plan.specials.iter().map(|i| extras[*i]).collect::<Vec<_>>(),
+        Vec::<&str>::new()
+    );
+    assert!(plan.slots.is_empty(), "{:?}", plan.slots);
+
+    // A special is still one, whatever its title is.
+    let specials = [
+        "Specials/OVA.mkv",
+        "Specials/Sousou no Frieren - OVA2.mkv",
+        "Specials/Sousou no Frieren - S00E05 - PV2.mkv",
+        "Specials/Mini Anime 02.mkv",
+    ];
+    let files: Vec<_> = specials
+        .iter()
+        .enumerate()
+        .map(|(i, name)| tagged(i, name))
+        .collect();
+    let plan = plan_with(&files, count(28)).unwrap();
+    assert_eq!(plan.specials, HashSet::from([0, 1, 2, 3]));
+}

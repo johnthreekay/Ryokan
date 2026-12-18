@@ -23,7 +23,8 @@ use crate::services::{auto_search, logger, media};
 
 use super::pages::build_episodes;
 use super::reconcile::{
-    resolve_series_context, resolve_series_context_with, resolve_tracked_series,
+    resolve_error_status, resolve_series_context, resolve_series_context_with,
+    resolve_tracked_series,
 };
 use super::search::run_auto_search_targets;
 use super::{Episode, MarkEpisodeFailedForm};
@@ -306,7 +307,7 @@ pub async fn delete_episode_file(
 
     let (tracked_row, _, _detail) = match resolve_series_context(&state.db, request_id).await {
         Ok(v) => v,
-        Err(e) => return json_err(axum::http::StatusCode::BAD_GATEWAY, &e),
+        Err(e) => return json_err(resolve_error_status(&e), &e),
     };
 
     let tracked = match tracked_row {
@@ -1191,7 +1192,7 @@ pub async fn mark_episode_failed(
 ) -> Result<Json<auto_search::AutoSearchReport>, (axum::http::StatusCode, String)> {
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let series_id = tracked_row
         .ok_or((
@@ -1704,7 +1705,7 @@ pub async fn series_episodes_json(
     let (db_series, _, detail, _) =
         resolve_series_context_with(&state.db, request_id, false, force_mal_fallback)
             .await
-            .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+            .map_err(|e| (resolve_error_status(&e), e))?;
 
     let db_id = db_series.as_ref().map(|s| s.id);
     let folder_name = db_series

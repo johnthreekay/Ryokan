@@ -1235,6 +1235,8 @@ pub async fn grab_release(
                 )
                 .await;
             }
+            // The resolver has logged the failure with its reason.
+            crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. } => {}
             crate::services::library_link::LibraryLinkOutcome::NoMatch { parsed_title } => {
                 logger::info(
                     &state.db,
@@ -1304,7 +1306,11 @@ pub async fn grab_release(
             al_title,
             ..
         }) => Some(al_title.clone()),
-        Some(crate::services::library_link::LibraryLinkOutcome::NoMatch { .. }) | None => None,
+        Some(
+            crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. }
+            | crate::services::library_link::LibraryLinkOutcome::NoMatch { .. },
+        )
+        | None => None,
     };
     let detail = match &link_outcome {
         Some(crate::services::library_link::LibraryLinkOutcome::AmbiguousMatch {

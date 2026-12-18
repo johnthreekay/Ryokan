@@ -7,11 +7,18 @@
 //!   * an upgrade retires the episode's old file wherever it sits in
 //!     the series folder, and nothing that is not that episode's.
 
+use crate::services::download_client::{DownloadClient, DownloadItemState};
 use crate::services::post_processing;
+use std::sync::Arc;
 
 use super::POST_PROC_TEST_SERIALIZER;
-use super::import_guards::{OLD_BODY, landed, library_bodies, write_library_episode};
-use super::run_once::{ImportFixture, seed_import_fixture, state_and_reason, write_sources};
+use super::import_guards::{
+    OLD_BODY, ScriptedClient, cache_detail, landed, library_bodies, run_recording_deletes, seeding,
+    write_library_episode,
+};
+use super::run_once::{
+    ImportFixture, install_pool, seed_import_fixture, state_and_reason, write_sources,
+};
 
 async fn set_media_root(fx: &ImportFixture, root: &std::path::Path) {
     sqlx::query("UPDATE config SET media_root = ? WHERE id = 1")
@@ -72,6 +79,51 @@ async fn a_missing_media_root_is_never_created() {
             .join("Show Title - S01E01.mkv")
             .is_file()
     );
+}
+
+/// The library stayed unmounted for longer than the stall timer allows.
+/// What was waiting was failed and blocklisted, though nothing was
+/// wrong with the releases, and the folder coming back changed nothing.
+#[tokio::test]
+async fn a_missing_media_root_never_fails_what_waits_for_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[G] Show Title - 01.mkv"];
+    let fx = seed_import_fixture("rootgone", "[G] Show Title - 01", &[1], false, &files).await;
+    write_sources(&fx, &files);
+    let root = fx.media_root.path().join("nas").join("anime");
+    set_media_root(&fx, &root).await;
+    let complete_for_days = || async {
+        sqlx::query(
+            "UPDATE grabbed_torrents SET completed_seen_at = datetime('now', '-72 hours') \
+             WHERE id = ?",
+        )
+        .bind(fx.grab_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    };
+
+    complete_for_days().await;
+    post_processing::run_once(&fx.state).await;
+    let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
+    assert_eq!((state.as_str(), reason.as_str()), ("pending", ""));
+
+    // The download folder is on the same server, and is gone with it.
+    complete_for_days().await;
+    let moved = fx.source_dir.with_extension("away");
+    std::fs::rename(&fx.source_dir, &moved).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+
+    // The library is back a moment before the downloads are: the wait
+    // for those is counted from now.
+    std::fs::create_dir_all(&root).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+
+    std::fs::rename(&moved, &fx.source_dir).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
 }
 
 // ── What an upgrade replaces ─────────────────────────────────────────
@@ -193,6 +245,92 @@ async fn a_pack_handed_to_a_sibling_imports_only_the_siblings_files() {
 }
 
 // ── A verdict given without a file list ──────────────────────────────
+
+/// A pack of a second and a third season, numbered through from the
+/// first (`13` on, after twelve episodes), grabbed for the second with
+/// the third in the library. All of it was filed under the second, the
+/// third's files as its episodes past the end.
+#[tokio::test]
+async fn a_pack_of_two_seasons_numbered_through_lands_in_both() {
+    use crate::models::{metadata_cache, series};
+    use crate::services::anilist::RelatedEntry;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let names: Vec<String> = (13..=24)
+        .map(|n| format!("[G] Show Title - {n} [1080p].mkv"))
+        .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let fx = seed_import_fixture(
+        "twoseasons",
+        "[G] Show Title II + III [1080p]",
+        &[],
+        true,
+        &files,
+    )
+    .await;
+    write_sources(&fx, &files);
+    sqlx::query(
+        "UPDATE series SET format = 'TV', episodes = 6, cumulative_prior_episodes = 12 \
+         WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    let third = crate::test_support::seed_series(&fx.db, 3, "Show Title III").await;
+    cache_detail(&fx, 6).await;
+    let mut detail = metadata_cache::get_by_series_id(&fx.db, fx.series_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .detail;
+    detail.relations = vec![RelatedEntry {
+        id: 3,
+        id_mal: None,
+        title_romaji: "Show Title III".to_string(),
+        title_english: "Show Title III".to_string(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: Some(6),
+        relation_type: "SEQUEL".to_string(),
+        season_year: Some(2022),
+        media_type: "ANIME".to_string(),
+    }];
+    metadata_cache::upsert(&fx.db, fx.series_id, 1, None, &detail)
+        .await
+        .unwrap();
+    // Auto-expand asks for the neighbors' details on the way; nothing
+    // here reaches the network.
+    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+
+    post_processing::run_once(&fx.state).await;
+
+    unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let of = |title: &str| -> Vec<String> {
+        (1..=6)
+            .map(|n| format!("{title} - S01E{n:02}.mkv"))
+            .collect()
+    };
+    assert_eq!(landed(&fx), of("Show Title"));
+    let folder = series::get_by_id(&fx.db, third)
+        .await
+        .unwrap()
+        .unwrap()
+        .folder_name;
+    let mut in_third: Vec<String> =
+        std::fs::read_dir(fx.media_root.path().join(folder).join("Season 01"))
+            .expect("the third season's folder")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".mkv"))
+            .collect();
+    in_third.sort();
+    assert_eq!(in_third, of("Show Title III"));
+}
 
 async fn stamp_unverifiable(fx: &ImportFixture, reason: &str, file_count: usize) {
     let detail = serde_json::json!({"reason": reason, "files": [], "file_count": file_count});
@@ -341,6 +479,415 @@ async fn a_tag_still_counts_within_its_season_for_a_series_that_may_be_a_sequel(
 
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
     assert_eq!(landed(&fx), vec!["Show Title - S01E01.mkv".to_string()]);
+}
+
+/// Made in Abyss: Retsujitsu no Ougonkyou is the show's second season,
+/// and the one entry before it on AniList is a film. Nothing in its
+/// names says season 2, and its offset is 0, since that counts TV
+/// seasons. It was taken for a first season, and its own release was
+/// skipped until the grab stalled and the release was blocklisted.
+#[tokio::test]
+async fn a_season_that_follows_a_film_keeps_its_own_season_tag() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["Made in Abyss S02E01 1080p WEB-DL.mkv"];
+    let grabbed = |hash: &'static str| async move {
+        let title = "Made in Abyss S02E01 1080p WEB-DL";
+        let fx = seed_import_fixture(hash, title, &[1], false, &files).await;
+        sqlx::query(
+            "UPDATE series SET title_romaji = 'Made in Abyss: Retsujitsu no Ougonkyou', \
+                 title_english = 'Made in Abyss: The Golden City of the Scorching Sun', \
+                 format = 'TV', episodes = 12 WHERE id = ?",
+        )
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        mark_first_season(&fx).await;
+        write_sources(&fx, &files);
+        fx
+    };
+
+    let fx = grabbed("afterafilm").await;
+    sqlx::query(
+        "INSERT INTO provider_relations_cache \
+             (provider_id, related_provider_id, episodes, format, relation_type, media_type) \
+         VALUES (1, 2, 1, 'MOVIE', 'PREQUEL', 'ANIME')",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(landed(&fx).len(), 1);
+
+    // With no relations to say so, its place on TVDB does.
+    let fx = grabbed("ontvdb").await;
+    crate::models::series::set_tvdb_ids_if_unset(&fx.db, fx.series_id, 326109, 2)
+        .await
+        .unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+
+    // With neither it is a first season, and the file is left, which the
+    // log says once and not on every tick.
+    let fx = grabbed("nothingbefore").await;
+    post_processing::run_once(&fx.state).await;
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+    let said: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM logs WHERE message LIKE 'Skipping %later season%'",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(said, 1);
+}
+
+/// What a pack holds of another season is left in the download folder,
+/// and the download is all there is of it. The import counted as whole,
+/// and the torrent was deleted with those files in it: at once in move
+/// mode, otherwise once it had seeded.
+#[tokio::test]
+async fn a_pack_with_another_seasons_files_keeps_its_download() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "[J] Show Title - S01E01.mkv",
+        "[J] Show Title - S01E02.mkv",
+        "[J] Show Title - S02E01.mkv",
+        "[J] Show Title - S02E02.mkv",
+    ];
+    let title = "[J] Show Title (Season 1 + 2)";
+    let fx = seed_import_fixture("twoinone", title, &[1, 2], true, &files).await;
+    mark_first_season(&fx).await;
+    sqlx::query("UPDATE config SET post_processing_mode = 'move' WHERE id = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_sources(&fx, &files);
+
+    let deleted = run_recording_deletes(&fx, "twoinone", &files).await;
+
+    assert_eq!(landed(&fx).len(), 2, "its own season landed");
+    assert_eq!(deleted, Vec::<String>::new());
+    assert!(fx.source_dir.join(files[2]).exists());
+    assert!(fx.source_dir.join(files[3]).exists());
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    // Nothing failed, and the log does not say so.
+    let levels: Vec<(String, String)> = sqlx::query_as(
+        "SELECT level, message FROM logs WHERE message LIKE 'Imported ''[J]%' \
+             OR message LIKE 'Partial import%'",
+    )
+    .fetch_all(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(levels.len(), 1, "{levels:?}");
+    assert_eq!(levels[0].0, "info");
+    assert!(
+        levels[0]
+            .1
+            .contains("without 2 file(s) that are no episodes"),
+        "{levels:?}"
+    );
+}
+
+/// The same through the finished-seed sweep: a run of files numbered
+/// past the series' last episode.
+#[tokio::test]
+async fn a_pack_holding_the_next_seasons_run_outlives_its_seeding() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let names: Vec<String> = (1..=8)
+        .map(|n| format!("[J] Show Title - {n:02}.mkv"))
+        .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let title = "[J] Show Title 1-8";
+    let fx = seed_import_fixture("nextrun", title, &[1, 2, 3, 4], true, &files).await;
+    sqlx::query("UPDATE series SET episodes = 4 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_sources(&fx, &files);
+    let mut item = seeding("nextrun", &fx.source_dir);
+    item.seeding_done = true;
+    let client = Arc::new(ScriptedClient::new(vec![item]).with_files("nextrun", &files));
+    install_pool(
+        &fx.state,
+        vec![(1, client.clone() as Arc<dyn DownloadClient>, true)],
+    )
+    .await;
+
+    post_processing::run_once(&fx.state).await;
+    let _ = post_processing::sweep_finished_seeds_now(&fx.state).await;
+
+    assert_eq!(landed(&fx).len(), 4);
+    assert_eq!(client.deleted(), Vec::<String>::new());
+}
+
+// ── Which release the file came from ─────────────────────────────────
+
+/// `[G] Show - 01` and its `01v2` downloading side by side, which RSS
+/// allows on purpose. The first to finish was the `v1`, and the import
+/// completed the episode's newest grab, the `v2`'s: nothing said which
+/// release the file was, and the `v2`, whose group it then could not
+/// tell from the file's, was refused as no upgrade and blocklisted.
+#[tokio::test]
+async fn a_v2_replaces_the_v1_that_finished_first() {
+    use crate::models::{episode_tags, grabbed_torrents};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let v1 = "[G] Show Title - 01 (1080p WEB-DL)";
+    let v2 = "[G] Show Title - 01v2 (1080p WEB-DL)";
+    let (file_1, file_2) = (format!("{v1}.mkv"), format!("{v2}.mkv"));
+    let fx = seed_import_fixture("firstcut", v1, &[1], false, &[&file_1]).await;
+    sqlx::query(
+        "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080' WHERE id = 1",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    fx.seed_grab_tags(v1, &[1]).await;
+    sqlx::query("UPDATE episode_grab_history SET grabbed_at = datetime('now', '-1 hour')")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let second = grabbed_torrents::record_grab(&fx.db, "revised", v2, fx.series_id, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    grabbed_torrents::set_download_client(&fx.db, second, Some(1))
+        .await
+        .unwrap();
+    for id in [fx.grab_id, second] {
+        grabbed_torrents::mark_automatic(&fx.db, id).await.unwrap();
+    }
+    fx.seed_grab_tags(v2, &[1]).await;
+    let run = |v2_done: bool| {
+        let mut other = seeding("revised", &fx.source_dir);
+        if !v2_done {
+            other.state_kind = DownloadItemState::Downloading;
+        }
+        let client = ScriptedClient::new(vec![seeding("firstcut", &fx.source_dir), other])
+            .with_files("firstcut", &[&file_1])
+            .with_files("revised", &[&file_2]);
+        let state = &fx.state;
+        async move {
+            install_pool(state, vec![(1, Arc::new(client), true)]).await;
+            post_processing::run_once(state).await;
+        }
+    };
+    let history = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT release_title, state FROM episode_grab_history ORDER BY id",
+        )
+        .fetch_all(&fx.db)
+        .await
+        .unwrap()
+    };
+    let row = |title: &str, state: &str| (title.to_string(), state.to_string());
+    std::fs::create_dir_all(&fx.source_dir).unwrap();
+    std::fs::write(fx.source_dir.join(&file_1), b"v1 content").unwrap();
+
+    run(false).await;
+
+    assert_eq!(library_bodies(&fx), vec!["v1 content"]);
+    assert_eq!(
+        history().await,
+        vec![row(v1, "completed"), row(v2, "grabbed")]
+    );
+    // The episode's one tag row is still the download's, and keeps the
+    // landed file's for when that ends.
+    let tag = episode_tags::get_for_series(&fx.db, fx.series_id)
+        .await
+        .unwrap()
+        .remove(&1)
+        .unwrap();
+    assert_eq!(
+        (tag.state.as_str(), tag.release_title.as_str()),
+        ("grabbed", v2)
+    );
+
+    std::fs::write(fx.source_dir.join(&file_2), b"v2 content!").unwrap();
+    run(true).await;
+
+    assert_eq!(library_bodies(&fx), vec!["v2 content!"]);
+    assert_eq!(state_and_reason(&fx.db, second).await.0, "imported");
+    assert_eq!(
+        history().await,
+        vec![row(v1, "replaced"), row(v2, "completed")]
+    );
+    let tag = episode_tags::get_for_series(&fx.db, fx.series_id)
+        .await
+        .unwrap()
+        .remove(&1)
+        .unwrap();
+    assert_eq!(
+        (tag.state.as_str(), tag.release_title.as_str()),
+        ("completed", v2)
+    );
+}
+
+/// The same two with the `v2` given up after the `v1` landed: the tag
+/// row goes back to the file that did land.
+#[tokio::test]
+async fn a_failed_grab_gives_the_tag_back_to_a_file_that_landed_meanwhile() {
+    use crate::models::{episode_tags, grabbed_torrents};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, other) = (
+        "[G] Show Title - 01 (720p WEB-DL)",
+        "[H] Show Title - 01 (BD 1080p)",
+    );
+    let file = format!("{first}.mkv");
+    let fx = seed_import_fixture("landsfirst", first, &[1], false, &[&file]).await;
+    write_sources(&fx, &[&file]);
+    fx.seed_grab_tags(first, &[1]).await;
+    grabbed_torrents::record_grab(&fx.db, "stillcoming", other, fx.series_id, &[1], false)
+        .await
+        .unwrap();
+    fx.seed_grab_tags(other, &[1]).await;
+
+    run_recording_deletes(&fx, "landsfirst", &[&file]).await;
+    episode_tags::mark_grab_failed_for_release(&fx.db, fx.series_id, other)
+        .await
+        .unwrap();
+
+    let tag = episode_tags::get_for_series(&fx.db, fx.series_id)
+        .await
+        .unwrap()
+        .remove(&1)
+        .unwrap();
+    assert_eq!(
+        (
+            tag.state.as_str(),
+            tag.release_title.as_str(),
+            tag.quality_tag.as_str()
+        ),
+        ("completed", first, "WEB-720p")
+    );
+}
+
+/// A pack picked in the file picker writes no row for an episode with a
+/// file on disk, so nothing named the release the new file came from.
+/// The one row naming the file was the replaced one's, and Reclassify
+/// and Undo tagged a Blu-ray file as the web release it had replaced.
+#[tokio::test]
+async fn a_picked_packs_file_is_the_packs_and_not_the_one_it_replaced() {
+    use crate::models::episode_tags;
+    use crate::services::media;
+    use crate::services::source::classify_release_sync;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "[New] Show Title - 01 (BD 1080p).mkv",
+        "[New] Show Title - 02 (BD 1080p).mkv",
+    ];
+    let title = "[New] Show Title (01-02) (BD 1080p)";
+    let old_title = "[Old] Show Title - 01 (720p WEB-DL)";
+    let fx = seed_import_fixture("pickedpack", title, &[1, 2], true, &files).await;
+    write_sources(&fx, &files);
+    write_library_episode(&fx, 1);
+    let web = classify_release_sync(old_title, None);
+    episode_tags::record_grab(&fx.db, fx.series_id, 1, &web, old_title, "Old", 13, false)
+        .await
+        .unwrap();
+    episode_tags::mark_completed(&fx.db, fx.series_id, &[1])
+        .await
+        .unwrap();
+    let on_disk = "Show Title - S01E01.mkv";
+    episode_tags::mark_grab_history_completed(&fx.db, fx.series_id, 1, on_disk, 13)
+        .await
+        .unwrap();
+    // The picker's commit: a row for the episode with no file only.
+    fx.seed_grab_tags(title, &[2]).await;
+
+    run_recording_deletes(&fx, "pickedpack", &files).await;
+
+    let tag = || async {
+        let tag = episode_tags::get_for_series(&fx.db, fx.series_id)
+            .await
+            .unwrap()
+            .remove(&1)
+            .unwrap();
+        (tag.state, tag.release_title, tag.quality_tag)
+    };
+    let the_packs = (
+        "completed".to_string(),
+        title.to_string(),
+        "BD-1080p".to_string(),
+    );
+    assert_eq!(tag().await, the_packs);
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT release_title, state, file_name FROM episode_grab_history \
+         WHERE episode_number = 1 ORDER BY id",
+    )
+    .fetch_all(&fx.db)
+    .await
+    .unwrap();
+    let row =
+        |title: &str, state: &str| (title.to_string(), state.to_string(), on_disk.to_string());
+    assert_eq!(
+        rows,
+        vec![row(old_title, "replaced"), row(title, "completed")]
+    );
+    let root = fx.media_root.path().to_string_lossy().to_string();
+    let disk = media::scan_series_folder(&root, "Show Title").await;
+    let names = post_processing::ReleaseNames::load(&fx.db, fx.series_id).await;
+    let episode_1 = disk.iter().find(|f| f.holds(1)).unwrap();
+    assert_eq!(names.release_of(episode_1), Some(title));
+
+    // Undo and Reclassify build the row again from the file.
+    episode_tags::clear_episode_tag(&fx.db, fx.series_id, 1)
+        .await
+        .unwrap();
+    crate::handlers::library::crud::reclassify_on_disk_episode(&fx.state, fx.series_id, 1)
+        .await
+        .unwrap();
+    assert_eq!(tag().await, the_packs);
+}
+
+/// Two releases of one episode that landed under the same file name,
+/// the one grabbed first landing last. The file is the one whose row is
+/// `completed`, not the newer grab's that it replaced.
+#[tokio::test]
+async fn a_file_is_named_after_the_release_that_is_on_disk_now() {
+    use crate::models::episode_tags;
+    use crate::services::media;
+    use crate::services::source::ClassificationResult;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_import_fixture("landedlast", "x", &[1], false, &[]).await;
+    write_library_episode(&fx, 1);
+    for (title, state, hours_ago) in [
+        ("[A] Show - 01", "completed", 2),
+        ("[B] Show - 01", "replaced", 1),
+    ] {
+        let id = episode_tags::record_grab(
+            &fx.db,
+            fx.series_id,
+            1,
+            &ClassificationResult::unknown(),
+            title,
+            "",
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE episode_grab_history SET state = ?, file_name = 'Show Title - S01E01.mkv', \
+                 grabbed_at = datetime('now', ? || ' hours') WHERE id = ?",
+        )
+        .bind(state)
+        .bind(format!("-{hours_ago}"))
+        .bind(id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    }
+    let root = fx.media_root.path().to_string_lossy().to_string();
+    let disk = media::scan_series_folder(&root, "Show Title").await;
+    let names = post_processing::ReleaseNames::load(&fx.db, fx.series_id).await;
+    assert_eq!(names.release_of(&disk[0]), Some("[A] Show - 01"));
 }
 
 // ── Samples ──────────────────────────────────────────────────────────
@@ -546,4 +1093,43 @@ async fn a_special_grabbed_from_an_episodes_row_gives_the_episode_its_tag_back()
             (ova.to_string(), "removed".to_string()),
         ]
     );
+    // Nor is the special's grab the episode's any more. Found by its
+    // list, it was what a later upgrade of episode 3 replaced, and its
+    // torrent was taken out of the client.
+    let of_episode_3 =
+        crate::models::grabbed_torrents::find_imported_for_episode(&fx.db, fx.series_id, 3)
+            .await
+            .unwrap();
+    assert!(of_episode_3.is_empty(), "{of_episode_3:?}");
+}
+
+/// A special's grab lists no episode. A file with no history is
+/// classified under the newest grab that lists none, which is meant for
+/// old batches: the special is not the release it came from.
+#[tokio::test]
+async fn a_file_with_no_history_is_not_taken_for_a_specials() {
+    use crate::models::grabbed_torrents;
+    use crate::services::media;
+    use post_processing::ReleaseNames;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let ova = "[SubsPlease] Show Title - OVA (1080p) [BH10K001].mkv";
+    let fx = seed_import_fixture("ovanolist", ova, &[], false, &[]).await;
+    grabbed_torrents::mark_imported(&fx.db, fx.grab_id)
+        .await
+        .unwrap();
+    write_library_episode(&fx, 4);
+    let root = fx.media_root.path().to_string_lossy().to_string();
+    let files = media::scan_series_folder(&root, "Show Title").await;
+    let names = ReleaseNames::load(&fx.db, fx.series_id).await;
+    assert_eq!(names.release_of(&files[0]), None);
+
+    let batch = "[Old] Show Title (BD 1080p)";
+    let id = grabbed_torrents::record_grab(&fx.db, "oldbatch", batch, fx.series_id, &[], true)
+        .await
+        .unwrap()
+        .unwrap();
+    grabbed_torrents::mark_imported(&fx.db, id).await.unwrap();
+    let names = ReleaseNames::load(&fx.db, fx.series_id).await;
+    assert_eq!(names.release_of(&files[0]), Some(batch));
 }

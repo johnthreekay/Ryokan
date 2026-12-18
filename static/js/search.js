@@ -264,6 +264,13 @@ function grabLinkToast(link_status, series_title, detail, bare) {
             body: detail || 'AniList match found but detail fetch failed; will retry on next sync.',
             category: 'grab',
         });
+    } else if (link_status === 'search_failed') {
+        window.ryokanToast({
+            kind: 'warn',
+            title: 'Grabbed (no library link)',
+            body: detail || 'AniList and MyAnimeList could not be searched, so this download will not be imported. Cancel it and grab it again later.',
+            category: 'grab',
+        });
     } else if (link_status === 'no_match') {
         window.ryokanToast({
             kind: 'warn',

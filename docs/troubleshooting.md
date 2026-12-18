@@ -38,6 +38,8 @@ The download finished but the file hasn't been placed in your library yet.
 
 After 24 hours, Ryokan marks the download failed and blocklists the release. You can change that limit with **Give up on stuck imports after (hours)** under Settings → General. To try again, fix the cause, remove the release from **Activity → Blocklist**, and search again. The download itself stays in the client, so delete it there if you no longer want it.
 
+If it's the media root that is missing, like a network share that isn't mounted, Ryokan waits as long as it takes and imports once the folder is back.
+
 ### Finished downloads stay in the client
 
 Ryokan removes a download once it has been imported and has finished seeding. If one is still there:

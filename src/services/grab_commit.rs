@@ -322,6 +322,7 @@ pub async fn link_series(
         LibraryLinkOutcome::AmbiguousMatch { .. }
         | LibraryLinkOutcome::AutoAddDisabled { .. }
         | LibraryLinkOutcome::DetailFetchFailed { .. }
+        | LibraryLinkOutcome::SearchFailed { .. }
         | LibraryLinkOutcome::NoMatch { .. } => None,
     };
     (series_id, Some(outcome))

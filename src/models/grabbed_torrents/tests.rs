@@ -1745,3 +1745,39 @@ async fn a_series_removal_asks_only_for_downloads_that_can_still_be_there() {
     hashes.sort();
     assert_eq!(hashes, vec!["blocked", "landed", "live"]);
 }
+
+/// A pack RSS is already downloading, picked by hand from another
+/// episode's list. The release is the person's choice now, and lands
+/// over a file whatever its quality; the row stayed an automatic grab,
+/// which the import lets replace a file only as an upgrade.
+#[tokio::test]
+async fn a_grab_joined_by_hand_is_no_longer_automatic() {
+    let db = crate::test_support::in_memory_pool().await;
+    let series = crate::test_support::seed_series(&db, 1, "Show").await;
+    let id = record_grab(&db, "joined", "[N] Show - 01-02 (480p)", series, &[2], true)
+        .await
+        .unwrap()
+        .unwrap();
+    mark_automatic(&db, id).await.unwrap();
+
+    let joined = join_pending_grab(&db, "joined", series, &[1], true).await;
+
+    assert_eq!(joined, Some(id));
+    assert!(!is_automatic(&db, id).await);
+    // A row that names no episode claims every file already, and is
+    // joined all the same.
+    let bare = record_grab(&db, "bare", "[N] Show", series, &[], true)
+        .await
+        .unwrap()
+        .unwrap();
+    mark_automatic(&db, bare).await.unwrap();
+    assert_eq!(
+        join_pending_grab(&db, "bare", series, &[1], true).await,
+        Some(bare)
+    );
+    assert!(!is_automatic(&db, bare).await);
+    // One Ryokan joins by itself stays its own.
+    mark_automatic(&db, bare).await.unwrap();
+    join_pending_grab(&db, "bare", series, &[2], false).await;
+    assert!(is_automatic(&db, bare).await);
+}

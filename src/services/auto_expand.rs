@@ -26,6 +26,7 @@ use sqlx::SqlitePool;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents, series};
 use crate::services::anilist::AnimeDetail;
+use crate::services::numbering::{Numbering, Reading};
 use crate::services::release_title::SeriesAnchors;
 use crate::services::source::ClassificationResult;
 use crate::services::{anilist, auto_search, logger, media, metadata_sync};
@@ -106,6 +107,35 @@ pub async fn expand_from_files_at_import(
         When::Importing,
     )
     .await
+}
+
+/// How many earlier episodes a pack's files count the parent's own on
+/// from: the parent's offset when every number in them is past it, with
+/// no season tag to count within (`Mob Psycho 100 - 13` to `- 37` for
+/// the second season, after twelve episodes), else 0. A split part
+/// (#303) is numbered on whatever else the pack holds.
+fn counts_on_from(filenames: &[String], numbering: Numbering, anchors: &SeriesAnchors) -> i32 {
+    if numbering.offset <= 0 || numbering.reading == Reading::Relative {
+        return 0;
+    }
+    let mut numbered = false;
+    for name in filenames
+        .iter()
+        .filter(|name| auto_search::is_media_filename(name))
+    {
+        let Some(span) = media::parse_file_path_for(name, anchors) else {
+            continue;
+        };
+        if span.special && !anchors.specials_are_episodes() {
+            continue;
+        }
+        let an_own_number = numbering.reading == Reading::Either && span.first <= numbering.offset;
+        if span.season.is_some() || an_own_number {
+            return 0;
+        }
+        numbered = true;
+    }
+    if numbered { numbering.offset } else { 0 }
 }
 
 /// Which of the two call sites is asking.
@@ -283,7 +313,26 @@ async fn expand(
     }
     let expanded_parent =
         auto_search::expand_parent_with_transitive_relations(parent_detail, &neighbor_details);
-    let siblings = auto_search::detect_sibling_entries_in_pack(filenames, &expanded_parent);
+    // A number the parent's own name holds is never a file's episode,
+    // and an absolute-numbered file lands in its relative slot, the
+    // numbering `parent_episode_numbers` and the import both use. The
+    // names are the import's own (`series_anchors`: the row's title and
+    // alternate titles too), so both read a file alike.
+    let parent_row = series::get_by_id(db, parent_series_id).await.ok().flatten();
+    let parent_numbering = parent_row
+        .as_ref()
+        .map(series::Series::numbering)
+        .unwrap_or_default();
+    let parent_anchors = match &parent_row {
+        Some(row) => crate::services::grab_commit::series_anchors(row),
+        None => SeriesAnchors::new(&auto_search::collect_aliases(parent_detail))
+            .with_specials_as_episodes(!media::is_tv_format(&parent_detail.format)),
+    };
+    let siblings = auto_search::detect_siblings_numbered_from(
+        filenames,
+        &expanded_parent,
+        counts_on_from(filenames, parent_numbering, &parent_anchors),
+    );
 
     // No early bail when `siblings.is_empty()` — the parent-file walk
     // below still needs to run so the grab row's `episode_numbers` +
@@ -510,21 +559,6 @@ async fn expand(
         parent_episode_numbers.iter().copied().collect();
     let mut all_parent_eps: std::collections::BTreeSet<i32> =
         parent_eps_covered.iter().copied().collect();
-    // A number the parent's own name holds is never a file's episode,
-    // and an absolute-numbered file lands in its relative slot, the
-    // numbering `parent_episode_numbers` and the import both use. The
-    // names are the import's own (`series_anchors`: the row's title and
-    // alternate titles too), so both read a file alike.
-    let parent_row = series::get_by_id(db, parent_series_id).await.ok().flatten();
-    let parent_numbering = parent_row
-        .as_ref()
-        .map(series::Series::numbering)
-        .unwrap_or_default();
-    let parent_anchors = match &parent_row {
-        Some(row) => crate::services::grab_commit::series_anchors(row),
-        None => SeriesAnchors::new(&auto_search::collect_aliases(parent_detail))
-            .with_specials_as_episodes(!media::is_tv_format(&parent_detail.format)),
-    };
     for &file_idx in &parent_file_indices {
         let Some(name) = filenames.get(file_idx) else {
             continue;
@@ -617,6 +651,10 @@ async fn expand(
         )
         .await;
 
+        let parent_files: Vec<String> = parent_file_indices
+            .iter()
+            .map(|&i| filenames[i].clone())
+            .collect();
         routes.push(grabbed_torrents::GrabSeriesRoute {
             grab_id,
             series_id: parent_series_id,
@@ -624,13 +662,14 @@ async fn expand(
             episode_numbers: parent_episode_numbers.to_vec(),
             matched_subtitle: String::new(),
             // Parent-route files use their own arc-local numbering, no
-            // offset; a split part's are numbered on from the earlier
-            // parts (#303). The import reads a split part's own route
-            // with its numbering, not this offset, so a tag counts the
-            // way the coverage above was read (`route_offset_for`).
+            // offset, unless they are numbered on from the earlier
+            // seasons; a split part's always are (#303). The import
+            // reads a split part's own route with its numbering, not
+            // this offset, so a tag counts the way the coverage above
+            // was read (`route_offset_for`).
             episode_offset: match parent_numbering.reading {
-                crate::services::numbering::Reading::Absolute => parent_numbering.offset,
-                _ => 0,
+                Reading::Absolute => parent_numbering.offset,
+                _ => counts_on_from(&parent_files, parent_numbering, &parent_anchors),
             },
         });
     }
@@ -845,6 +884,97 @@ mod tests {
             .expect("parent route present");
         assert_eq!(parent_route.file_indices, (0..=23).collect::<Vec<_>>());
         assert_eq!(parent_route.episode_offset, 0);
+    }
+
+    #[test]
+    fn a_pack_counts_on_only_when_every_number_is_past_the_earlier_episodes() {
+        let anchors = SeriesAnchors::new(&["Mob Psycho 100 II"]);
+        let files = |numbers: &[&str]| -> Vec<String> {
+            numbers
+                .iter()
+                .map(|n| format!("[G] Mob Psycho 100 - {n}.mkv"))
+                .collect()
+        };
+        let either = Numbering::either(12);
+        let on = |names: &[String], numbering| counts_on_from(names, numbering, &anchors);
+        assert_eq!(on(&files(&["13", "14", "37"]), either), 12);
+        assert_eq!(on(&files(&["13", "NCOP1", "OVA 01"]), either), 12);
+        assert_eq!(on(&files(&["01", "13"]), either), 0, "its own numbers");
+        assert_eq!(on(&files(&["S02E13", "14"]), either), 0, "a tag counts");
+        assert_eq!(on(&files(&["NCOP1"]), either), 0, "nothing says so");
+        assert_eq!(on(&files(&["13"]), Numbering::relative()), 0);
+        // A split part is numbered on whatever else the pack holds.
+        let split = Numbering {
+            reading: Reading::Absolute,
+            ..either
+        };
+        assert_eq!(on(&files(&["01", "13"]), split), 12);
+    }
+
+    /// The whole way for a II + III pack numbered through: the routes
+    /// put `13` to `25` on the second season as its 1 to 13, and `26` to
+    /// `37` on the third, which is in the library, as its 1 to 12.
+    #[tokio::test]
+    async fn a_numbered_through_pack_is_split_between_its_two_seasons() {
+        // The neighbors' details are asked for on the way; nothing here
+        // reaches the network.
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+        let db = crate::test_support::in_memory_pool().await;
+        let second = crate::test_support::seed_series(&db, 101338, "Mob Psycho 100 II").await;
+        let third = crate::test_support::seed_series(&db, 140439, "Mob Psycho 100 III").await;
+        sqlx::query(
+            "UPDATE series SET format = 'TV', episodes = 13, cumulative_prior_episodes = 12 \
+             WHERE id = ?",
+        )
+        .bind(second)
+        .execute(&db)
+        .await
+        .unwrap();
+        let mut detail = empty_anime_detail(101338, "Mob Psycho 100 II", Some(13));
+        let mut sequel = related_entry(140439, "Mob Psycho 100 III", Some(12));
+        sequel.relation_type = "SEQUEL".to_string();
+        detail.relations.push(sequel);
+        let title = "[Hall_of_C] Mob Psycho 100 II + III [1080p]";
+        let grab_id = grabbed_torrents::record_grab(&db, "mobpack", title, second, &[], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let files: Vec<String> = (13..=37)
+            .map(|n| format!("[Hall_of_C] Mob Psycho 100 - {n} [1080p].mkv"))
+            .collect();
+
+        let added = expand_from_files_at_import(
+            &db,
+            &files,
+            &detail,
+            second,
+            &[],
+            grab_id,
+            title,
+            &AutoExpandGrabContext {
+                classification: ClassificationResult::unknown(),
+                release_group: String::new(),
+                size_bytes: 0,
+            },
+        )
+        .await;
+        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
+
+        assert_eq!(added, 0, "the third season was there already");
+        let routes = grabbed_torrents::get_series_routes(&db, grab_id)
+            .await
+            .unwrap();
+        let of = |series: i64| routes.iter().find(|r| r.series_id == series).unwrap();
+        assert_eq!(of(second).file_indices, (0..=12).collect::<Vec<_>>());
+        assert_eq!(of(second).episode_offset, 12);
+        assert_eq!(of(third).file_indices, (13..=24).collect::<Vec<_>>());
+        assert_eq!(of(third).episode_offset, 25);
+        assert_eq!(of(third).episode_numbers, (1..=12).collect::<Vec<_>>());
+        let grab = grabbed_torrents::get_by_id(&db, grab_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grab.episode_numbers, (1..=13).collect::<Vec<_>>());
     }
 
     /// Issue #45 follow-up: auto-expand must backfill a grab-tag row

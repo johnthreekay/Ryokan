@@ -1983,6 +1983,81 @@ mod handler_endpoints {
         assert_eq!(tag_count, 1);
     }
 
+    /// A page open on a series that was then removed sends its library
+    /// id. No library series answered it, and the number was still read
+    /// as an AniList id: the page of removed series 21 searched for One
+    /// Piece, and a pick went to the download client.
+    #[tokio::test]
+    async fn a_removed_series_page_reaches_no_other_anime() {
+        use super::super::super::reconcile;
+        use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+        use axum::extract::{Json, Path, Query, State};
+
+        let db = in_memory_pool().await;
+        let removed = seed_series(&db, 500, "Removed Show").await;
+        sqlx::query("DELETE FROM series WHERE id = ?")
+            .bind(removed)
+            .execute(&db)
+            .await
+            .unwrap();
+        // The AniList entry with that number, not in the library.
+        let classic = empty_anime_detail(removed, "Classic");
+        crate::models::metadata_cache::upsert_provider(&db, removed, None, &classic)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(GrabRecordingClient::new());
+        install_grab_pool(
+            &state,
+            client.clone() as Arc<dyn crate::services::download_client::DownloadClient>,
+        )
+        .await;
+        let body = serde_json::json!({
+            "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "title": "[Group] Removed Show - 03 (1080p) [WEB].mkv",
+            "info_hash": "",
+        });
+
+        let single = super::super::grab::grab_interactive_result(
+            State(state.clone()),
+            Path((removed, 3_i32)),
+            Json(body.clone()),
+        )
+        .await;
+        let batch =
+            super::super::grab::grab_batch_result(State(state.clone()), Path(removed), Json(body))
+                .await;
+        let searched = super::super::interactive::search_batch_releases(
+            State(state.clone()),
+            Path(removed),
+            Query(Default::default()),
+        )
+        .await
+        .map(|_| ());
+        for (what, answer) in [
+            ("grab", single.map(|_| ())),
+            ("batch grab", batch.map(|_| ())),
+            ("batch search", searched),
+        ] {
+            let (status, said) = answer.expect_err(what);
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{what}: {said}");
+            assert_eq!(said, reconcile::SERIES_GONE);
+        }
+        assert!(client.add_calls().is_empty(), "nothing was sent");
+
+        // A link that says it carries an AniList id opens that entry.
+        let Json(detail) = super::super::api_series_detail(
+            State(state),
+            Path(removed),
+            Query(crate::handlers::library::SeriesIdKind {
+                by: Some("anilist".to_string()),
+            }),
+        )
+        .await
+        .expect("by=anilist still resolves");
+        assert_eq!(detail.title_english, "Classic");
+    }
+
     #[tokio::test]
     async fn grab_interactive_result_returns_400_when_url_is_empty() {
         // The handler's url-empty guard is BEFORE the cache /
@@ -2355,6 +2430,48 @@ mod handler_endpoints {
                 .find(|r| r.contains("[UTW] Show"))
                 .expect("the pack's row");
             assert!(row.contains("data-unnumbered=\"1\""), "{row}");
+        }
+    }
+
+    /// The same pack in one episode's list, where its Grab used to send
+    /// it as that episode's release.
+    #[tokio::test]
+    async fn an_episodes_rows_mark_unnumbered_packs_too() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db, None);
+        let mut pack = empty_search_result(
+            "[UTW] Show [BD][h264-720p AC3]",
+            "fedcba9876543210fedcba9876543210fedcba98",
+        );
+        pack.is_batch = true;
+        let single = empty_search_result(
+            "[Group] Show - 01 (1080p)",
+            "abcdef0123456789abcdef0123456789abcdef01",
+        );
+        interactive_search_cache::insert(
+            &state.interactive_search_cache,
+            interactive_search_cache::Key::Episode(703, 1),
+            vec![pack, single],
+        );
+        for from in [None, Some("wanted".to_string())] {
+            let resp = interactive_search_episode(
+                State(state.clone()),
+                axum_htmx::HxRequest(true),
+                axum::extract::Query(InteractiveOrigin { from }),
+                Path((703, 1)),
+            )
+            .await
+            .expect("cache-hit path must succeed");
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body");
+            let html = String::from_utf8(bytes.to_vec()).expect("utf-8");
+            let marked: Vec<bool> = html
+                .split("<tr>")
+                .filter(|row| row.contains("btn-grab"))
+                .map(|row| row.contains("data-unnumbered=\"1\""))
+                .collect();
+            assert_eq!(marked, [true, false], "{html}");
         }
     }
 

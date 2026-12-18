@@ -53,10 +53,11 @@ pub const MAX_COMPONENT_BYTES: usize = 255;
 
 /// Bytes an episode file's name leaves free under [`MAX_COMPONENT_BYTES`]
 /// for the names Ryokan derives from it: the upgrade staging name
-/// (`.` + `.ryokan-new`, 12 bytes), the copy's temp name
-/// (`.ryokan-tmp`, 11), and a subtitle's language and tags in place of
-/// the video extension (`.2.en.forced.ass` is 12 more than `.mkv`).
-const EPISODE_NAME_HEADROOM: usize = 16;
+/// (`.` + `.ryokan-new`, 12 bytes) with the copy's temp name on top
+/// (`.ryokan-tmp`, 11), 23 together, and a subtitle's language and tags
+/// in place of the video extension (`.2.en.forced.ass` is 12 more than
+/// `.mkv`).
+const EPISODE_NAME_HEADROOM: usize = 24;
 /// Windows' path ceiling without the long-path opt-in. A preview-time
 /// warning only; Linux paths run to 4096 and work fine past 260.
 pub const WINDOWS_MAX_PATH: usize = 260;

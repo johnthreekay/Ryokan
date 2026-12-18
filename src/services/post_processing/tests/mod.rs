@@ -26,6 +26,7 @@ mod client_cleanup;
 mod file_ops;
 mod filenames;
 mod grab_claims_episode;
+mod hashless;
 mod import_guards;
 mod import_places;
 mod lock;

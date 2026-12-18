@@ -47,6 +47,15 @@ pub(super) struct ScriptedClient {
     on_get_files: Option<String>,
     /// How long a file list takes to come back.
     files_delay: Duration,
+    /// When set, the first delete says it has been asked for and answers
+    /// once it is let go.
+    hold_first_delete: Mutex<Option<Held>>,
+}
+
+#[derive(Clone, Default)]
+struct Held {
+    asked: Arc<tokio::sync::Notify>,
+    go: Arc<tokio::sync::Notify>,
 }
 
 impl ScriptedClient {
@@ -61,6 +70,7 @@ impl ScriptedClient {
             after_first_list: None,
             on_get_files: None,
             files_delay: Duration::ZERO,
+            hold_first_delete: Mutex::new(None),
         }
     }
 
@@ -129,6 +139,11 @@ impl DownloadClient for ScriptedClient {
     }
     async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
         self.deleted.lock().unwrap().push(hash.to_string());
+        let held = self.hold_first_delete.lock().unwrap().take();
+        if let Some(held) = held {
+            held.asked.notify_one();
+            held.go.notified().await;
+        }
         Ok(())
     }
     async fn set_file_wanted(
@@ -683,6 +698,15 @@ async fn a_failed_special_keeps_the_download_in_the_client() {
     );
     let import_mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
     assert_eq!(import_mode.as_deref(), Some("partial"));
+    // It said "0 episode(s) failed".
+    let (said, detail): (String, String) = sqlx::query_as(
+        "SELECT message, detail FROM logs WHERE level = 'error' AND message LIKE 'Partial import%'",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert!(said.ends_with(": 1 special(s) failed"), "{said}");
+    assert!(detail.contains(files[1]), "{detail}");
 }
 
 // ── An automatic grab replaces a file only as an upgrade ─────────────
@@ -1051,7 +1075,7 @@ async fn seed_second_grab(fx: &ImportFixture, hash: &str, episode: i32) -> i64 {
     id
 }
 
-async fn backdate_grab(fx: &ImportFixture, id: i64, seconds: i64) {
+pub(super) async fn backdate_grab(fx: &ImportFixture, id: i64, seconds: i64) {
     sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', ?) WHERE id = ?")
         .bind(format!("-{seconds} seconds"))
         .bind(id)
@@ -1264,4 +1288,114 @@ async fn a_blank_download_path_is_no_mapping() {
         "the files are where the client says they are"
     );
     assert_eq!(landed(&fx).len(), 1);
+}
+
+// ── A series removed while its download is being imported ────────────
+
+/// A cover in the artwork cache for the fixture's series, which an
+/// import copies into the series' folder. Returns the cached file, for
+/// the test to remove.
+async fn cached_cover(fx: &ImportFixture, name: &str) -> std::path::PathBuf {
+    use crate::models::artwork_cache;
+    let blobs = crate::services::artwork::media_cache_dir().join("blobs");
+    std::fs::create_dir_all(&blobs).unwrap();
+    let path = blobs.join(format!("test-{name}-{}.jpg", std::process::id()));
+    std::fs::write(&path, b"\xFF\xD8\xFF cover").unwrap();
+    artwork_cache::upsert_blob(&fx.db, name, &path.to_string_lossy(), "image/jpeg", 9)
+        .await
+        .unwrap();
+    artwork_cache::upsert_ref(
+        &fx.db,
+        artwork_cache::RefUpsert {
+            cache_key: &format!("series-{}-cover", fx.series_id),
+            parent_kind: "series",
+            parent_id: Some(fx.series_id),
+            image_kind: "cover",
+            source_url: "",
+            blob_hash: name,
+            last_write: 0,
+            etag: "",
+            last_modified: "",
+            unasked_secs: 0,
+        },
+    )
+    .await
+    .unwrap();
+    path
+}
+
+/// A series' files were deleted in the middle of an import into it (a
+/// click in another tab, a watch-list sync): the folder went, and the
+/// import, working from the folder it had found, made it again for its
+/// sidecars. An empty show was left in the media root. Held here at the
+/// point where the old download is taken out of the client, after the
+/// file landed and before the sidecars.
+#[tokio::test]
+async fn a_series_files_are_not_deleted_from_under_its_import() {
+    use crate::handlers::library::RemoveSeriesForm;
+    use crate::handlers::library::cleanup::{IMPORT_RUNNING, cleanup_series_files_keeping_series};
+    use crate::handlers::library::crud::remove_series;
+    use axum::Json;
+    use axum::extract::State;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[New] Show Title - 01 (1080p).mkv"];
+    let title = "[New] Show Title - 01 (1080p)";
+    let fx = seed_import_fixture("deletedmid", title, &[1], false, &files).await;
+    write_sources(&fx, &files);
+    let old = seed_imported_grab(&fx, "oldheld", "[Old] Show Title - 01", &[1], "hardlink").await;
+    write_library_episode(&fx, 1);
+    let cover = cached_cover(&fx, "deletedmid").await;
+    let held = Held::default();
+    let client = ScriptedClient::new(vec![seeding("deletedmid", &fx.source_dir)])
+        .with_files("deletedmid", &files);
+    *client.hold_first_delete.lock().unwrap() = Some(held.clone());
+    install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
+
+    let state = fx.state.clone();
+    let import = tokio::spawn(async move { post_processing::run_once(&state).await });
+    held.asked.notified().await;
+
+    let media_root = fx.media_root.path().to_string_lossy().to_string();
+    let files_only = cleanup_series_files_keeping_series(
+        &fx.state,
+        fx.series_id,
+        "Show Title",
+        "Show Title",
+        Some(&media_root),
+        "",
+    )
+    .await;
+    let remove = || {
+        let form: RemoveSeriesForm =
+            serde_json::from_value(serde_json::json!({ "id": fx.series_id, "delete_files": true }))
+                .unwrap();
+        remove_series(State(fx.state.clone()), Json(form))
+    };
+    let whole = match &files_only {
+        Ok(_) => None,
+        Err(_) => Some(remove().await.map(|_| ())),
+    };
+    held.go.notify_one();
+    import.await.unwrap();
+    let _ = std::fs::remove_file(cover);
+
+    let series_dir = fx.media_root.path().join("Show Title");
+    let Err(said) = files_only else {
+        let left: Vec<_> = std::fs::read_dir(&series_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        panic!("the deleted folder is back, holding {left:?}");
+    };
+    assert_eq!(said, IMPORT_RUNNING);
+    let (status, _) = whole.unwrap().expect_err("the series was removed");
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    assert_eq!(grab_state(&fx, old).await, "replaced");
+    assert!(series_dir.join("tvshow.nfo").is_file());
+
+    // Asked again once the import is over, it goes whole.
+    let _ = remove().await.expect("nothing is in the way now");
+    assert!(!series_dir.exists(), "the series folder was left behind");
 }

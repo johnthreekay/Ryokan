@@ -489,6 +489,27 @@ pub async fn compute_cumulative_prior_episodes(db: &SqlitePool, root_provider_id
     offset
 }
 
+/// Whether the cached relations give the entry a PREQUEL of any format
+/// (a film, an OVA) that did not air after it. A failed read answers
+/// yes: "nothing comes before it" has to be known.
+pub async fn has_earlier_entry(db: &SqlitePool, provider_id: i64) -> bool {
+    let prequels: Result<Vec<Option<i32>>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT season_year FROM provider_relations_cache \
+         WHERE provider_id = ? AND relation_type = 'PREQUEL'",
+    )
+    .bind(provider_id)
+    .fetch_all(db)
+    .await;
+    let Ok(prequels) = prequels else {
+        return true;
+    };
+    if prequels.is_empty() {
+        return false;
+    }
+    let own_year = entry_start_year(db, provider_id).await;
+    prequels.iter().any(|year| !aired_later(*year, own_year))
+}
+
 /// True when a relative that started in `relative_year` aired after an
 /// entry that started in `entry_year`. False when either is unknown.
 pub fn aired_later(relative_year: Option<i32>, entry_year: Option<i32>) -> bool {

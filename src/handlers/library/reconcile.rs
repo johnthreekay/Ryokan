@@ -321,6 +321,20 @@ async fn resolve_series_request(
     Ok((None, request_id))
 }
 
+/// The resolver's error for the library id of a series that was removed
+/// ([`was_a_library_id`]). Answer it with [`resolve_error_status`].
+pub(super) const SERIES_GONE: &str = "This series is no longer in the library.";
+
+/// The status for an error of [`resolve_series_context`] and its
+/// siblings: 404 for a removed series, else 502, a provider's failure.
+pub(super) fn resolve_error_status(error: &str) -> axum::http::StatusCode {
+    if error == SERIES_GONE {
+        axum::http::StatusCode::NOT_FOUND
+    } else {
+        axum::http::StatusCode::BAD_GATEWAY
+    }
+}
+
 /// True when the library has given `id` to a series at some point: it
 /// is at or below the highest id `series` ever issued (SQLite keeps
 /// that for an AUTOINCREMENT table, removed rows included). Such an id
@@ -523,6 +537,18 @@ async fn resolve_series_context_raw(
     let (resolved_row, mut provider_id) = resolve_series_request(db, request_id, by_anilist)
         .await
         .map_err(|e| e.to_string())?;
+    // A removed series' id names no anime. Going on, it would be read as
+    // the AniList entry with that number, and a page still open on the
+    // series searched for that entry and sent its releases to the
+    // download client.
+    if resolved_row.is_none()
+        && !by_anilist
+        && was_a_library_id(db, request_id)
+            .await
+            .map_err(|e| e.to_string())?
+    {
+        return Err(SERIES_GONE.to_string());
+    }
     let mut db_series = resolved_row.clone();
 
     if let Some(ref tracked) = db_series {

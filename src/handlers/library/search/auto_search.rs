@@ -28,7 +28,9 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, monitoring, series};
 use crate::services::{anilist, auto_search, logger, media, nyaa, progress};
 
-use super::super::reconcile::{maybe_hydrate_cumulative_offset, resolve_series_context_by};
+use super::super::reconcile::{
+    maybe_hydrate_cumulative_offset, resolve_error_status, resolve_series_context_by,
+};
 
 /// Issue #102 — gate the per-target loop in
 /// `run_auto_search_targets_with_upgrades` (and the parallel
@@ -438,7 +440,7 @@ async fn run_auto_search_targets_with_upgrades(
 
     let (_, _, detail) = resolve_series_context_by(&state.db, request_id, by_anilist)
         .await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let title = if !detail.title_english.is_empty() {
         &detail.title_english
@@ -1151,6 +1153,7 @@ async fn run_auto_search_targets_with_upgrades(
                                     &effective_hash,
                                     sid,
                                     &ep_nums,
+                                    asked != nyaa::Asked::Automatically,
                                 )
                                 .await
                                 .is_some();
@@ -1489,7 +1492,7 @@ pub(crate) async fn search_series(
     let (tracked_row, provider_id, detail) =
         resolve_series_context_by(&state.db, request_id, by_anilist)
             .await
-            .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+            .map_err(|e| (resolve_error_status(&e), e))?;
 
     let tracked = if let Some(row) = tracked_row {
         Some(row)
@@ -1709,7 +1712,7 @@ pub async fn auto_search_episode(
     let by_anilist = q.by_anilist();
     let (tracked_row, _, detail) = resolve_series_context_by(&state.db, request_id, by_anilist)
         .await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let series_id_for_grab: Option<i64> = tracked_row.as_ref().map(|s| s.id);
 

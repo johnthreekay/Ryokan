@@ -106,6 +106,10 @@ pub enum LibraryLinkOutcome {
     /// AL would push them toward "fix the metadata" workflows that
     /// don't apply here.
     DetailFetchFailed { al_id: i64, al_title: String },
+    /// No fuzzy match, and neither AniList nor MAL answered the search,
+    /// so whether they have the show is unknown. It used to read as
+    /// `NoMatch`, which gave no reason to try again.
+    SearchFailed { parsed_title: String },
     /// No fuzzy match, the title named no show or a useless one,
     /// and AL search came up empty. The grab succeeds in the
     /// download client but no library bookkeeping happens.
@@ -125,6 +129,7 @@ impl LibraryLinkOutcome {
             Self::AmbiguousMatch { .. } => "ambiguous",
             Self::AutoAddDisabled { .. } => "auto_add_disabled",
             Self::DetailFetchFailed { .. } => "detail_fetch_failed",
+            Self::SearchFailed { .. } => "search_failed",
             Self::NoMatch { .. } => "no_match",
         }
     }
@@ -317,9 +322,19 @@ pub async fn resolve_or_add_series_for_grab(
     // 3. AL search. `search_anime` already covers AL→Jikan fallback +
     //    caching internally, so a transient AL outage doesn't kill
     //    this path.
-    let hits = anilist::search_anime(&parsed_title)
-        .await
-        .unwrap_or_default();
+    let hits = match anilist::search_anime(&parsed_title).await {
+        Ok(hits) => hits,
+        Err(e) => {
+            logger::warn(
+                &state.db,
+                LogCategory::Library,
+                &format!("Manual grab not linked: the search for \"{parsed_title}\" failed"),
+                &e,
+            )
+            .await;
+            return LibraryLinkOutcome::SearchFailed { parsed_title };
+        }
+    };
     let Some(top) = hits.into_iter().next() else {
         return LibraryLinkOutcome::NoMatch {
             parsed_title: Some(parsed_title),

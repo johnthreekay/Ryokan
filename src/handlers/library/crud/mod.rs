@@ -357,6 +357,7 @@ pub async fn reconcile_fallbacks(
     request_body = RemoveSeriesForm,
     responses(
         (status = 200, description = "Series removed", body = serde_json::Value),
+        (status = 409, description = "A download of the series is being imported; nothing was removed"),
         (status = 500, description = "Database error"),
     ),
 )]
@@ -442,6 +443,12 @@ pub async fn remove_series(
         .await
         {
             Ok(r) => Some(r),
+            Err(e) if e == super::cleanup::IMPORT_RUNNING => {
+                return Err((
+                    axum::http::StatusCode::CONFLICT,
+                    Json(serde_json::json!({ "ok": false, "message": e })),
+                ));
+            }
             Err(e) => return Err(fail_with(&state.db, series_id, "list_grabbed_torrents", e).await),
         }
     } else {

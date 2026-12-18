@@ -156,15 +156,19 @@ fn fake_torrent(hash: &str, state_kind: DownloadItemState) -> DownloadItem {
 /// `state_kind = Downloading` (incomplete) — that means `run_once`
 /// hits the `if !torrent.state_kind.is_complete() { continue; }`
 /// guard for every match and never enters `import_torrent`.
+///
+/// The media root is a folder that is there: a missing one is a wait of
+/// its own, which the stall timer does not count.
 async fn seed_config(db: &sqlx::SqlitePool) {
     sqlx::query(
         "INSERT INTO config (id, post_processing_enabled, media_root, auto_redownload_failed) \
-         VALUES (1, 1, '/tmp/test-media-root', 0) \
+         VALUES (1, 1, ?1, 0) \
          ON CONFLICT(id) DO UPDATE SET \
              post_processing_enabled = 1, \
-             media_root = '/tmp/test-media-root', \
+             media_root = ?1, \
              auto_redownload_failed = 0",
     )
+    .bind(std::env::temp_dir().to_string_lossy().to_string())
     .execute(db)
     .await
     .expect("seed config row");

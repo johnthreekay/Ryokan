@@ -14,7 +14,7 @@ use crate::models::log::LogCategory;
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::{auto_expand::AutoExpandGrabContext, auto_search, logger};
 
-use super::super::reconcile::resolve_series_context;
+use super::super::reconcile::{resolve_error_status, resolve_series_context};
 use super::auto_search::auto_expand_library_from_pack;
 
 /// Grab a specific batch release chosen from interactive batch search.
@@ -48,7 +48,7 @@ pub async fn grab_batch_result(
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let series_id = tracked_row.as_ref().map(|s| s.id);
     let url = body["url"].as_str().unwrap_or("").to_string();
@@ -269,6 +269,7 @@ pub async fn grab_batch_result(
                 &effective_hash,
                 sid,
                 &ep_nums,
+                true,
             )
             .await
             .is_none()
@@ -408,7 +409,7 @@ pub async fn grab_interactive_result(
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let series_id = tracked_row.as_ref().map(|s| s.id);
     let url = body["url"].as_str().unwrap_or("").to_string();
@@ -615,6 +616,7 @@ pub async fn grab_interactive_result(
                 &effective_hash,
                 sid,
                 &held,
+                true,
             )
             .await
             .is_none()
