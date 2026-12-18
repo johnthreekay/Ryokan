@@ -253,6 +253,32 @@ pub async fn join_pending_grab(
     .map(|_| id)
 }
 
+/// Whose download a release already is: the series of the `pending`
+/// grab that holds `hash`, when there is one. Asked before a client is.
+///
+/// A download has one grab row, so a release that is downloading is one
+/// series'. A second grab of it for that series joins the row
+/// ([`join_pending_grab`]). For any other series it is refused, and it
+/// has to be refused before the client hears of it: a selective add or a
+/// file picker's selection changes which files of the download are
+/// wanted, and that download is the first series'. A read that fails
+/// says nothing, and the grab goes on as one of a release not seen
+/// before.
+pub async fn pending_series_for_hash(db: &SqlitePool, hash: &str) -> Option<i64> {
+    if hash.is_empty() {
+        return None;
+    }
+    sqlx::query_scalar(
+        "SELECT series_id FROM grabbed_torrents \
+         WHERE hash = ? COLLATE NOCASE AND state = 'pending'",
+    )
+    .bind(hash)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+}
+
 /// The hash of every download a live grab holds (lower case), and
 /// whether that grab is still `pending`. An imported grab counts while
 /// its item has not left the client: a hash seen there after that is a

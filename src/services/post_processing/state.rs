@@ -349,12 +349,42 @@ async fn scan_for_unclassified(
         };
         let mut pending = Vec::new();
 
+        // `grabbed` rows that nothing is downloading for, by series:
+        // one query for the pass, and only a series that has one is
+        // looked at for them.
+        let mut with_no_download: HashMap<i64, Vec<episode_tags::GrabbedRowWithNoDownload>> =
+            HashMap::new();
+        for dead in episode_tags::grabbed_rows_with_no_download(&state.db, only_series_id)
+            .await
+            .unwrap_or_default()
+        {
+            with_no_download
+                .entry(dead.series_id)
+                .or_default()
+                .push(dead);
+        }
+
         for row in &tracked {
+            let dead_rows = with_no_download.get(&row.id).map_or(&[][..], Vec::as_slice);
             if row.folder_name.is_empty() {
+                settle_rows_with_no_download(state, &cfg, row, None, &[], dead_rows).await;
                 continue;
             }
             let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
             let series_root = Path::new(&cfg.media_root).join(&row.folder_name);
+            // Whose each file is (`own_season`): what the series has on
+            // disk is its own files and those whose season is unclear,
+            // never another season's, here as in every search.
+            let files = crate::services::own_season::read_files(
+                &state.db,
+                row.id,
+                i64::from(row.episodes.unwrap_or(0)),
+                disk_files.clone(),
+            )
+            .await;
+            let present = files.present();
+            settle_rows_with_no_download(state, &cfg, row, Some(&series_root), &present, dead_rows)
+                .await;
             let mut existing = episode_tags::get_for_series(&state.db, row.id)
                 .await
                 .unwrap_or_default();
@@ -373,15 +403,9 @@ async fn scan_for_unclassified(
             // Its `completed` row went on counting as the file: the
             // library card, Wanted and the calendar all read the
             // episode as downloaded, and nothing searched for it again.
-            let gone = forget_files_that_are_gone(
-                state,
-                row,
-                &series_root,
-                &disk_files,
-                &existing,
-                &names,
-            )
-            .await;
+            let gone =
+                forget_files_that_are_gone(state, row, &series_root, &present, &existing, &names)
+                    .await;
             for episode in gone {
                 existing.remove(&episode);
             }
@@ -394,15 +418,8 @@ async fn scan_for_unclassified(
             // the calendar, so another season's file writes none. The
             // sequel's `S02E03` in a first season's folder marked episode
             // 3 as downloaded.
-            let files = crate::services::own_season::read_files(
-                &state.db,
-                row.id,
-                i64::from(row.episodes.unwrap_or(0)),
-                disk_files.clone(),
-            )
-            .await;
             let own_files = files.own.len();
-            for (at, file) in files.present().iter().enumerate() {
+            for (at, file) in present.iter().enumerate() {
                 report.files_scanned += 1;
 
                 // Decide whether to (re-)classify this file.
@@ -703,14 +720,135 @@ fn folder_read_whole(dir: &Path, depth: usize) -> bool {
     true
 }
 
+/// Put right the `grabbed` rows of a series that nothing is downloading
+/// for (`episode_tags::grabbed_rows_with_no_download`). Every search,
+/// Wanted and the upgrade sweep skip an episode that reads as
+/// downloading, so such a row keeps its episode from ever being looked
+/// for again. They come from a pack that failed after writing rows for a
+/// sibling series, from an imported pack that never held an episode its
+/// grab named, and from a write that was cut between a grab's row and
+/// its episodes'. Each path that ends a grab ends its rows too; this is
+/// the check that does not depend on every one of them having done so,
+/// and it is what puts right the rows an older version left.
+///
+/// The folder decides, so nothing is done unless it can be read: the
+/// media root is there, and the series' folder is either absent (no
+/// file, then) or was listed whole. `present` is the series' files as
+/// the searches count them (`own_season`).
+///
+/// * A file holds the episode: the row goes back to the file it
+///   displaced, or is dropped for the scan to write again from the file
+///   under the release the history names for it. A pinned row keeps its
+///   classification and becomes `completed`.
+/// * No file holds it: the row fails when a grab of its release failed
+///   or was imported without it, and is undone like a cancelled grab's
+///   otherwise. Nothing is given back to a file that is not there.
+///
+/// A row behind an imported grab is left alone while post-processing is
+/// off: a download that finished then has no library file by design.
+async fn settle_rows_with_no_download(
+    state: &AppState,
+    cfg: &config::Config,
+    row: &series::Series,
+    series_root: Option<&Path>,
+    present: &[media::EpisodeFile],
+    dead_rows: &[episode_tags::GrabbedRowWithNoDownload],
+) {
+    if dead_rows.is_empty() {
+        return;
+    }
+    let media_root = std::path::PathBuf::from(&cfg.media_root);
+    let root = series_root.map(Path::to_path_buf);
+    let folder_known = tokio::task::spawn_blocking(move || {
+        media_root.is_dir()
+            && match &root {
+                None => true,
+                // Not there at all is known. A link that leads nowhere
+                // is there, and may be a mount that dropped: listing it
+                // fails, like any folder that cannot be read.
+                Some(root) => match std::fs::symlink_metadata(root) {
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                    Ok(_) => folder_read_whole(root, 0),
+                },
+            }
+    })
+    .await
+    .unwrap_or(false);
+    if !folder_known {
+        return;
+    }
+    let mut settled: Vec<i32> = Vec::new();
+    for dead in dead_rows {
+        if dead.behind_imported && !cfg.post_processing_enabled {
+            continue;
+        }
+        let ep = dead.episode_number;
+        let written = if present.iter().any(|f| f.holds(ep)) {
+            if dead.pinned {
+                let _ = episode_tags::mark_completed(&state.db, row.id, &[ep]).await;
+            }
+            episode_tags::clear_grab_rows_for_removal(
+                &state.db,
+                row.id,
+                &dead.release_title,
+                Some(&[ep]),
+            )
+            .await
+        } else {
+            let _ = episode_tags::forget_displaced_tag(&state.db, row.id, ep).await;
+            if dead.behind_imported || dead.behind_failed {
+                episode_tags::mark_grab_failed_for_episodes(
+                    &state.db,
+                    row.id,
+                    &dead.release_title,
+                    &[ep],
+                )
+                .await
+                .map(|_| ())
+            } else {
+                episode_tags::clear_grab_rows_for_removal(
+                    &state.db,
+                    row.id,
+                    &dead.release_title,
+                    Some(&[ep]),
+                )
+                .await
+            }
+        };
+        if written.is_ok() {
+            settled.push(ep);
+        }
+    }
+    if settled.is_empty() {
+        return;
+    }
+    logger::info(
+        &state.db,
+        LogCategory::Library,
+        &format!(
+            "{} episode(s) of '{}' read as downloading with nothing downloading",
+            settled.len(),
+            row.title
+        ),
+        &format!(
+            "series_id={} episodes={:?}; no download is under way for them, so they can be searched for again",
+            row.id, settled
+        ),
+    )
+    .await;
+}
+
 /// Clear the `completed` rows of episodes whose imported file is no
 /// longer in the series folder, and say which they were.
 ///
 /// Only what can be shown: the row came from an import into the library
 /// (the history names the file it left; a download that finished with
 /// post-processing off has a `completed` row and no library file by
-/// design), no file in the folder holds the episode under any name or
-/// season, and the folder was read whole. A folder that is not there,
+/// design), no file of the series holds the episode under any name
+/// (`present`: its own files and those whose season is unclear, as the
+/// searches count them; a file known to be another season's is not the
+/// episode, and used to keep the row, and the episode off Wanted, for
+/// good), and the folder was read whole. A folder that is not there,
 /// or that could not be listed, says nothing (a share that is not
 /// mounted looks the same), and the rows stay. A pinned row keeps its
 /// classification and loses only its state (`clear_episode_tag`). The
@@ -719,7 +857,7 @@ async fn forget_files_that_are_gone(
     state: &AppState,
     row: &series::Series,
     series_root: &Path,
-    disk_files: &[media::EpisodeFile],
+    present: &[media::EpisodeFile],
     existing: &HashMap<i32, episode_tags::EpisodeQualityTag>,
     names: &ReleaseNames,
 ) -> Vec<i32> {
@@ -728,7 +866,7 @@ async fn forget_files_that_are_gone(
         .filter(|(ep, tag)| {
             tag.state == "completed"
                 && names.imported_file(**ep).is_some()
-                && !disk_files.iter().any(|f| f.holds(**ep))
+                && !present.iter().any(|f| f.holds(**ep))
         })
         .map(|(ep, _)| *ep)
         .collect();

@@ -1636,10 +1636,12 @@ async fn client_download_path(db: &SqlitePool, name: &str) -> String {
 /// A client row with a blank Download path used to take the path field
 /// of the single client slot there was before rows, which Settings no
 /// longer shows. Blank now means no mapping, so the start that brings
-/// that change puts the old value on the rows that were using it: the
-/// blank rows of the kind the field belonged to. Their imports go on
-/// working, the path is on the form where it can be cleared, and
-/// clients of another kind are no longer mapped through it.
+/// that change puts the old value on the rows that were using it: every
+/// blank row of a torrent client, whatever its kind (a second torrent
+/// client added later with its path left blank imported through that
+/// value too). Their imports go on working and the path is on the form
+/// where it can be cleared. A usenet client is no longer mapped through
+/// it: that reading of a job's folder was never right.
 #[tokio::test]
 async fn migrate_moves_the_legacy_download_path_onto_the_rows_that_used_it() {
     let db = fresh_migrated_pool().await;
@@ -1654,6 +1656,7 @@ async fn migrate_moves_the_legacy_download_path_onto_the_rows_that_used_it() {
     .unwrap();
     for (name, kind, path) in [
         ("first", "qbittorrent", ""),
+        ("another kind", "transmission", ""),
         ("own path", "qbittorrent", "/its/own"),
         ("usenet", "sabnzbd", ""),
     ] {
@@ -1676,11 +1679,16 @@ async fn migrate_moves_the_legacy_download_path_onto_the_rows_that_used_it() {
     migrate(&db).await.unwrap();
 
     assert_eq!(client_download_path(&db, "first").await, "/mnt/seedbox");
+    assert_eq!(
+        client_download_path(&db, "another kind").await,
+        "/mnt/seedbox",
+        "a torrent client of another kind imported through this path before the upgrade"
+    );
     assert_eq!(client_download_path(&db, "own path").await, "/its/own");
     assert_eq!(
         client_download_path(&db, "usenet").await,
         "",
-        "another kind of client never had that path"
+        "a usenet job's folder was never mapped rightly through that path"
     );
 
     // Cleared on the form afterwards, it stays cleared.

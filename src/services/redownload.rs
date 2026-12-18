@@ -178,6 +178,27 @@ pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &s
     } else {
         None
     };
+    // The episode is still on its way from another download (a `v2`
+    // beside the `v1` that failed, the rows of which the caller has
+    // failed by now): that one is the replacement. The series search
+    // leaves such an episode out itself.
+    if let Some(ep) = single_episode
+        && crate::models::episode_tags::downloading_episodes(&state.db, series_id)
+            .await
+            .contains(&ep)
+    {
+        logger::debug(
+            &state.db,
+            LogCategory::AutoSearch,
+            &format!(
+                "Not re-searching after {} for '{}': another download of episode {} is under way",
+                why, grab.torrent_name, ep
+            ),
+            &format!("series_id={series_id}"),
+        )
+        .await;
+        return;
+    }
     let title = grab.torrent_name.clone();
     let why = why.to_string();
     let state = state.clone();

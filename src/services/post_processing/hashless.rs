@@ -88,6 +88,30 @@ pub(super) async fn look_for(
     Hashless::MayBeThere
 }
 
+/// The download a grab with no hash is, for a caller that is about to
+/// remove it (Cancel download): the one listed download with its name
+/// that no live grab holds, else the one its magnet names.
+/// [`look_for`]'s rules, with nothing fetched, adopted or logged. `None`
+/// leaves it open, and the caller must not say the download is gone.
+pub(crate) async fn download_of<'a>(
+    db: &sqlx::SqlitePool,
+    grab: &GrabbedTorrent,
+    listed: &[&'a DownloadItem],
+) -> Option<&'a DownloadItem> {
+    let live = grabbed_torrents::live_hashes(db).await.ok()?;
+    if let Some(item) = named_like(grab, listed, &live) {
+        return Some(item);
+    }
+    let hash = torrent_file::magnet_info_hash(&grab.source_url)?;
+    if live.contains_key(&hash) {
+        return None;
+    }
+    listed
+        .iter()
+        .copied()
+        .find(|item| item.hash.eq_ignore_ascii_case(&hash))
+}
+
 /// The one listed download named like the grab that no live grab holds.
 /// Two of them leave it open which is meant.
 fn named_like<'a>(

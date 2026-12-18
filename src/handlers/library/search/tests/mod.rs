@@ -2377,6 +2377,136 @@ mod handler_endpoints {
         assert_eq!(owner, vec![first]);
     }
 
+    /// A client that writes down each add it is asked for: the plain
+    /// ones and the selective ones, which narrow a torrent to a pick.
+    #[derive(Default)]
+    struct AddRecorder {
+        plain: Mutex<Vec<String>>,
+        selective: Mutex<Vec<String>>,
+    }
+
+    impl AddRecorder {
+        fn asked(&self) -> (usize, usize) {
+            (
+                self.plain.lock().unwrap().len(),
+                self.selective.lock().unwrap().len(),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl crate::services::download_client::DownloadClient for AddRecorder {
+        async fn test(&self) -> Result<String, String> {
+            Ok("mock".into())
+        }
+        async fn add_torrent(
+            &self,
+            _url: &str,
+            hash: &str,
+        ) -> Result<crate::services::download_client::AddOutcome, String> {
+            self.plain.lock().unwrap().push(hash.to_string());
+            Ok(crate::services::download_client::AddOutcome::Added)
+        }
+        async fn add_torrent_with_file_filter(
+            &self,
+            _url: &str,
+            hash: &str,
+            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
+            self.selective.lock().unwrap().push(hash.to_string());
+            Ok(crate::services::download_client::SelectiveOutcome::Filtered(vec![0]))
+        }
+        async fn list_scoped(
+            &self,
+        ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
+            Ok(vec![])
+        }
+        async fn get_files(
+            &self,
+            _hash: &str,
+        ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
+            Ok(vec![])
+        }
+        async fn pause(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn resume(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+            Ok(())
+        }
+        async fn set_file_wanted(
+            &self,
+            _hash: &str,
+            _files: &[usize],
+            _wanted: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn sonarr_impl_name(&self) -> &'static str {
+            "QBittorrent"
+        }
+    }
+
+    /// A release that is another series' download is refused before
+    /// the client is asked. The refusal used to come after the add, and
+    /// for a series with a part of its own that add is selective: it
+    /// set every file of the first series' pack that the second does
+    /// not want to skip, and then answered that nothing was grabbed.
+    #[tokio::test]
+    async fn a_grab_refused_for_another_series_asks_the_client_for_nothing() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        grab_fixture(&db, 821, "First Show").await;
+        grab_fixture(&db, 822, "First Show Part 2").await;
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(AddRecorder::default());
+        install_grab_pool(&state, client.clone()).await;
+
+        // The whole pack, for the first series (no part of its own).
+        let _ = grab_shared_release(&state, 821, 9)
+            .await
+            .expect("first grab");
+        assert_eq!(client.asked(), (1, 0));
+
+        let refused = grab_shared_release(&state, 822, 9).await;
+
+        assert_eq!(
+            refused.err().map(|(status, _)| status),
+            Some(axum::http::StatusCode::CONFLICT)
+        );
+        assert_eq!(client.asked(), (1, 0), "(plain adds, selective adds)");
+    }
+
+    /// The same release picked again for the series it is already
+    /// downloading for joins that grab, and narrows nothing: the files
+    /// the first grab chose, and those a pack routes to a sibling
+    /// series, are not the second pick's to skip.
+    #[tokio::test]
+    async fn a_second_grab_of_a_series_own_download_narrows_nothing() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        let series_id = grab_fixture(&db, 823, "First Show Part 2").await;
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(AddRecorder::default());
+        install_grab_pool(&state, client.clone()).await;
+
+        let _ = grab_shared_release(&state, 823, 1)
+            .await
+            .expect("first grab");
+        assert_eq!(client.asked(), (0, 1), "a grab of its own is selective");
+
+        let _ = grab_shared_release(&state, 823, 2)
+            .await
+            .expect("second grab");
+
+        assert_eq!(client.asked(), (1, 1), "(plain adds, selective adds)");
+        assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
+    }
+
     #[tokio::test]
     async fn interactive_batch_rows_mark_unnumbered_packs_and_force_the_picker() {
         // The batch collector offers a title that names no episodes

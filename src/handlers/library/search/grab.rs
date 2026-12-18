@@ -17,6 +17,40 @@ use crate::services::{auto_expand::AutoExpandGrabContext, auto_search, logger};
 use super::super::reconcile::{resolve_error_status, resolve_series_context};
 use super::auto_search::auto_expand_library_from_pack;
 
+/// Whether a release picked by hand is this series' own download
+/// already, asked before the client is. `Err` (409) when it is another
+/// series' download: the client is then asked for nothing.
+///
+/// The refusal used to come after the add. Both handlers below add
+/// selectively for a series that has a part or subtitle of its own, and
+/// a selective add of a torrent that is there with every file wanted
+/// sets every file its pick leaves out to skip. So a grab answered with
+/// "already downloading for another series" had by then narrowed that
+/// series' pack to this one's files. For the series' own download the
+/// add narrows nothing either: what the first grab chose, and what a
+/// pack routes to sibling series, stays wanted.
+///
+/// A row written ahead (`ahead.id()`) is this request's own: no other
+/// grab holds the release.
+async fn joins_own_download(
+    db: &sqlx::SqlitePool,
+    ahead: &crate::models::grabbed_torrents::AheadGrab,
+    info_hash: &str,
+    series_id: Option<i64>,
+) -> Result<bool, (axum::http::StatusCode, String)> {
+    if ahead.id().is_some() {
+        return Ok(false);
+    }
+    match crate::models::grabbed_torrents::pending_series_for_hash(db, info_hash).await {
+        None => Ok(false),
+        Some(holder) if Some(holder) == series_id => Ok(true),
+        Some(_) => Err((
+            axum::http::StatusCode::CONFLICT,
+            "This release is already downloading for another series.".to_string(),
+        )),
+    }
+}
+
 /// Grab a specific batch release chosen from interactive batch search.
 ///
 /// Mirrors `grab_interactive_result` but without an episode number —
@@ -143,6 +177,8 @@ pub async fn grab_batch_result(
             "This series is no longer in the library.".to_string(),
         ));
     }
+    let wants_selective =
+        wants_selective && !joins_own_download(&state.db, &ahead, &info_hash, series_id).await?;
     type Added = (Option<Vec<usize>>, String);
     let added: Result<Added, (axum::http::StatusCode, String)> = async {
         Ok(if wants_selective {
@@ -502,6 +538,8 @@ pub async fn grab_interactive_result(
             "This series is no longer in the library.".to_string(),
         ));
     }
+    let wants_selective =
+        wants_selective && !joins_own_download(&state.db, &ahead, &info_hash, series_id).await?;
     type Added = (Option<Vec<usize>>, String);
     let added: Result<Added, (axum::http::StatusCode, String)> = async {
         Ok(if wants_selective {

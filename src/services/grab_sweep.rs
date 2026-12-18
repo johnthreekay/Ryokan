@@ -127,13 +127,12 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
     // The picker posted an empty selection: the user left with nothing
     // ticked (the modal disables Confirm in that state). Committing
     // every file would download what they had just unticked, so this
-    // is a cancel, the way the Cancel button does it: the torrent is
-    // deleted only when this preview added it, and the caller drops
-    // the row.
+    // is a cancel, by the picker's own cancel rule
+    // (`handlers::grab::take_back_preview`): the torrent is deleted
+    // only when this preview added it and no grab has been recorded
+    // for it since, and the caller drops the row.
     if pending_grabs::wanted_indices(row).is_some_and(|v| v.is_empty()) {
-        if row.we_added_torrent
-            && let Err(e) = client.delete(&row.info_hash, true).await
-        {
+        if let Err(e) = crate::handlers::grab::take_back_preview(&state.db, &*client, row).await {
             tracing::warn!(
                 target: "ryokan::services::grab_sweep",
                 preview_id = %row.preview_id,
@@ -168,6 +167,35 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         return;
     }
 
+    // Whose download the release is by now, before the client is asked
+    // (`grabbed_torrents::pending_series_for_hash`), as Confirm asks.
+    // Another series' download, or one no series can be named for
+    // (the Search page's preview), is not this preview's to write a
+    // selection into: the preview ends as a cancelled one does, which
+    // starts a torrent it added for the grab that holds it now. This
+    // series' own is only added to, and the commit joins it.
+    let held_by =
+        crate::models::grabbed_torrents::pending_series_for_hash(&state.db, &row.info_hash).await;
+    if held_by.is_some_and(|holder| row.series_id != Some(holder)) {
+        if let Err(e) = crate::handlers::grab::take_back_preview(&state.db, &*client, row).await {
+            tracing::warn!(
+                target: "ryokan::services::grab_sweep",
+                preview_id = %row.preview_id,
+                info_hash = %row.info_hash,
+                error = %e,
+                "could not start the torrent for the grab that holds it"
+            );
+        }
+        tracing::info!(
+            target: "ryokan::services::grab_sweep",
+            preview_id = %row.preview_id,
+            info_hash = %row.info_hash,
+            "abandoned pending grab not committed; the release is downloading for another series"
+        );
+        return;
+    }
+    let joins = held_by.is_some();
+
     // The picker's last posted selection, when there is one: the
     // walkaway commits what the user had ticked, the way Confirm would
     // have. Nothing posted (an older modal, metadata that arrived
@@ -184,7 +212,7 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         Some(v) => v.clone(),
         None => (0..file_count).collect(),
     };
-    if let Some(sel) = &selection {
+    if let Some(sel) = selection.as_ref().filter(|_| !joins) {
         let chosen: std::collections::HashSet<usize> = sel.iter().copied().collect();
         let unwanted: Vec<usize> = (0..file_count).filter(|i| !chosen.contains(i)).collect();
         if !unwanted.is_empty()
@@ -587,6 +615,83 @@ mod tests {
             client.resume_calls.lock().unwrap().clone(),
             vec!["hash-picked".to_string()]
         );
+    }
+
+    /// The release became a grab's download while the picker was open.
+    /// The walkaway commit asks whose it is before it asks the client,
+    /// as Confirm does. Another series' download is left exactly as it
+    /// is: the commit used to write the abandoned selection into it,
+    /// deselecting the other series' files. This series' own is only
+    /// added to, and the pick joins the grab.
+    #[tokio::test]
+    async fn sweep_writes_no_selection_into_another_series_download() {
+        for own in [false, true] {
+            let db = in_memory_pool().await;
+            let series = crate::test_support::seed_series(&db, 1, "Show").await;
+            let other = crate::test_support::seed_series(&db, 2, "Other Show").await;
+            let holder = if own { series } else { other };
+            let grab = crate::models::grabbed_torrents::record_grab(
+                &db,
+                "hash-held",
+                "[G] Show - 01-03",
+                holder,
+                &[1],
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            pending_grabs::create(
+                &db,
+                "picked",
+                "hash-held",
+                "qbittorrent",
+                None,
+                Some(series),
+                "{\"title\":\"[G] Show - 01-03\"}",
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            pending_grabs::set_file_list(
+                &db,
+                "picked",
+                "[{\"name\":\"a.mkv\",\"size\":1},{\"name\":\"b.mkv\",\"size\":2},{\"name\":\"c.mkv\",\"size\":3}]",
+            )
+            .await
+            .unwrap();
+            pending_grabs::set_wanted_indices(&db, "picked", "[1]")
+                .await
+                .unwrap();
+            sqlx::query("UPDATE pending_grabs SET heartbeat_at = ?")
+                .bind(now_unix() - HEARTBEAT_TTL_SECS - 5)
+                .execute(&db)
+                .await
+                .unwrap();
+            let client = Arc::new(RecordingClient::default());
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+            assert_eq!(sweep_once(&state).await.unwrap(), 1);
+
+            let wanted = client.set_wanted_calls.lock().unwrap().clone();
+            let episodes: String =
+                sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE id = ?")
+                    .bind(grab)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            if own {
+                assert_eq!(wanted, vec![("hash-held".to_string(), vec![1], true)]);
+                assert_eq!(episodes, "[1,2,3]", "the pick joined the grab");
+            } else {
+                assert_eq!(wanted, vec![], "written into another series' download");
+                assert!(client.resume_calls.lock().unwrap().is_empty());
+                assert_eq!(episodes, "[1]");
+            }
+            assert!(client.delete_calls.lock().unwrap().is_empty());
+            assert!(pending_grabs::get(&db, "picked").await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]

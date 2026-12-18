@@ -1102,33 +1102,34 @@ pub async fn cancel_pending_episode(
                 continue;
             }
         }
-        if !grab.hash.is_empty() {
-            // Per-grab client routing — see `resolve_grab_client` for
-            // the SAB-nzo_id heuristic that rescues legacy NULL stamps.
-            let client_for_grab = state
-                .resolve_grab_client(grab.download_client_id, &grab.hash)
-                .await;
-            if let Some(client) = client_for_grab
-                && let Err(e) = client.delete(&grab.hash, true).await
-            {
-                torrent_failures.push(format!("{}: {}", grab.torrent_name, e));
-                logger::warn(
-                    &state.db,
-                    LogCategory::DownloadClient,
-                    &format!(
-                        "Failed to remove pending torrent for S?E{:02} cancel: '{}'",
-                        episode_number, grab.torrent_name
-                    ),
-                    &e,
-                )
-                .await;
-            }
+        // The answer says the download was removed only when a client
+        // was asked for this very download and took the delete. A grab
+        // with no hash, or one whose client is switched off, used to be
+        // marked removed with no client asked and reported as removed,
+        // while it went on downloading with nothing following it.
+        let removed = match download_to_remove(&state, grab).await {
+            Ok((client, hash)) => client.delete(&hash, true).await,
+            Err(why) => Err(why.to_string()),
+        };
+        if let Err(e) = removed {
+            torrent_failures.push(format!("{}: {}", grab.torrent_name, e));
+            logger::warn(
+                &state.db,
+                LogCategory::DownloadClient,
+                &format!(
+                    "Failed to remove pending torrent for S?E{:02} cancel: '{}'",
+                    episode_number, grab.torrent_name
+                ),
+                &e,
+            )
+            .await;
         }
-        let _ = episode_tags::clear_rows_of_removed_grab(
+        let _ = episode_tags::end_rows_of_grab(
             &state.db,
             grab.id,
             grab.series_id,
             &grab.torrent_name,
+            episode_tags::GrabEnd::Removed,
         )
         .await;
     }
@@ -1155,6 +1156,83 @@ pub async fn cancel_pending_episode(
         body["note"] = serde_json::json!("The download has finished and is being imported.");
     }
     (axum::http::StatusCode::OK, Json(body))
+}
+
+/// The download a cancelled grab is, and the client that holds it, or
+/// why Ryokan cannot say. `Err` means nothing was asked of any client,
+/// and the download, if there is one, is still there.
+///
+/// * The client is the one the grab was sent to. One that is switched
+///   off still holds the download, so no other client is asked in its
+///   place (the torrent default answers a delete of a hash it does not
+///   hold with success). Only a grab with no client on record, or whose
+///   client's row is gone, is looked for as `resolve_grab_client` does.
+/// * A grab with no hash is found as post-processing finds it
+///   (`post_processing::hashless_download`): the one download with its
+///   name that is no other grab's, or the one its magnet names. Two that
+///   could be it, or none, leave it open.
+async fn download_to_remove(
+    state: &AppState,
+    grab: &grabbed_torrents::GrabbedTorrent,
+) -> Result<
+    (
+        std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
+        String,
+    ),
+    &'static str,
+> {
+    const NO_CLIENT: &str = "no download client is set up to ask";
+    let pool = state.download_clients.read().await.clone();
+    let its_client = match grab.download_client_id {
+        Some(id) => match pool.clients.get(&id) {
+            Some(client) => Some(client.clone()),
+            None => match crate::models::download_clients::get_by_id(&state.db, id).await {
+                Ok(None) => None,
+                _ => return Err("its download client is turned off"),
+            },
+        },
+        None => None,
+    };
+    if !grab.hash.is_empty() {
+        let client = match its_client {
+            Some(client) => client,
+            None => state
+                .resolve_grab_client(None, &grab.hash)
+                .await
+                .ok_or(NO_CLIENT)?,
+        };
+        return Ok((client, grab.hash.clone()));
+    }
+    let candidates: Vec<std::sync::Arc<dyn crate::services::download_client::DownloadClient>> =
+        match its_client {
+            Some(client) => vec![client],
+            None => pool.clients.values().cloned().collect(),
+        };
+    if candidates.is_empty() {
+        return Err(NO_CLIENT);
+    }
+    let mut listed: Vec<(usize, crate::services::download_client::DownloadItem)> = Vec::new();
+    for (at, client) in candidates.iter().enumerate() {
+        let items = tokio::time::timeout(
+            crate::handlers::downloads::QUEUE_LIST_TIMEOUT,
+            client.list_scoped(),
+        )
+        .await
+        .map_err(|_| "its download client did not answer")?
+        .map_err(|_| "its download client did not answer")?;
+        listed.extend(items.into_iter().map(|item| (at, item)));
+    }
+    let items: Vec<&crate::services::download_client::DownloadItem> =
+        listed.iter().map(|(_, item)| item).collect();
+    let found = crate::services::post_processing::hashless_download(&state.db, grab, &items)
+        .await
+        .ok_or("Ryokan cannot tell which download in the client it is")?;
+    let at = listed
+        .iter()
+        .find(|(_, item)| std::ptr::eq(item, found))
+        .map(|(at, _)| *at)
+        .ok_or(NO_CLIENT)?;
+    Ok((candidates[at].clone(), found.hash.clone()))
 }
 
 /// Get grab history for a specific episode.
@@ -1287,7 +1365,7 @@ pub(super) struct FailedGrab {
 ///   the search an unticked box lets it go again
 ///   ([`settle_failed_grab`]).
 /// * Every row the release wrote is failed, for each series it feeds
-///   (`mark_grab_failed_for_release`): a pack is given up on whole, and
+///   (`episode_tags::end_rows_of_grab`): a pack is given up on whole, and
 ///   its other episodes used to stay `grabbed` with nothing behind
 ///   them. An episode with a file gets that file's tag back.
 /// * No download is removed, the chosen one included (the dialog says
@@ -1328,13 +1406,8 @@ async fn fail_chosen_grab(
             .into_iter()
             .filter(|g| g.torrent_name == release_title)
             .collect();
-    let chosen_ids: Vec<i64> = chosen.iter().map(|g| g.id).collect();
-    let routes = grabbed_torrents::get_series_routes_for_grabs(&state.db, &chosen_ids)
-        .await
-        .unwrap_or_default();
 
     let mut grab_ids = Vec::new();
-    let mut fed: std::collections::BTreeSet<i64> = std::collections::BTreeSet::from([series_id]);
     for grab in &chosen {
         // Not a grab the import is putting in place at this moment:
         // failed under it, its file landed all the same.
@@ -1352,22 +1425,25 @@ async fn fail_chosen_grab(
                 ));
             }
         }
-        fed.insert(grab.series_id);
-        fed.extend(
-            routes
-                .get(&grab.id)
-                .into_iter()
-                .flatten()
-                .map(|r| r.series_id),
-        );
     }
     episode_tags::mark_grab_failed(&state.db, history_id)
         .await
         .map_err(internal)?;
-    for fed_series in fed {
-        episode_tags::mark_grab_failed_for_release(&state.db, fed_series, &release_title)
-            .await
-            .map_err(internal)?;
+    // This series' rows, whether or not a grab is still behind them,
+    // then those of every series each grab fed.
+    episode_tags::mark_grab_failed_for_release(&state.db, series_id, &release_title)
+        .await
+        .map_err(internal)?;
+    for grab in &chosen {
+        episode_tags::end_rows_of_grab(
+            &state.db,
+            grab.id,
+            grab.series_id,
+            &release_title,
+            episode_tags::GrabEnd::Failed,
+        )
+        .await
+        .map_err(internal)?;
     }
     Ok(FailedGrab { grab_ids })
 }
@@ -1621,9 +1697,22 @@ async fn download_progress_within(
             // imported. Post-processing keeps a failed client's grabs
             // pending the same way. A grab whose client row is gone (or
             // a legacy grab with no stamp) waits for a fully clean poll.
+            //
+            // A grab stamped for a client that is only switched off is
+            // not judged at all: its download is still in that client,
+            // which nobody listed. Post-processing keeps such a grab
+            // (and its stamp) for when the client is back, and this poll
+            // used to mark it removed in the meantime.
             let listing_came_back = match grab.download_client_id {
                 Some(id) if pool.clients.contains_key(&id) => !failed_clients.contains(&id),
-                _ => failed_clients.is_empty(),
+                Some(id) => {
+                    failed_clients.is_empty()
+                        && matches!(
+                            crate::models::download_clients::get_by_id(&state.db, id).await,
+                            Ok(None)
+                        )
+                }
+                None => failed_clients.is_empty(),
             };
             // The write lands only on a grab that is still pending:
             // post-processing may have imported it (and, in move mode
@@ -1650,11 +1739,12 @@ async fn download_progress_within(
                 )
                 .await;
                 // Only the rows this grab wrote, for each series it feeds.
-                let _ = crate::models::episode_tags::clear_rows_of_removed_grab(
+                let _ = episode_tags::end_rows_of_grab(
                     &state.db,
                     grab.id,
                     grab.series_id,
                     &grab.torrent_name,
+                    episode_tags::GrabEnd::Removed,
                 )
                 .await;
             }

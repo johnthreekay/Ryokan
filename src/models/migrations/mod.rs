@@ -2548,14 +2548,20 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     // on. Until now post-processing read a blank one as "use
     // `config.<active_client>_download_path`", the field of the single
     // client slot there was before rows, which Settings keeps in a
-    // hidden input: a row could not be given "no mapping", and a
-    // second client of any kind (a same-host SABnzbd) was mapped
-    // through the first one's path. Installs that relied on the
-    // fallback keep working: once, that value goes onto every blank
-    // row of the kind the field belonged to, where the form shows it
-    // and it can be cleared. The seed above copied it into the row it
-    // made, so on most installs this changes nothing. The config field
-    // itself stays as it is; nothing in post-processing reads it now.
+    // hidden input: a row could not be given "no mapping", and every
+    // client with a blank path, of any kind, was mapped through the
+    // first one's. Installs that relied on the fallback keep working:
+    // once, that value goes onto every blank row of a torrent client,
+    // where the form shows it and it can be cleared. Every torrent
+    // kind, not only the kind the field belonged to: a second torrent
+    // client of another kind, added later with its path left blank
+    // because it worked, imported through the same value, and without
+    // it its finished downloads wait a day and are then failed. A
+    // usenet row stays blank: the old reading mapped a job's own folder
+    // onto the whole download folder, which was never right. The seed
+    // above copied the value into the row it made, so on most installs
+    // this changes nothing. The config field itself stays as it is;
+    // nothing in post-processing reads it now.
     {
         use crate::models::group_source_map::{mark_migration_applied, migration_already_applied};
         const ID: &str = "legacy_download_path_on_rows_v1";
@@ -2565,7 +2571,23 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
             && !migration_already_applied(db, ID).await.unwrap_or(false)
             && let Ok(mut tx) = db.begin().await
             && sqlx::query(
-                "UPDATE download_clients                  SET download_path = (                      SELECT CASE active_client                          WHEN 'deluge' THEN deluge_download_path                          WHEN 'transmission' THEN transmission_download_path                          WHEN 'rtorrent' THEN rtorrent_download_path                          ELSE qbit_download_path END                      FROM config WHERE id = 1)                  WHERE TRIM(download_path) = ''                    AND kind = (                      SELECT CASE active_client                          WHEN 'deluge' THEN 'deluge'                          WHEN 'transmission' THEN 'transmission'                          WHEN 'rtorrent' THEN 'rtorrent'                          ELSE 'qbittorrent' END                      FROM config WHERE id = 1)                    AND COALESCE((                      SELECT TRIM(CASE active_client                          WHEN 'deluge' THEN deluge_download_path                          WHEN 'transmission' THEN transmission_download_path                          WHEN 'rtorrent' THEN rtorrent_download_path                          ELSE qbit_download_path END)                      FROM config WHERE id = 1), '') != ''",
+                "UPDATE download_clients \
+                 SET download_path = ( \
+                     SELECT CASE active_client \
+                         WHEN 'deluge' THEN deluge_download_path \
+                         WHEN 'transmission' THEN transmission_download_path \
+                         WHEN 'rtorrent' THEN rtorrent_download_path \
+                         ELSE qbit_download_path END \
+                     FROM config WHERE id = 1) \
+                 WHERE TRIM(download_path) = '' \
+                   AND kind IN ('qbittorrent', 'deluge', 'transmission', 'rtorrent') \
+                   AND COALESCE(( \
+                     SELECT TRIM(CASE active_client \
+                         WHEN 'deluge' THEN deluge_download_path \
+                         WHEN 'transmission' THEN transmission_download_path \
+                         WHEN 'rtorrent' THEN rtorrent_download_path \
+                         ELSE qbit_download_path END) \
+                     FROM config WHERE id = 1), '') != ''",
             )
             .execute(&mut *tx)
             .await

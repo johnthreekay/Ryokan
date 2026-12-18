@@ -25,6 +25,7 @@ use artwork_copy::{copy_series_and_season_poster, copy_series_banner_and_backdro
 pub use client_cleanup::{
     remove_stamped_source_paths, sweep_finished_seeds, sweep_finished_seeds_now,
 };
+pub(crate) use hashless::download_of as hashless_download;
 pub(crate) use state::{ReleaseNames, claimed_ep_offset, fallback_ep_offset};
 pub use state::{grab_is_stale, scan_library_for_unclassified, scan_series_for_unclassified};
 
@@ -4801,11 +4802,12 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                 // this also cleared the tag and history of an earlier
                 // import of the episode and of another download of it
                 // still under way.
-                let _ = episode_tags::clear_rows_of_removed_grab(
+                let _ = episode_tags::end_rows_of_grab(
                     &state.db,
                     grab.id,
                     grab.series_id,
                     &grab.torrent_name,
+                    episode_tags::GrabEnd::Removed,
                 )
                 .await;
             }
@@ -4867,12 +4869,7 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                 &format!("state={} kind={:?}", torrent.state, torrent.state_kind),
             )
             .await;
-            let _ = episode_tags::mark_grab_failed_for_release(
-                &state.db,
-                grab.series_id,
-                &grab.torrent_name,
-            )
-            .await;
+            fail_grab_tags(state, grab).await;
             crate::services::notifications::emit_import_failed(
                 state,
                 grab.series_id,
@@ -4882,9 +4879,6 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
             )
             .await;
             crate::services::redownload::remove_failed_from_client(state, grab).await;
-            // Only the parent series' rows are failed; an auto-expanded
-            // batch's sibling routes keep theirs (the stall path has the
-            // same limit).
             if researched.insert(grab.series_id) {
                 crate::services::redownload::after_failed_download(
                     state,
@@ -5248,18 +5242,26 @@ fn what_failed(episodes: &[i32], specials: &[String]) -> String {
     }
 }
 
-/// A grab that just failed at import leaves no download behind it, so
-/// the `grabbed` rows it wrote at grab time fail with it, as the stall
-/// timer and the errored-in-client branch already do. Left `grabbed`,
-/// the library card kept saying "Downloading" and the episode kept the
+/// A grab that just failed leaves no download behind it, so the
+/// `grabbed` rows it wrote at grab time fail with it: at import (every
+/// file, or the part that did not land), when its client reports it
+/// failed, and when the stall timer gives up on it. Left `grabbed`, the
+/// library card kept saying "Downloading" and the episode kept the
 /// release's quality chip with nothing on the way. Only rows still
 /// `grabbed` under this release's title change: an episode that did
 /// land is `completed`, and one a later grab took over is that grab's.
-/// Parent series only, the same limit the stall path has.
+/// For every series the grab fed (`episode_tags::end_rows_of_grab`): a
+/// pack's sibling series kept theirs, and no search takes an episode
+/// that reads as downloading.
 async fn fail_grab_tags(state: &AppState, grab: &grabbed_torrents::GrabbedTorrent) {
-    let _ =
-        episode_tags::mark_grab_failed_for_release(&state.db, grab.series_id, &grab.torrent_name)
-            .await;
+    let _ = episode_tags::end_rows_of_grab(
+        &state.db,
+        grab.id,
+        grab.series_id,
+        &grab.torrent_name,
+        episode_tags::GrabEnd::Failed,
+    )
+    .await;
 }
 
 /// A grab that imported in full can still name episodes its download
@@ -5268,57 +5270,71 @@ async fn fail_grab_tags(state: &AppState, grab: &grabbed_torrents::GrabbedTorren
 /// upgrade sweep read those episodes as downloading. Fail the rows this
 /// release wrote for episodes no file in the series folder holds (every
 /// episode of a multi-episode file counts); an episode on disk keeps its
-/// row whatever it says. Parent series only, as [`fail_grab_tags`].
+/// row whatever it says. For the grab's own series and each sibling
+/// series it routes files to, each read from its own folder.
 async fn fail_grab_tags_not_on_disk(
     state: &AppState,
     cfg: &config::Config,
     grab: &grabbed_torrents::GrabbedTorrent,
 ) {
-    let Ok(claimed) =
-        episode_tags::grabbed_episodes_for_release(&state.db, grab.series_id, &grab.torrent_name)
-            .await
-    else {
-        return;
-    };
-    if claimed.is_empty() {
-        return;
-    }
-    let Ok(Some(series_row)) = series::get_by_id(&state.db, grab.series_id).await else {
-        return;
-    };
-    let files = media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await;
-    // An empty scan proves nothing missing: the read may have failed.
-    if files.is_empty() {
-        return;
-    }
-    let missing: Vec<i32> = claimed
-        .into_iter()
-        .filter(|ep| !files.iter().any(|f| f.holds(*ep)))
+    let mut fed: Vec<i64> = grabbed_torrents::get_series_routes(&state.db, grab.id)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|route| route.series_id)
         .collect();
-    if missing.is_empty() {
-        return;
+    fed.push(grab.series_id);
+    fed.sort_unstable();
+    fed.dedup();
+    for series_id in fed {
+        let Ok(claimed) =
+            episode_tags::grabbed_episodes_for_release(&state.db, series_id, &grab.torrent_name)
+                .await
+        else {
+            continue;
+        };
+        if claimed.is_empty() {
+            continue;
+        }
+        let Ok(Some(series_row)) = series::get_by_id(&state.db, series_id).await else {
+            continue;
+        };
+        let files = media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await;
+        // An empty scan proves nothing missing: the read may have
+        // failed. The library scan, which checks that the folder was
+        // read whole, settles what is left (`state.rs`).
+        if files.is_empty() {
+            continue;
+        }
+        let missing: Vec<i32> = claimed
+            .into_iter()
+            .filter(|ep| !files.iter().any(|f| f.holds(*ep)))
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let _ = episode_tags::mark_grab_failed_for_episodes(
+            &state.db,
+            series_id,
+            &grab.torrent_name,
+            &missing,
+        )
+        .await;
+        logger::warn(
+            &state.db,
+            LogCategory::PostProcess,
+            &format!(
+                "Imported '{}' without {} episode(s) the grab named",
+                grab.torrent_name,
+                missing.len()
+            ),
+            &format!(
+                "series_id={} missing_episodes={:?}; the download did not hold them",
+                series_id, missing
+            ),
+        )
+        .await;
     }
-    let _ = episode_tags::mark_grab_failed_for_episodes(
-        &state.db,
-        grab.series_id,
-        &grab.torrent_name,
-        &missing,
-    )
-    .await;
-    logger::warn(
-        &state.db,
-        LogCategory::PostProcess,
-        &format!(
-            "Imported '{}' without {} episode(s) the grab named",
-            grab.torrent_name,
-            missing.len()
-        ),
-        &format!(
-            "series_id={} missing_episodes={:?}; the download did not hold them",
-            grab.series_id, missing
-        ),
-    )
-    .await;
 }
 
 /// Import robustness (#205): give up on a grab the download client has
@@ -5414,11 +5430,7 @@ async fn escalate_if_stalled(
         ),
     )
     .await;
-    // Parent series only: an auto-expanded batch's sibling routes keep
-    // their `grabbed` tags, the same limit the misgrab remediation has.
-    let _ =
-        episode_tags::mark_grab_failed_for_release(&state.db, grab.series_id, &grab.torrent_name)
-            .await;
+    fail_grab_tags(state, grab).await;
     crate::services::notifications::emit_import_failed(
         state,
         grab.series_id,
@@ -5485,11 +5497,12 @@ async fn give_up_if_never_told_apart(
         ),
     )
     .await;
-    let _ = episode_tags::clear_rows_of_removed_grab(
+    let _ = episode_tags::end_rows_of_grab(
         &state.db,
         grab.id,
         grab.series_id,
         &grab.torrent_name,
+        episode_tags::GrabEnd::Removed,
     )
     .await;
 }

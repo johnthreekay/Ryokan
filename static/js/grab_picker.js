@@ -996,10 +996,20 @@
             body: JSON.stringify(body),
         })
         .then(async r => {
-            const data = await r.json().catch(() => ({}));
+            // A refusal is plain text (the release is another series'
+            // download, no client is set up). Read as JSON it came out
+            // as "preview failed (409)" with the reason dropped. A page
+            // of markup (a proxy's error page) is not a sentence.
+            const text = await r.text().catch(() => '');
+            let data = {};
+            try { data = JSON.parse(text); } catch (_) {}
             if (!r.ok) {
-                const msg = (data && data.message) || (typeof data === 'string' ? data : '') || `preview failed (${r.status})`;
-                throw new Error(msg);
+                const plain = text.trim();
+                const said = plain && plain.charAt(0) !== '<' ? plain.slice(0, 400) : '';
+                const msg = (data && data.message) || (typeof data === 'string' ? data : '') || said || `preview failed (${r.status})`;
+                const err = new Error(msg);
+                err.status = r.status;
+                throw err;
             }
             return data;
         })
@@ -1048,9 +1058,11 @@
         .catch(err => {
             if (opening !== attempt) return;
             opening = null;
+            // A release that is somebody's download already is no
+            // fault of the client's.
             renderStatus((err && err.message) || 'Failed to open grab preview', {
                 error: true,
-                hint: 'Check that the download client is configured and reachable in Settings.',
+                hint: err && err.status === 409 ? '' : 'Check that the download client is configured and reachable in Settings.',
             });
         });
     };

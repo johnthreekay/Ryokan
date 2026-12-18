@@ -124,6 +124,9 @@ pub async fn commit_grab_and_expand(
     let series = GrabSeries::load(&state.db, series_id).await;
     let ep_nums = episode_numbers_for_commit(release_title, &filenames, &series);
 
+    // Set when the release was downloading for this series already and
+    // the pick joined that grab.
+    let mut joined = false;
     let grab_id = match grabbed_torrents::record_grab(
         &state.db,
         &row.info_hash,
@@ -174,18 +177,34 @@ pub async fn commit_grab_and_expand(
             id
         }
         Ok(None) => {
-            // Dedup hit against an in-flight `pending` row — another
-            // flow is mid-commit on this hash. Don't stomp it; the
-            // other flow will drive auto-expand. This matches the
-            // auto_search path's `grab_id.flatten()` behavior.
-            logger::debug(
+            // The release is a `pending` grab already. For this series
+            // the picked episodes join it, by hand, as a pick from an
+            // interactive list does (`join_pending_grab`): they are
+            // tagged below with a grab behind them, and a release
+            // Ryokan had taken by itself is the person's from here on.
+            // The grab's own flow drives auto-expand. For another
+            // series nothing is recorded (the callers refuse that
+            // before the client is asked).
+            let Some(id) = grabbed_torrents::join_pending_grab(
                 &state.db,
-                LogCategory::Grab,
-                "grab dedup hit — skipping auto-expand",
                 &row.info_hash,
+                series_id,
+                &ep_nums,
+                true,
             )
-            .await;
-            return None;
+            .await
+            else {
+                logger::debug(
+                    &state.db,
+                    LogCategory::Grab,
+                    "grab dedup hit — skipping auto-expand",
+                    &row.info_hash,
+                )
+                .await;
+                return None;
+            };
+            joined = true;
+            id
         }
         Err(e) => {
             logger::error(
@@ -221,6 +240,14 @@ pub async fn commit_grab_and_expand(
         if tags.get(ep).is_some_and(|t| t.state == "completed") {
             continue;
         }
+        // Joined: the grab's own rows are there already.
+        if joined
+            && tags
+                .get(ep)
+                .is_some_and(|t| t.state == "grabbed" && t.release_title == release_title)
+        {
+            continue;
+        }
         if let Err(e) = crate::models::episode_tags::record_grab(
             &state.db,
             series_id,
@@ -253,6 +280,11 @@ pub async fn commit_grab_and_expand(
     // both default to None. Episode number is the lowest in the
     // parsed range — single-episode grabs use it directly, batches
     // pick the first.
+    if joined {
+        // Announced, and expanded to its sibling series, by the grab
+        // that was joined.
+        return Some(grab_id);
+    }
     notifications::emit_grabbed(
         state,
         series_id,
@@ -1063,32 +1095,62 @@ mod tests {
         assert_eq!(eps, "[]");
     }
 
+    /// A release that is a `pending` grab already gets no second row.
+    /// For its own series the commit joins that grab, by hand: the
+    /// picked episodes go onto its list and are tagged, and a grab Ryokan
+    /// began by itself is the person's from then on. For another series
+    /// nothing is recorded.
     #[tokio::test]
-    async fn commit_dedups_against_inflight_pending_row_by_hash() {
-        // record_grab returns Ok(None) when an in-flight `pending`
-        // row already exists for the same hash (PR 110's dedup
-        // guard). Pin that path: a second commit with the same
-        // hash returns None and doesn't double-insert.
+    async fn commit_joins_the_pending_grab_of_its_own_series_and_no_other() {
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 300, "Show").await;
+        let other = seed_series(&db, 301, "Other Show").await;
         let state = build_test_app_state(db.clone(), None);
         let row = pending_grab_for(Some(series_id), "dup-hash-1");
 
-        let first = commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01.mkv", false).await;
-        assert!(first.is_some());
+        let first = commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01.mkv", false)
+            .await
+            .expect("first commit");
+        // As an automatic path leaves the grab it began.
+        sqlx::query("UPDATE grabbed_torrents SET automatic = 1 WHERE id = ?")
+            .bind(first)
+            .execute(&db)
+            .await
+            .unwrap();
 
-        let second = commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01.mkv", false).await;
-        assert!(
-            second.is_none(),
-            "dedup must return None on the second call"
-        );
+        let second =
+            commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01-02.mkv", false).await;
+        assert_eq!(second, Some(first), "the same grab, joined");
+        let (count, episodes): (i64, String) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(episode_numbers) FROM grabbed_torrents \
+             WHERE hash = 'dup-hash-1'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!((count, episodes.as_str()), (1, "[1,2]"));
+        assert!(!grabbed_torrents::is_automatic(&db, first).await);
+        let tagged: Vec<i32> = sqlx::query_scalar(
+            "SELECT episode_number FROM episode_quality_tags \
+             WHERE series_id = ? AND state = 'grabbed' ORDER BY episode_number",
+        )
+        .bind(series_id)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(tagged, vec![1, 2]);
 
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents WHERE hash = 'dup-hash-1'")
+        let elsewhere = pending_grab_for(Some(other), "dup-hash-1");
+        let third =
+            commit_grab_and_expand(&state, &elsewhere, vec![], "[G] Show - 01.mkv", false).await;
+        assert!(third.is_none(), "another series' download is not joined");
+        let tagged_elsewhere: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ?")
+                .bind(other)
                 .fetch_one(&db)
                 .await
                 .unwrap();
-        assert_eq!(count, 1, "exactly one row should exist after the dedup");
+        assert_eq!(tagged_elsewhere, 0);
     }
 
     #[tokio::test]

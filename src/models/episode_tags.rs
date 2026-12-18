@@ -453,6 +453,64 @@ pub async fn get_for_all_series(
     Ok(out)
 }
 
+/// The episodes of each series that are on their way, whatever the one
+/// tag row says: an episode is downloading when its tag row is
+/// `grabbed`, or when a grab under way holds it (the grab's own
+/// episodes, and those a pack's route names for a sibling series). One
+/// series, or with `None` every series.
+///
+/// What Ryokan searches for by itself goes by this, never by the tag row
+/// alone. An episode has one tag row and can have two downloads (RSS
+/// takes a `v2` beside its `v1`), and when the one the row named ended,
+/// the row no longer said the other was coming: the next search took a
+/// third release.
+pub async fn downloading_by_series(
+    db: &SqlitePool,
+    series_id: Option<i64>,
+) -> Result<std::collections::HashMap<i64, std::collections::HashSet<i32>>, sqlx::Error> {
+    let rows: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT series_id, episode_number FROM episode_quality_tags
+          WHERE state = 'grabbed' AND (?1 IS NULL OR series_id = ?1)
+         UNION
+         SELECT g.series_id, e.value
+           FROM grabbed_torrents g,
+                json_each(CASE WHEN json_valid(g.episode_numbers)
+                               THEN g.episode_numbers ELSE '[]' END) e
+          WHERE g.state = 'pending' AND (?1 IS NULL OR g.series_id = ?1)
+            AND typeof(e.value) = 'integer'
+         UNION
+         SELECT r.series_id, e.value
+           FROM grabbed_torrent_series r
+           JOIN grabbed_torrents g ON g.id = r.grab_id,
+                json_each(CASE WHEN json_valid(r.episode_numbers)
+                               THEN r.episode_numbers ELSE '[]' END) e
+          WHERE g.state = 'pending' AND (?1 IS NULL OR r.series_id = ?1)
+            AND typeof(e.value) = 'integer'",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await?;
+    let mut out: std::collections::HashMap<i64, std::collections::HashSet<i32>> =
+        std::collections::HashMap::new();
+    for (series, episode) in rows {
+        out.entry(series).or_default().insert(episode);
+    }
+    Ok(out)
+}
+
+/// [`downloading_by_series`] for one series. A failed read is an empty
+/// set: the tag rows the caller holds still say what they said.
+pub async fn downloading_episodes(
+    db: &SqlitePool,
+    series_id: i64,
+) -> std::collections::HashSet<i32> {
+    downloading_by_series(db, Some(series_id))
+        .await
+        .ok()
+        .and_then(|mut by_series| by_series.remove(&series_id))
+        .unwrap_or_default()
+}
+
 /// Library-wide slice of active tag states for the index page's
 /// per-card completeness bars: every (series_id, episode_number,
 /// state) row whose state is 'completed' (counts toward downloaded,
@@ -1245,7 +1303,7 @@ pub async fn clear_tags_for_removal(
 /// A row pinned since the grab keeps the pinned classification and
 /// only gets its `completed` state back.
 async fn restore_displaced_tags(
-    db: &SqlitePool,
+    db: &mut sqlx::SqliteConnection,
     series_id: i64,
     release_title: &str,
     episodes: Option<&[i32]>,
@@ -1285,7 +1343,7 @@ async fn restore_displaced_tags(
         for ep in episodes.unwrap_or_default() {
             q = q.bind(ep);
         }
-        q.execute(db).await?;
+        q.execute(&mut *db).await?;
     }
     Ok(())
 }
@@ -1319,13 +1377,19 @@ fn episode_filter(episodes: Option<&[i32]>) -> String {
 ///
 /// A pinned row keeps its classification and loses only the `grabbed`
 /// state, which nothing would ever move on again.
+///
+/// One transaction, as each of the failing writes below is: a tag row
+/// gone with its history row still `grabbed` is found by nothing
+/// afterwards, since everything that looks for a grab's leftovers
+/// starts from the tag.
 pub async fn clear_grab_rows_for_removal(
     db: &SqlitePool,
     series_id: i64,
     release_title: &str,
     episodes: Option<&[i32]>,
 ) -> Result<(), sqlx::Error> {
-    restore_displaced_tags(db, series_id, release_title, episodes).await?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    restore_displaced_tags(&mut tx, series_id, release_title, episodes).await?;
     let only = episode_filter(episodes);
     for sql in [
         format!(
@@ -1348,20 +1412,40 @@ pub async fn clear_grab_rows_for_removal(
         for ep in episodes.unwrap_or_default() {
             q = q.bind(ep);
         }
-        q.execute(db).await?;
+        q.execute(&mut *tx).await?;
     }
-    Ok(())
+    tx.commit().await
 }
 
-/// [`clear_grab_rows_for_removal`] for every series a removed grab fed:
-/// its own, and each sibling series a pack routes files to
-/// (`grabbed_torrent_series`), whose pages showed those episodes as
-/// downloading too.
-pub async fn clear_rows_of_removed_grab(
+/// How a grab ended, for [`end_rows_of_grab`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrabEnd {
+    /// It will never import what its rows still promise: failed in the
+    /// client, at import (in whole or in part), stalled, or a misgrab.
+    /// Its rows fail ([`mark_grab_failed_for_release`]).
+    Failed,
+    /// It left without importing: cancelled, or removed in the client.
+    /// Its rows are undone ([`clear_grab_rows_for_removal`]).
+    Removed,
+}
+
+/// The rows a grab wrote and never filled, once it is over, for every
+/// series it fed: its own, and each sibling series a pack routes files
+/// to (`grabbed_torrent_series`), whose pages showed those episodes as
+/// downloading too. Each `grabbed` row goes back to the file it
+/// displaced; what is left fails or is undone, as the grab ended.
+///
+/// Every way a grab ends without importing all it claimed comes here.
+/// The failing paths used to end the rows of the series the grab was
+/// recorded for and no other, so a pack that failed left its sibling
+/// series' episodes `grabbed` with nothing behind them, and every
+/// search skips an episode that reads as downloading.
+pub async fn end_rows_of_grab(
     db: &SqlitePool,
     grab_id: i64,
     series_id: i64,
     release_title: &str,
+    end: GrabEnd,
 ) -> Result<(), sqlx::Error> {
     let mut fed: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT series_id FROM grabbed_torrent_series WHERE grab_id = ?",
@@ -1373,7 +1457,14 @@ pub async fn clear_rows_of_removed_grab(
         fed.push(series_id);
     }
     for series in fed {
-        clear_grab_rows_for_removal(db, series, release_title, None).await?;
+        match end {
+            GrabEnd::Failed => {
+                mark_grab_failed_for_release(db, series, release_title).await?;
+            }
+            GrabEnd::Removed => {
+                clear_grab_rows_for_removal(db, series, release_title, None).await?;
+            }
+        }
     }
     Ok(())
 }
@@ -1507,15 +1598,16 @@ pub async fn mark_grab_failed(
     let episode_number: i32 = row.get("episode_number");
     let release_title: String = row.get("release_title");
 
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("UPDATE episode_grab_history SET state = 'failed' WHERE id = ?")
         .bind(history_id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
 
     // Only the tag this grab wrote. It used to be the episode's tag
     // whatever it described, which failed the tag of a later grab and
     // of a file already in the library.
-    restore_displaced_tags(db, series_id, &release_title, Some(&[episode_number])).await?;
+    restore_displaced_tags(&mut tx, series_id, &release_title, Some(&[episode_number])).await?;
     sqlx::query(
         "UPDATE episode_quality_tags SET state = 'failed', updated_at = CURRENT_TIMESTAMP
          WHERE series_id = ? AND episode_number = ? AND release_title = ? AND state = 'grabbed'",
@@ -1523,8 +1615,9 @@ pub async fn mark_grab_failed(
     .bind(series_id)
     .bind(episode_number)
     .bind(&release_title)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     Ok((series_id, episode_number, release_title))
 }
@@ -1552,14 +1645,15 @@ pub async fn mark_grab_failed_for_episodes(
          WHERE series_id = ? AND release_title = ? AND state = 'grabbed' \
            AND episode_number IN ({placeholders})"
     );
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let mut q = sqlx::query(sqlx::AssertSqlSafe(history_sql))
         .bind(series_id)
         .bind(release_title);
     for ep in episodes {
         q = q.bind(ep);
     }
-    let result = q.execute(db).await?;
-    restore_displaced_tags(db, series_id, release_title, Some(episodes)).await?;
+    let result = q.execute(&mut *tx).await?;
+    restore_displaced_tags(&mut tx, series_id, release_title, Some(episodes)).await?;
     let tags_sql = format!(
         "UPDATE episode_quality_tags SET state = 'failed', updated_at = CURRENT_TIMESTAMP \
          WHERE series_id = ? AND release_title = ? AND state = 'grabbed' \
@@ -1571,7 +1665,8 @@ pub async fn mark_grab_failed_for_episodes(
     for ep in episodes {
         q = q.bind(ep);
     }
-    q.execute(db).await?;
+    q.execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(result.rows_affected())
 }
 
@@ -1609,13 +1704,18 @@ pub async fn mark_grab_failed_for_release(
     series_id: i64,
     release_title: &str,
 ) -> Result<u64, sqlx::Error> {
+    // `BEGIN IMMEDIATE`: the read below comes before the writes, and a
+    // deferred transaction that has read is refused the write lock at
+    // once when another connection wrote meanwhile. The callers ignore
+    // the error, so the rows would stay `grabbed`.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let episodes: Vec<i32> = sqlx::query_scalar(
         "SELECT episode_number FROM episode_grab_history \
          WHERE series_id = ? AND release_title = ? AND state = 'grabbed'",
     )
     .bind(series_id)
     .bind(release_title)
-    .fetch_all(db)
+    .fetch_all(&mut *tx)
     .await?;
     let result = sqlx::query(
         "UPDATE episode_grab_history SET state = 'failed' \
@@ -1623,14 +1723,14 @@ pub async fn mark_grab_failed_for_release(
     )
     .bind(series_id)
     .bind(release_title)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     // Only the tag rows this release wrote: a later grab that took the
     // episode over owns its row now, and failing it left that grab's
     // imported file tagged `failed` (`mark_completed` promotes
     // `grabbed` rows only). A row that had displaced a file's tag gets
     // that tag back instead of `failed`.
-    restore_displaced_tags(db, series_id, release_title, None).await?;
+    restore_displaced_tags(&mut tx, series_id, release_title, None).await?;
     for ep in episodes {
         sqlx::query(
             "UPDATE episode_quality_tags SET state = 'failed', updated_at = CURRENT_TIMESTAMP \
@@ -1639,10 +1739,98 @@ pub async fn mark_grab_failed_for_release(
         .bind(series_id)
         .bind(ep)
         .bind(release_title)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(result.rows_affected())
+}
+
+/// A `grabbed` tag row with no download behind it, for the library scan
+/// that settles such rows ([`grabbed_rows_with_no_download`]).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct GrabbedRowWithNoDownload {
+    pub series_id: i64,
+    pub episode_number: i32,
+    pub release_title: String,
+    pub pinned: bool,
+    /// A grab of the row's release was imported for the series. The row
+    /// is then dead only when the import left no file for the episode,
+    /// which the caller has to look at the folder for.
+    pub behind_imported: bool,
+    /// A grab of the row's release failed for the series.
+    pub behind_failed: bool,
+}
+
+/// How long a `grabbed` row is left alone by
+/// [`grabbed_rows_with_no_download`] after it was last written. The
+/// classify scan, Reclassify and Library Import write a row as
+/// `grabbed` and complete it a statement later, and a grab's tag rows
+/// can be a moment ahead of its routes.
+pub const GRABBED_ROW_SETTLE_SECS: i64 = 600;
+
+/// Every `grabbed` tag row that no download stands behind: nothing is
+/// `pending` that could still fill it. One series, or with `None` the
+/// whole library, in one query.
+///
+/// A row is left alone, and not listed, while any grab under way
+///
+/// * carries its release title, for whichever series (a pack's routes
+///   are written after its rows);
+/// * is for its series and names its episode, or names none (a grab
+///   joined under another title, a row written ahead of the client's
+///   answer, a pack read by its files);
+/// * routes files to its series.
+///
+/// So a row whose import is under way is never listed: that import's
+/// grab is `pending` until it has written its rows. What is listed is
+/// what the one-time repairs below looked for, plus a row behind an
+/// imported grab, which they had to leave: only the folder says whether
+/// the import left a file for the episode.
+pub async fn grabbed_rows_with_no_download(
+    db: &SqlitePool,
+    series_id: Option<i64>,
+) -> Result<Vec<GrabbedRowWithNoDownload>, sqlx::Error> {
+    // A grab of the row's release for the row's series (its own, or
+    // through a pack's route) in `state`.
+    let grab_in = |state: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM grabbed_torrents g
+                      WHERE g.torrent_name = t.release_title AND g.state = '{state}'
+                        AND (g.series_id = t.series_id
+                             OR EXISTS (SELECT 1 FROM grabbed_torrent_series r
+                                         WHERE r.grab_id = g.id AND r.series_id = t.series_id)))"
+        )
+    };
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT t.series_id, t.episode_number, t.release_title,
+                COALESCE(t.manual_override, 0) AS pinned,
+                {imported} AS behind_imported,
+                {failed} AS behind_failed
+         FROM episode_quality_tags t
+         WHERE t.state = 'grabbed'
+           AND (?1 IS NULL OR t.series_id = ?1)
+           AND (t.updated_at IS NULL OR t.updated_at <= datetime('now', ?2))
+           AND NOT EXISTS (
+             SELECT 1 FROM grabbed_torrents g
+             WHERE g.state = 'pending'
+               AND (g.torrent_name = t.release_title
+                    OR (g.series_id = t.series_id
+                        AND CASE WHEN json_valid(g.episode_numbers)
+                                 THEN json_array_length(g.episode_numbers) = 0
+                                      OR EXISTS (SELECT 1 FROM json_each(g.episode_numbers) e
+                                                  WHERE e.value = t.episode_number)
+                                 ELSE 1 END)
+                    OR EXISTS (SELECT 1 FROM grabbed_torrent_series r
+                                WHERE r.grab_id = g.id AND r.series_id = t.series_id)))
+         ORDER BY t.series_id, t.episode_number",
+        imported = grab_in("imported"),
+        failed = grab_in("failed"),
+    )))
+    .bind(series_id)
+    .bind(format!("-{GRABBED_ROW_SETTLE_SECS} seconds"))
+    .fetch_all(db)
+    .await
 }
 
 /// One-time repair of rows left wrong by grabs that ended before a
@@ -2881,5 +3069,209 @@ mod grab_history_state_tests {
                 "series {series} episode {episode}"
             );
         }
+    }
+
+    /// A grab row for `series` with a hash and an episode list, and its
+    /// id.
+    async fn grab_with(
+        db: &SqlitePool,
+        series: i64,
+        hash: &str,
+        title: &str,
+        episodes: &str,
+        state: &str,
+    ) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO grabbed_torrents (series_id, hash, torrent_name, episode_numbers, state) \
+             VALUES (?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(series)
+        .bind(hash)
+        .bind(title)
+        .bind(episodes)
+        .bind(state)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    async fn route_to(db: &SqlitePool, grab: i64, series: i64, episodes: &str) {
+        sqlx::query(
+            "INSERT INTO grabbed_torrent_series \
+                 (grab_id, series_id, file_indices, episode_numbers, matched_subtitle, episode_offset) \
+             VALUES (?, ?, '[]', ?, '', 0)",
+        )
+        .bind(grab)
+        .bind(series)
+        .bind(episodes)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// A pack grabbed for one series routes files to a second. However
+    /// it ends, the rows it wrote for both end with it: a failed pack
+    /// used to leave the second series' episodes `grabbed` for good.
+    #[tokio::test]
+    async fn a_grab_that_ends_ends_its_rows_for_every_series_it_fed() {
+        let db = in_memory_pool().await;
+        let first = seed_series(&db, 1, "Show").await;
+        let second = seed_series(&db, 2, "Show II").await;
+        let bd = quality(source::Source::BluRay, source::Resolution::R1080p);
+        let pack = "[G] Show + Show II [BD]";
+        for (end, ended_as, tag_after) in [
+            (GrabEnd::Failed, "failed", Some("failed")),
+            (GrabEnd::Removed, "removed", None),
+        ] {
+            let grab = grab_with(&db, first, "", pack, "[1]", "pending").await;
+            route_to(&db, grab, first, "[1]").await;
+            route_to(&db, grab, second, "[1]").await;
+            for series in [first, second] {
+                record_grab(&db, series, 1, &bd, pack, "G", 1, true)
+                    .await
+                    .unwrap();
+            }
+
+            end_rows_of_grab(&db, grab, first, pack, end).await.unwrap();
+
+            for series in [first, second] {
+                assert_eq!(
+                    tag_of(&db, series, 1).await.map(|tag| tag.0).as_deref(),
+                    tag_after,
+                    "series {series}, {end:?}"
+                );
+                assert_eq!(
+                    history_of(&db, series, 1).await.last().unwrap().1,
+                    ended_as,
+                    "series {series}, {end:?}"
+                );
+            }
+            sqlx::query("DELETE FROM grabbed_torrents")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// RSS takes a `v2` beside the `v1` that is still downloading. The
+    /// episode has one tag row, the `v2`'s. When only the `v2` goes, the
+    /// row goes with it, and the episode is still on its way: the `v1`
+    /// holds it. Read off the tag row alone it was missing, and the
+    /// next search took a third release.
+    #[tokio::test]
+    async fn an_episode_is_downloading_while_a_grab_under_way_holds_it() {
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 1, "Show").await;
+        let sibling = seed_series(&db, 2, "Show II").await;
+        let web = quality(source::Source::Web, source::Resolution::R1080p);
+        let (v1, v2) = ("[G] Show - 01 (1080p)", "[G] Show - 01v2 (1080p)");
+        grab_with(&db, sid, "v1", v1, "[1]", "pending").await;
+        let revision = grab_with(&db, sid, "v2", v2, "[1]", "pending").await;
+        for title in [v1, v2] {
+            record_grab(&db, sid, 1, &web, title, "G", 1, false)
+                .await
+                .unwrap();
+        }
+
+        // Only the `v2` left its client.
+        sqlx::query("UPDATE grabbed_torrents SET state = 'removed' WHERE id = ?")
+            .bind(revision)
+            .execute(&db)
+            .await
+            .unwrap();
+        end_rows_of_grab(&db, revision, sid, v2, GrabEnd::Removed)
+            .await
+            .unwrap();
+        assert_eq!(tag_of(&db, sid, 1).await, None);
+
+        assert_eq!(
+            downloading_episodes(&db, sid).await,
+            std::collections::HashSet::from([1]),
+            "the v1 is still downloading"
+        );
+
+        // A pack's route counts for the series it routes to, a tag row
+        // counts as before, and a grab that is over holds nothing.
+        let pack = grab_with(&db, sid, "pack", "[G] Pack", "[]", "pending").await;
+        route_to(&db, pack, sibling, "[3,4]").await;
+        record_grab(&db, sibling, 7, &web, "[G] Other", "G", 1, false)
+            .await
+            .unwrap();
+        grab_with(&db, sibling, "done", "[G] Done", "[9]", "imported").await;
+        let all = downloading_by_series(&db, None).await.unwrap();
+        assert_eq!(all[&sibling], std::collections::HashSet::from([3, 4, 7]));
+        assert_eq!(all[&sid], std::collections::HashSet::from([1]));
+    }
+
+    /// The rows a grab wrote are undone in one step. Cut between the
+    /// tag row and the history row (here by a failing statement; a stop
+    /// of Ryokan does the same), the tag was gone and the history row
+    /// said `grabbed` for good: whatever looks for a grab's leftovers
+    /// starts from the tag. The one-time repair then recorded itself as
+    /// done with that row still there.
+    #[tokio::test]
+    async fn a_grabs_rows_are_undone_whole_or_not_at_all() {
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 1, "Show").await;
+        let web = quality(source::Source::Web, source::Resolution::R1080p);
+        let title = "[G] Show - 01";
+        record_grab(&db, sid, 1, &web, title, "G", 1, false)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM schema_migrations WHERE id = 'grabbed_tags_with_no_grab_v1'")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER cut BEFORE UPDATE ON episode_grab_history \
+             WHEN new.state = 'removed' BEGIN SELECT RAISE(ABORT, 'cut'); END",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        assert!(repair_tags_with_no_grab(&db).await.is_err());
+        assert_eq!(
+            tag_of(&db, sid, 1).await.unwrap().0,
+            "grabbed",
+            "the tag row went without its history row"
+        );
+
+        sqlx::query("DROP TRIGGER cut").execute(&db).await.unwrap();
+        repair_tags_with_no_grab(&db).await.unwrap();
+        assert_eq!(tag_of(&db, sid, 1).await, None);
+        assert_eq!(
+            history_of(&db, sid, 1).await,
+            vec![(title.to_string(), "removed".to_string())]
+        );
+    }
+
+    /// With post-processing off a finished download completes its
+    /// episodes' rows by number. The row of a `v2` that is still
+    /// downloading is that grab's until it ends, and stays `grabbed`
+    /// when the `v1` finishes.
+    #[tokio::test]
+    async fn completing_an_episode_leaves_the_row_of_a_release_still_downloading() {
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 1, "Show").await;
+        let web = quality(source::Source::Web, source::Resolution::R1080p);
+        let v2 = "[G] Show - 01v2 (1080p)";
+        let revision = grab_with(&db, sid, "v2", v2, "[1]", "pending").await;
+        record_grab(&db, sid, 1, &web, v2, "G", 1, false)
+            .await
+            .unwrap();
+
+        // The `v1` finished.
+        mark_completed(&db, sid, &[1]).await.unwrap();
+        assert_eq!(tag_of(&db, sid, 1).await.unwrap().0, "grabbed");
+
+        // The `v2` finished too.
+        sqlx::query("UPDATE grabbed_torrents SET state = 'imported' WHERE id = ?")
+            .bind(revision)
+            .execute(&db)
+            .await
+            .unwrap();
+        mark_completed(&db, sid, &[1]).await.unwrap();
+        assert_eq!(tag_of(&db, sid, 1).await.unwrap().0, "completed");
     }
 }

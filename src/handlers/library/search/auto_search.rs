@@ -1060,6 +1060,31 @@ async fn run_auto_search_targets_with_upgrades(
                         cancelled: true,
                     });
                 }
+                // Whose download the release already is, before the
+                // client is asked (`pending_series_for_hash`; a row
+                // written ahead is this search's own). Another series':
+                // passed over here. It used to be found out after the
+                // add, and a selective add had by then set every file of
+                // that series' pack that this one does not want to skip.
+                // This series' own: the add narrows nothing, so what the
+                // first grab chose stays wanted.
+                let held_by = if ahead.id().is_none() {
+                    crate::models::grabbed_torrents::pending_series_for_hash(
+                        &state.db,
+                        &result.info_hash,
+                    )
+                    .await
+                } else {
+                    None
+                };
+                if held_by.is_some_and(|holder| Some(holder) != series_id) {
+                    queued_releases.insert(release_key);
+                    skipped.push(format!(
+                        "{label}: the release found is already downloading for another series"
+                    ));
+                    continue;
+                }
+                let wants_selective = wants_selective && held_by.is_none();
                 let selective_outcome: Result<(Option<Vec<usize>>, String), String> =
                     if wants_selective {
                         let detail_clone = detail.clone();
@@ -1654,20 +1679,33 @@ pub(crate) async fn search_series(
         }
         None => 0,
     };
+    // Already on its way: a `grabbed` tag row, or an episode a grab
+    // under way holds whatever its tag row says
+    // (`episode_tags::downloading_episodes`). The one row names one
+    // release, so with two downloads of an episode (a `v2` beside its
+    // `v1`) the end of the one it named left the other unseen, and a
+    // third release was taken.
+    let downloading: std::collections::HashSet<i32> = match &tracked {
+        Some(row) => {
+            let mut eps = episode_tags::downloading_episodes(&state.db, row.id).await;
+            eps.extend(
+                quality_tags
+                    .values()
+                    .filter(|t| t.state == "grabbed")
+                    .map(|t| t.episode_number),
+            );
+            eps
+        }
+        None => std::collections::HashSet::new(),
+    };
     let mut targets = match (&scope, &tracked) {
         (SearchScope::WantedMissing(episodes), _) => {
             auto_search::build_monitored_targets(&detail, &[], episodes, known_total)
         }
         (SearchScope::WantedCutoff(_), _) => Vec::new(),
         (SearchScope::Monitored, Some(tracked_series)) => {
-            // Aired, and not already on its way: a `grabbed` tag row is
-            // a download in progress, as the upgrade targets and the
-            // Wanted page read it.
-            let downloading: std::collections::HashSet<i32> = quality_tags
-                .values()
-                .filter(|t| t.state == "grabbed")
-                .map(|t| t.episode_number)
-                .collect();
+            // Aired, and not already on its way, as the upgrade targets
+            // and the Wanted page read it.
             let bound = aired_bound_for_search(&state.db, tracked_series, &detail).await;
             let wanted = auto_search::searchable_episodes(&monitored_eps, bound, &downloading);
             auto_search::build_monitored_targets(&detail, &existing_eps, &wanted, known_total)
@@ -1693,9 +1731,15 @@ pub(crate) async fn search_series(
             upgrade_candidate_episodes(tracked.as_ref(), true, episodes, &[])
         }
     };
+    // An upgrade that is downloading is not searched for again.
+    let upgrade_candidates: Vec<i32> = upgrade_candidates
+        .iter()
+        .copied()
+        .filter(|ep| !downloading.contains(ep))
+        .collect();
     let upgrade_targets = auto_search::build_upgrade_targets(
         &files.own,
-        upgrade_candidates,
+        &upgrade_candidates,
         cutoff_source,
         cutoff_resolution,
         cutoff_is_remux,

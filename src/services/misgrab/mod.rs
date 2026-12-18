@@ -461,9 +461,16 @@ pub async fn remove_and_blocklist(
             action = MisgrabAction::RemovedNoDelete;
         }
     }
-    let _ =
-        episode_tags::mark_grab_failed_for_release(&state.db, grab.series_id, &grab.torrent_name)
-            .await;
+    // For every series the grab fed: a pack's sibling series read as
+    // downloading for good otherwise.
+    let _ = episode_tags::end_rows_of_grab(
+        &state.db,
+        grab.id,
+        grab.series_id,
+        &grab.torrent_name,
+        episode_tags::GrabEnd::Failed,
+    )
+    .await;
     Ok(action)
 }
 
@@ -596,10 +603,12 @@ async fn settle_held_misgrabs_that_left(state: &AppState) {
             MisgrabAction::Removed.as_str(),
         )
         .await;
-        let _ = episode_tags::mark_grab_failed_for_release(
+        let _ = episode_tags::end_rows_of_grab(
             &state.db,
+            grab.id,
             grab.series_id,
             &grab.torrent_name,
+            episode_tags::GrabEnd::Failed,
         )
         .await;
         logger::info(
@@ -1274,6 +1283,108 @@ mod tests {
             .await
             .unwrap();
         assert!(again.is_some_and(|new| new != id), "{again:?}");
+    }
+
+    /// A torrent the client has only just been given can be missing
+    /// from its list for a moment. A held misgrab that young is not
+    /// judged gone, which would blocklist a release the user may yet
+    /// restore, with nothing having left the client.
+    #[tokio::test]
+    async fn a_held_misgrab_just_flagged_is_not_judged_gone() {
+        let db = pool().await;
+        let cfg = config::Config {
+            misgrab_auto_remove: false,
+            ..Default::default()
+        };
+        config::save_config(&db, &cfg).await.unwrap();
+        let sid = seed(
+            &db,
+            21521,
+            "Kowaremono: Risa THE ANIMATION",
+            "Kowaremono: Risa THE ANIMATION",
+        )
+        .await;
+        let title = "[Xonline] Grisaia Phantom Trigger The Animation";
+        let id = seed_grab(&db, sid, title, MIN_AGE_SECS + 5).await;
+        grabbed_torrents::set_download_client(&db, id, Some(1))
+            .await
+            .unwrap();
+        // The client has the files, and does not list the torrent yet.
+        let client = Arc::new(FakeClient::with_files(GRISAIA_FILES));
+        let state = state_with(db.clone(), client.clone()).await;
+        let row = || async { grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap() };
+
+        sweep_once_with(&state, false).await.unwrap();
+        assert_eq!(row().await.misgrab_action.as_deref(), Some("flagged"));
+        assert_eq!(row().await.state, "pending", "judged gone at once");
+
+        sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-5 minutes')")
+            .execute(&db)
+            .await
+            .unwrap();
+        sweep_once_with(&state, false).await.unwrap();
+        assert_eq!(row().await.state, "failed");
+    }
+
+    /// A misgrabbed pack that routes files to a second series wrote
+    /// `grabbed` rows for both. Removing it failed the rows of the
+    /// series it was grabbed for only, and the other series' episodes
+    /// read as downloading for good.
+    #[tokio::test]
+    async fn a_removed_misgrab_fails_the_rows_it_wrote_for_a_sibling_series() {
+        let db = pool().await;
+        let sid = seed(
+            &db,
+            21521,
+            "Kowaremono: Risa THE ANIMATION",
+            "Kowaremono: Risa THE ANIMATION",
+        )
+        .await;
+        let sibling = seed(&db, 21522, "Kowaremono II", "Kowaremono II").await;
+        let title = "[Xonline] Grisaia Phantom Trigger The Animation";
+        let id = seed_grab(&db, sid, title, 60).await;
+        grabbed_torrents::record_grab_series_routes(
+            &db,
+            &[grabbed_torrents::GrabSeriesRoute {
+                grab_id: id,
+                series_id: sibling,
+                file_indices: vec![1],
+                episode_numbers: vec![1],
+                matched_subtitle: String::new(),
+                episode_offset: 0,
+            }],
+        )
+        .await
+        .unwrap();
+        for series in [sid, sibling] {
+            episode_tags::record_grab(
+                &db,
+                series,
+                1,
+                &crate::services::source::ClassificationResult::unknown(),
+                title,
+                "Xonline",
+                0,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        let grab = grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap();
+        let state = state_with(db.clone(), Arc::new(FakeClient::with_files(GRISAIA_FILES))).await;
+
+        remove_and_blocklist(&state, &grab).await.unwrap();
+
+        for series in [sid, sibling] {
+            let tag: String = sqlx::query_scalar(
+                "SELECT state FROM episode_quality_tags WHERE series_id = ? AND episode_number = 1",
+            )
+            .bind(series)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert_eq!(tag, "failed", "series {series}");
+        }
     }
 
     #[tokio::test]

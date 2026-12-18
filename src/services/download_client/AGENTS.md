@@ -71,6 +71,8 @@ There are two ways to add a torrent and pick a subset of files. Don't conflate t
 
 **2. Interactive (preview→confirm): `add_torrent_paused` + `get_files` + `set_file_wanted` + `resume`.** Used by the grab picker (`handlers/grab.rs:329`). Preview adds the torrent paused, `get_files` lists what's inside, the user picks via the modal UI, confirm calls `set_file_wanted` then `resume`. Reads through `models::pending_grabs` (the preview persists rows there until confirmed/cancelled). The grab-sweep task GC's previews after `HEARTBEAT_TTL_SECS + SWEEP_INTERVAL ≈ 2 min` of inactivity. `pending_grabs::reserve` stamps the heartbeat before the paused add and `finish_add` stamps it again when the add answers, since rTorrent's add can wait 60 s for metadata; a row the sweep dropped mid-add makes the preview delete the torrent it added (unless another preview holds the hash) and answer 504. SAB has a private `add_torrent_paused_returning_id` so the impl can capture the `nzo_id` from the paused-add path.
 
+**Neither flow narrows a download that is a grab's already.** Both change which files of a torrent are wanted, so their callers ask whose the release is first (`grabbed_torrents::pending_series_for_hash`): another series' download is refused before the client hears of it, and the series' own is added plainly, or in the picker only added to. The rule and its callers: **`src/handlers/library/AGENTS.md`** ("Removing a series", the second-grab line).
+
 Distinct from `services::auto_expand` (sibling-series detection inside a batch pack — different problem, different code path).
 
 ## `Warning` vs `Errored` (the client's failure report)

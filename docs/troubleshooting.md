@@ -40,6 +40,13 @@ After 24 hours, Ryokan marks the download failed and blocklists the release. You
 
 If it's the media root that is missing, like a network share that isn't mounted, Ryokan waits as long as it takes and imports once the folder is back.
 
+### Episode shows as downloading with nothing in the queue
+
+The download ended, but the episode still says it's downloading. Ryokan won't search for it again while it does.
+
+- **Wait, or press Refresh and scan** on the series page. Ryokan checks for this a few times a day and marks the episode missing again.
+- **The download's client is turned off** under Settings → Download Clients. Ryokan keeps the episode as downloading until you turn the client back on.
+
 ### Finished downloads stay in the client
 
 Ryokan removes a download once it has been imported and has finished seeding. If one is still there:

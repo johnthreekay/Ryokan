@@ -60,7 +60,8 @@ test('the_picker_opens_its_preview_with_the_results_indexer', async ({ page }) =
   expect(bodies[0].info_hash).toBe(HASH);
 
   // A Nyaa result names no indexer, and the preview carries none.
-  await expect(page.locator('#grab-picker-modal')).toContainText('preview failed');
+  // The handler's own sentence is what the picker shows.
+  await expect(page.locator('#grab-picker-modal')).toContainText('stopped by the test');
   await exec(page, "window.ryokanModal.close('grab-picker-modal'); return true;");
   await exec(
     page,

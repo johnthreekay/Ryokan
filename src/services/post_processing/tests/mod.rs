@@ -23,6 +23,7 @@ mod batch_import_live;
 mod batch_preflight;
 mod classify_scan;
 mod client_cleanup;
+mod ended_grab_rows;
 mod file_ops;
 mod filenames;
 mod grab_claims_episode;

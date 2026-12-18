@@ -566,7 +566,15 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         // Check all on-disk episodes for upgrades. The monitoring system governs
         // what to *acquire* (missing/future), not what to *upgrade*, so we use
         // disk presence directly rather than monitor state.
-        let on_disk_eps: Vec<i32> = files.own.iter().flat_map(|f| f.episodes()).collect();
+        // Less the episodes a download is under way for, whatever their
+        // tag row says (`episode_tags::downloading_episodes`).
+        let downloading = episode_tags::downloading_episodes(&state.db, row.id).await;
+        let on_disk_eps: Vec<i32> = files
+            .own
+            .iter()
+            .flat_map(|f| f.episodes())
+            .filter(|ep| !downloading.contains(ep))
+            .collect();
 
         let upgrade_targets = auto_search::build_upgrade_targets(
             &files.own,
