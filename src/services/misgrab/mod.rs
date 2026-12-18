@@ -362,6 +362,16 @@ pub async fn remove_and_blocklist(
     state: &AppState,
     grab: &GrabbedTorrent,
 ) -> Result<MisgrabAction, String> {
+    // The blocklist entry is written before the torrent leaves the
+    // client. In the other order, a reconcile that looked in between
+    // (the series page's poll, post-processing) saw a pending grab
+    // whose torrent was gone and marked it removed, after which this
+    // write, which only touches a live row, changed nothing: the
+    // misgrab was off the blocklist and free to be grabbed again. A
+    // failed write also returns before anything is deleted.
+    grabbed_torrents::mark_failed_by_hash_with_reason(&state.db, &grab.hash, "misgrab")
+        .await
+        .map_err(|e| format!("blocklist misgrab: {e}"))?;
     let mut action = MisgrabAction::Removed;
     match state
         .resolve_grab_client(grab.download_client_id, &grab.hash)
@@ -409,9 +419,6 @@ pub async fn remove_and_blocklist(
             action = MisgrabAction::RemovedNoDelete;
         }
     }
-    grabbed_torrents::mark_failed_by_hash_with_reason(&state.db, &grab.hash, "misgrab")
-        .await
-        .map_err(|e| format!("blocklist misgrab: {e}"))?;
     let _ =
         episode_tags::mark_grab_failed_for_release(&state.db, grab.series_id, &grab.torrent_name)
             .await;
@@ -716,6 +723,10 @@ mod tests {
         files_error: bool,
         protocol: &'static str,
         delete_calls: Mutex<Vec<(String, bool)>>,
+        /// When set, the grab's state as it stood each time the client
+        /// was asked to delete.
+        watch: Option<SqlitePool>,
+        states_at_delete: Mutex<Vec<String>>,
     }
 
     impl FakeClient {
@@ -733,6 +744,8 @@ mod tests {
                 files_error: false,
                 protocol: "torrent",
                 delete_calls: Mutex::new(Vec::new()),
+                watch: None,
+                states_at_delete: Mutex::new(Vec::new()),
             }
         }
         fn deletes(&self) -> Vec<(String, bool)> {
@@ -773,6 +786,15 @@ mod tests {
             Ok(())
         }
         async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
+            if let Some(db) = &self.watch {
+                let state: String =
+                    sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE hash = ?")
+                        .bind(hash)
+                        .fetch_one(db)
+                        .await
+                        .unwrap();
+                self.states_at_delete.lock().unwrap().push(state);
+            }
             self.delete_calls
                 .lock()
                 .unwrap()
@@ -936,6 +958,42 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(logged, 1);
+    }
+
+    /// The torrent used to leave the client first and the grab fail
+    /// second. A reconcile that looked in between (the series page's
+    /// poll, post-processing) found a pending grab with no torrent and
+    /// marked it removed, and the failing write, which only touches a
+    /// live row, then changed nothing: the misgrab was never on the
+    /// blocklist.
+    #[tokio::test]
+    async fn a_misgrab_is_on_the_blocklist_before_its_torrent_leaves_the_client() {
+        let db = pool().await;
+        let sid = seed(
+            &db,
+            21521,
+            "Kowaremono: Risa THE ANIMATION",
+            "Kowaremono: Risa THE ANIMATION",
+        )
+        .await;
+        seed_grab(
+            &db,
+            sid,
+            "[Xonline] Grisaia Phantom Trigger The Animation",
+            60,
+        )
+        .await;
+        let mut client = FakeClient::with_files(GRISAIA_FILES);
+        client.watch = Some(db.clone());
+        let client = Arc::new(client);
+        let state = state_with(db.clone(), client.clone()).await;
+
+        sweep_once_with(&state, false).await.unwrap();
+
+        assert_eq!(
+            *client.states_at_delete.lock().unwrap(),
+            vec!["failed".to_string()]
+        );
     }
 
     #[tokio::test]

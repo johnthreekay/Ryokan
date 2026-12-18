@@ -14,8 +14,10 @@
 //! Every automatic path that can replace a file goes through here: the
 //! RSS gate (`rss::episode_is_upgradeable`), the upgrade sweep
 //! (`services::upgrade`), and the manual-import preview's
-//! would-replace outcome. Import itself trusts the grab that reached
-//! it, the way it always has.
+//! would-replace outcome. The import asks again for a grab Ryokan
+//! chose itself (`post_processing::automatic_replacement_refusal`):
+//! the file on disk can be a different one by the time the download
+//! finishes. A release a person picked is not judged there.
 
 use super::{ClassificationResult, Resolution, Source};
 use crate::models::config::Config;

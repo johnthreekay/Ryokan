@@ -1265,8 +1265,16 @@ async fn download_progress_within(
                 Some(id) if pool.clients.contains_key(&id) => !failed_clients.contains(&id),
                 _ => failed_clients.is_empty(),
             };
+            // The write lands only on a grab that is still pending:
+            // post-processing may have imported it (and, in move mode
+            // or for a usenet job, removed it from the client) since
+            // this poll read it, and `removed` over `imported` took the
+            // imported episode's tags with it.
             if listing_came_back
                 && crate::services::post_processing::grab_is_stale(&grab.grabbed_at, 30)
+                && crate::models::grabbed_torrents::mark_removed_if_pending(&state.db, grab.id)
+                    .await
+                    .unwrap_or(false)
             {
                 logger::info(
                     &state.db,
@@ -1281,7 +1289,6 @@ async fn download_progress_within(
                     ),
                 )
                 .await;
-                let _ = crate::models::grabbed_torrents::mark_removed(&state.db, grab.id).await;
                 let _ = crate::models::episode_tags::clear_tags_for_removal(
                     &state.db,
                     grab.series_id,

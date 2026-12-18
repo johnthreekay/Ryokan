@@ -2544,6 +2544,38 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         }
     }
 
+    // A client row's blank Download path means "no mapping" from here
+    // on. Until now post-processing read a blank one as "use
+    // `config.<active_client>_download_path`", the field of the single
+    // client slot there was before rows, which Settings keeps in a
+    // hidden input: a row could not be given "no mapping", and a
+    // second client of any kind (a same-host SABnzbd) was mapped
+    // through the first one's path. Installs that relied on the
+    // fallback keep working: once, that value goes onto every blank
+    // row of the kind the field belonged to, where the form shows it
+    // and it can be cleared. The seed above copied it into the row it
+    // made, so on most installs this changes nothing. The config field
+    // itself stays as it is; nothing in post-processing reads it now.
+    {
+        use crate::models::group_source_map::{mark_migration_applied, migration_already_applied};
+        const ID: &str = "legacy_download_path_on_rows_v1";
+        if migration_already_applied(db, "multi_client_seed_default_v1")
+            .await
+            .unwrap_or(false)
+            && !migration_already_applied(db, ID).await.unwrap_or(false)
+            && let Ok(mut tx) = db.begin().await
+            && sqlx::query(
+                "UPDATE download_clients                  SET download_path = (                      SELECT CASE active_client                          WHEN 'deluge' THEN deluge_download_path                          WHEN 'transmission' THEN transmission_download_path                          WHEN 'rtorrent' THEN rtorrent_download_path                          ELSE qbit_download_path END                      FROM config WHERE id = 1)                  WHERE TRIM(download_path) = ''                    AND kind = (                      SELECT CASE active_client                          WHEN 'deluge' THEN 'deluge'                          WHEN 'transmission' THEN 'transmission'                          WHEN 'rtorrent' THEN 'rtorrent'                          ELSE 'qbittorrent' END                      FROM config WHERE id = 1)                    AND COALESCE((                      SELECT TRIM(CASE active_client                          WHEN 'deluge' THEN deluge_download_path                          WHEN 'transmission' THEN transmission_download_path                          WHEN 'rtorrent' THEN rtorrent_download_path                          ELSE qbit_download_path END)                      FROM config WHERE id = 1), '') != ''",
+            )
+            .execute(&mut *tx)
+            .await
+            .is_ok()
+        {
+            let _ = mark_migration_applied(&mut tx, ID).await;
+            let _ = tx.commit().await;
+        }
+    }
+
     // Multi-RSS — user-configured RSS feeds (Option A). Custom
     // feeds beyond Nyaa-direct: per-uploader Nyaa filters, SubsPlease's
     // direct per-quality feeds, indexer-of-the-week aggregators, etc.
@@ -3253,6 +3285,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await
     .ok();
+    // Whether Ryokan chose the release itself (RSS, the upgrade search,
+    // an automatic search, autobrr; `grabbed_torrents::mark_automatic`).
+    // The import lets such a grab replace a file only when it is an
+    // upgrade over it. 0, which every row from before the column reads
+    // as, is a release a person picked, which lands as it always did.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
     // Before the switch, RSS refused every group off a non-empty
     // Preferred Group list. Turn the switch on once for an install that
     // has a list, so RSS goes on filtering; the other automatic paths

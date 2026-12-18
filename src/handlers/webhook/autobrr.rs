@@ -558,6 +558,9 @@ pub async fn webhook_autobrr(
     if let Some(gid) = grab_id {
         let _ =
             crate::models::grabbed_torrents::set_source_url(&state.db, gid, &download_url).await;
+        // Ryokan's own pick: the import replaces a file with it only
+        // as an upgrade.
+        let _ = crate::models::grabbed_torrents::mark_automatic(&state.db, gid).await;
     }
     if let Some(gid) = grab_id {
         download_client::stamp_seed_rules(&state.db, &*client, gid, &canonical_id, indexer_id)

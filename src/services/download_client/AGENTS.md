@@ -44,11 +44,13 @@ Every impl has a distinct "things Ryokan added" filter so `list_scoped` never re
 
 Set at add-time, read at list-time. The label / category / custom1 string comes from the `download_clients` row, NOT a global setting — multi-client setups can give each client its own label.
 
-## Per-client `download_path` + `translate_client_path`
+## Per-client `download_path`
 
-Ryokan and the client don't always see the same filesystem (Docker volumes on different host paths, seedbox over SSHFS/NFS/rclone). Each client gets its own `{qbit,deluge,transmission,rtorrent}_download_path` config field; `per_client_download_path(&config)` resolves the right one via `active_client`.
+Ryokan and the client don't always see the same filesystem (Docker volumes on different host paths, seedbox over SSHFS/NFS/rclone). Each `download_clients` row has a `download_path`: Ryokan's view of that client's download folder. Blank means both see the same paths and nothing is rewritten.
 
-`translate_client_path(path, client_save_path, local_download_path)` rewrites a client-reported path by replacing the client's `save_path` prefix with Ryokan's local mount. Trailing slashes normalized; empty `local_download_path` = no rewrite; a path that doesn't start with `client_save_path` is **returned unchanged** rather than silently rewritten — silent rewrite would mask misconfiguration as a later "file not found."
+Post-processing maps a client's paths through `post_processing::client_paths` (`resolve`, then `ClientPathMap::apply`), which works out the client's side of the folder per item so a torrent saved in a subfolder of it keeps the subfolder: **`src/services/post_processing/AGENTS.md`** ("The Download path"). A path outside the client's download folder comes back unchanged, never silently rewritten, which would mask a wrong setting as a later "file not found".
+
+`translate_client_path(path, client_save_path, local_download_path)` is the older, plain prefix swap and `per_client_download_path(&config)` reads `config.<client>_download_path`, the field of the single client slot from before rows. Their one caller left is the episode delete's inode-match fallback (`handlers::library::episodes`). Passing an item's own save path as the prefix, as post-processing used to, drops whatever lies between the download folder and the item.
 
 Do not reintroduce a single shared global remote-path mapping.
 

@@ -1622,3 +1622,72 @@ async fn strict_preferred_groups_stays_off_without_a_list() {
     .unwrap();
     assert_eq!(only_groups_default, "''");
 }
+
+// ─── The Download path from before clients had rows ──────
+
+async fn client_download_path(db: &SqlitePool, name: &str) -> String {
+    sqlx::query_scalar("SELECT download_path FROM download_clients WHERE name = ?")
+        .bind(name)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// A client row with a blank Download path used to take the path field
+/// of the single client slot there was before rows, which Settings no
+/// longer shows. Blank now means no mapping, so the start that brings
+/// that change puts the old value on the rows that were using it: the
+/// blank rows of the kind the field belonged to. Their imports go on
+/// working, the path is on the form where it can be cleared, and
+/// clients of another kind are no longer mapped through it.
+#[tokio::test]
+async fn migrate_moves_the_legacy_download_path_onto_the_rows_that_used_it() {
+    let db = fresh_migrated_pool().await;
+    sqlx::query(
+        "INSERT INTO config (id, active_client, qbit_download_path) \
+         VALUES (1, 'qbittorrent', '/mnt/seedbox') \
+         ON CONFLICT(id) DO UPDATE SET active_client = excluded.active_client, \
+             qbit_download_path = excluded.qbit_download_path",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    for (name, kind, path) in [
+        ("first", "qbittorrent", ""),
+        ("own path", "qbittorrent", "/its/own"),
+        ("usenet", "sabnzbd", ""),
+    ] {
+        sqlx::query(
+            "INSERT INTO download_clients (name, kind, url, download_path) VALUES (?, ?, 'http://c', ?)",
+        )
+        .bind(name)
+        .bind(kind)
+        .bind(path)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    // As on the first start of a version that has the step.
+    sqlx::query("DELETE FROM schema_migrations WHERE id = 'legacy_download_path_on_rows_v1'")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    migrate(&db).await.unwrap();
+
+    assert_eq!(client_download_path(&db, "first").await, "/mnt/seedbox");
+    assert_eq!(client_download_path(&db, "own path").await, "/its/own");
+    assert_eq!(
+        client_download_path(&db, "usenet").await,
+        "",
+        "another kind of client never had that path"
+    );
+
+    // Cleared on the form afterwards, it stays cleared.
+    sqlx::query("UPDATE download_clients SET download_path = '' WHERE name = 'first'")
+        .execute(&db)
+        .await
+        .unwrap();
+    migrate(&db).await.unwrap();
+    assert_eq!(client_download_path(&db, "first").await, "");
+}

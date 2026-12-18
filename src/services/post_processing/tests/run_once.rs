@@ -170,7 +170,7 @@ async fn seed_config(db: &sqlx::SqlitePool) {
     .expect("seed config row");
 }
 
-async fn install_pool(
+pub(super) async fn install_pool(
     state: &crate::AppState,
     entries: Vec<(i64, Arc<dyn DownloadClient>, bool)>, // (id, client, is_default)
 ) {
@@ -1069,9 +1069,9 @@ async fn run_once_falls_back_to_default_for_null_stamps() {
 /// canned complete torrent + a canned `get_files` payload so the test
 /// can probe how `import_torrent` handles a mixed legit + malicious
 /// file list.
-struct ImportingClient {
-    torrent: DownloadItem,
-    files: Vec<DownloadFile>,
+pub(super) struct ImportingClient {
+    pub(super) torrent: DownloadItem,
+    pub(super) files: Vec<DownloadFile>,
 }
 
 #[async_trait]
@@ -1381,7 +1381,10 @@ async fn backdate_completed_seen(db: &sqlx::SqlitePool, id: i64, hours: i64) {
         .unwrap();
 }
 
-async fn state_and_reason(db: &sqlx::SqlitePool, id: i64) -> (String, String, Option<String>) {
+pub(super) async fn state_and_reason(
+    db: &sqlx::SqlitePool,
+    id: i64,
+) -> (String, String, Option<String>) {
     sqlx::query_as(
         "SELECT state, failure_reason, completed_seen_at FROM grabbed_torrents WHERE id = ?",
     )
@@ -1543,14 +1546,14 @@ async fn run_once_holds_the_stall_timer_during_the_boot_grace() {
 // failed and its release blocklisted on the first tick. It now waits
 // like the empty-list case above, on the same stall timer.
 
-struct ImportFixture {
-    db: sqlx::SqlitePool,
-    state: crate::AppState,
-    series_id: i64,
-    grab_id: i64,
+pub(super) struct ImportFixture {
+    pub(super) db: sqlx::SqlitePool,
+    pub(super) state: crate::AppState,
+    pub(super) series_id: i64,
+    pub(super) grab_id: i64,
     /// Where the client says the download is. Not created here.
-    source_dir: std::path::PathBuf,
-    media_root: tempfile::TempDir,
+    pub(super) source_dir: std::path::PathBuf,
+    pub(super) media_root: tempfile::TempDir,
     _parent: tempfile::TempDir,
 }
 
@@ -1559,7 +1562,7 @@ const UNSEEN_FILE: &str = "Show Title - 01.mkv";
 /// One complete grab of `title` for "Show Title" whose client lists
 /// `files` (all wanted, all done) under a folder the caller decides
 /// whether to create.
-async fn seed_import_fixture(
+pub(super) async fn seed_import_fixture(
     hash: &str,
     title: &str,
     episodes: &[i32],
@@ -1834,7 +1837,7 @@ async fn run_once_gives_up_on_an_unseen_download_only_after_the_stall_window() {
 
 impl ImportFixture {
     /// The tag and history rows the grab paths write at grab time.
-    async fn seed_grab_tags(&self, title: &str, episodes: &[i32]) {
+    pub(super) async fn seed_grab_tags(&self, title: &str, episodes: &[i32]) {
         let class = crate::services::source::classify_release_sync(title, Some("1080p"));
         for ep in episodes {
             crate::models::episode_tags::record_grab(
@@ -1852,7 +1855,7 @@ impl ImportFixture {
         }
     }
 
-    async fn tag_states(&self) -> Vec<(i32, String)> {
+    pub(super) async fn tag_states(&self) -> Vec<(i32, String)> {
         sqlx::query_as(
             "SELECT episode_number, state FROM episode_quality_tags \
              WHERE series_id = ? ORDER BY episode_number",
@@ -1863,7 +1866,7 @@ impl ImportFixture {
         .unwrap()
     }
 
-    async fn history_states(&self) -> Vec<String> {
+    pub(super) async fn history_states(&self) -> Vec<String> {
         sqlx::query_scalar(
             "SELECT state FROM episode_grab_history WHERE series_id = ? ORDER BY episode_number",
         )
@@ -1948,7 +1951,7 @@ async fn run_once_leaves_another_releases_tag_alone_when_a_grab_fails() {
 // and the upgrade sweep read them as downloading and never searched.
 
 /// Writes `files` into the fixture's download folder.
-fn write_sources(fx: &ImportFixture, files: &[&str]) {
+pub(super) fn write_sources(fx: &ImportFixture, files: &[&str]) {
     std::fs::create_dir_all(&fx.source_dir).unwrap();
     for name in files {
         std::fs::write(fx.source_dir.join(name), b"video content").unwrap();

@@ -25,6 +25,7 @@ mod client_cleanup;
 mod file_ops;
 mod filenames;
 mod grab_claims_episode;
+mod import_guards;
 mod lock;
 mod run_once;
 mod walk_video_files;

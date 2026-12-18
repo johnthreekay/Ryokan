@@ -694,6 +694,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         let _ =
                             crate::models::grabbed_torrents::set_source_url(&state.db, gid, &url)
                                 .await;
+                        // Ryokan's own pick: the import replaces a file
+                        // with it only as an upgrade.
+                        let _ =
+                            crate::models::grabbed_torrents::mark_automatic(&state.db, gid).await;
                     }
                     if let Some(gid) = grab_id {
                         let _ = crate::models::grabbed_torrents::set_download_client(

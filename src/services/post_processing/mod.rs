@@ -15,6 +15,7 @@ use crate::services::{logger, media, naming, nfo};
 
 mod artwork_copy;
 pub mod client_cleanup;
+mod client_paths;
 pub mod extras;
 mod state;
 pub mod temp_sweep;
@@ -30,6 +31,11 @@ pub use state::{grab_is_stale, scan_library_for_unclassified, scan_series_for_un
 /// the blocklist row reads as "never became importable" rather than a
 /// client error or a misgrab.
 pub const IMPORT_STALLED_REASON: &str = "import_stalled";
+
+/// `grabbed_torrents.failure_reason` for a grab Ryokan chose itself
+/// whose files were all refused at import because none was an upgrade
+/// over the file already on disk (see `automatic_replacement_refusal`).
+pub const NOT_AN_UPGRADE_REASON: &str = "not_an_upgrade";
 
 /// How long after boot the #205 stall timer stays quiet, in seconds.
 /// `completed_seen_at` is wall-clock, so a grab stamped before a long
@@ -792,8 +798,10 @@ pub(crate) fn planned_sources(
 /// Probe `candidates` ([`planned_sources`]) where they sit, up to
 /// `source_ffprobe::parallelism()` at once, keyed by file index; only a
 /// source that is a file inside `source_base` (the loop refuses any
-/// other before touching it). Nothing is cached under the source path;
-/// the loop caches the probe under the landed file's.
+/// other before touching it). Nothing is cached under the source path
+/// here; the loop caches the probe under the landed file's (and, for a
+/// file `automatic_replacement_refusal` judges before it lands, under
+/// the source's as well).
 async fn probe_sources(
     source_base: &str,
     candidates: Vec<(usize, PathBuf)>,
@@ -1053,6 +1061,249 @@ async fn import_special_file(
     )
     .await;
     Ok(SpecialOutcome::Imported)
+}
+
+/// The release the file on disk for an episode came from: the title on
+/// the newest `completed` grab-history row that is not `incoming`'s.
+/// Every grab path takes the episode's tag row over when it grabs, so
+/// by import time that row describes the incoming release, and the
+/// history is where the earlier one is still written down.
+async fn release_title_on_disk(
+    db: &sqlx::SqlitePool,
+    series_id: i64,
+    episode: i32,
+    incoming: &str,
+) -> Option<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT release_title FROM episode_grab_history \
+         WHERE series_id = ? AND episode_number = ? AND state = 'completed' \
+           AND release_title != '' AND release_title != ? \
+         ORDER BY grabbed_at DESC, id DESC LIMIT 1",
+    )
+    .bind(series_id)
+    .bind(episode)
+    .bind(incoming)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Why a grab Ryokan chose itself (`grabbed_torrents::is_automatic`)
+/// may not replace the files on disk for the slot `src` resolves to,
+/// or `None` when it may. The decision is [`source::judge_upgrade`],
+/// the one RSS and the upgrade search make before they grab, made
+/// again here because what is on disk can have changed since: a better
+/// release grabbed later can land first, and autobrr and a search for
+/// a missing episode judge nothing. Until this check, whichever
+/// download finished last took the episode.
+///
+/// Refused outright: a series with its Upgrades switch off, and a
+/// pinned episode. Otherwise the incoming file's classification (the
+/// one the import would store for it, its ffprobe included) is judged
+/// against each file it would retire. That file is described by its
+/// tag row when the row is `completed`; a row the incoming grab took
+/// over at grab time describes the wrong release, so the file is then
+/// classified afresh under the release title its grab history names
+/// (its probe is cached from its own import).
+#[allow(clippy::too_many_arguments)]
+async fn automatic_replacement_refusal(
+    state: &AppState,
+    cfg: &config::Config,
+    ctx: &SeriesImportCtx,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    resolved: &ResolvedEpisode,
+    existing: &[(PathBuf, media::EpisodeSpan)],
+    src: &Path,
+    source_name: &str,
+    source_size: i64,
+    probe: Option<crate::services::source_ffprobe::ProbeJson>,
+) -> Option<source::UpgradeRejection> {
+    use crate::services::custom_formats::total_cf_score_for_release;
+    use crate::services::release_title::release_fields;
+
+    if !ctx.series.allow_upgrades {
+        return Some(source::UpgradeRejection::SeriesUpgradesOff);
+    }
+    let pinned = |ep: i32| {
+        ctx.existing_tags
+            .get(&ep)
+            .is_some_and(|t| t.manual_override)
+    };
+    if resolved.episodes().any(pinned)
+        || existing.iter().any(|(_, span)| span.episodes().any(pinned))
+    {
+        return Some(source::UpgradeRejection::Pinned);
+    }
+
+    let policy = source::UpgradePolicy::from_config(cfg);
+    let cfs = state.custom_formats.read().await.clone();
+    let no_seadex_hashes: HashSet<String> = HashSet::new();
+    let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
+    let series_context = || SeriesContext {
+        status: &ctx.series.status,
+        season_year: ctx.series.season_year,
+        end_year: ctx.series.end_year,
+    };
+
+    let incoming = source::classify_post_download_with_probe(
+        &state.db,
+        src,
+        Some(&series_root),
+        &grab.torrent_name,
+        Some(series_context()),
+        grab.is_batch,
+        probe,
+    )
+    .await;
+    let mut incoming_group = release_fields(&grab.torrent_name).group;
+    if incoming_group.is_empty() {
+        incoming_group = release_fields(source_name).group;
+    }
+    // A pack's title seldom carries the `v2` one of its files does.
+    let title_revision = media::parse_release_revision(&grab.torrent_name);
+    let file_revision = media::parse_release_revision(source_name);
+    let candidate = source::UpgradeCandidate {
+        classification: &incoming,
+        revision: if file_revision.is_newer_than(title_revision) {
+            file_revision
+        } else {
+            title_revision
+        },
+        release_group: &incoming_group,
+        cf_score: total_cf_score_for_release(
+            &cfs,
+            &incoming,
+            &grab.torrent_name,
+            &incoming_group,
+            source_size,
+            &grab.hash,
+            &no_seadex_hashes,
+        ),
+    };
+
+    for (path, span) in existing {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let stored = ctx.existing_tags.get(&span.first).filter(|t| {
+            t.state == "completed" && (!t.source.is_empty() || !t.resolution.is_empty())
+        });
+        // The title of the release the file came from; empty when
+        // nothing records one (a file from outside Ryokan).
+        let title = match stored {
+            Some(tag) if tag.release_title != grab.torrent_name => tag.release_title.clone(),
+            _ => release_title_on_disk(&state.db, ctx.series.id, span.first, &grab.torrent_name)
+                .await
+                .unwrap_or_default(),
+        };
+        let classification = match stored {
+            Some(tag) => source::classification_from_stored_full(
+                &tag.source,
+                &tag.resolution,
+                tag.is_remux,
+                tag.is_bdmv,
+                source::WebKind::from_str(&tag.web_kind),
+                tag.classification_confidence,
+                tag.needs_review,
+            ),
+            None => {
+                let classify_title = if title.is_empty() {
+                    file_name
+                } else {
+                    title.as_str()
+                };
+                let is_batch = grabbed_torrents::get_is_batch_by_name(
+                    &state.db,
+                    ctx.series.id,
+                    classify_title,
+                )
+                .await
+                .unwrap_or(false);
+                source::classify_post_download(
+                    &state.db,
+                    path,
+                    Some(&series_root),
+                    classify_title,
+                    Some(series_context()),
+                    is_batch,
+                )
+                .await
+            }
+        };
+        // No release record: no group (so no revision upgrade) and no
+        // score, as `upgrade::judge_release_for_episode` reads a file
+        // with no tag row. The renamed library file is not a release
+        // title.
+        let group = if title.is_empty() {
+            String::new()
+        } else {
+            release_fields(&title).group
+        };
+        let size = tokio::fs::metadata(path)
+            .await
+            .map(|m| m.len() as i64)
+            .unwrap_or(0);
+        let on_disk = source::ExistingFile {
+            classification: &classification,
+            revision: media::parse_release_revision(if title.is_empty() {
+                file_name
+            } else {
+                title.as_str()
+            }),
+            release_group: &group,
+            cf_score: (!title.is_empty()).then(|| {
+                total_cf_score_for_release(
+                    &cfs,
+                    &classification,
+                    &title,
+                    &group,
+                    size,
+                    "",
+                    &no_seadex_hashes,
+                )
+            }),
+            age_days: None,
+        };
+        if let Err(rejection) = source::judge_upgrade(&policy, &on_disk, &candidate, false) {
+            return Some(rejection);
+        }
+    }
+    None
+}
+
+/// Whether an import that landed `landed` (series id and episode, for
+/// every file it placed) replaced the whole of what `old` holds, so
+/// that `old`'s torrent has nothing left to seed or to import and can
+/// leave the download client.
+///
+/// Every episode `old` claims, on its own row and on its routes to
+/// sibling series, has to be among the landed ones. A list that claims
+/// more than the torrent holds therefore only ever keeps it. A grab
+/// whose own import was partial is never replaced whole: a file of it
+/// failed to import and exists nowhere but in the download folder.
+/// When the routes cannot be read the answer is no.
+async fn replaced_whole(
+    db: &sqlx::SqlitePool,
+    old: &grabbed_torrents::GrabbedTorrent,
+    landed: &HashSet<(i64, i32)>,
+) -> bool {
+    if grabbed_torrents::import_mode(db, old.id).await.as_deref() == Some("partial") {
+        return false;
+    }
+    let Ok(routes) = grabbed_torrents::get_series_routes(db, old.id).await else {
+        return false;
+    };
+    let mut claimed: Vec<(i64, i32)> = old
+        .episode_numbers
+        .iter()
+        .map(|n| (old.series_id, *n))
+        .collect();
+    for route in &routes {
+        claimed.extend(route.episode_numbers.iter().map(|n| (route.series_id, *n)));
+    }
+    !claimed.is_empty() && claimed.iter().all(|slot| landed.contains(slot))
 }
 
 fn episode_name_context(
@@ -1331,8 +1582,18 @@ async fn load_series_import_ctx(
 pub(crate) enum ImportOutcome {
     NotReady,
     Imported,
-    PartiallyImported { failed_episodes: Vec<i32> },
-    AllFailed { failed_episodes: Vec<i32> },
+    PartiallyImported {
+        failed_episodes: Vec<i32>,
+    },
+    AllFailed {
+        failed_episodes: Vec<i32>,
+    },
+    /// Nothing landed, and every file that would have was refused for
+    /// the same reason: the grab is one Ryokan chose itself, and the
+    /// file is no upgrade over the one on disk. Nothing was changed.
+    NotAnUpgrade {
+        refused_episodes: Vec<i32>,
+    },
 }
 
 /// Phase 2: if the grab has routing rows in `grabbed_torrent_series`
@@ -1358,160 +1619,31 @@ async fn import_torrent(
         .await
         .map_err(|e| format!("get torrent files: {}", e))?;
 
-    // Phase 2: look up per-file routing rows written by the auto-expand
-    // path. A non-empty result means this grab was an auto-expanded
-    // batch and each file is tagged with the sibling series_id it
-    // belongs to; an empty result is the legacy path where every file
-    // routes to `grab.series_id` (pre-Phase-2 grabs, or Phase-2 grabs
-    // where sibling detection returned nothing).
-    let mut routes = grabbed_torrents::get_series_routes(&state.db, grab.id)
-        .await
-        .unwrap_or_default();
-
-    // Grab-time auto-expand can fail when qBit's metadata wait times
-    // out on a slow tracker (see the 180s wait in
-    // `handlers::library::search::auto_expand_library_from_pack`). By
-    // import time the file list is always available — if the grab was
-    // a batch and no routes were written, retry sibling detection now
-    // so siblings still land in their own folders instead of every
-    // file falling back to the parent. Motivating case (#45): the
-    // HorribleSubs JoJo P3 48-ep pack, where the grab-time wait timed
-    // out and Egypt-hen never got auto-added.
-    if routes.is_empty() && grab.is_batch && grab.series_id > 0 {
-        match metadata_cache::get_by_series_id(&state.db, grab.series_id).await {
-            Ok(Some(cached)) => {
-                // A file the client was told to skip (a partial pick
-                // from the file picker) never lands on disk, so it
-                // must not widen the grab's episode coverage, backfill
-                // a "downloading" tag, or add a sibling series. An
-                // empty name keeps the index aligned with the client's
-                // list; every parse-based pass ignores it.
-                let filenames: Vec<String> = files
-                    .iter()
-                    .map(|f| {
-                        if f.wanted {
-                            f.name.clone()
-                        } else {
-                            String::new()
-                        }
-                    })
-                    .collect();
-                let parent_eps: Vec<i32> = cached
-                    .detail
-                    .episodes
-                    .filter(|n| *n > 0 && *n <= 1000)
-                    .map(|n| (1..=n).collect())
-                    .unwrap_or_default();
-                // Synthetic grab context. The per-episode tag rows
-                // `expand_from_files` writes for new siblings get
-                // their classifications overwritten by
-                // `classify_post_download` further down, so
-                // `ClassificationResult::unknown()` is fine here.
-                // Release group and size are recoverable via post-
-                // download paths too.
-                let ctx = crate::services::auto_expand::AutoExpandGrabContext {
-                    classification: crate::services::source::ClassificationResult::unknown(),
-                    release_group: String::new(),
-                    size_bytes: 0,
-                };
-                let _ = crate::services::auto_expand::expand_from_files(
-                    &state.db,
-                    &filenames,
-                    &cached.detail,
-                    grab.series_id,
-                    &parent_eps,
-                    grab.id,
-                    &grab.torrent_name,
-                    &ctx,
-                )
-                .await;
-                // Reload regardless of return value: `expand_from_files`
-                // writes routes when it detects siblings even if those
-                // siblings were already tracked (added=0 but routes
-                // written).
-                routes = grabbed_torrents::get_series_routes(&state.db, grab.id)
-                    .await
-                    .unwrap_or_default();
-            }
-            Ok(None) => {
-                // Rare but possible: a grab landed before the metadata
-                // sync populated the cache for this series. Log so
-                // operators can trace "batch imported but siblings
-                // never added" without reading the code.
-                logger::debug(
-                    &state.db,
-                    LogCategory::PostProcess,
-                    &format!(
-                        "Auto-expand retry skipped for '{}' — no cached AniList detail for parent series_id={}",
-                        grab.torrent_name, grab.series_id,
-                    ),
-                    "",
-                )
-                .await;
-            }
-            Err(e) => {
-                logger::debug(
-                    &state.db,
-                    LogCategory::PostProcess,
-                    &format!(
-                        "Auto-expand retry skipped for '{}' — metadata_cache lookup failed for parent series_id={}",
-                        grab.torrent_name, grab.series_id,
-                    ),
-                    &e.to_string(),
-                )
-                .await;
-            }
-        }
-    }
-
-    // file_idx → (target series_id, episode_offset), flattened from
-    // the routes table. `episode_offset` is subtracted from each
-    // file's parsed episode number before the file is renamed /
-    // tagged so absolute-numbered batches (e.g. smol Monogatari
-    // S07E14 → Owari S2 E01 with offset 13) land under the correct
-    // arc-local episode number. Offset is 0 for siblings with arc-
-    // local numbering and for all legacy routes (via COALESCE in the
-    // model read).
-    let routes_by_file: HashMap<usize, (i64, i32)> = routes
-        .iter()
-        .flat_map(|r| {
-            let series_id = r.series_id;
-            let offset = r.episode_offset;
-            r.file_indices
-                .iter()
-                .map(move |i| (*i, (series_id, offset)))
-        })
-        .collect();
-
-    // Preserve the canonical qBit file index alongside each entry so
-    // completed files can be correlated back to their route row. qBit
-    // returns files in a deterministic order keyed by file index, so
-    // `enumerate()` applied to the untouched `files` vec yields the
-    // same indices that `detect_sibling_entries_in_pack` recorded at
-    // grab time.
-    // Determine the source base path. Prefer the torrent's own
-    // `save_path` (already translated by the caller via
-    // `translate_client_path` to host-view) over the configured
-    // per-client download path. Two reasons:
+    // The source base is the item's own save path as Ryokan sees it
+    // (`run_once` maps it through the client row's Download path,
+    // `client_paths`), not the client's download folder:
     //   1. SAB's `save_path` is the per-job extracted directory
     //      (e.g. `/downloads/complete/[Erai-raws].One.Piece-1158]/`).
     //      Using that as source_base + filename lands at the actual
-    //      .mkv. Using per_client_download_path (the parent
-    //      `complete/` folder) would point at a non-existent file.
+    //      .mkv.
     //   2. For BT clients with per-category save paths (Deluge
     //      "Move completed on label", qBit per-category save paths)
-    //      each torrent reports its own `save_path` extending a
-    //      common base. Using save_path preserves the category
-    //      subdir; using per_client_download_path flattens it.
-    // Fall back to per_client_download_path only when save_path is
-    // empty (rare edge case — some clients may report empty
-    // save_path mid-metadata-fetch).
-    let per_client_download_path = crate::services::download_client::per_client_download_path(cfg);
-    let source_base = if !torrent_save_path.is_empty() {
-        torrent_save_path.to_string()
-    } else {
-        per_client_download_path.to_string()
-    };
+    //      each torrent reports its own `save_path` below a common
+    //      base, and the file names are relative to it.
+    // A client that reports no save path (it can for a torrent still
+    // fetching its metadata, never for a finished one) gives nothing
+    // to import from yet. The fallback there used to be a path setting
+    // from before clients had rows of their own, which named the whole
+    // download folder.
+    let source_base = torrent_save_path.to_string();
+    if source_base.is_empty() {
+        tracing::debug!(
+            grab_id = grab.id,
+            hash = %grab.hash,
+            "import_torrent: the client reports no save path for this item yet"
+        );
+        return Ok(ImportOutcome::NotReady);
+    }
 
     // Some clients (notably SAB) don't expose a per-file API for
     // completed jobs — `mode=get_files&value=<nzo_id>` only works
@@ -1523,11 +1655,22 @@ async fn import_torrent(
     // `progress: 1.0` (everything we see on disk has finished
     // downloading by definition) so the rest of the import loop
     // works unchanged.
+    //
+    // Only for a usenet client. A torrent client lists its files once
+    // it has the metadata, so an empty list from one means the torrent
+    // is not ready or no longer there (qBittorrent answers 404 for a
+    // hash it does not hold, which its client reads as no files). A
+    // single-file torrent's save path is the download folder every
+    // other download shares, and walking it filed other downloads'
+    // videos under this grab's series. With no files the import waits
+    // below, and the next pass's listing says whether the torrent is
+    // gone.
+    //
     // Whether the file list below came from the client (every file,
     // subtitles included) or from Ryokan's own walk of the folder
     // (videos only); the subtitle import needs to know which.
-    let files_from_walk = files.is_empty();
-    if files.is_empty() {
+    let files_from_walk = files.is_empty() && client.protocol() == "usenet";
+    if files_from_walk {
         let walk_root = Path::new(&source_base).to_path_buf();
         if walk_root.is_dir() {
             // Recursive sync read_dir; cross the >5ms threshold easily on
@@ -1614,25 +1757,38 @@ async fn import_torrent(
     // Misgrab guardrails: a fast download can finish before the sweep's
     // first look. Judge the file list now if nobody has; a misgrab is
     // never imported, and the sweep removes and blocklists it.
+    //
+    // The verdict is read back after judging, and a stored `misgrab`
+    // stops the import whoever stamped it and whenever: the sweep ticks
+    // at the same moment as this pass and stamps a grab the pass has
+    // already read as pending, and the first writer's verdict is the
+    // one that counts. Asking only "has nobody judged it?" let every
+    // such grab through. Once a verdict is stored it never becomes
+    // `misgrab` later (`stamp_verification` writes a NULL only), so
+    // nothing has to be read again further down.
     if grabbed_torrents::get_verification(&state.db, grab.id)
         .await
         .is_none()
     {
         let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
-        let verdict = crate::services::misgrab::assess_grab(&state.db, grab, &names).await;
-        if verdict.is_misgrab() {
-            logger::warn(
-                &state.db,
-                LogCategory::PostProcess,
-                &format!(
-                    "Import skipped for '{}': its files name a different series",
-                    grab.torrent_name
-                ),
-                "detected as a misgrab; the misgrab sweep removes and blocklists it",
-            )
-            .await;
-            return Ok(ImportOutcome::NotReady);
-        }
+        crate::services::misgrab::assess_grab(&state.db, grab, &names).await;
+    }
+    if grabbed_torrents::get_verification(&state.db, grab.id)
+        .await
+        .as_deref()
+        == Some("misgrab")
+    {
+        logger::warn(
+            &state.db,
+            LogCategory::PostProcess,
+            &format!(
+                "Import skipped for '{}': its files name a different series",
+                grab.torrent_name
+            ),
+            "detected as a misgrab; the misgrab sweep removes and blocklists it",
+        )
+        .await;
+        return Ok(ImportOutcome::NotReady);
     }
 
     // The client reports the download complete; its files also have to
@@ -1683,6 +1839,140 @@ async fn import_torrent(
         }
     }
 
+    // Phase 2: look up per-file routing rows written by the auto-expand
+    // path. A non-empty result means this grab was an auto-expanded
+    // batch and each file is tagged with the sibling series_id it
+    // belongs to; an empty result is the legacy path where every file
+    // routes to `grab.series_id` (pre-Phase-2 grabs, or Phase-2 grabs
+    // where sibling detection returned nothing).
+    let mut routes = grabbed_torrents::get_series_routes(&state.db, grab.id)
+        .await
+        .unwrap_or_default();
+
+    // Grab-time auto-expand can fail when qBit's metadata wait times
+    // out on a slow tracker (see the 180s wait in
+    // `handlers::library::search::auto_expand_library_from_pack`). By
+    // import time the file list is always available — if the grab was
+    // a batch and no routes were written, retry sibling detection now
+    // so siblings still land in their own folders instead of every
+    // file falling back to the parent. Motivating case (#45): the
+    // HorribleSubs JoJo P3 48-ep pack, where the grab-time wait timed
+    // out and Egypt-hen never got auto-added.
+    //
+    // Down here, after the readiness, misgrab and visibility checks,
+    // so a pack that waits does not run it on every tick (a provider
+    // request, tag writes and two log rows each time), and so the
+    // import's own verdict, which knows the series' alternate titles,
+    // is the one stamped.
+    if routes.is_empty() && grab.is_batch && grab.series_id > 0 {
+        match metadata_cache::get_by_series_id(&state.db, grab.series_id).await {
+            Ok(Some(cached)) => {
+                // A file the client was told to skip (a partial pick
+                // from the file picker) never lands on disk, so it
+                // must not widen the grab's episode coverage, backfill
+                // a "downloading" tag, or add a sibling series. An
+                // empty name keeps the index aligned with the client's
+                // list; every parse-based pass ignores it.
+                let filenames: Vec<String> = files
+                    .iter()
+                    .map(|f| {
+                        if f.wanted {
+                            f.name.clone()
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .collect();
+                // Synthetic grab context. The per-episode tag rows
+                // `expand_from_files` writes for new siblings get
+                // their classifications overwritten by
+                // `classify_post_download` further down, so
+                // `ClassificationResult::unknown()` is fine here.
+                // Release group and size are recoverable via post-
+                // download paths too.
+                let ctx = crate::services::auto_expand::AutoExpandGrabContext {
+                    classification: crate::services::source::ClassificationResult::unknown(),
+                    release_group: String::new(),
+                    size_bytes: 0,
+                };
+                // The grab's own list, as at grab time, and never the
+                // series' whole range: what is passed here is written
+                // back to the row as what the grab covers.
+                let _ = crate::services::auto_expand::expand_from_files_at_import(
+                    &state.db,
+                    &filenames,
+                    &cached.detail,
+                    grab.series_id,
+                    &grab.episode_numbers,
+                    grab.id,
+                    &grab.torrent_name,
+                    &ctx,
+                )
+                .await;
+                // Reload regardless of return value: `expand_from_files`
+                // writes routes when it detects siblings even if those
+                // siblings were already tracked (added=0 but routes
+                // written).
+                routes = grabbed_torrents::get_series_routes(&state.db, grab.id)
+                    .await
+                    .unwrap_or_default();
+            }
+            Ok(None) => {
+                // Rare but possible: a grab landed before the metadata
+                // sync populated the cache for this series. Log so
+                // operators can trace "batch imported but siblings
+                // never added" without reading the code.
+                logger::debug(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &format!(
+                        "Auto-expand retry skipped for '{}' — no cached AniList detail for parent series_id={}",
+                        grab.torrent_name, grab.series_id,
+                    ),
+                    "",
+                )
+                .await;
+            }
+            Err(e) => {
+                logger::debug(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &format!(
+                        "Auto-expand retry skipped for '{}' — metadata_cache lookup failed for parent series_id={}",
+                        grab.torrent_name, grab.series_id,
+                    ),
+                    &e.to_string(),
+                )
+                .await;
+            }
+        }
+    }
+
+    // file_idx → (target series_id, episode_offset), flattened from
+    // the routes table. `episode_offset` is subtracted from each
+    // file's parsed episode number before the file is renamed /
+    // tagged so absolute-numbered batches (e.g. smol Monogatari
+    // S07E14 → Owari S2 E01 with offset 13) land under the correct
+    // arc-local episode number. Offset is 0 for siblings with arc-
+    // local numbering and for all legacy routes (via COALESCE in the
+    // model read).
+    let routes_by_file: HashMap<usize, (i64, i32)> = routes
+        .iter()
+        .flat_map(|r| {
+            let series_id = r.series_id;
+            let offset = r.episode_offset;
+            r.file_indices
+                .iter()
+                .map(move |i| (*i, (series_id, offset)))
+        })
+        .collect();
+
+    // Preserve the canonical qBit file index alongside each entry so
+    // completed files can be correlated back to their route row. qBit
+    // returns files in a deterministic order keyed by file index, so
+    // `enumerate()` applied to the untouched `files` vec yields the
+    // same indices that `detect_sibling_entries_in_pack` recorded at
+    // grab time.
     // Resolve and validate the complete batch mapping before loading series
     // context, deleting an upgrade target, or moving/copying any source.
     // Duplicate destination slots fail the whole import without mutation;
@@ -1757,9 +2047,11 @@ async fn import_torrent(
     // `special_claims` holds the grab's episode list per special so
     // the grab-time rows a special never fills are cleared below.
     let mut specials_imported = 0_usize;
-    // Specials the folder already holds under a different file. The
-    // grab is not done while one of these is pending (see
-    // `SpecialOutcome::Occupied`).
+    // Specials the folder already holds under a different file (see
+    // `SpecialOutcome::Occupied`), and specials whose import errored.
+    // The grab is not done while one of these is pending: its only
+    // copy is in the download folder, and a grab counted as imported
+    // whole is removed from the client with its files in move mode.
     let mut specials_refused = 0_usize;
     let mut specials_written: HashSet<PathBuf> = HashSet::new();
     let mut special_claims: Vec<Vec<i32>> = Vec::new();
@@ -1812,14 +2104,17 @@ async fn import_torrent(
     // those paths already log their own warning and aren't retryable
     // by re-running the file op.
     let mut failed_episodes: Vec<i32> = Vec::new();
+    // Whether Ryokan chose this release itself; such a grab replaces a
+    // file on disk only as an upgrade over it. The episodes refused
+    // for that reason are counted in `failed_episodes` too.
+    let automatic = grabbed_torrents::is_automatic(&state.db, grab.id).await;
+    let mut not_upgrades: Vec<i32> = Vec::new();
 
-    // Old grab ids we've marked as replaced during this import pass,
-    // paired with the new `grab.id` that superseded them. Deduped via
-    // HashSet so a batch that covers 12 episodes doesn't issue 12
-    // identical UPDATEs against the same old grab row. Flushed once
-    // after the file loop.
-    let mut grabs_to_mark_replaced: std::collections::HashSet<i64> =
-        std::collections::HashSet::new();
+    // The imported grabs a file of this pass replaced an episode of,
+    // by id. What becomes of each (out of the client and `replaced`,
+    // or left as it is) is decided once after the file loop, when the
+    // whole of what this pass landed is known: see `replaced_whole`.
+    let mut old_grabs_touched: HashMap<i64, grabbed_torrents::GrabbedTorrent> = HashMap::new();
 
     // #303: which numbering the grab's own list is in under its series'
     // absolute reading (`grab_commit::grab_list_numbering`). Read once,
@@ -2064,6 +2359,7 @@ async fn import_torrent(
                     specials_refused += 1;
                 }
                 Err(e) => {
+                    specials_refused += 1;
                     logger::warn(
                         &state.db,
                         LogCategory::PostProcess,
@@ -2425,14 +2721,90 @@ async fn import_torrent(
         // same-directory rename, and the old torrent leaves the client
         // only after the swap.
         let is_upgrade = !existing_for_ep.is_empty();
+        if let Some(candidates) = unprobed_sources.take() {
+            source_probes = probe_sources(&source_base, candidates).await;
+        }
+        // A release Ryokan chose itself replaces a file only as an
+        // upgrade over it (and never a pinned one); a release a person
+        // picked lands whatever it is. Judged before anything is
+        // placed, so a refusal changes nothing on disk.
+        if automatic
+            && is_upgrade
+            && let Some(rejection) = automatic_replacement_refusal(
+                state,
+                cfg,
+                ctx,
+                grab,
+                &resolved,
+                &existing_for_ep,
+                &src,
+                filename_only,
+                file.size,
+                source_probes.get(file_idx).cloned(),
+            )
+            .await
+        {
+            let reason = format!("{} is not replaced. {}", slot, rejection.message());
+            logger::warn(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Import of '{}' for '{}' skipped: {}",
+                    filename_only, ctx.series.title, reason
+                ),
+                &format!(
+                    "existing={} grab_id={}",
+                    existing_for_ep[0].0.display(),
+                    grab.id
+                ),
+            )
+            .await;
+            crate::services::notifications::emit_import_failed(
+                state,
+                target_series_id,
+                Some(ep_num),
+                &src.display().to_string(),
+                &reason,
+            )
+            .await;
+            // As in the same-episodes refusal above: the rows this
+            // release wrote for the refused episodes fail, and a tag
+            // row it took over at grab time is rebuilt from the file
+            // on disk. A row that is `completed` still describes that
+            // file, and a pinned one was never touched; both stay.
+            let refused: Vec<i32> = resolved.episodes().collect();
+            let _ = episode_tags::mark_grab_failed_for_episodes(
+                &state.db,
+                target_series_id,
+                &grab.torrent_name,
+                &refused,
+            )
+            .await;
+            for ep in &refused {
+                let taken_over = ctx.existing_tags.get(ep).is_some_and(|t| {
+                    !t.manual_override
+                        && t.state != "completed"
+                        && t.release_title == grab.torrent_name
+                });
+                if taken_over {
+                    let _ = episode_tags::clear_episode_tag(&state.db, target_series_id, *ep).await;
+                    let _ = crate::handlers::library::crud::reclassify_on_disk_episode(
+                        state,
+                        target_series_id,
+                        *ep,
+                    )
+                    .await;
+                }
+            }
+            not_upgrades.extend(refused.iter().copied());
+            failed_episodes.extend(refused);
+            continue;
+        }
         let landing = if is_upgrade {
             staging_path(&dest_video)
         } else {
             dest_video.clone()
         };
-        if let Some(candidates) = unprobed_sources.take() {
-            source_probes = probe_sources(&source_base, candidates).await;
-        }
         let placed = do_file_op_reporting(&cfg.post_processing_mode, &src, &landing).await;
 
         if placed.is_ok() && is_upgrade {
@@ -2606,68 +2978,11 @@ async fn import_torrent(
             )
             .await;
 
-            // Clean up old torrents from the download client and mark old
-            // grabs as replaced. Reuse the `client` binding cloned at the
-            // top of this function instead of re-taking
-            // `state.download_client.read()` each iteration — under a big
-            // upgrade with many old grabs the per-iteration lock acquire
-            // was serializing against any other task touching
-            // `state.download_client`.
-            //
-            // `mark_replaced` (not `mark_removed`) so the Downloads
-            // history keeps the upgrade chain: state='replaced' with
-            // `replaced_by_grab_id = grab.id`. Without this distinction
-            // users who got their existing SubsPlease episodes silently
-            // swapped out by a Kaizoku batch had no way to tell the
-            // upgrade actually happened — old rows looked identical to
-            // user-cancelled grabs.
-            // `client.delete` still runs inside the per-episode loop
-            // because it's cheap-ish (one RPC per torrent) and the old
-            // hash may repeat across per-episode finds — but qBit's
-            // delete is idempotent on an already-removed hash, so the
-            // repeat is harmless. The expensive SQL UPDATE for
-            // `mark_replaced` is deferred to a post-loop flush so a
-            // batch grab that covers 12 episodes doesn't UPDATE the
-            // same old grab 12 times.
-            for old_grab in &old_grabs {
-                if !old_grab.hash.is_empty() {
-                    // Issue #28 — preserve PT seed rules
-                    // across upgrade-replace. The old torrent has
-                    // imported and is seeding to its per-tracker
-                    // ratio; deleting it mid-seed could ding the
-                    // user's tracker ratio. The grab row still
-                    // gets `mark_replaced` below so the upgrade
-                    // sweep doesn't re-grab.
-                    if grabbed_torrents::respects_seed_rules(&state.db, &old_grab.hash).await {
-                        logger::info(
-                            &state.db,
-                            LogCategory::DownloadClient,
-                            &format!(
-                                "Skipping client delete for upgraded torrent {} (respect_seed_rules)",
-                                old_grab.torrent_name
-                            ),
-                            &old_grab.hash,
-                        )
-                        .await;
-                    } else {
-                        // Route the OLD grab's delete to the OLD
-                        // grab's client — not the NEW grab's client
-                        // bound above. A cross-protocol upgrade
-                        // (SAB→qBit or qBit→SAB) would otherwise
-                        // hit a client that doesn't know the old
-                        // hash and silently leave the old job behind.
-                        // `resolve_grab_client` also rescues legacy
-                        // NULL-stamped SAB grabs via the nzo_id-shape
-                        // heuristic.
-                        let target = state
-                            .resolve_grab_client(old_grab.download_client_id, &old_grab.hash)
-                            .await;
-                        if let Some(target) = target {
-                            let _ = target.delete(&old_grab.hash, true).await;
-                        }
-                    }
-                }
-                grabs_to_mark_replaced.insert(old_grab.id);
+            // The old grabs are only noted here. Their torrents leave
+            // the client after the loop, and only the ones this pass
+            // replaced whole.
+            for old_grab in old_grabs {
+                old_grabs_touched.entry(old_grab.id).or_insert(old_grab);
             }
 
             // Per-episode history counterpart: flip the old grab's
@@ -3081,6 +3396,14 @@ async fn import_torrent(
         // NotReady) from "video files were attempted but every one
         // failed." The latter shouldn't sit pending forever.
         if !failed_episodes.is_empty() {
+            if specials_imported == 0
+                && specials_refused == 0
+                && failed_episodes.len() == not_upgrades.len()
+            {
+                return Ok(ImportOutcome::NotAnUpgrade {
+                    refused_episodes: not_upgrades,
+                });
+            }
             return Ok(ImportOutcome::AllFailed { failed_episodes });
         }
         if specials_imported > 0 {
@@ -3127,21 +3450,83 @@ async fn import_torrent(
         grabbed_torrents::stamp_imported_source_paths(&state.db, grab.id, &imported_source_paths)
             .await;
 
-    // Flush the `grabbed_torrents.state = 'replaced'` updates collected
-    // during the file loop. One UPDATE per distinct old grab instead
-    // of one-per-episode so a batch that covered 12 episodes doesn't
-    // run 12 identical write-identical-row UPDATEs.
+    // Retire the old grabs this pass replaced: out of the download
+    // client, and `replaced` with a pointer to this grab so the
+    // Downloads history keeps the upgrade chain (not `removed`, which
+    // is a user's cancel).
+    //
+    // Only a grab this pass replaced whole (`replaced_whole`). An old
+    // grab used to be removed from the client, with its data, as soon
+    // as one episode on its list was replaced: a pack lost every other
+    // episode's seed for one upgraded episode, a pack whose import had
+    // been partial lost the files that were nowhere else, and a row
+    // whose list claimed more than the pack held (every batch imported
+    // up to 2.5.1 claims its series' whole range) took its pack with
+    // it for an episode the pack never had. A grab that is kept stays
+    // `imported`, so the finished-seed sweep still removes it once the
+    // client's own seeding rules are met; marked `replaced` it would
+    // sit in the client for good.
     //
     // Deliberately placed AFTER the `imported_count == 0` early return
     // above: if zero files actually landed (cross-fs copy failure, disk
-    // full, permission denied across the whole set), we don't flip old
-    // grabs to 'replaced' — they stay 'imported' and the upgrade chain
-    // isn't misrepresented. A pre-earlier version ran the marks inline
-    // with each file op, which would flip old grabs even on a total
-    // failure. Net effect of this placement: orphaned-replace rows
-    // can't appear when the replacement never materialized.
-    for old_grab_id in &grabs_to_mark_replaced {
-        let _ = grabbed_torrents::mark_replaced(&state.db, *old_grab_id, grab.id).await;
+    // full, permission denied across the whole set), no old grab is
+    // touched and the upgrade chain isn't misrepresented.
+    let landed: HashSet<(i64, i32)> = imported_eps_by_series
+        .iter()
+        .flat_map(|(series_id, episodes)| episodes.iter().map(move |(n, _, _)| (*series_id, *n)))
+        .collect();
+    for old_grab in old_grabs_touched.values() {
+        if !replaced_whole(&state.db, old_grab, &landed).await {
+            logger::info(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Keeping '{}' in the download client: this import did not replace all of it",
+                    old_grab.torrent_name
+                ),
+                &format!(
+                    "grab_id={} episodes={:?} replaced_by={}",
+                    old_grab.id, old_grab.episode_numbers, grab.torrent_name
+                ),
+            )
+            .await;
+            continue;
+        }
+        if !old_grab.hash.is_empty() {
+            // Issue #28 — preserve PT seed rules across
+            // upgrade-replace. The old torrent has imported and is
+            // seeding to its per-tracker ratio; deleting it mid-seed
+            // could ding the user's tracker ratio. The grab row still
+            // gets `mark_replaced` below so the upgrade sweep doesn't
+            // re-grab.
+            if grabbed_torrents::respects_seed_rules(&state.db, &old_grab.hash).await {
+                logger::info(
+                    &state.db,
+                    LogCategory::DownloadClient,
+                    &format!(
+                        "Skipping client delete for upgraded torrent {} (respect_seed_rules)",
+                        old_grab.torrent_name
+                    ),
+                    &old_grab.hash,
+                )
+                .await;
+            } else {
+                // Route the OLD grab's delete to the OLD grab's client
+                // — not the NEW grab's client bound above. A
+                // cross-protocol upgrade (SAB→qBit or qBit→SAB) would
+                // otherwise hit a client that doesn't know the old hash
+                // and silently leave the old job behind.
+                // `resolve_grab_client` also rescues legacy
+                // NULL-stamped SAB grabs via the nzo_id-shape heuristic.
+                let target = state
+                    .resolve_grab_client(old_grab.download_client_id, &old_grab.hash)
+                    .await;
+                if let Some(target) = target {
+                    let _ = target.delete(&old_grab.hash, true).await;
+                }
+            }
+        }
+        let _ = grabbed_torrents::mark_replaced(&state.db, old_grab.id, grab.id).await;
     }
 
     // Series-level artifacts (tvshow.nfo + poster) run once per unique
@@ -3458,9 +3843,15 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
     };
 
     // Pre-pass: NULL the `download_client_id` stamp on any pending
-    // grab whose stamped client is no longer in the pool (deleted
-    // by the user, disabled, or referenced via a never-existed id
-    // due to an earlier crash mid-write). Runs unconditionally
+    // grab whose stamped client no longer exists (deleted by the
+    // user, or referenced via a never-existed id due to an earlier
+    // crash mid-write). A client that is only disabled keeps its
+    // grabs' stamps: its row is still there, the download is still
+    // in it, and the stamp is the one thing that says which client
+    // to ask once it is enabled again. Cleared, the grab was looked
+    // for in the default client, not found, and marked removed while
+    // it went on downloading. Such a grab is skipped below until its
+    // client is back in the pool. Runs unconditionally
     // before fan-out so the cleanup fires even in the corner case
     // where every pending grab points at a gone client and the
     // fan-out itself would early-return at `clients.is_empty()`.
@@ -3479,6 +3870,10 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
     for grab in &pending {
         if let Some(id) = grab.download_client_id
             && state.client_by_id(id).await.is_none()
+            && matches!(
+                crate::models::download_clients::get_by_id(&state.db, id).await,
+                Ok(None)
+            )
         {
             let _ = grabbed_torrents::set_download_client(&state.db, grab.id, None).await;
         }
@@ -3535,9 +3930,13 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
     // Per-pass cache of `download_clients.download_path` keyed by
     // client id. Hoisted out of the per-grab loop so a pass with N
     // pending grabs sharing M clients does M queries instead of N.
-    // Empty string means "row missing or path not configured" — the
-    // import path falls back to legacy `cfg.<active_client>_download_path`.
+    // Empty string means "row missing or path not configured": the
+    // client's paths are used as they are.
     let mut download_path_per_client: HashMap<i64, String> = HashMap::new();
+    // When each client's list was taken. The pass can run for minutes
+    // after it (a pack copied across filesystems, ffprobe timeouts),
+    // and "not in the list" is only as true as the list is recent.
+    let mut listed_at: HashMap<i64, std::time::Instant> = HashMap::new();
     for id in needed_ids {
         let Some(client) = state.client_by_id(id).await else {
             tracing::debug!("post_processing: skipping client id {id} — no longer in pool");
@@ -3545,7 +3944,7 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
         };
         // Fetch the row's download_path once. Resolves to "" when the
         // row vanished between needed_ids collection and now (rare
-        // race) — the per-grab path then falls back to legacy.
+        // race).
         let path = crate::models::download_clients::get_by_id(&state.db, id)
             .await
             .ok()
@@ -3566,6 +3965,7 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                 by_hash_per_client.insert(id, by_hash);
                 by_name_per_client.insert(id, by_name);
                 clients.insert(id, client);
+                listed_at.insert(id, std::time::Instant::now());
             }
             Err(e) => {
                 logger::error(
@@ -3608,6 +4008,22 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
             .await;
             break;
         };
+        // `pending` was read when the pass began. By the time a grab's
+        // turn comes its row can say something else: the user cancelled
+        // it, the misgrab sweep condemned it, its episode list was
+        // written (`AheadGrab::sent`). Everything below is decided from
+        // the row as it is now, and a grab that is no longer pending,
+        // or is a misgrab, is none of this pass's business. A row that
+        // cannot be read waits for the next pass.
+        let grab = match grabbed_torrents::get_by_id(&state.db, grab.id).await {
+            Ok(Some(row))
+                if row.state == "pending" && row.verification.as_deref() != Some("misgrab") =>
+            {
+                row
+            }
+            _ => continue,
+        };
+        let grab = &grab;
         // Resolve which client this grab landed on. Stamped grabs
         // land on exactly one id; un-stamped grabs (older history,
         // orphan-cleanup just NULLed it) check each per-protocol
@@ -3677,7 +4093,30 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
             // after an add-torrent / addurl RPC, short enough that
             // "deleted ep 9 in the client and it still shows pending"
             // becomes "shows cancelled within a minute."
-            if grab_is_stale(&grab.grabbed_at, 60) {
+            //
+            // The minute is counted up to when the list was taken, not
+            // up to now. The list is as old as every import this pass
+            // has run since, and a grab made a moment before the pass
+            // (its row is written before the client is asked, and the
+            // client takes seconds to show a `.torrent` link it has to
+            // fetch) was "not in the list" and, minutes later, "older
+            // than a minute": marked removed while it downloaded, and
+            // never imported. The next pass, with its own list, judges
+            // it. The write itself only lands on a grab that is still
+            // pending, and the tags are only cleared when it did.
+            let listing_age_secs = candidate_ids
+                .iter()
+                .filter_map(|cid| listed_at.get(cid))
+                .map(|taken| taken.elapsed().as_secs() as i64)
+                .max()
+                .unwrap_or(0);
+            let stale_when_listed = state::sqlite_age_secs(&grab.grabbed_at)
+                .is_some_and(|age| age - listing_age_secs > 60);
+            if stale_when_listed
+                && grabbed_torrents::mark_removed_if_pending(&state.db, grab.id)
+                    .await
+                    .unwrap_or(false)
+            {
                 logger::warn(
                     &state.db,
                     LogCategory::PostProcess,
@@ -3685,7 +4124,6 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                     "Marking as removed (not found in client)",
                 )
                 .await;
-                let _ = grabbed_torrents::mark_removed(&state.db, grab.id).await;
                 let _ = episode_tags::clear_tags_for_removal(
                     &state.db,
                     grab.series_id,
@@ -3731,17 +4169,24 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                 .await;
                 continue;
             }
+            // Only a grab that is still pending fails, and what follows
+            // (its tags, the removal from the client with its data, the
+            // re-search) only happens when this write landed.
+            if !grabbed_torrents::mark_failed_if_pending(
+                &state.db,
+                grab.id,
+                crate::services::redownload::CLIENT_ERROR_REASON,
+            )
+            .await
+            .unwrap_or(false)
+            {
+                continue;
+            }
             logger::warn(
                 &state.db,
                 LogCategory::PostProcess,
                 &format!("Item in error state: '{}'", grab.torrent_name),
                 &format!("state={} kind={:?}", torrent.state, torrent.state_kind),
-            )
-            .await;
-            let _ = grabbed_torrents::mark_failed_with_reason(
-                &state.db,
-                grab.id,
-                crate::services::redownload::CLIENT_ERROR_REASON,
             )
             .await;
             let _ = episode_tags::mark_grab_failed_for_release(
@@ -3786,45 +4231,33 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
         // Stamp qBit's output path on the grab row before we move/
         // hardlink the file into the library. Done BEFORE import so
         // that even if import errors out mid-way, the UI still has a
-        // record of where the client left the file. Apply the
-        // download_path from the *actual* `download_clients` row this
-        // grab landed on (#PR-F multi-client) so a seedbox-reported
-        // `/downloads/…` path is rewritten to Ryokan's local mount
-        // (e.g. `/mnt/seedbox/downloads/…`). Empty path = same-host
-        // client, no rewrite needed. Pre-PR-F this read from
-        // `cfg.<active_client>_download_path` — wrong in multi-client
-        // because pinned grabs land on a non-default client.
-        let cached_path = download_path_per_client
-            .get(&grab_client_id)
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let local_download_path = if cached_path.is_empty() {
-            // Row was missing from the pre-loop fetch (rare race) or
-            // legitimately had an empty download_path (same-host
-            // client). Fall back to the legacy `active_client`
-            // download path so a pre-multi-client install on rollover
-            // doesn't lose its configured rewrite.
-            crate::services::download_client::per_client_download_path(&cfg)
+        // record of where the client left the file. The client's paths
+        // are mapped through the Download path of the *actual*
+        // `download_clients` row this grab landed on (#PR-F
+        // multi-client), so a seedbox-reported `/downloads/…` path
+        // becomes Ryokan's local mount (e.g. `/mnt/seedbox/downloads/…`)
+        // with the item's own subfolder kept (`client_paths`). A blank
+        // Download path is a same-host client: nothing is rewritten.
+        // It used to fall back to `cfg.<active_client>_download_path`,
+        // a field Settings no longer shows, so a row could not be given
+        // "no mapping" and a second client took the first one's
+        // (`migrations` moved that value onto the rows it applied to).
+        let path_map = client_paths::resolve(
+            &torrent.save_path,
+            &torrent.content_path,
+            download_path_per_client
+                .get(&grab_client_id)
+                .map(|s| s.as_str())
+                .unwrap_or(""),
+            client.protocol() == "usenet",
+        )
+        .await;
+        let client_path = path_map.apply(if !torrent.content_path.is_empty() {
+            &torrent.content_path
         } else {
-            cached_path
-        };
-        let client_path = {
-            let raw = if !torrent.content_path.is_empty() {
-                torrent.content_path.clone()
-            } else {
-                torrent.save_path.clone()
-            };
-            crate::services::download_client::translate_client_path(
-                &raw,
-                &torrent.save_path,
-                local_download_path,
-            )
-        };
-        let local_save_path = crate::services::download_client::translate_client_path(
-            &torrent.save_path,
-            &torrent.save_path,
-            local_download_path,
-        );
+            &torrent.save_path
+        });
+        let local_save_path = path_map.apply(&torrent.save_path);
         let _ = grabbed_torrents::stamp_client_content_path(&state.db, grab.id, &client_path).await;
 
         match import_torrent(state, &cfg, grab, &torrent.hash, &local_save_path, &client).await {
@@ -3927,8 +4360,46 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                     ),
                 )
                 .await;
-                let _ = grabbed_torrents::mark_failed(&state.db, grab.id).await;
-                fail_grab_tags(state, grab).await;
+                if grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "")
+                    .await
+                    .unwrap_or(false)
+                {
+                    fail_grab_tags(state, grab).await;
+                }
+            }
+            Ok(ImportOutcome::NotAnUpgrade { refused_episodes }) => {
+                // A release Ryokan chose itself, for episodes whose
+                // files on disk it is no upgrade over. The grab fails
+                // with a reason of its own: a failed grab is not
+                // imported again, its row is the blocklist entry that
+                // keeps the automatic paths from taking the release
+                // again, and the Blocklist tab is where the user finds
+                // it (removing the entry there and grabbing the
+                // release by hand lands it). The download itself is
+                // left in the client, as for any failed import.
+                logger::warn(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &format!(
+                        "Import refused for '{}': not an upgrade over what is on disk",
+                        grab.torrent_name
+                    ),
+                    &format!(
+                        "series_id={} episodes={:?}; the files on disk were kept, the download stays in the client, and the release is on the blocklist",
+                        grab.series_id, refused_episodes
+                    ),
+                )
+                .await;
+                if grabbed_torrents::mark_failed_if_pending(
+                    &state.db,
+                    grab.id,
+                    NOT_AN_UPGRADE_REASON,
+                )
+                .await
+                .unwrap_or(false)
+                {
+                    fail_grab_tags(state, grab).await;
+                }
             }
             Ok(ImportOutcome::NotReady) => {
                 // Torrent complete but no video files yet — leave as pending.
@@ -3947,8 +4418,12 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
                     &e,
                 )
                 .await;
-                let _ = grabbed_torrents::mark_failed(&state.db, grab.id).await;
-                fail_grab_tags(state, grab).await;
+                if grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "")
+                    .await
+                    .unwrap_or(false)
+                {
+                    fail_grab_tags(state, grab).await;
+                }
             }
         }
     }
@@ -4095,20 +4570,25 @@ async fn escalate_if_stalled(
         return;
     }
     let stuck_hours = age_secs / 3600;
-    if let Err(e) =
-        grabbed_torrents::mark_failed_with_reason(&state.db, grab.id, IMPORT_STALLED_REASON).await
+    match grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, IMPORT_STALLED_REASON).await
     {
-        logger::error(
-            &state.db,
-            LogCategory::PostProcess,
-            &format!(
-                "Failed to mark stalled import '{}' failed",
-                grab.torrent_name
-            ),
-            &e.to_string(),
-        )
-        .await;
-        return;
+        Ok(true) => {}
+        // No longer pending (cancelled or removed while this pass ran):
+        // not a stall, and not this function's to fail.
+        Ok(false) => return,
+        Err(e) => {
+            logger::error(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Failed to mark stalled import '{}' failed",
+                    grab.torrent_name
+                ),
+                &e.to_string(),
+            )
+            .await;
+            return;
+        }
     }
     // After the write, so the line is true when it lands and fires once:
     // a failed UPDATE leaves the grab pending and this tick's error line
@@ -4162,15 +4642,6 @@ async fn advance_state_without_import(state: &AppState) -> Result<(), ()> {
         return Ok(());
     }
 
-    // Config load is only for the remote-path mapping — we don't
-    // need the full cfg here. A single lookup is cheap; avoiding a
-    // parameter means `run_task` stays unaware of this codepath's
-    // needs.
-    let cfg = config::get_config(&state.db)
-        .await
-        .map_err(|_| ())?
-        .unwrap_or_default();
-
     // Fan out across every configured client so SAB grabs surface
     // here too. Prior implementation called `default_download_client`
     // and missed every SAB grab, leaving Usenet completions stuck at
@@ -4179,19 +4650,38 @@ async fn advance_state_without_import(state: &AppState) -> Result<(), ()> {
     if pool.clients.is_empty() {
         return Ok(());
     }
-    let mut all_torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
-    for c in pool.clients.values() {
+    // Each item with what its client's row says: whether it is a
+    // usenet client (only a usenet job's folder is walked below), and
+    // its Download path, the same per-client mapping the import uses.
+    struct Listed {
+        item: crate::services::download_client::DownloadItem,
+        from_usenet: bool,
+        download_path: String,
+    }
+    let mut all_torrents: Vec<Listed> = Vec::new();
+    for (id, c) in &pool.clients {
         if let Ok(items) = c.list_scoped().await {
-            all_torrents.extend(items);
+            let from_usenet = c.protocol() == "usenet";
+            let download_path = crate::models::download_clients::get_by_id(&state.db, *id)
+                .await
+                .ok()
+                .flatten()
+                .map(|row| row.download_path)
+                .unwrap_or_default();
+            all_torrents.extend(items.into_iter().map(|item| Listed {
+                item,
+                from_usenet,
+                download_path: download_path.clone(),
+            }));
         }
     }
-    let by_hash: HashMap<String, &crate::services::download_client::DownloadItem> = all_torrents
+    let by_hash: HashMap<String, &Listed> = all_torrents
         .iter()
-        .map(|t| (t.hash.to_lowercase(), t))
+        .map(|t| (t.item.hash.to_lowercase(), t))
         .collect();
-    let by_name: HashMap<String, &crate::services::download_client::DownloadItem> = all_torrents
+    let by_name: HashMap<String, &Listed> = all_torrents
         .iter()
-        .map(|t| (t.name.to_lowercase(), t))
+        .map(|t| (t.item.name.to_lowercase(), t))
         .collect();
 
     for grab in &pending {
@@ -4200,7 +4690,8 @@ async fn advance_state_without_import(state: &AppState) -> Result<(), ()> {
         } else {
             by_name.get(&grab.torrent_name.to_lowercase()).copied()
         };
-        let Some(torrent) = matched else { continue };
+        let Some(listed) = matched else { continue };
+        let torrent = &listed.item;
 
         if !torrent.state_kind.is_complete() {
             continue;
@@ -4210,31 +4701,35 @@ async fn advance_state_without_import(state: &AppState) -> Result<(), ()> {
         // Prefer content_path (native on qBit ≥ 2.6.1; computed from
         // save_path + files' common prefix on Deluge) and fall back
         // to save_path for pre-2.6.1 qBit. Same per-client
-        // download-path rewrite as the main import path above.
-        let local_download_path = crate::services::download_client::per_client_download_path(&cfg);
-        let client_path = {
-            let raw = if !torrent.content_path.is_empty() {
-                torrent.content_path.clone()
-            } else {
-                torrent.save_path.clone()
-            };
-            crate::services::download_client::translate_client_path(
-                &raw,
-                &torrent.save_path,
-                local_download_path,
-            )
-        };
+        // download-path mapping as the main import path above.
+        let path_map = client_paths::resolve(
+            &torrent.save_path,
+            &torrent.content_path,
+            &listed.download_path,
+            listed.from_usenet,
+        )
+        .await;
+        let client_path = path_map.apply(if !torrent.content_path.is_empty() {
+            &torrent.content_path
+        } else {
+            &torrent.save_path
+        });
         let _ = grabbed_torrents::stamp_client_content_path(&state.db, grab.id, &client_path).await;
 
         // Post-processing-off mode never imports files but still
         // records source-side paths so the series-remove handler can
         // clean SAB's complete dir later. Walk the local-translated
         // content path for video files and stamp them. Best-effort:
-        // empty list is fine (the grab might be a torrent with no
-        // .mkv-shaped extension, or the path might not be readable
-        // from Ryokan's view).
+        // empty list is fine (the path might not be readable from
+        // Ryokan's view).
+        //
+        // A usenet job only, as in `import_torrent`: a torrent client
+        // removes its own files, and a torrent with no content path
+        // falls back to its save path, the folder every download
+        // shares. Walking that wrote other downloads' videos on this
+        // row for a later delete to unlink.
         let walk_root = std::path::Path::new(&client_path).to_path_buf();
-        if walk_root.is_dir() {
+        if listed.from_usenet && walk_root.is_dir() {
             // Same blocking-pool hop as the import-time call site —
             // recursive sync read_dir on a multi-file pack mustn't run
             // on the runtime thread.

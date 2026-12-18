@@ -57,6 +57,76 @@ pub async fn expand_from_files(
     torrent_title: &str,
     grab_ctx: &AutoExpandGrabContext,
 ) -> usize {
+    expand(
+        db,
+        filenames,
+        parent_detail,
+        parent_series_id,
+        parent_episode_numbers,
+        grab_id,
+        torrent_title,
+        grab_ctx,
+        When::Grabbed,
+    )
+    .await
+}
+
+/// [`expand_from_files`] for the import's retry, when the download is
+/// finished and its files are about to be placed.
+/// `parent_episode_numbers` is the grab's own list here too. The import
+/// used to pass the series' whole episode range, which was then written
+/// back as what the grab covers: a pack of episodes 3 to 6 came out of
+/// its import claiming every episode of the series, and an upgrade of
+/// any of them removed the pack from the client.
+///
+/// No `grabbed` tag row is written for the grab's own series: the
+/// import writes each landed file's row itself a moment later, and a
+/// row written here would replace the one describing a file already on
+/// disk with an unclassified one.
+#[allow(clippy::too_many_arguments)]
+pub async fn expand_from_files_at_import(
+    db: &SqlitePool,
+    filenames: &[String],
+    parent_detail: &AnimeDetail,
+    parent_series_id: i64,
+    parent_episode_numbers: &[i32],
+    grab_id: i64,
+    torrent_title: &str,
+    grab_ctx: &AutoExpandGrabContext,
+) -> usize {
+    expand(
+        db,
+        filenames,
+        parent_detail,
+        parent_series_id,
+        parent_episode_numbers,
+        grab_id,
+        torrent_title,
+        grab_ctx,
+        When::Importing,
+    )
+    .await
+}
+
+/// Which of the two call sites is asking.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum When {
+    Grabbed,
+    Importing,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn expand(
+    db: &SqlitePool,
+    filenames: &[String],
+    parent_detail: &AnimeDetail,
+    parent_series_id: i64,
+    parent_episode_numbers: &[i32],
+    grab_id: i64,
+    torrent_title: &str,
+    grab_ctx: &AutoExpandGrabContext,
+    when: When,
+) -> usize {
     // Misgrab guardrails: judge the file list before anything is
     // written. A detected misgrab must not upsert siblings, write
     // routes, or widen the grab's episode coverage; the unclaimed-files
@@ -471,7 +541,7 @@ pub async fn expand_from_files(
                 continue;
             }
             all_parent_eps.insert(raw_ep);
-            if parent_eps_covered.contains(&raw_ep) {
+            if when == When::Importing || parent_eps_covered.contains(&raw_ep) {
                 continue;
             }
             if let Err(e) = episode_tags::record_grab(
@@ -1075,6 +1145,82 @@ mod tests {
             tagged.iter().all(|ep| *ep == 2),
             "no downloading tag for a skipped episode: {tagged:?}"
         );
+    }
+
+    /// The import's retry adds what the files hold to the grab's own
+    /// list and writes no `grabbed` row for the grab's series: the
+    /// import tags each file as it lands, and a row written here would
+    /// replace the one that describes a file already on disk.
+    #[tokio::test]
+    async fn the_import_time_retry_adds_only_what_the_files_hold() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::models::migrate(&db).await.unwrap();
+        let (parent_id, _) = series::upsert(
+            &db,
+            series::SeriesCore {
+                anilist_id: 154587,
+                mal_id: None,
+                title: "Sousou no Frieren",
+                title_romaji: "Sousou no Frieren",
+                title_english: "Frieren: Beyond Journey's End",
+                title_native: "",
+                cover_url: "",
+                format: "TV",
+                status: "FINISHED",
+                episodes: Some(28),
+                season_year: Some(2023),
+                end_year: Some(2024),
+            },
+        )
+        .await
+        .unwrap();
+        let title = "[Judas] Sousou no Frieren (07-08) [BD 1080p]";
+        let grab_id = grabbed_torrents::record_grab(
+            &db,
+            "89abcdef0123456789abcdef0123456789abcdef",
+            title,
+            parent_id,
+            &[7, 8],
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let parent_detail = empty_anime_detail(154587, "Sousou no Frieren", Some(28));
+        let filenames: Vec<String> = [7, 8, 9]
+            .iter()
+            .map(|n| format!("[Judas] Sousou no Frieren - S01E{n:02}.mkv"))
+            .collect();
+        let ctx = AutoExpandGrabContext {
+            classification: ClassificationResult::unknown(),
+            release_group: String::new(),
+            size_bytes: 0,
+        };
+
+        expand_from_files_at_import(
+            &db,
+            &filenames,
+            &parent_detail,
+            parent_id,
+            &[7, 8],
+            grab_id,
+            title,
+            &ctx,
+        )
+        .await;
+
+        let row = grabbed_torrents::get_by_id(&db, grab_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.episode_numbers, vec![7, 8, 9]);
+        let tagged: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ?")
+                .bind(parent_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(tagged, 0, "the import writes the rows of what it lands");
     }
 
     #[tokio::test]

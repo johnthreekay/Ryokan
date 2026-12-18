@@ -852,6 +852,17 @@ async fn run_auto_search_targets_with_upgrades(
                                     &state.db, gid, &url,
                                 )
                                 .await;
+                                // A search nobody picked an episode for is
+                                // Ryokan's own pick, and the import replaces
+                                // a file with it only as an upgrade. One
+                                // episode's own search button and Mark
+                                // failed's replacement stay a person's.
+                                if asked == nyaa::Asked::Automatically {
+                                    let _ = crate::models::grabbed_torrents::mark_automatic(
+                                        &state.db, gid,
+                                    )
+                                    .await;
+                                }
                             }
                             // Issue #28 — apply per-indexer
                             // seed rules + stamp attribution.

@@ -431,6 +431,15 @@ impl QbitClient {
     /// is still fetching metadata — not an empty JSON array. We
     /// translate 404 → `Ok(vec![])` so the wait loop's "empty →
     /// retry" arm drives the poll correctly.
+    ///
+    /// 404 is also the answer for a hash the session does not hold at
+    /// all: a torrent removed a moment ago reads as an empty list too.
+    /// So an empty list from a torrent client is never "a finished job
+    /// with no file list" (that is SABnzbd), and post-processing walks
+    /// a download folder for a usenet client only. It stays `Ok`
+    /// rather than an error on purpose: the import fails and
+    /// blocklists a grab whose file list errored, and a torrent that
+    /// has just gone is for the next pass's listing to mark removed.
     async fn get_torrent_files_raw(&self, hash: &str) -> Result<Vec<QbitRawFile>, String> {
         super::check_info_hash(hash)?;
         let endpoint = format!("/api/v2/torrents/files?hash={}", hash);

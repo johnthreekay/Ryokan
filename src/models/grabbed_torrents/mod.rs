@@ -144,6 +144,7 @@ pub async fn record_grab(
              client_content_path = '',
              completed_seen_at = NULL,
              client_removed_at = NULL,
+             automatic = 0,
              grabbed_at = CURRENT_TIMESTAMP,
              series_id = ?,
              episode_numbers = ?,
@@ -924,6 +925,34 @@ pub async fn update_episode_coverage(
     Ok(())
 }
 
+/// Record that Ryokan chose this release itself: RSS, the upgrade
+/// search, an automatic search nobody waits on, autobrr. Called right
+/// after the grab's row is written. The import reads it back through
+/// [`is_automatic`] and lets such a grab replace a file on disk only
+/// when it is an upgrade over it (`source::judge_upgrade`); a release
+/// a person picked from a list is never marked, and lands whatever its
+/// quality.
+pub async fn mark_automatic(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET automatic = 1 WHERE id = ?")
+        .bind(grab_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Whether [`mark_automatic`] was called for the grab. False for every
+/// row written before the column existed, and when the read fails: a
+/// grab of unknown origin counts as picked by hand.
+pub async fn is_automatic(db: &SqlitePool, grab_id: i64) -> bool {
+    sqlx::query_scalar::<_, i64>("SELECT COALESCE(automatic, 0) FROM grabbed_torrents WHERE id = ?")
+        .bind(grab_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|v| v != 0)
+}
+
 /// Multi-client refactor — stamp the `download_clients.id` that
 /// received the grab. NULL means "no pool entry at grab time" and
 /// post-processing falls back to the current default. Called from
@@ -1086,6 +1115,48 @@ pub async fn mark_removed(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// [`mark_removed`] for a caller that decided "this download is gone
+/// from its client" from a client listing and a row it read a while
+/// ago: only a grab that is still `pending` changes, and the answer
+/// says whether one did. Post-processing imports a grab and, in move
+/// mode or for a usenet job, deletes its item from the client at once;
+/// a reconcile that had read the row as pending then found the item
+/// missing and wrote `removed` over `imported`. When this answers
+/// `false` the caller leaves the grab's tags alone too.
+pub async fn mark_removed_if_pending(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'removed' WHERE id = ? AND state = 'pending'",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// [`mark_failed_with_reason`] for the import pass, which judges each
+/// grab against a list of pending grabs it read when the pass began:
+/// only a grab that is still `pending` fails, and the answer says
+/// whether one did. A download the user cancelled while an earlier
+/// import of the same pass ran is `removed` by the time its turn
+/// comes, and failing it then put a release they had only cancelled on
+/// the blocklist. An empty `reason` is an import failure, as
+/// [`mark_failed`] writes it.
+pub async fn mark_failed_if_pending(
+    db: &SqlitePool,
+    id: i64,
+    reason: &str,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'failed', failure_reason = ? \
+         WHERE id = ? AND state = 'pending'",
+    )
+    .bind(reason)
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Flip a previously-imported grab to the `replaced` state and stamp
@@ -1743,6 +1814,7 @@ impl GrabbedTorrentWithSeries {
             "misgrab" => "Misgrab",
             crate::services::post_processing::IMPORT_STALLED_REASON => "Import stalled",
             crate::services::redownload::CLIENT_ERROR_REASON => "Download failed",
+            crate::services::post_processing::NOT_AN_UPGRADE_REASON => "Not an upgrade",
             other => other,
         }
     }

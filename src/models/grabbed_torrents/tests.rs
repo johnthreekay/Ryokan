@@ -1422,3 +1422,91 @@ fn episodes_are_labels_one_a_run() {
     // Exactly six fit.
     assert_eq!(labels(&[1, 3, 5, 7, 9, 11]).len(), 6);
 }
+
+// ── Who chose the release ─────────────────────────────────────────────
+
+/// A row is a person's pick until an automatic grab path says
+/// otherwise, and a re-grab of an imported hash starts over: the flag
+/// belongs to the grab, not to the hash.
+#[tokio::test]
+async fn automatic_is_off_until_marked_and_cleared_by_a_regrab() {
+    let db = SqlitePool::connect("sqlite::memory:")
+        .await
+        .expect("in-memory sqlite");
+    crate::models::migrate(&db).await.expect("migrate");
+    let (id, hash) = pr_c_seed_a_grab(&db).await;
+    assert!(!is_automatic(&db, id).await, "unmarked reads as by hand");
+    assert!(!is_automatic(&db, id + 1000).await, "so does a missing row");
+
+    mark_automatic(&db, id).await.unwrap();
+    assert!(is_automatic(&db, id).await);
+
+    mark_imported(&db, id).await.unwrap();
+    let series_id: i64 = sqlx::query_scalar("SELECT series_id FROM grabbed_torrents WHERE id = ?")
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let regrabbed = record_grab(&db, &hash, "[Group] Show - 01.mkv", series_id, &[1], false)
+        .await
+        .unwrap();
+    assert_eq!(regrabbed, Some(id), "the imported row is reactivated");
+    assert!(!is_automatic(&db, id).await);
+}
+
+// ── State writes made from an old read ────────────────────────────────
+
+async fn state_of(db: &SqlitePool, id: i64) -> (String, String) {
+    sqlx::query_as("SELECT state, failure_reason FROM grabbed_torrents WHERE id = ?")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_guarded_writes_change_a_pending_grab_only() {
+    let db = SqlitePool::connect("sqlite::memory:")
+        .await
+        .expect("in-memory sqlite");
+    crate::models::migrate(&db).await.expect("migrate");
+    let (id, _) = pr_c_seed_a_grab(&db).await;
+
+    // Imported since the caller read it as pending: neither write lands.
+    mark_imported(&db, id).await.unwrap();
+    assert!(!mark_removed_if_pending(&db, id).await.unwrap());
+    assert!(
+        !mark_failed_if_pending(&db, id, "client_error")
+            .await
+            .unwrap()
+    );
+    assert_eq!(state_of(&db, id).await, ("imported".into(), String::new()));
+
+    // Cancelled since: a failure does not put it on the blocklist.
+    mark_removed(&db, id).await.unwrap();
+    assert!(!mark_failed_if_pending(&db, id, "").await.unwrap());
+    assert_eq!(state_of(&db, id).await.0, "removed");
+
+    // Still pending: both work as the unguarded ones do.
+    sqlx::query("UPDATE grabbed_torrents SET state = 'pending' WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        mark_failed_if_pending(&db, id, "client_error")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        state_of(&db, id).await,
+        ("failed".into(), "client_error".into())
+    );
+    sqlx::query("UPDATE grabbed_torrents SET state = 'pending' WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(mark_removed_if_pending(&db, id).await.unwrap());
+    assert_eq!(state_of(&db, id).await.0, "removed");
+}
