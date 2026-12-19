@@ -6725,3 +6725,206 @@ async fn mark_failed_grabs_its_replacement_as_ryokans_own_pick() {
     assert_eq!(client.add_calls().len(), 2);
     unset_nyaa_base();
 }
+
+// ─── A one-episode entry and a series of the same name ──────────
+
+/// The 2013 film "Little Witch Academia" in the library, missing and
+/// monitored, with the 2017 series as AniList relates and titles it in
+/// the film's cached detail. The series is not in the library.
+async fn film_beside_its_series(
+    anilist_id: i64,
+) -> (
+    AppState,
+    i64,
+    AnimeDetail,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    let title = "Little Witch Academia";
+    let (state, series_id, client, root) =
+        series_on_disk(anilist_id, title, &[], default_config()).await;
+    sqlx::query(
+        "UPDATE series SET format = 'MOVIE', episodes = 1, status = 'FINISHED', \
+         season_year = 2013 WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let detail = AnimeDetail {
+        format: "MOVIE".into(),
+        episodes: Some(1),
+        season_year: Some(2013),
+        end_year: Some(2013),
+        relations: vec![ryokan::services::anilist::RelatedEntry {
+            id: anilist_id + 1,
+            id_mal: None,
+            title_romaji: "Little Witch Academia (TV)".into(),
+            title_english: "Little Witch Academia (TV)".into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(25),
+            relation_type: "ALTERNATIVE".into(),
+            season_year: Some(2017),
+            media_type: "ANIME".into(),
+        }],
+        ..detail_for(anilist_id, title)
+    };
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, true)
+        .await
+        .unwrap();
+    (state, series_id, detail, client, root)
+}
+
+const SERIES_BD: &str = "[Asenshi] Little Witch Academia [BD 810p AAC]";
+const SERIES_PACK: &str = "[MiniMTBB] Little Witch Academia S1 (BD 1080p)";
+const FILM_BD: &str = "[Commie] Little Witch Academia (2013) [BD 1080p AAC]";
+
+/// A series' disc release names no episode, like a film's one release.
+/// The series search of the film took the 25-episode series' BD for it,
+/// titled plainly or as a pack. The film's own release, which names its
+/// year, is still taken.
+#[tokio::test]
+async fn a_series_search_leaves_the_series_disc_release_for_the_film_of_its_name() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[(SERIES_BD, 0x8101), (SERIES_PACK, 0x8102)]).await;
+    let (state, series_id, _detail, client, _root) = film_beside_its_series(9811).await;
+
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert!(client.add_calls().is_empty());
+    assert!(
+        report.skipped.iter().any(|line| line
+            .contains("2 release(s) named no episode and could be a series of the same name")
+            && line.contains("(also Little Witch Academia (TV))")),
+        "{report:?}"
+    );
+    unset_nyaa_base();
+
+    let _nyaa = nyaa_listing(&[
+        (SERIES_BD, 0x8101),
+        (SERIES_PACK, 0x8102),
+        (FILM_BD, 0x8103),
+    ])
+    .await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(report.grabbed[0].release_title, FILM_BD);
+    assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+}
+
+/// One episode's own Auto search button picks by itself too, and the
+/// interactive list still shows the release for a person to take.
+#[tokio::test]
+async fn the_films_own_search_button_leaves_it_and_the_interactive_list_keeps_it() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[(SERIES_BD, 0x8111), (FILM_BD, 0x8113)]).await;
+    let (state, series_id, detail, client, _root) = film_beside_its_series(9821).await;
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let listed = find_all_for_target(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Single,
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let tie_of = |title: &str| {
+        let row = listed
+            .iter()
+            .find(|r| r.title == title)
+            .unwrap_or_else(|| panic!("{title} is listed: {listed:?}"));
+        row.score_breakdown
+            .iter()
+            .find(|part| part.label == "Franchise identity")
+            .map(|part| (part.delta, part.detail.clone().unwrap_or_default()))
+    };
+    assert_eq!(
+        tie_of(SERIES_BD),
+        Some((-10, "fits Little Witch Academia (TV) as well".to_string()))
+    );
+    assert_eq!(tie_of(FILM_BD), None);
+
+    let axum::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 1)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(report.grabbed[0].release_title, FILM_BD);
+    assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+}
+
+/// AniList relates no series to this film, but one of the same name is
+/// in the library: its disc release is not the film's either, unless the
+/// title's year says so.
+#[tokio::test]
+async fn a_library_series_of_the_films_name_keeps_its_disc_release() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Group] Blue Summer [BD 1080p]", 0x8121)]).await;
+    let (state, film_id, client, _root) =
+        series_on_disk(9831, "Blue Summer", &[], default_config()).await;
+    make_film(&state, film_id, 9831, "Blue Summer").await;
+    ryokan::models::monitoring::set_episode_monitored(&state.db, film_id, 1, true)
+        .await
+        .unwrap();
+
+    // Alone in the library, the unnumbered BD is the film.
+    let report = search_series(&state, film_id).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+
+    // The same search with the series in the library, and no grab yet.
+    let _nyaa = nyaa_listing(&[
+        ("[Group] Blue Summer [BD 720p]", 0x8122),
+        ("[Group] Blue Summer (2012) [BD 720p]", 0x8123),
+    ])
+    .await;
+    sqlx::query("DELETE FROM grabbed_torrents")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM episode_quality_tags")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE series SET season_year = 2012 WHERE id = ?")
+        .bind(film_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let series_id = ryokan::test_support::seed_series(&state.db, 9832, "Blue Summer").await;
+    sqlx::query(
+        "UPDATE series SET format = 'TV', episodes = 12, season_year = 2020, \
+         end_year = 2020 WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let report = search_series(&state, film_id).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(
+        report.grabbed[0].release_title,
+        "[Group] Blue Summer (2012) [BD 720p]"
+    );
+    unset_nyaa_base();
+}

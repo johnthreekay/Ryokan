@@ -16,6 +16,7 @@ use crate::services::identify::{self, Franchise};
 use crate::services::media;
 use crate::services::numbering::Numbering;
 use crate::services::release_title::{self, SeriesAnchors};
+use crate::services::rss;
 
 use super::pack_detection::is_pack_candidate_relation;
 use super::provenance::{AliasMatch, IdentityNote, MatchKind};
@@ -609,6 +610,10 @@ pub struct GatePrecompute {
     /// that ties with one, as Sonarr rejects a release two library series
     /// fit.
     tracked: Arc<HashSet<i64>>,
+    /// Set when the series is a film or one-episode entry searched as
+    /// one release (`with_whole_entry`): what else can claim a title
+    /// that names no episode.
+    whole_entry: Option<Arc<rss::WholeEntry>>,
 }
 
 impl GatePrecompute {
@@ -626,6 +631,7 @@ impl GatePrecompute {
             anchors: SeriesAnchors::new(&[own_aliases, anchor_names].concat()),
             franchise: None,
             tracked: Arc::default(),
+            whole_entry: None,
         }
     }
 
@@ -657,6 +663,41 @@ impl GatePrecompute {
 
     pub fn is_tracked(&self, entry: i64) -> bool {
         self.tracked.contains(&entry)
+    }
+
+    /// The series is a film or one-episode entry searched as one
+    /// release: judge a title that names no episode by RSS's rule for it
+    /// (`rss::WholeEntry`). `None` for every other search, the `Single`
+    /// target of a batch list over a series with several episodes
+    /// included.
+    pub fn with_whole_entry(mut self, whole_entry: Option<Arc<rss::WholeEntry>>) -> Self {
+        self.whole_entry = whole_entry;
+        self
+    }
+
+    /// What keeps `title` from being a film's or one-episode entry's one
+    /// release: it names no episode, and a series of the same name can
+    /// claim it as well, or it is a series with its OVA. A series' disc
+    /// release names no episode either, so `[Asenshi] Little Witch
+    /// Academia [BD 810p AAC]`, the 25-episode series, was grabbed for
+    /// the 2013 film. `None` when the gate holds no such entry, for an
+    /// episode target, and for a title that names an episode, which
+    /// `identify` judges by its number.
+    pub fn whole_entry_refusal(
+        &self,
+        title: &str,
+        target: &SearchTarget,
+    ) -> Option<rss::WholeEntryRefusal> {
+        let whole_entry = self.whole_entry.as_ref()?;
+        if !matches!(target, SearchTarget::Single)
+            || !release_title::parse(title)
+                .for_series(&self.anchors)
+                .episodes
+                .is_empty()
+        {
+            return None;
+        }
+        whole_entry.refusal(title)
     }
 
     pub fn anchors(&self) -> &SeriesAnchors {

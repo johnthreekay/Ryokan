@@ -1482,6 +1482,58 @@ async fn a_series_disc_release_is_not_sent_for_a_one_episode_ova_of_its_name() {
 }
 
 #[tokio::test]
+async fn a_series_pack_is_not_sent_for_a_one_episode_entry_of_its_name() {
+    // The same series, its release titled as a pack. A pack that names
+    // no range is taken for a finished entry with nothing on disk, and a
+    // one-episode OVA is one: the series' whole run went to it that way.
+    let rig = Rig::new().await;
+    let ova = rig.series(9404, "Yuru Yuri,", 1, "FINISHED").await;
+    set_format(&rig, ova, "OVA").await;
+    cache_detail(
+        &rig,
+        ova,
+        9404,
+        "Yuru Yuri,",
+        "OVA",
+        2019,
+        (9400, "Yuru Yuri", "TV", 12, 2011, "PARENT"),
+    )
+    .await;
+    // A film nothing else is named like keeps its own pack-titled
+    // release: Erai-raws tags a film `[BATCH]`.
+    let film = rig
+        .series(9405, "Senpai wa Otokonoko: Ame Nochi Hare", 1, "FINISHED")
+        .await;
+    set_format(&rig, film, "MOVIE").await;
+    cache_detail(
+        &rig,
+        film,
+        9405,
+        "Senpai wa Otokonoko: Ame Nochi Hare",
+        "MOVIE",
+        2025,
+        (9406, "Senpai wa Otokonoko", "TV", 12, 2024, "PREQUEL"),
+    )
+    .await;
+    rig.serve(&[
+        item("Yuru Yuri (Complete Batch) [BD 720p]", &hash(0x95)),
+        item("[Okay-Subs] Yuru Yuri S1 (BD 1080p)", &hash(0x96)),
+        item(
+            "[Erai-raws] Senpai wa Otokonoko - Ame Nochi Hare [1080p CR WEB-DL AVC AAC][MultiSub] [BATCH]",
+            &hash(0x97),
+        ),
+    ])
+    .await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x97)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
 async fn a_series_disc_release_is_not_sent_for_the_film_of_the_same_name() {
     // The film and the series are both in the library, and no detail is
     // cached for either. The series' BD was sent for the film.

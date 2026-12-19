@@ -1505,7 +1505,7 @@ async fn run_auto_search_targets_with_upgrades(
                             &state.db,
                             LogCategory::AutoSearch,
                             &format!(
-                                "Skipped {} release(s) that did not name the series exactly, fit another entry better, or came from a group the group filter leaves out for {}",
+                                "Skipped {} release(s) that did not name the series exactly, fit another entry better or as well, or came from a group the group filter leaves out for {}",
                                 fuzzy_only.len(),
                                 label
                             ),

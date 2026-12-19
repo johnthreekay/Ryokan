@@ -91,8 +91,6 @@ Automatic search and RSS only grab a release whose name contains one of the seri
 
 A release named in two languages, such as a Chinese title followed by the romaji one, counts when one of the two is the series' title.
 
-For a film or another one-episode entry, RSS and autobrr leave a release with no episode number alone when it could just as well be a series of the same name, whether or not that series is in your library. The series' disc release has no episode number either, so Ryokan can't tell the two apart. Grab the film from interactive search, or wait for a release that names its year.
-
 When a search skips releases for this reason, the toast and the log list them. If one of them is right:
 
 1. Open the series page and click **Edit** in the toolbar.
@@ -100,6 +98,8 @@ When a search skips releases for this reason, the toast and the log list them. I
 3. Click **Save**.
 
 Ryokan then searches for that name and treats it as an exact match everywhere.
+
+For a film or another one-episode entry, automatic search, RSS and autobrr leave a release with no episode number alone when it could just as well be a series of the same name, whether or not that series is in your library. The series' disc release has no episode number either, so Ryokan can't tell the two apart. The toast lists these releases too. Grab the film from interactive search, or wait for a release that names its year.
 
 Interactive search shows near matches too.
 

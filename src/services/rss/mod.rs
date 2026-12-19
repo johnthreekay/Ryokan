@@ -14,8 +14,8 @@ use crate::{
     services::source::{self, ClassificationResult, Resolution, Source},
     services::upgrade::GrabsSeen,
     services::{
-        auto_search, identify, logger, media, monitoring as monitoring_service, numbering,
-        own_season, quality, release_title,
+        anilist::AnimeDetail, auto_search, identify, logger, media,
+        monitoring as monitoring_service, numbering, own_season, quality, release_title,
     },
 };
 
@@ -762,24 +762,35 @@ impl SeriesMeta {
         spaced.chain(glued).fold(whole, usize::max)
     }
 
-    /// Whether a release that names no episode can be this one-episode
-    /// entry's one release. A series' disc release names no episode
-    /// either (`[Asenshi] Little Witch Academia [BD 810p AAC]` is the
-    /// 25-episode series, and the 2013 film has the same name), so not
-    /// when another entry of the franchise fits the title as well. The
-    /// franchise says nothing of a library row it does not hold (two
-    /// entries AniList does not relate, or a row with no cached detail):
-    /// there, not when such a row holds several episodes and is named by
-    /// the title exactly, by as much of it (`alias_reach`), in a year
-    /// the title does not rule out.
-    fn alone_fits_unnumbered(
+    /// What keeps a release that names no episode from being this
+    /// one-episode entry's one release, if anything. A series' disc
+    /// release names no episode either (`[Asenshi] Little Witch Academia
+    /// [BD 810p AAC]` is the 25-episode series, and the 2013 film has the
+    /// same name), so not when another entry of the franchise fits the
+    /// title as well. The franchise says nothing of a library row it does
+    /// not hold (two entries AniList does not relate, or a row with no
+    /// cached detail): there, not when such a row holds several episodes
+    /// and is named by the title exactly, by as much of it
+    /// (`alias_reach`), in a year the title does not rule out. And a
+    /// series with its OVA (`Show + OVA`) is a pack.
+    ///
+    /// One rule for RSS, autobrr and the searches
+    /// (`resolve_episode_numbers`, [`WholeEntry`]).
+    fn whole_entry_refusal(
         &self,
         parsed: &ParsedRelease,
         item_view: &ItemView<'_>,
         all_meta: &[SeriesMeta],
-    ) -> bool {
-        if self.tied_in_franchise(parsed) {
-            return false;
+    ) -> Option<WholeEntryRefusal> {
+        if parsed.title.includes_specials {
+            return Some(WholeEntryRefusal::WithSpecials);
+        }
+        if let Some(tie) = self
+            .franchise
+            .as_ref()
+            .and_then(|franchise| identify::tied_entry(franchise, &parsed.title))
+        {
+            return Some(WholeEntryRefusal::Claimed(tie));
         }
         let in_franchise = |other: &series::Series| {
             self.franchise.as_ref().is_some_and(|franchise| {
@@ -798,14 +809,23 @@ impl SeriesMeta {
             _ => true,
         };
         let reach = self.alias_reach(parsed, item_view);
-        !all_meta.iter().any(|other| {
-            other.series.id != self.series.id
-                && !media::EntryShape::of(&other.series.format, other.series.episodes).is_single()
-                && !in_franchise(&other.series)
-                && year_fits(&other.series)
-                && other.alias_names(parsed, item_view)
-                && other.alias_reach(parsed, item_view) >= reach
-        })
+        all_meta
+            .iter()
+            .find(|other| {
+                other.series.id != self.series.id
+                    && !media::EntryShape::of(&other.series.format, other.series.episodes)
+                        .is_single()
+                    && !in_franchise(&other.series)
+                    && year_fits(&other.series)
+                    && other.alias_names(parsed, item_view)
+                    && other.alias_reach(parsed, item_view) >= reach
+            })
+            .map(|other| {
+                WholeEntryRefusal::Claimed(identify::Tie {
+                    entry: other.series.anilist_id,
+                    title: other.series.title.clone(),
+                })
+            })
     }
 
     /// Whether the release's own show name (`release_title`'s series
@@ -904,6 +924,23 @@ async fn series_metas(db: &sqlx::SqlitePool, rows: &[series::Series]) -> Vec<Ser
     }
     let details = identify::cached_series_details(db).await;
     let franchises = identify::load_franchises_for_details(db, rows, &details).await;
+    named_metas(db, rows, &details)
+        .await
+        .into_iter()
+        .map(|meta| {
+            let franchise = franchises.get(&meta.series.id).cloned();
+            meta.with_franchise(franchise)
+        })
+        .collect()
+}
+
+/// `series_metas` without the franchises: each row with its aliases and
+/// the names its detail in `details` (by series id) gives it.
+async fn named_metas(
+    db: &sqlx::SqlitePool,
+    rows: &[series::Series],
+    details: &HashMap<i64, AnimeDetail>,
+) -> Vec<SeriesMeta> {
     let mal_titles = mal_entry_titles::all(db).await;
     let mut metas = Vec::with_capacity(rows.len());
     for row in rows {
@@ -919,12 +956,157 @@ async fn series_metas(db: &sqlx::SqlitePool, rows: &[series::Series]) -> Vec<Ser
         metas.push(
             SeriesMeta::from_series_with(row, extra)
                 .with_detail(details.get(&row.id))
-                .with_franchise(franchises.get(&row.id).cloned())
                 // Empty, and no query, for a row with no franchise offset.
                 .with_franchise_names(&auto_search::franchise_aliases_for_row(db, row).await),
         );
     }
     metas
+}
+
+/// What keeps a title that names no episode from being a one-episode
+/// entry's one release (`SeriesMeta::whole_entry_refusal`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WholeEntryRefusal {
+    /// A series with its specials (`Show + OVA`): a pack.
+    WithSpecials,
+    /// Another entry of the franchise, or a library series outside it,
+    /// can claim the title as well.
+    Claimed(identify::Tie),
+}
+
+impl WholeEntryRefusal {
+    /// For a report line and the log.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::WithSpecials => "a series with its specials".to_string(),
+            Self::Claimed(tie) => format!("also {}", tie.title),
+        }
+    }
+}
+
+/// A film or one-episode entry and the library rows beside it, for the
+/// search gate (`auto_search::GatePrecompute::with_whole_entry`): the
+/// matcher's rule for a title that names no episode
+/// (`SeriesMeta::whole_entry_refusal`), asked by a caller outside the
+/// matcher. Loaded once per search of such an entry.
+pub struct WholeEntry {
+    /// The entry, then every other library row.
+    metas: Vec<SeriesMeta>,
+}
+
+impl std::fmt::Debug for WholeEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WholeEntry")
+            .field("entry", &self.metas[0].series.title)
+            .field("library_rows", &(self.metas.len() - 1))
+            .finish()
+    }
+}
+
+impl WholeEntry {
+    /// `detail` is the entry as the search holds it, `row` its library
+    /// row when it has one (a search from an untracked series' page has
+    /// none), `franchise` the one the search's gate judges by. The other
+    /// rows are read as a sweep reads them, without their franchises,
+    /// which the rule never asks.
+    pub async fn load(
+        db: &sqlx::SqlitePool,
+        detail: &AnimeDetail,
+        row: Option<series::Series>,
+        franchise: Arc<identify::Franchise>,
+    ) -> Self {
+        let own_id = row.as_ref().map(|r| r.id);
+        let entry = row.unwrap_or_else(|| unlisted_row(detail));
+        let others = series::get_all(db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|other| Some(other.id) != own_id);
+        let mut details = identify::cached_series_details(db).await;
+        details.insert(entry.id, detail.clone());
+        let rows: Vec<series::Series> = std::iter::once(entry).chain(others).collect();
+        let mut metas = named_metas(db, &rows, &details).await;
+        metas[0].franchise = Some(franchise);
+        Self { metas }
+    }
+
+    /// The rule over an entry and library rows built from their details.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        entry: &AnimeDetail,
+        franchise: Option<Arc<identify::Franchise>>,
+        others: &[AnimeDetail],
+    ) -> Self {
+        let meta = |id: i64, detail: &AnimeDetail| {
+            let row = series::Series {
+                id,
+                ..unlisted_row(detail)
+            };
+            SeriesMeta::from_series(&row).with_detail(Some(detail))
+        };
+        let mut metas = vec![meta(0, entry).with_franchise(franchise)];
+        metas.extend(others.iter().zip(1..).map(|(detail, id)| meta(id, detail)));
+        Self { metas }
+    }
+
+    /// What keeps `title`, which names no episode, from being the
+    /// entry's one release.
+    pub fn refusal(&self, title: &str) -> Option<WholeEntryRefusal> {
+        let parsed = parse_release(&title_item(title));
+        let item_tokens = auto_search::token_set(&parsed.normalized_title);
+        let item_core_tokens = auto_search::token_set(&parsed.core_title);
+        let item_view = ItemView {
+            normalized: &parsed.normalized_title,
+            words: &parsed.normalized_words,
+            tokens: &item_tokens,
+            core: &parsed.core_title,
+            core_tokens: &item_core_tokens,
+            collapsed: &parsed.collapsed_title,
+            collapsed_core: &parsed.collapsed_core_title,
+        };
+        self.metas[0].whole_entry_refusal(&parsed, &item_view, &self.metas)
+    }
+}
+
+/// An entry that is not in the library as a row for the matcher: its
+/// names and shape, and id 0, which no library row has.
+fn unlisted_row(detail: &AnimeDetail) -> series::Series {
+    let title = if detail.title_romaji.is_empty() {
+        &detail.title_english
+    } else {
+        &detail.title_romaji
+    };
+    series::Series {
+        id: 0,
+        anilist_id: detail.id,
+        mal_id: detail.id_mal,
+        title: title.clone(),
+        title_romaji: detail.title_romaji.clone(),
+        title_english: detail.title_english.clone(),
+        title_native: detail.title_native.clone(),
+        cover_url: String::new(),
+        format: detail.format.clone(),
+        status: detail.status.clone(),
+        episodes: detail.episodes,
+        season_year: detail.season_year,
+        end_year: detail.end_year,
+        is_adult: detail.is_adult,
+        folder_name: String::new(),
+        monitor_mode: String::new(),
+        allow_upgrades: true,
+        allow_pt_upgrades: false,
+        custom_query_tokens: String::new(),
+        restrict_to_uploader: String::new(),
+        alternate_titles: String::new(),
+        only_groups: String::new(),
+        cumulative_prior_episodes: 0,
+        cumulative_offset_source: String::new(),
+        cumulative_offset_season: None,
+        episode_numbering: String::new(),
+        monitor_mode_manual_override: false,
+        user_score: None,
+        added_at: String::new(),
+    }
 }
 
 pub async fn sync_once(state: &AppState, trigger: &str) -> Result<SyncSummary, String> {
@@ -2274,6 +2456,15 @@ impl<'a> Gates<'a> {
     /// decision log words it.
     async fn judge(&mut self, item: &RssItem, found: &MatchResult) -> Result<Accepted, String> {
         let db = &self.state.db;
+        // A film or one-episode entry, and a title that names no episode
+        // and that a series of the same name can claim as well. Read as
+        // no episode it was refused further down, unless it was titled
+        // as a pack: `[MiniMTBB] Little Witch Academia S1 (BD 1080p)`,
+        // the series' first season, went to the film as a finished
+        // entry's pack with nothing on disk.
+        if found.resolution_mode == CLAIMED_BY_ANOTHER {
+            return Err("Names no episode and could be a series of the same name".to_string());
+        }
         // #330 — The series' group filter: its own "Only grab from
         // groups" list, else the strict Preferred Group list, and the
         // Blocked Group list (a group the series' own list names passes
@@ -3541,7 +3732,10 @@ fn match_against(
         meta,
         &siblings,
         own_name,
-        &|| meta.alone_fits_unnumbered(parsed, item_view, all_meta),
+        &|| {
+            meta.whole_entry_refusal(parsed, item_view, all_meta)
+                .is_none()
+        },
     );
     // The franchise's name says nothing of which entry, so the number
     // has to: one that another entry holds under its own numbering is
@@ -4048,6 +4242,11 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
     }
 }
 
+/// `MatchResult::resolution_mode` for a title that names no episode,
+/// matched by a one-episode entry, that something else can claim as well
+/// (`SeriesMeta::whole_entry_refusal`).
+const CLAIMED_BY_ANOTHER: &str = "claimed_by_another";
+
 /// The series-relative episodes `reading` (the title's episodes for
 /// this series) holds. A season-bound claim (`S02E05`) is relative. An
 /// unbound number past the series' absolute offset is absolute: the
@@ -4062,7 +4261,7 @@ fn resolve_episode_numbers(
     meta: &SeriesMeta,
     family: &[SeriesMeta],
     own_name: bool,
-    alone_fits_unnumbered: &dyn Fn() -> bool,
+    nothing_else_claims: &dyn Fn() -> bool,
 ) -> (HashSet<i32>, &'static str) {
     // #303 — Under a single absolute reading (a split part) every number
     // counts on from the earlier parts, the TVDB season the split counts
@@ -4089,23 +4288,23 @@ fn resolve_episode_numbers(
         // names no episode: it is the entry's episode 1, as the grab
         // side records it (`grab_commit::grab_episode_list`). Not a
         // trailer or a creditless ending, which name the entry and are
-        // not it, not a pack, whose rules are the pack's own (a series
-        // with its OVA, `Show + OVA`, is one), and not a title a series
-        // of the same name can claim
-        // (`SeriesMeta::alone_fits_unnumbered`).
+        // not it. Not a title a series of the same name can claim, or
+        // one that is the series with its OVA
+        // (`SeriesMeta::whole_entry_refusal`): that is nothing of the
+        // entry's, a pack of it included (`Gates::judge`). And not a
+        // pack nothing else claims, whose rules are the pack's own.
         let title = &parsed.title;
-        let whole_entry = media::EntryShape::of(&meta.series.format, meta.series.episodes)
-            .is_single()
-            && !(title.extra
-                || title.half_episode
-                || title.special
-                || title.includes_specials
-                || title.is_batch())
-            && alone_fits_unnumbered();
-        return if whole_entry {
-            (HashSet::from([1]), "single_entry")
-        } else {
+        let single = media::EntryShape::of(&meta.series.format, meta.series.episodes).is_single();
+        if !single || title.extra || title.half_episode || title.special {
+            return (HashSet::new(), "unresolved");
+        }
+        if !nothing_else_claims() {
+            return (HashSet::new(), CLAIMED_BY_ANOTHER);
+        }
+        return if title.is_batch() {
             (HashSet::new(), "unresolved")
+        } else {
+            (HashSet::from([1]), "single_entry")
         };
     };
     let fits = |eps: &HashSet<i32>| {
