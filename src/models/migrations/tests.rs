@@ -1487,6 +1487,46 @@ async fn episode_grab_history_gains_match_provenance_columns() {
         .expect("second migrate is idempotent");
 }
 
+/// The Media Server card's files switch is on for an install that
+/// upgrades into it, whose settings row was written before the column
+/// was there, and running the migration again leaves a choice alone.
+#[tokio::test]
+async fn the_media_server_files_switch_is_on_for_an_existing_install() {
+    let db = fresh_migrated_pool().await;
+    crate::models::config::save_config(&db, &crate::models::config::Config::default())
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE config DROP COLUMN write_nfo_files")
+        .execute(&db)
+        .await
+        .expect("back to the table of an older version");
+    let stored = || async {
+        sqlx::query_scalar::<_, i64>("SELECT write_nfo_files FROM config WHERE id = 1")
+            .fetch_one(&db)
+            .await
+    };
+    assert!(stored().await.is_err(), "the column is gone");
+
+    crate::models::migrations::migrate(&db).await.unwrap();
+    assert_eq!(stored().await.unwrap(), 1);
+    let cfg = crate::models::config::get_config(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cfg.write_nfo_files);
+
+    sqlx::query("UPDATE config SET write_nfo_files = 0 WHERE id = 1")
+        .execute(&db)
+        .await
+        .unwrap();
+    crate::models::migrations::migrate(&db).await.unwrap();
+    assert_eq!(
+        stored().await.unwrap(),
+        0,
+        "a second run keeps what was chosen"
+    );
+}
+
 #[tokio::test]
 async fn import_robustness_columns_exist_with_defaults() {
     // #205: the stall timer's stamp on grabs and its window on config.

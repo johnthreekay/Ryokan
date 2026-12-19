@@ -697,6 +697,7 @@ mod non_htmx_path {
             jellyfin_url: "http://jelly.seed:8096".to_string(),
             jellyfin_api_key: "jelly-seed-key".to_string(),
             media_server_kind: "plex".to_string(),
+            write_nfo_files: false,
             sonarr_enabled: false,
             sonarr_api_key: "sonarr-seed-key".to_string(),
             radarr_enabled: true,
@@ -823,6 +824,7 @@ mod non_htmx_path {
             saved.media_server_kind, "plex",
             "#315: another tab keeps the type"
         );
+        assert!(!saved.write_nfo_files, "another tab keeps the files switch");
     }
 
     #[tokio::test]
@@ -897,6 +899,7 @@ mod non_htmx_path {
             saved.media_server_kind, "plex",
             "#315: another tab keeps the type"
         );
+        assert!(!saved.write_nfo_files, "another tab keeps the files switch");
         assert_eq!(saved.qbit_url, "http://qbit.seed:8080");
     }
 
@@ -935,6 +938,8 @@ mod non_htmx_path {
                 jellyfin_url: String::new(), // empty — skips connection-test
                 jellyfin_api_key: String::new(),
                 media_server_kind: None,
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: Some(String::new()), // seed=false → submit→true
                 sonarr_api_key: Some("sonarr-submit-key-0123".to_string()),
                 radarr_enabled: None, // seed=true → submit→false
@@ -986,6 +991,10 @@ mod non_htmx_path {
         // #315: a form with no Type field (a page rendered before the
         // upgrade) keeps the stored type rather than turning it Jellyfin.
         assert_eq!(saved.media_server_kind, "plex");
+        // Nor does a form from before the files switch change it: an
+        // unticked box posts nothing, and so does a box that was not
+        // on the page.
+        assert!(!saved.write_nfo_files);
         assert!(saved.sonarr_enabled);
         assert_eq!(saved.sonarr_api_key, "sonarr-submit-key-0123");
         assert!(!saved.radarr_enabled);
@@ -1454,6 +1463,8 @@ mod non_htmx_path {
                 jellyfin_url: String::new(),
                 jellyfin_api_key: String::new(),
                 media_server_kind: None,
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
                 radarr_enabled: None,
@@ -1499,6 +1510,8 @@ mod non_htmx_path {
             jellyfin_url: String::new(),
             jellyfin_api_key: String::new(),
             media_server_kind: None,
+            write_nfo_files: None,
+            write_nfo_files_shown: None,
             sonarr_enabled: None,
             sonarr_api_key: None,
             radarr_enabled: None,
@@ -2028,6 +2041,8 @@ mod non_htmx_path {
                 jellyfin_url: String::new(),
                 jellyfin_api_key: String::new(),
                 media_server_kind: Some("Emby".to_string()),
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
                 radarr_enabled: None,
@@ -2053,6 +2068,39 @@ mod non_htmx_path {
             saved.media_server_kind, "emby",
             "#315: the posted type is stored"
         );
+    }
+
+    /// The Media Server card's files switch is saved as the box says,
+    /// once the page that posted the form had the box on it.
+    #[tokio::test]
+    async fn integrations_save_writes_the_files_switch() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let stored = || async {
+            config::get_config(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .write_nfo_files
+        };
+        assert!(stored().await, "on until somebody turns it off");
+
+        for (ticked, expected) in [(None, false), (Some("1".to_string()), true)] {
+            let form = IntegrationsForm {
+                write_nfo_files: ticked,
+                write_nfo_files_shown: Some("1".to_string()),
+                ..integrations_form()
+            };
+            let _ = settings_integrations_submit(
+                State(state.clone()),
+                HxRequest(true),
+                axum::Form(form),
+            )
+            .await
+            .into_response();
+            assert_eq!(stored().await, expected);
+        }
     }
 
     #[tokio::test]
@@ -2083,6 +2131,8 @@ mod non_htmx_path {
                 jellyfin_url: String::new(),
                 jellyfin_api_key: String::new(),
                 media_server_kind: Some("kodi".to_string()),
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
                 radarr_enabled: None,
@@ -2205,6 +2255,8 @@ mod non_htmx_path {
                 jellyfin_url: "http://127.0.0.1:1".to_string(), // would-fail address
                 jellyfin_api_key: String::new(),                // empty — gate must skip
                 media_server_kind: None,
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
                 radarr_enabled: None,
@@ -2262,6 +2314,8 @@ mod non_htmx_path {
                 jellyfin_url: String::new(), // empty — gate must skip
                 jellyfin_api_key: "some-key".to_string(), // present
                 media_server_kind: None,
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
                 radarr_enabled: None,

@@ -152,6 +152,42 @@ mod crud_ci {
         let _ = ok_json(set_folder(State(state.clone()), AxumJson(form)).await).await;
     }
 
+    /// Plex's `.plexmatch` lists the files of the folder the series is
+    /// in: pointed at another folder, the series gets one there.
+    #[tokio::test]
+    async fn set_folder_writes_the_plex_file_of_the_new_folder() {
+        use crate::services::{anibridge, plexmatch};
+        let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tmdb_episode_spans_for_tests(&[(500, 2, 1, 12, 10, 1)]).await;
+        let db = in_memory_pool().await;
+        let media = tempfile::tempdir().unwrap();
+        crate::models::config::save_config(
+            &db,
+            &crate::models::config::Config {
+                media_root: media.path().to_string_lossy().into_owned(),
+                media_server_kind: "plex".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let series_id = seed_series(&db, 10, "Show").await;
+        let kept = media.path().join("Show II (2019)");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("Show II - 03.mkv"), b"video").unwrap();
+        let state = build_test_app_state(db.clone(), None);
+
+        move_to(&state, series_id, "Show II (2019)").await;
+
+        let text = std::fs::read_to_string(kept.join(plexmatch::FILE_NAME)).unwrap();
+        assert!(
+            text.ends_with("tmdbid: 500\nep: S02E03: Show II - 03.mkv\n"),
+            "{text}"
+        );
+        assert!(!media.path().join("Show").exists(), "no folder is made");
+        anibridge::clear_cache_for_tests().await;
+    }
+
     /// Another folder is not another mode. Picking one used to apply
     /// the series' mode again: an episode turned off by hand came back,
     /// and Future Episodes dropped the episode it had been waiting for

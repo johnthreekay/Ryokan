@@ -105,7 +105,7 @@ What the import does:
 - **New series** are added the way **Add New** adds them, monitored as you chose in the bar or on their row.
 - **Series already in your library** keep their monitoring and folder.
 - **Replaced files** go to the recycle bin if you have one, and are deleted otherwise.
-- Each imported episode gets a quality tag, and NFO files and artwork are written for Jellyfin.
+- Each imported episode gets a quality tag, and Ryokan writes artwork and the [files your media server reads](configuration.md#media-server-files).
 
 **Cancel import** stops after the current file. Files already imported stay imported.
 

@@ -281,6 +281,8 @@ test('integrations_save_persists_swaps_in_place_and_isolates_other_tabs', async 
   ).toContain('jellyfin connection failed');
 
   expect(cfg.jellyfin_api_key).toBe('retyped-jellyfin-key');
+  // The files switch is drawn ticked from the row and posts back on.
+  expect(cfg.write_nfo_files).toBe(1);
   // Other Integrations fields stayed at their seeded values.
   expect(cfg.sonarr_enabled).toBe(1);
   expect(cfg.sonarr_api_key).toBe('seed-sonarr-key-0123456789');
@@ -288,6 +290,86 @@ test('integrations_save_persists_swaps_in_place_and_isolates_other_tabs', async 
   expect(cfg.radarr_api_key).toBe('seed-radarr-key-0123456789');
   expect(cfg.grab_preview_mode).toBe('never');
   expect(cfg.external_sync_interval_minutes).toBe(90);
+});
+
+// The Media Server card's switch for the files Ryokan writes for the
+// server (NFOs, or Plex's match file) is one setting with two names.
+// The server writes the row's name for the saved Type and each Type's
+// name on its option; settings_form.js shows the picked one's. Then the
+// box itself: unticked and saved it is stored off, the page that comes
+// back shows it off, and a save of another section leaves it off (an
+// unticked box posts nothing, which is what the stored value has to
+// survive).
+test('media_server_files_switch_is_named_for_the_type_and_saved', async ({ app, page }) => {
+  await app.seed('config_distinct');
+  expect((await getConfig(app)).write_nfo_files, 'on until somebody turns it off').toBe(1);
+
+  await openTab(page, 'integrations');
+  await assertHtmxLoaded(page);
+  const row = page.locator('label.setting-row', { has: page.locator('#write_nfo_files') });
+  const name = row.locator('.setting-row-title');
+  await expect(name).toHaveText('Write NFO files');
+  await expect(page.locator('#write_nfo_files')).toBeChecked();
+
+  const pick = (kind) =>
+    exec(
+      page,
+      `
+                const sel = document.getElementById('media_server_kind');
+                sel.value = arguments[0];
+                sel.dispatchEvent(new Event('change', { bubbles: true }));
+                `,
+      kind,
+    );
+  await pick('plex');
+  await expect(name).toHaveText('Write Plex match files');
+  await pick('emby');
+  await expect(name).toHaveText('Write NFO files');
+  await pick('plex');
+
+  // The connection is not the test's subject: blank, so the save tries
+  // no server.
+  await exec(
+    page,
+    `
+                const url = document.getElementById('jellyfin_url');
+                url.value = '';
+                url.dispatchEvent(new Event('input', { bubbles: true }));
+                `,
+  );
+  await page.locator('#write_nfo_files').uncheck();
+  await submitAndWaitForSave(page, '#settings-integrations-region');
+  await assertHtmxHandledInPlace(page, `${app.baseURL}/settings?tab=integrations`);
+
+  let cfg = await getConfig(app);
+  expect(cfg.write_nfo_files).toBe(0);
+  expect(cfg.media_server_kind).toBe('plex');
+  // The form the save answered with: named for the saved Type by the
+  // server, the box as stored.
+  await expect(name).toHaveText('Write Plex match files');
+  await expect(page.locator('#write_nfo_files')).not.toBeChecked();
+
+  // Another section's save does not carry the box and keeps it.
+  await openTab(page, 'general');
+  await exec(
+    page,
+    `
+                const sel = document.getElementById('title_language');
+                sel.value = 'english';
+                sel.dispatchEvent(new Event('change', { bubbles: true }));
+                `,
+  );
+  await submitAndWaitForSave(page, '#settings-general-region');
+  cfg = await getConfig(app);
+  expect(cfg.title_language).toBe('english');
+  expect(cfg.write_nfo_files).toBe(0);
+
+  // Ticked again and saved, it is back on.
+  await openTab(page, 'integrations');
+  await expect(name).toHaveText('Write Plex match files');
+  await page.locator('#write_nfo_files').check();
+  await submitAndWaitForSave(page, '#settings-integrations-region');
+  expect((await getConfig(app)).write_nfo_files).toBe(1);
 });
 
 // ─── Form-shape regression guards ───────────────────────────────────

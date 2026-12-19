@@ -8,10 +8,11 @@ use crate::models::{
     config, episode_tags, grabbed_torrents, local_metadata, metadata_cache, series,
 };
 use crate::services::download_client::DownloadClient;
+use crate::services::jellyfin::MetadataFiles;
 use crate::services::numbering::Numbering;
 use crate::services::recycle::{self, RecycleKind};
 use crate::services::source::{self, SeriesContext};
-use crate::services::{logger, media, naming, nfo};
+use crate::services::{logger, media, naming, nfo, plexmatch};
 
 mod artwork_copy;
 pub mod client_cleanup;
@@ -26,7 +27,7 @@ pub use client_cleanup::{
     remove_stamped_source_paths, sweep_finished_seeds, sweep_finished_seeds_now,
 };
 pub(crate) use hashless::download_of as hashless_download;
-pub(crate) use state::{ReleaseNames, claimed_ep_offset, fallback_ep_offset};
+pub(crate) use state::{ReleaseNames, claimed_ep_offset, fallback_ep_offset, folder_read_whole};
 pub use state::{grab_is_stale, scan_library_for_unclassified, scan_series_for_unclassified};
 
 /// `grabbed_torrents.failure_reason` written by the #205 stall timer, so
@@ -3606,14 +3607,16 @@ async fn import_torrent(
 
         match placed {
             Ok(link_error) => {
-                let _ = nfo::write_multi_episode_nfo(
-                    &dest_nfo,
-                    &ctx.series_title,
-                    season,
-                    &nfo_entries,
-                    ctx.runtime_minutes,
-                )
-                .await;
+                if MetadataFiles::of(cfg) == MetadataFiles::Nfo {
+                    let _ = nfo::write_multi_episode_nfo(
+                        &dest_nfo,
+                        &ctx.series_title,
+                        season,
+                        &nfo_entries,
+                        ctx.runtime_minutes,
+                    )
+                    .await;
+                }
                 imported_count += 1;
                 // Subtitles that travel with the video (Sonarr's "Import
                 // Extra Files"): named after the episode file so the
@@ -4258,6 +4261,14 @@ async fn import_torrent(
         let has_banner = banner_outcome.series_banner;
         let has_backdrop = banner_outcome.series_backdrop;
 
+        // Which files the media server reads is the Media Server
+        // card's choice: Plex's file, written whole from the folder as
+        // it is now, or nothing at all.
+        if MetadataFiles::of(cfg) != MetadataFiles::Nfo {
+            plexmatch::sync(&state.db, cfg, &ctx.series).await;
+            continue;
+        }
+
         // Always (re)write tvshow.nfo + season.nfo so refreshed
         // AniList metadata (status flips, plot updates, new genres)
         // propagates. The `<art>` blocks are gated on what landed
@@ -4316,11 +4327,50 @@ async fn import_torrent(
 /// manual-import job (#122) can finish a series it just filled the
 /// same way a post-processed grab would. Best-effort throughout: a
 /// missing cached detail still writes the minimal series-row NFO.
+///
+/// Which files the media server reads is the Media Server card's choice
+/// (`MetadataFiles`): the two NFOs, Plex's `.plexmatch`, or neither. The
+/// artwork is copied either way.
 pub async fn write_series_sidecars(state: &AppState, series_id: i64) -> Result<(), String> {
+    write_sidecars(state, series_id, false).await
+}
+
+/// The same files for a series that is already in the library, written
+/// again after its metadata was refreshed (Refresh and scan, the
+/// library's Refresh selected), so a show does not keep what an older
+/// version wrote until its next import. Unlike an import's files:
+///
+/// - **Nothing is created but the files themselves.** A series with no
+///   folder is left without one, and a library kept without season
+///   folders gets no `season.nfo`.
+/// - **A file is written only when what it would say has changed**, so a
+///   refresh of a whole library does not make the media server read
+///   every show again.
+/// - **Only over a file Ryokan wrote** ([`nfo_is_ryokans`],
+///   `plexmatch`'s marker): somebody's own `tvshow.nfo` stays.
+/// - **No artwork is copied.** The NFO names the pictures that are in
+///   the folder, as the import's does.
+///
+/// Not waited on by an import or a deletion of the same folder: `Ok` and
+/// nothing written while the series' files are being deleted.
+pub async fn refresh_series_sidecars(state: &AppState, series_id: i64) -> Result<(), String> {
+    let Some(_folder) = files_into(series_id) else {
+        return Ok(());
+    };
+    write_sidecars(state, series_id, true).await
+}
+
+async fn write_sidecars(state: &AppState, series_id: i64, refresh: bool) -> Result<(), String> {
     let cfg = config::get_config(&state.db)
         .await
         .map_err(|e| format!("config read failed: {e}"))?
         .ok_or_else(|| "config row missing".to_string())?;
+    // A refresh of a series with nowhere to write is no failure.
+    if refresh
+        && (cfg.media_root.trim().is_empty() || MetadataFiles::of(&cfg) == MetadataFiles::Off)
+    {
+        return Ok(());
+    }
     if cfg.media_root.trim().is_empty() {
         return Err("media root is not set".to_string());
     }
@@ -4330,6 +4380,9 @@ pub async fn write_series_sidecars(state: &AppState, series_id: i64) -> Result<(
         .ok_or_else(|| format!("series {series_id} not found"))?;
     // `.` / `..` would put the sidecars in the media root or above it.
     if !media::usable_folder_name(&series_row.folder_name) {
+        if refresh {
+            return Ok(());
+        }
         return Err(format!("series {series_id} has no usable folder name"));
     }
     let cached_detail = metadata_cache::get_by_series_id(&state.db, series_id)
@@ -4347,7 +4400,11 @@ pub async fn write_series_sidecars(state: &AppState, series_id: i64) -> Result<(
         &naming::SeriesNames::from_series(&series_row),
         1,
     ));
-    {
+    if refresh {
+        if !is_dir(&series_root).await {
+            return Ok(());
+        }
+    } else {
         // Below the media root only: the sidecars of a series whose
         // library went away are not written onto the local disk.
         let season_dir = season_dir.clone();
@@ -4365,25 +4422,52 @@ pub async fn write_series_sidecars(state: &AppState, series_id: i64) -> Result<(
     let cover_source = cached_detail.as_ref().map(|d| d.cover_url.as_str());
     let banner_source = cached_detail.as_ref().map(|d| d.banner_url.as_str());
 
-    let poster_outcome = copy_series_and_season_poster(
-        &state.db,
-        series_id,
-        cover_source,
-        &poster_dest,
-        &season_poster_dest,
-    )
-    .await;
-    let banner_outcome = copy_series_banner_and_backdrop(
-        &state.db,
-        series_id,
-        banner_source,
-        &banner_dest,
-        &backdrop_dest,
-    )
-    .await;
+    let (poster_outcome, banner_outcome) = if refresh {
+        (
+            artwork_copy::PosterOutcome {
+                series_root: is_file(&poster_dest).await,
+                season_folder: is_file(&season_poster_dest).await,
+            },
+            artwork_copy::BannerOutcome {
+                series_banner: is_file(&banner_dest).await,
+                series_backdrop: is_file(&backdrop_dest).await,
+            },
+        )
+    } else {
+        (
+            copy_series_and_season_poster(
+                &state.db,
+                series_id,
+                cover_source,
+                &poster_dest,
+                &season_poster_dest,
+            )
+            .await,
+            copy_series_banner_and_backdrop(
+                &state.db,
+                series_id,
+                banner_source,
+                &banner_dest,
+                &backdrop_dest,
+            )
+            .await,
+        )
+    };
 
+    if MetadataFiles::of(&cfg) != MetadataFiles::Nfo {
+        plexmatch::sync(&state.db, &cfg, &series_row).await;
+        return Ok(());
+    }
+
+    // A refresh stages what it would write outside the library.
+    let staging = if refresh {
+        Some(Staging::new().map_err(|e| format!("staging folder: {e}"))?)
+    } else {
+        None
+    };
+    let series_nfo = Sidecar::at(series_root.join("tvshow.nfo"), staging.as_ref());
     nfo::write_series_nfo(
-        &series_root.join("tvshow.nfo"),
+        series_nfo.written_at(),
         &series_row,
         cached_detail.as_ref(),
         &cfg.title_language,
@@ -4393,8 +4477,16 @@ pub async fn write_series_sidecars(state: &AppState, series_id: i64) -> Result<(
     )
     .await
     .map_err(|e| format!("tvshow.nfo: {e}"))?;
+    series_nfo
+        .settle(|there| nfo_is_ryokans(there, "tvshow", &series_row))
+        .await
+        .map_err(|e| format!("tvshow.nfo: {e}"))?;
+    if refresh && !is_dir(&season_dir).await {
+        return Ok(());
+    }
+    let season_nfo = Sidecar::at(season_dir.join("season.nfo"), staging.as_ref());
     nfo::write_season_nfo(
-        &season_dir.join("season.nfo"),
+        season_nfo.written_at(),
         1,
         &series_row,
         cached_detail.as_ref(),
@@ -4403,7 +4495,138 @@ pub async fn write_series_sidecars(state: &AppState, series_id: i64) -> Result<(
     )
     .await
     .map_err(|e| format!("season.nfo: {e}"))?;
+    season_nfo
+        .settle(|there| nfo_is_ryokans(there, "season", &series_row))
+        .await
+        .map_err(|e| format!("season.nfo: {e}"))?;
     Ok(())
+}
+
+async fn is_dir(path: &Path) -> bool {
+    tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir())
+}
+
+async fn is_file(path: &Path) -> bool {
+    tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file())
+}
+
+/// A folder of Ryokan's own, outside the library, for the files a
+/// refresh stages before it knows whether they say anything new. A
+/// refresh that changes nothing then touches no folder a media server
+/// watches. Made new for each refresh under the system's temporary
+/// folder, with a name nobody can guess and for Ryokan's user alone,
+/// and removed when dropped.
+struct Staging(PathBuf);
+
+impl Staging {
+    fn new() -> std::io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!(
+            "ryokan-sidecars-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A file [`write_sidecars`] writes, and where its writer is pointed.
+/// After an import that is the file's own place. On a refresh it is a
+/// name in the [`Staging`] folder, and [`Sidecar::settle`] then decides
+/// whether what was staged takes the place.
+struct Sidecar {
+    dest: PathBuf,
+    staged: Option<PathBuf>,
+}
+
+impl Sidecar {
+    fn at(dest: PathBuf, staging: Option<&Staging>) -> Self {
+        let staged = staging.map(|staging| staging.0.join(dest.file_name().unwrap_or_default()));
+        Self { dest, staged }
+    }
+
+    fn written_at(&self) -> &Path {
+        self.staged.as_deref().unwrap_or(&self.dest)
+    }
+
+    /// Put what was staged in the file's place when it says something
+    /// new and the file there is none or one of Ryokan's (`ryokans`,
+    /// asked of that file's bytes). Nothing to do for a file written
+    /// straight to its place.
+    ///
+    /// The new file is written beside its place as `<name>.ryokan-tmp`
+    /// (which the hourly temp sweep clears if a crash leaves one) and
+    /// renamed onto it, so the media server never reads half an NFO.
+    async fn settle(self, ryokans: impl FnOnce(&[u8]) -> bool) -> std::io::Result<()> {
+        let Some(staged) = self.staged else {
+            return Ok(());
+        };
+        let new = tokio::fs::read(&staged).await?;
+        let write = match tokio::fs::read(&self.dest).await {
+            Ok(there) => new != there && ryokans(&there),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !write {
+            return Ok(());
+        }
+        let mut name = self.dest.file_name().unwrap_or_default().to_os_string();
+        name.push(".ryokan-tmp");
+        let beside = self.dest.with_file_name(name);
+        tokio::fs::write(&beside, &new).await?;
+        let moved = tokio::fs::rename(&beside, &self.dest).await;
+        if moved.is_err() {
+            let _ = tokio::fs::remove_file(&beside).await;
+        }
+        moved
+    }
+}
+
+/// Whether a `tvshow.nfo` or `season.nfo` (`root`: `tvshow`, `season`)
+/// is one Ryokan wrote for this series. Every version of the writer
+/// began the file the same way, down to the spacing, and named the
+/// series' AniList or MAL id as a `<uniqueid>`; an NFO another tool
+/// saved (Jellyfin's own NFO saver, Kodi, tinyMediaManager, Sonarr)
+/// begins differently or names other ids.
+fn nfo_is_ryokans(text: &[u8], root: &str, series: &series::Series) -> bool {
+    let Ok(text) = std::str::from_utf8(text) else {
+        return false;
+    };
+    let opening = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<{root}>\n  <title>"
+    );
+    if !text.starts_with(&opening) {
+        return false;
+    }
+    // A MAL-sourced series' older files name its sentinel
+    // (`-mal_id`) as the AniList id.
+    let ids = [
+        ("anilist", Some(series.anilist_id)),
+        ("myanimelist", series.mal_id),
+        (
+            "myanimelist",
+            (series.anilist_id < 0).then_some(-series.anilist_id),
+        ),
+    ];
+    text.lines().any(|line| {
+        let line = line.trim();
+        ids.iter().any(|(kind, id)| {
+            id.is_some_and(|id| {
+                line.starts_with(&format!("<uniqueid type=\"{kind}\""))
+                    && line.ends_with(&format!(">{id}</uniqueid>"))
+            })
+        })
+    })
 }
 
 /// Run one post-processing cycle. Called by the background task every minute.

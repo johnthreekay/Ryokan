@@ -1670,7 +1670,7 @@ async fn a_blank_download_path_is_no_mapping() {
 /// A cover in the artwork cache for the fixture's series, which an
 /// import copies into the series' folder. Returns the cached file, for
 /// the test to remove.
-async fn cached_cover(fx: &ImportFixture, name: &str) -> std::path::PathBuf {
+pub(super) async fn cached_cover(fx: &ImportFixture, name: &str) -> std::path::PathBuf {
     use crate::models::artwork_cache;
     let blobs = crate::services::artwork::media_cache_dir().join("blobs");
     std::fs::create_dir_all(&blobs).unwrap();

@@ -60,6 +60,7 @@ pub mod html;
 pub mod naming;
 pub mod nfo;
 pub mod notifications;
+pub mod plexmatch;
 pub mod post_processing;
 pub mod recycle;
 

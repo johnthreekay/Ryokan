@@ -437,6 +437,8 @@ pub async fn delete_episode_file(
                     );
                 }
             };
+            // Plex's file lists the folder's episode files.
+            crate::services::plexmatch::sync(&state.db, &cfg, &tracked).await;
 
             // Every episode the file held (issue #246): the file is gone
             // for all of them.

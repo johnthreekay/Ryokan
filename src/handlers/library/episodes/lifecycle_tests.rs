@@ -1233,3 +1233,56 @@ async fn cancel_leaves_a_download_that_was_imported_since_it_looked() {
     assert_eq!(grab_state(&db, older).await, "imported");
     assert_eq!(client.deleted(), vec![HASH_C.to_string()]);
 }
+
+// ─── Plex's match file ──────────────────────────────────────────────
+
+/// Plex's `.plexmatch` lists the series' episode files, so a delete
+/// takes the episode's line out and its undo puts it back. A file with
+/// no line would be read by its own name, as another season's episode.
+#[tokio::test]
+async fn a_delete_and_its_undo_keep_the_plex_file_in_step() {
+    use crate::services::{anibridge, plexmatch};
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    // The series is season 2 of TMDB show 500.
+    anibridge::seed_tmdb_episode_spans_for_tests(&[(500, 2, 1, 12, 9040, 1)]).await;
+    let lib = library(9040).await;
+    let folder = lib.file.parent().unwrap().to_path_buf();
+    std::fs::write(folder.join("Lifecycle Show - S01E06.mkv"), b"six").unwrap();
+    let mut cfg = config::get_config(&lib.db).await.unwrap().unwrap();
+    cfg.media_server_kind = "plex".to_string();
+    cfg.recycle_bin_path = lib._tmp.path().join("bin").to_string_lossy().into_owned();
+    config::save_config(&lib.db, &cfg).await.unwrap();
+    let read = || std::fs::read_to_string(folder.join(plexmatch::FILE_NAME)).unwrap();
+    let five = "ep: S02E05: Lifecycle Show - S01E05.mkv\n";
+    let six = "ep: S02E06: Lifecycle Show - S01E06.mkv\n";
+
+    assert_eq!(
+        plexmatch::sync_series(&lib.db, lib.series_id).await,
+        plexmatch::Synced::Written
+    );
+    assert!(read().ends_with(&format!("{five}{six}")), "{}", read());
+
+    let state = build_test_app_state(lib.db.clone(), None);
+    let resp = delete_episode_file(
+        State(state.clone()),
+        HxRequest(false),
+        Path((lib.anilist_id, 5)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(!read().contains(five), "{}", read());
+    assert!(read().ends_with(six), "{}", read());
+
+    let entry = body["recycle_entry_id"]
+        .as_str()
+        .expect("recycled")
+        .to_string();
+    let resp = crate::handlers::library::recycle::restore(State(state), Path(entry)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(read().ends_with(&format!("{five}{six}")), "{}", read());
+    anibridge::clear_cache_for_tests().await;
+}

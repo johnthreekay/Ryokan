@@ -431,6 +431,11 @@ pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>
                 &format!("entry={} to={}", entry_id, final_path.display()),
             )
             .await;
+            // Plex's file lists the folder's episode files, and is in
+            // place before the server is asked to look.
+            if let Some(series_id) = series_id.or(restored_folder_of) {
+                crate::services::plexmatch::sync_series(&state.db, series_id).await;
+            }
             nudge_jellyfin(&state).await;
             let name = final_path
                 .file_name()

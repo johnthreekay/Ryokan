@@ -566,6 +566,14 @@ pub struct IntegrationsForm {
     /// stored rather than falling back to Jellyfin.
     #[serde(default)]
     media_server_kind: Option<String>,
+    /// The Media Server card's files switch. `write_nfo_files_shown` is
+    /// a hidden field the page renders beside the box: an unticked box
+    /// posts nothing, so without it a form from a page drawn before the
+    /// switch existed would turn it off.
+    #[serde(default)]
+    write_nfo_files: Option<String>,
+    #[serde(default)]
+    write_nfo_files_shown: Option<String>,
     /// Checkboxes + their paired API keys — unchecked / unset
     /// omits the field; `#[serde(default)]` maps the absence to
     /// `None`.
@@ -1410,6 +1418,12 @@ pub async fn settings_submit(
                 .map(|c| c.media_server_kind.clone())
                 .unwrap_or_else(|| MediaServerKind::default().as_str().to_string()),
         },
+        // Owned by the Connections subform alone; the legacy bulk form
+        // never posts it, so every save through here keeps it.
+        write_nfo_files: existing_cfg
+            .as_ref()
+            .map(|c| c.write_nfo_files)
+            .unwrap_or(true),
         // Quality-tab fields (preferred_groups, blocked_groups,
         // preferred_*/cutoff_*, finished_series_quality, prefer_subs)
         // are now owned by the dedicated `/settings/quality` subform
@@ -2764,6 +2778,10 @@ pub async fn settings_integrations_submit(
         media_server_kind: match form.media_server_kind.as_deref() {
             Some(kind) => MediaServerKind::parse(kind).as_str().to_string(),
             None => existing_cfg.media_server_kind.clone(),
+        },
+        write_nfo_files: match form.write_nfo_files_shown {
+            Some(_) => form.write_nfo_files.is_some(),
+            None => existing_cfg.write_nfo_files,
         },
         sonarr_enabled: form.sonarr_enabled.is_some(),
         sonarr_api_key: form.sonarr_api_key.unwrap_or_default().trim().to_string(),

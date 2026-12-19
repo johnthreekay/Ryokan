@@ -14,7 +14,7 @@ A dimmed setting doesn't do anything because a setting it depends on is off. Hov
 
 ### Post-Processing
 
-- **Enable post-processing**: rename finished downloads, place them in the library, and write NFO files for Jellyfin. It needs a media root and a download client.
+- **Enable post-processing**: rename finished downloads and place them in the library, with artwork and the [files your media server reads](#media-server-files). It needs a media root and a download client.
 - **File operation mode**:
     - `hardlink` (default): the torrent keeps seeding and no extra space is used. Across filesystems, Ryokan copies instead.
     - `copy`
@@ -122,6 +122,24 @@ This shows the Ryokan version and the licenses of what it includes.
 - **Sync interval (minutes)**: how often the watch list is checked. Default 30, minimum 15, maximum 10080 (7 days).
 - **Media Server**: your Jellyfin, Emby or Plex server, which Ryokan asks to refresh its library after each import. Pick the **Type**, then enter its URL and API key. For Jellyfin in the same compose file, the URL is `http://jellyfin:8096`. Otherwise use the address you open the server with in a browser. Emby keys are under **API Keys** in its server settings. For Plex, paste your X-Plex-Token in the API key field. Ryokan connects to one media server at a time.
 - **Seerr (Sonarr API Compatibility)** and **Seerr (Radarr API Compatibility)**: let Seerr and similar tools request anime from Ryokan as if it were Sonarr or Radarr. The Sonarr API is at `/api/v3/`, the Radarr API at `/radarr/api/v3/`, and each has its own key. Turn on **Enable Scan** in Seerr to see download progress there.
+
+### Media server files
+
+Ryokan keeps every season as its own show, numbered from episode 1. Media servers look shows up on TMDB or TVDB, where a second season is usually season 2 of the first one's show. Left alone, they show a sequel under its first season's episodes or don't recognize it at all. So Ryokan writes small files into the library that tell the server what each folder is.
+
+The switch for them is on the **Media Server** card, and it's on by default. Turn it off and Ryokan stops writing them. The ones already in the library stay, and artwork is still written.
+
+- **Write NFO files**, for Jellyfin and Emby: a `tvshow.nfo` and a `season.nfo` in each series folder and an `.nfo` next to each episode.
+- **Write Plex match files**, for Plex, which doesn't read NFO files: a `.plexmatch` in each series folder. It tells Plex which show on TMDB the folder belongs to, and the season and episode of each file there, so a sequel shows up as a later season of its show. For a film, or a series Ryokan can't place on TMDB, the file only gives the year and Plex goes by the folder name.
+
+Ryokan writes these files after every import. For a show that's already in the library, press **Refresh and scan** on its page, or select shows in the library and press **Refresh selected**.
+
+A `.plexmatch` you wrote yourself is left alone.
+
+!!! note "Shows numbered differently on TMDB"
+    A show whose episodes have other numbers on TMDB, which is most sequels, has no episode descriptions in Jellyfin and Emby. Ryokan tells the server not to look them up, because it would fetch the first season's.
+
+If your media server shows a sequel's episodes wrong, see [Media server](troubleshooting.md#media-server).
 
 ### Saved passwords and keys
 

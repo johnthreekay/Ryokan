@@ -449,6 +449,11 @@ async fn restore_series_folder_round_trips() {
     let media_root = tmp.path().join("media");
     let (_season, video) = seed_series(tmp.path());
     let series_root = tmp.path().join("media").join("Show (2020)");
+    // What Ryokan wrote for the media server goes with the folder and
+    // comes back with it: the series NFO, and Plex's file, whose name
+    // starts with a dot.
+    write(&series_root.join("tvshow.nfo"), b"<tvshow/>");
+    write(&series_root.join(".plexmatch"), b"tmdbid: 1\n");
     let bin = tmp.path().join("recycle");
     let bin_s = bin.to_str().unwrap();
     let RecycleOutcome::Recycled { entry_id } = recycle(
@@ -475,6 +480,14 @@ async fn restore_series_folder_round_trips() {
         }
     );
     assert_eq!(fs::read(&video).unwrap(), b"video-bytes-0123456789");
+    assert_eq!(
+        fs::read(series_root.join("tvshow.nfo")).unwrap(),
+        b"<tvshow/>"
+    );
+    assert_eq!(
+        fs::read(series_root.join(".plexmatch")).unwrap(),
+        b"tmdbid: 1\n"
+    );
 
     // Folder present again: a second entry for the same folder refuses.
     let RecycleOutcome::Recycled { entry_id } = recycle(

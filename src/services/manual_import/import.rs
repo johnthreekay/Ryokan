@@ -29,10 +29,13 @@ use crate::AppState;
 use crate::models::{
     config, episode_tags, local_metadata, log::LogCategory, metadata_cache, series,
 };
+use crate::services::jellyfin::MetadataFiles;
 use crate::services::monitoring as monitoring_service;
 use crate::services::naming;
 use crate::services::recycle::{self, RecycleKind};
-use crate::services::{library_link, logger, media, metadata_sync, nfo, post_processing, progress};
+use crate::services::{
+    library_link, logger, media, metadata_sync, nfo, plexmatch, post_processing, progress,
+};
 
 /// One import at a time. `try_lock`, same shape as the RSS / upgrade
 /// locks: a second confirm while one runs gets "already running".
@@ -875,7 +878,10 @@ pub async fn run_import(
             .ok()
             .flatten()
             .and_then(|c| c.detail.duration);
-        for (ep, count, dest) in &t.landed {
+        // The episode NFOs, when NFOs are the files the media server is
+        // given (`MetadataFiles`).
+        let episode_nfos = MetadataFiles::of(&cfg) == MetadataFiles::Nfo;
+        for (ep, count, dest) in t.landed.iter().filter(|_| episode_nfos) {
             // One `<episodedetails>` per episode the file holds (issue
             // #246); the usual file has one.
             let entries: Vec<nfo::EpisodeNfoEntry> = (*ep..*ep + *count)
@@ -923,6 +929,10 @@ pub async fn run_import(
         // even after a cancel so what landed is never left untagged.
         let _ = post_processing::scan_series_for_unclassified(state, t.row.id).await;
         if cancelled {
+            // The files that landed before the cancel are in the
+            // folder: Plex's file lists them, or they would be read by
+            // their own names.
+            plexmatch::sync(&state.db, &cfg, &t.row).await;
             continue;
         }
         if let Err(e) = post_processing::write_series_sidecars(state, t.row.id).await {
@@ -1220,6 +1230,68 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let (ma, mb) = (fs::metadata(a).unwrap(), fs::metadata(b).unwrap());
         ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    }
+
+    /// The Media Server card decides which files an import leaves for
+    /// the server: with the switch off none, and for Plex its
+    /// `.plexmatch` in place of the NFOs, listing the files under the
+    /// names they were imported with.
+    #[tokio::test]
+    async fn the_files_for_the_media_server_follow_its_card() {
+        use crate::services::anibridge;
+        let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+        // AniList 100 is season 2 of TMDB show 500.
+        anibridge::seed_tmdb_episode_spans_for_tests(&[(500, 2, 1, 12, 100, 1)]).await;
+        let nfos = |media: &Path| -> Vec<PathBuf> {
+            walkdir::WalkDir::new(media)
+                .into_iter()
+                .flatten()
+                .map(|e| e.into_path())
+                .filter(|p| p.extension().is_some_and(|x| x == "nfo"))
+                .collect()
+        };
+        let import = |f: &Fixture| {
+            let files = vec![
+                candidate(&f.src, "Show/[G] Show - 01 [WEB 1080p].mkv", Some(1)),
+                candidate(&f.src, "Show/[G] Show - 02 [WEB 1080p].mkv", Some(2)),
+            ];
+            let id = ready_session(
+                &f.state,
+                &f.src,
+                ImportMode::Hardlink,
+                vec![group(files, entry(100, "Show"))],
+            );
+            run_import(f.state.clone(), id, OPTS)
+        };
+        let with = |f: &Fixture, change: fn(&mut Config)| {
+            let db = f.state.db.clone();
+            async move {
+                let mut cfg = config::get_config(&db).await.unwrap().unwrap();
+                change(&mut cfg);
+                save_config(&db, &cfg).await.unwrap();
+            }
+        };
+
+        let off = fixture("hardlink", false).await;
+        with(&off, |cfg| cfg.write_nfo_files = false).await;
+        let report = import(&off).await.unwrap();
+        assert_eq!(report.files_written, 2, "{report:?}");
+        assert_eq!(nfos(&off.media), Vec::<PathBuf>::new());
+        assert!(!off.media.join("Show/.plexmatch").exists());
+
+        let plex = fixture("hardlink", false).await;
+        with(&plex, |cfg| cfg.media_server_kind = "plex".to_string()).await;
+        let report = import(&plex).await.unwrap();
+        assert_eq!(report.files_written, 2, "{report:?}");
+        assert_eq!(nfos(&plex.media), Vec::<PathBuf>::new());
+        assert_eq!(
+            fs::read_to_string(plex.media.join("Show/.plexmatch")).unwrap(),
+            "# Written by Ryokan. Changes to this file are overwritten.\n\
+             tmdbid: 500\n\
+             ep: S02E01: Season 01/[G] Show - 01 [WEB 1080p].mkv\n\
+             ep: S02E02: Season 01/[G] Show - 02 [WEB 1080p].mkv\n"
+        );
+        anibridge::clear_cache_for_tests().await;
     }
 
     #[tokio::test]

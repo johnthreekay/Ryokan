@@ -694,7 +694,7 @@ async fn scan_for_unclassified(
 /// Whether every folder under `dir` could be listed, as far down as the
 /// library scan reads. Only then does "the scan did not find it" mean a
 /// file is not there: the scan itself skips what it cannot read.
-fn folder_read_whole(dir: &Path, depth: usize) -> bool {
+pub(crate) fn folder_read_whole(dir: &Path, depth: usize) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };

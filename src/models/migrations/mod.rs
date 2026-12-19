@@ -3315,6 +3315,14 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await
     .ok();
+    // The Media Server card's "Write NFO files": the NFOs, or for Plex
+    // the `.plexmatch`, that an import leaves beside a series' videos
+    // (`services::jellyfin::MetadataFiles`). On for an install from
+    // before it too: Ryokan always wrote the NFOs.
+    sqlx::query("ALTER TABLE config ADD COLUMN write_nfo_files INTEGER NOT NULL DEFAULT 1")
+        .execute(db)
+        .await
+        .ok();
     // Whether Ryokan chose the release itself (RSS, the upgrade search,
     // an automatic search, autobrr; `grabbed_torrents::mark_automatic`).
     // The import lets such a grab replace a file only when it is an

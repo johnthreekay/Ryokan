@@ -673,6 +673,8 @@ pub async fn set_folder(
         .await
         .map_err(db_error)?;
     let _ = monitoring_service::folder_changed(&state.db, form.series_id, &before).await;
+    // Plex's file lists the folder's episode files: the new folder's now.
+    crate::services::plexmatch::sync_series(&state.db, form.series_id).await;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
@@ -723,12 +725,17 @@ pub async fn refresh_series(
 
 /// One series refreshed, for [`refresh_series`] and for the library's
 /// Refresh selected (`bulk::bulk_refresh`): the classify scan started,
-/// the metadata and air dates fetched and waited for. The error is the
-/// status and message `refresh_series` answers with.
+/// the metadata and air dates fetched and waited for, then the files the
+/// media server reads written again where they changed
+/// (`post_processing::refresh_series_sidecars`; the 12-hour sweep and
+/// the library's Refresh all do not). The error is the status and
+/// message `refresh_series` answers with.
 pub(super) async fn refresh_one_series(
     state: &AppState,
     tracked: series::Series,
 ) -> Result<(), (StatusCode, String)> {
+    let series_id = tracked.id;
+    let title = tracked.title.clone();
     // The scan, on its own: see the doc comment.
     let scan_state = state.clone();
     let scan_series_id = tracked.id;
@@ -825,6 +832,22 @@ pub(super) async fn refresh_one_series(
             format!("Refresh task failed: {e}"),
         )
     })?;
+
+    // The files the media server reads the series by, written again
+    // from what is known now, whether or not the providers answered:
+    // a show already in the library otherwise keeps what an older
+    // version wrote until its next import. Never the refresh's failure.
+    if let Err(e) =
+        crate::services::post_processing::refresh_series_sidecars(state, series_id).await
+    {
+        logger::warn(
+            &state.db,
+            LogCategory::Library,
+            &format!("Could not write the media server files for {title}"),
+            &e,
+        )
+        .await;
+    }
 
     if let Err(err) = metadata {
         return Err((

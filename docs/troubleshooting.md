@@ -1,6 +1,6 @@
 # Troubleshooting
 
-This page lists common problems and their fixes, grouped by where they show up: downloads, searching, AniList, the library and startup.
+This page lists common problems and their fixes, grouped by where they show up: downloads, searching, AniList, the library, the media server and startup.
 
 ## Things to check first
 
@@ -144,6 +144,26 @@ Restoring a series folder brings back the files but not the library entry. Add t
 
 Items are deleted permanently after 14 days by default. If no recycle bin was set when you deleted, the files are gone.
 
+## Media server
+
+### A sequel shows the first season's episodes in Jellyfin or Emby
+
+The server matched the show before Ryokan wrote the files it writes now, and it keeps what it matched. A library scan doesn't fix it, and neither does **Replace all metadata**.
+
+1. In Ryokan, open the library, press **Select**, then **Select all**, then **Refresh selected**. This writes the [media server files](configuration.md#media-server-files) again for every show.
+2. Back up your media server. Watched marks were kept when this was tried on Jellyfin, but don't rely on it.
+3. In Jellyfin or Emby, remove the library and add it again with the same folders.
+
+### A sequel shows the first season's episodes in Plex
+
+Plex doesn't read NFO files. Set **Type** to Plex on the **Media Server** card under Settings → Connections, keep **Write Plex match files** on, and save.
+
+1. In Ryokan, open the library, press **Select**, then **Select all**, then **Refresh selected**.
+2. Scan the library in Plex. Most shows move to the right season.
+3. For a show that's still wrong, use **Unmatch** on it in Plex, or remove the library in Plex and add it again.
+
+A sequel's file that holds two episodes shows up as its first episode only. That's a limit of Plex's match files.
+
 ## Startup
 
 ### Ryokan fails to start with a database error
@@ -158,4 +178,4 @@ If it prints anything other than `ok`, the database is corrupt. Restore a backup
 
 ---
 
-*Page last edited: 2026-12-11.*
+*Page last edited: 2026-12-18.*

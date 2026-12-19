@@ -93,6 +93,14 @@ async fn backup_holds_manifest_db_key_and_recent_writes() {
     let paths = temp_paths("full");
     let db = pool_at(&paths).await;
     crate::test_support::seed_series(&db, 1, "Frieren").await;
+    // A setting changed from its default, to be found in the copy.
+    sqlx::query(
+        "INSERT INTO config (id, write_nfo_files) VALUES (1, 0) \
+         ON CONFLICT(id) DO UPDATE SET write_nfo_files = 0",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
 
     let out = paths.data_dir.join("out.tar.gz");
     let manifest = create_backup(&db, &paths, BackupOptions::default(), &out)
@@ -118,6 +126,11 @@ async fn backup_holds_manifest_db_key_and_recent_writes() {
     fs::write(&extracted, &entries["ryokan.db"]).unwrap();
     let copy = open_file_db(&extracted).await;
     assert_eq!(count(&copy, "SELECT COUNT(*) FROM series").await, 1);
+    assert_eq!(
+        count(&copy, "SELECT write_nfo_files FROM config WHERE id = 1").await,
+        0,
+        "the media server files switch travels with the backup"
+    );
     copy.close().await;
 
     // Work dir is gone once the archive is written.
