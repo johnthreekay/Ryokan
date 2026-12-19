@@ -22,12 +22,12 @@
         {% endif %}
         <form method="post" action="/login" class="auth-form">
             {% call ui::field("Username", for_id = "username") %}
-                <input type="text" name="username" id="username" required autofocus>
+                <input type="text" name="username" id="username" required autofocus autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false">
             {% endcall %}
             {% call ui::field("Password", for_id = "password") %}
-                <input type="password" name="password" id="password" required>
+                <input type="password" name="password" id="password" required autocomplete="current-password">
             {% endcall %}
-            <button type="submit" class="btn btn-primary">Sign In</button>
+            <button type="submit" class="btn btn-primary">Sign in</button>
         </form>
         <p class="auth-forgot"><a href="/forgot-password">Forgot password?</a></p>
     </div>

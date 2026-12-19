@@ -30,17 +30,23 @@ function searchBatchReleases(btn) {
         title: 'Searching for batch releases',
         body: SD.titleEnglish || SD.titleRomaji || '',
     });
+    const page = seriesPage();
     fetch(`/api/series/${SD.id}/search-batch?progress_id=${encodeURIComponent(pid)}`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'}
     })
     .then(async resp => {
-        let data = {};
-        try { data = await resp.json(); } catch (_) {}
-        if (!resp.ok) throw new Error(data.message || (resp.status === 404 ? 'No batch release found' : 'Batch search failed'));
+        if (resp.status === 404) {
+            // The search ran and found nothing: an answer, not a failure.
+            const said = await readAnswer(resp, 'No batch release found').catch(err => err.message);
+            setBusyButton(btn, false);
+            toast.finalize({ kind: 'warn', title: said });
+            return;
+        }
+        const data = await readAnswer(resp, 'Batch search failed');
         const grabbed = Array.isArray(data.grabbed) ? data.grabbed.length : 0;
         setBusyButton(btn, false);
-        if (grabbed > 0) {
+        if (grabbed > 0 && seriesPage() === page) {
             ensureDlPollRunning();
             refreshEpisodeRows({ force: true });
         }
@@ -68,19 +74,72 @@ function openInteractiveSearch(epNum, btn) {
     // so the handler returns the rendered partial; HTMX swaps it into
     // `#isearch-body`. Per-row Grab buttons carry their full result JSON
     // in `data-result` for `grabInteractiveResult` to read on click.
-    window.htmx.ajax('GET', `/api/series/${SD.id}/interactive-search/${epNum}`, {
-        target: '#isearch-body',
-        swap: 'innerHTML',
-    }).catch(function () {
-        body.innerHTML = '<div style="text-align:center;color:var(--red);padding:32px">Search failed</div>';
+    loadInteractiveSearch(body, `/api/series/${SD.id}/interactive-search/${epNum}`);
+}
+
+// The dialog's body is the request's source, and a new search replaces
+// one still out (`hx-sync`), as `ryokanModal.load` does. With no source
+// htmx queued these on `document.body`, one running and one waiting,
+// and dropped the rest: a third search was never sent and its dialog
+// showed the second's releases, whose Grab buttons grabbed for that
+// other episode. Back and Forward go through the same queue, so neither
+// did anything until the search answered.
+function loadInteractiveSearch(body, url) {
+    body.setAttribute('hx-sync', 'this:replace');
+    window.htmx.ajax('GET', url, { source: body, target: body, swap: 'innerHTML' });
+}
+
+// What the dialog says when its search failed, in the empty state's
+// markup. `htmx.ajax` settles the same way for an error answer and for
+// no answer at all, so a `.catch` on it never ran and the spinner stayed
+// for good.
+function showInteractiveSearchFailure(message, reason) {
+    const body = document.getElementById('isearch-body');
+    if (!body) return;
+    body.innerHTML = '<div class="isearch-empty"><p></p><p class="isearch-empty-hint"></p></div>';
+    body.querySelector('p').textContent = message;
+    body.querySelector('.isearch-empty-hint').textContent = reason || '';
+}
+
+// Bound once per document: hx-boost runs this script again on every
+// visit to a series page. Both failures are raised on the request's
+// source, the dialog's body (templates/AGENTS.md). Closing the dialog
+// drops its search, so a late answer cannot fill the next one.
+if (!window.__ryokanIsearchListeners) {
+    window.__ryokanIsearchListeners = true;
+    // `preventDefault()` tells base.js's report of failed requests that
+    // this one is said here, in the dialog.
+    document.addEventListener('htmx:response:error', function (ev) {
+        if (!ev.target || ev.target.id !== 'isearch-body') return;
+        ev.preventDefault();
+        const text = ((ev.detail && ev.detail.ctx && ev.detail.ctx.text) || '').trim();
+        showInteractiveSearchFailure('The search failed.', text);
+    });
+    document.addEventListener('htmx:error', function (ev) {
+        if (!ev.target || ev.target.id !== 'isearch-body') return;
+        ev.preventDefault();
+        showInteractiveSearchFailure('The search did not complete.');
+    });
+    document.addEventListener('ryokan:modal-close', function (ev) {
+        if (!ev.target || ev.target.id !== 'isearch-modal' || !window.htmx) return;
+        const body = document.getElementById('isearch-body');
+        if (body) window.htmx.trigger(body, 'htmx:abort');
     });
 }
 
 function grabInteractiveResult(epNum, btn) {
+    // A pack whose title names no episodes is a batch grab from here
+    // too: as this episode's, the import took the one file and left the
+    // rest of the download.
+    if (btn.dataset.unnumbered === '1') {
+        grabInteractiveBatchResult(btn);
+        return;
+    }
     var result;
     try { result = JSON.parse(btn.dataset.result || '{}'); } catch (_) { result = null; }
     if (!result) return;
     const url = result.magnet || result.torrent || '';
+    const page = seriesPage();
 
     // Issue #83 — batch releases open the file-picker modal so the
     // user can narrow to the episodes they actually want. Single-file
@@ -98,13 +157,18 @@ function grabInteractiveResult(epNum, btn) {
             seeders: Number(result.seeders) || 0,
             group: result.group || '',
             infoHash: result.info_hash || '',
+            indexerId: result.indexer_id != null ? result.indexer_id : null,
             seriesId: SD.dbId || null,
             isBatch: true,
             onConfirm: function () {
+                if (seriesPage() !== page) return;
                 updateEpisodeRow(epNum, 'grabbed', result.group);
                 ensureDlPollRunning();
                 refreshEpisodeRows({ force: true });
-                window.ryokanModal.close('isearch-modal');
+                // The picker's answer can come after it was closed:
+                // the search dialog is closed only while it still
+                // shows the search this release was picked from.
+                if (btn.isConnected) window.ryokanModal.close('isearch-modal');
             },
         });
         return;
@@ -141,19 +205,24 @@ function grabInteractiveResult(epNum, btn) {
         try { data = JSON.parse(text); } catch (_) {}
         btn.textContent = 'Sent';
         btn.classList.add('btn-success');
-        // Update the episode row to show grabbed state
-        updateEpisodeRow(epNum, 'grabbed', result.group);
-        ensureDlPollRunning();
-        refreshEpisodeRows({ force: true });
         window.ryokanToast({
             kind: 'success',
             category: 'grab',
             title: `Episode ${epNum} queued`,
             body: result.title + (result.group ? ' (' + result.group + ')' : ''),
         });
-        // Close the modal after a short delay
+        // The rows and the dialog are this series' only while its page
+        // is showing.
+        if (seriesPage() !== page) return;
+        // Update the episode row to show grabbed state
+        updateEpisodeRow(epNum, 'grabbed', result.group);
+        ensureDlPollRunning();
+        refreshEpisodeRows({ force: true });
+        // Close the modal after a short delay, unless it shows another
+        // search by now: a new one replaces the rows, this button with
+        // them.
         setTimeout(() => {
-            window.ryokanModal.close('isearch-modal');
+            if (seriesPage() === page && btn.isConnected) window.ryokanModal.close('isearch-modal');
         }, 600);
     })
     .catch(err => {
@@ -184,12 +253,7 @@ function openInteractiveBatchSearch(btn) {
     body.innerHTML = '<div class="isearch-loading"><span class="isearch-loading-spinner" aria-hidden="true"></span><span>Searching indexers for batch releases</span></div>';
     window.ryokanModal.open(modal);
 
-    window.htmx.ajax('GET', `/api/series/${SD.id}/interactive-search-batch`, {
-        target: '#isearch-body',
-        swap: 'innerHTML',
-    }).catch(function () {
-        body.innerHTML = '<div style="text-align:center;color:var(--red);padding:32px">Search failed</div>';
-    });
+    loadInteractiveSearch(body, `/api/series/${SD.id}/interactive-search-batch`);
 }
 
 function grabInteractiveBatchResult(btn) {
@@ -197,6 +261,7 @@ function grabInteractiveBatchResult(btn) {
     try { result = JSON.parse(btn.dataset.result || '{}'); } catch (_) { result = null; }
     if (!result) return;
     const url = result.magnet || result.torrent || '';
+    const page = seriesPage();
 
     // Issue #83 — every result in the interactive batch search is a
     // batch by definition, so the file-picker modal opens unless the
@@ -214,12 +279,14 @@ function grabInteractiveBatchResult(btn) {
             seeders: Number(result.seeders) || 0,
             group: result.group || '',
             infoHash: result.info_hash || '',
+            indexerId: result.indexer_id != null ? result.indexer_id : null,
             seriesId: SD.dbId || null,
             isBatch: true,
             onConfirm: function () {
+                if (seriesPage() !== page) return;
                 ensureDlPollRunning();
                 refreshEpisodeRows({ force: true });
-                window.ryokanModal.close('isearch-modal');
+                if (btn.isConnected) window.ryokanModal.close('isearch-modal');
             },
         });
         return;
@@ -253,16 +320,17 @@ function grabInteractiveBatchResult(btn) {
         }
         btn.textContent = 'Sent';
         btn.classList.add('btn-success');
-        ensureDlPollRunning();
-        refreshEpisodeRows({ force: true });
         window.ryokanToast({
             kind: 'success',
             category: 'grab',
             title: 'Batch queued',
             body: result.title + (result.group ? ' (' + result.group + ')' : ''),
         });
+        if (seriesPage() !== page) return;
+        ensureDlPollRunning();
+        refreshEpisodeRows({ force: true });
         setTimeout(() => {
-            window.ryokanModal.close('isearch-modal');
+            if (seriesPage() === page && btn.isConnected) window.ryokanModal.close('isearch-modal');
         }, 600);
     })
     .catch(err => {

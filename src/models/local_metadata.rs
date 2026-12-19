@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use sqlx::{Row, SqlitePool};
 
@@ -430,6 +431,15 @@ pub async fn resolve_franchise_aliases(db: &SqlitePool, root_provider_id: i64) -
 ///   side-stories in episode count, so this picks the canonical chain
 ///   without extra metadata.
 ///
+/// Air order:
+/// - AniList's PREQUEL is story order. Nekomonogatari (Kuro) aired in
+///   2012 and is the listed prequel of Bakemonogatari (2009), which
+///   gave Bakemonogatari an offset of 4: `- 05` to `- 15` read as its
+///   episodes 1 to 11, and its own packs failed the import. A prequel
+///   whose first year is after the entry's is passed over (the next
+///   longest that is not takes its place). Years only, and only when
+///   both are known: two cours of one year count as before.
+///
 /// Cycle guard:
 /// - Small cap on walk depth (20 hops) and a `visited` set. Relation
 ///   graphs have no legitimate reason to cycle, but a bad cache row
@@ -443,35 +453,93 @@ pub async fn compute_cumulative_prior_episodes(db: &SqlitePool, root_provider_id
 
     let mut offset: i32 = 0;
     let mut current = root_provider_id;
+    let mut current_year = entry_start_year(db, root_provider_id).await;
     let mut visited: HashSet<i64> = HashSet::new();
     visited.insert(current);
 
     for _ in 0..MAX_DEPTH {
-        let row = sqlx::query(
-            "SELECT related_provider_id, episodes \
+        let rows: Vec<(i64, Option<i32>, Option<i32>)> = sqlx::query_as(
+            "SELECT related_provider_id, episodes, season_year \
              FROM provider_relations_cache \
              WHERE provider_id = ? AND relation_type = 'PREQUEL' AND format = 'TV' \
-             ORDER BY COALESCE(episodes, 0) DESC \
-             LIMIT 1",
+             ORDER BY COALESCE(episodes, 0) DESC",
         )
         .bind(current)
-        .fetch_optional(db)
+        .fetch_all(db)
         .await
-        .ok()
-        .flatten();
+        .unwrap_or_default();
 
-        let Some(row) = row else { break };
-        let prev_id: i64 = row.get("related_provider_id");
-        let prev_episodes: Option<i32> = row.get("episodes");
+        let Some((prev_id, prev_episodes, prev_year)) = rows
+            .into_iter()
+            .find(|(_, _, year)| !aired_later(*year, current_year))
+        else {
+            break;
+        };
 
         if !visited.insert(prev_id) {
             break;
         }
         offset = offset.saturating_add(prev_episodes.unwrap_or(0).max(0));
         current = prev_id;
+        current_year = match prev_year {
+            Some(year) => Some(year),
+            None => entry_start_year(db, prev_id).await,
+        };
     }
 
     offset
+}
+
+/// Whether the cached relations give the entry a PREQUEL of any format
+/// (a film, an OVA) that did not air after it. A failed read answers
+/// yes: "nothing comes before it" has to be known.
+pub async fn has_earlier_entry(db: &SqlitePool, provider_id: i64) -> bool {
+    let prequels: Result<Vec<Option<i32>>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT season_year FROM provider_relations_cache \
+         WHERE provider_id = ? AND relation_type = 'PREQUEL'",
+    )
+    .bind(provider_id)
+    .fetch_all(db)
+    .await;
+    let Ok(prequels) = prequels else {
+        return true;
+    };
+    if prequels.is_empty() {
+        return false;
+    }
+    let own_year = entry_start_year(db, provider_id).await;
+    prequels.iter().any(|year| !aired_later(*year, own_year))
+}
+
+/// True when a relative that started in `relative_year` aired after an
+/// entry that started in `entry_year`. False when either is unknown.
+pub fn aired_later(relative_year: Option<i32>, entry_year: Option<i32>) -> bool {
+    matches!((relative_year, entry_year), (Some(relative), Some(entry)) if relative > entry)
+}
+
+/// The year an entry started airing: its cached detail's, else the
+/// library row's.
+async fn entry_start_year(db: &SqlitePool, provider_id: i64) -> Option<i32> {
+    let cached: Option<i32> = sqlx::query_scalar(
+        "SELECT json_extract(detail_json, '$.season_year') FROM provider_metadata_cache \
+         WHERE provider_id = ?",
+    )
+    .bind(provider_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    if cached.is_some() {
+        return cached;
+    }
+    sqlx::query_scalar("SELECT season_year FROM series WHERE anilist_id = ?")
+        .bind(provider_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
 }
 
 /// #303 — The episodes of the entries AniList split out of the same MAL
@@ -702,39 +770,93 @@ pub async fn get_episode_map_compact_for_provider(
     get_episode_table_compact(db, "provider_episode_metadata", "provider_id", provider_id).await
 }
 
-/// Per-series count of episodes that have aired, judged by the cached
-/// air-date strings: a parseable leading `YYYY-MM-DD` that's today or
-/// earlier. Powers the library cards' completeness bars ("do I have
-/// what's aired?"), so the denominator must exclude unaired episodes
-/// or a releasing series would read as perpetually incomplete.
-/// Notes on the WHERE shape:
+/// How far each series has aired: the highest episode known to have
+/// aired, from the cached air dates and the airing schedule together.
+/// This and `aired_state` are the one answer to "has this episode
+/// aired": the library cards' completeness bars, the Wanted page, the
+/// searches, monitoring and the series page all read it (the last two
+/// through `aired_through`), so an episode is never missing on one page
+/// and unaired on another.
+/// Notes on the dated half (`DATED_AIRED`):
 /// - `episode_number >= 1` skips the negative-cache sentinel row
 ///   (episode 0) the Jikan/Kitsu fallback writes.
 /// - `length(aired) >= 10` skips the unknown markers ('' and '-').
 /// - The substr comparison is lexicographic, which is chronological
-///   for ISO dates; `date('now')` renders as `YYYY-MM-DD` in UTC —
-///   same date-only, UTC semantics as the series page's
-///   unaired-vs-missing split.
+///   for ISO dates; `date('now')` renders as `YYYY-MM-DD` in UTC.
+/// - It is the highest dated episode, not a count of them: a list with
+///   one undated row in the middle is still aired through its last
+///   dated one.
+/// - A slot in the schedule is an exact time and a provider's date is a
+///   day in Japan, so the slot wins: an episode at or past the first
+///   slot still ahead has not aired, whatever its date says.
+/// - A series is in the map only when something counts for it. A 0 is
+///   a count too: its first slot is still ahead, or its cached entry
+///   names episode 1 as the next. A series that is not in the map has
+///   nothing to go by ([`Aired::Unknown`]).
 pub async fn aired_episode_counts(db: &SqlitePool) -> Result<HashMap<i64, i64>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(format!(
         "SELECT series_id, MAX(n) FROM (
-             SELECT series_id, COUNT(*) AS n FROM series_episode_metadata
+             {before_next}
+             UNION ALL
+             SELECT m.series_id AS series_id, MAX(m.episode_number) AS n
+             FROM series_episode_metadata m
              WHERE {DATED_AIRED}
-             GROUP BY series_id
+             GROUP BY m.series_id
              UNION ALL
              SELECT series_id, {SCHEDULE_BOUND} AS n FROM episode_airings
              GROUP BY series_id
-         ) GROUP BY series_id"
+         ) GROUP BY series_id",
+        before_next = *BEFORE_NEXT,
     )))
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().collect())
 }
 
-/// How many of a series' episodes have aired, for the library card's
-/// "have / aired" and the Wanted page's missing list: the one rule both
-/// read. `counted` is `aired_episode_counts`' answer for the series,
-/// `total` its episode count (0 when unknown).
+/// True for a series that has not started, in any provider's words:
+/// AniList's `NOT_YET_RELEASED`, MyAnimeList's `Not yet aired` (stored
+/// as `NOT_YET_AIRED`), Kitsu's `upcoming`, `unreleased` and `tba`. A
+/// series held under MyAnimeList alone, and one refreshed from a
+/// fallback while AniList was down, carry those. Every place that asks
+/// "has it started" asks here: compared with AniList's word alone, a
+/// series MyAnimeList called not yet aired had aired in full.
+pub fn not_started(status: &str) -> bool {
+    let word = status.trim().to_ascii_uppercase().replace([' ', '-'], "_");
+    matches!(
+        word.as_str(),
+        "NOT_YET_RELEASED" | "NOT_YET_AIRED" | "UPCOMING" | "UNRELEASED" | "TBA"
+    )
+}
+
+/// How far a series has aired. "None has", "every one has" and "nothing
+/// says" are three answers: read as one number, the last was either of
+/// the others, and Future Episodes monitored nothing of a series on the
+/// day it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aired {
+    /// Episodes `1..=n` have aired and none past them. 0: none has.
+    Through(i64),
+    /// The series has started and has not ended, and it has no dated
+    /// episode, no slot in the schedule and no next episode.
+    Unknown,
+}
+
+impl Aired {
+    /// The bound for a reader that lists or looks for aired episodes
+    /// (the library card, Wanted, the series page, the searches): with
+    /// nothing to go by an episode may have aired, so every one of
+    /// `total` counts. Honest for a series whose provider gives no
+    /// dates at all, which would otherwise never be searched.
+    pub fn or_total(self, total: i64) -> i64 {
+        match self {
+            Aired::Through(n) => n,
+            Aired::Unknown => total,
+        }
+    }
+}
+
+/// How far a series has aired, from its status, its episode count (0
+/// when unknown) and `aired_episode_counts`' answer for it.
 ///
 /// A series that has ended has aired every episode it has, whatever
 /// the cached episode list carries dates for, which is what the series
@@ -745,53 +867,127 @@ pub async fn aired_episode_counts(db: &SqlitePool) -> Result<HashMap<i64, i64>, 
 /// never listed episodes 15 to 28. The statuses are the three
 /// `AnimeDetail::is_finished` takes.
 ///
-/// Otherwise the count, when there is one. With none, an unreleased
-/// series has aired nothing and anything else counts against its total
-/// (honest for a series whose provider gave no dates at all).
-pub fn aired_bound(status: &str, total: i64, counted: Option<i64>) -> i64 {
+/// Otherwise the count, when there is one, and a count of 0 is one. A
+/// series that has not started has aired nothing.
+pub fn aired_state(status: &str, total: i64, counted: Option<i64>) -> Aired {
     let ended = matches!(status, "FINISHED" | "FINISHED_AIRING" | "CANCELLED");
     if ended && total > 0 {
-        return total;
+        return Aired::Through(total);
     }
     match counted {
-        Some(n) if n > 0 => n,
-        _ if status == "NOT_YET_RELEASED" => 0,
-        _ => total,
+        Some(n) if n > 0 => Aired::Through(n),
+        _ if not_started(status) => Aired::Through(0),
+        Some(_) => Aired::Through(0),
+        None => Aired::Unknown,
     }
 }
 
-/// The dated half of the aired count: see `aired_episode_counts`.
-const DATED_AIRED: &str = "episode_number >= 1
-               AND length(aired) >= 10
-               AND substr(aired, 1, 10) <= date('now')";
+/// How many of a series' episodes have aired, for the library card's
+/// "have / aired", the Wanted page's missing list and the searches: the
+/// one rule they read, [`aired_state`] with every episode counted when
+/// nothing says how far the series has aired ([`Aired::or_total`]).
+pub fn aired_bound(status: &str, total: i64, counted: Option<i64>) -> i64 {
+    aired_state(status, total, counted).or_total(total)
+}
+
+/// The dated half of the aired count, over `series_episode_metadata m`:
+/// see `aired_episode_counts`.
+const DATED_AIRED: &str = "m.episode_number >= 1
+               AND length(m.aired) >= 10
+               AND substr(m.aired, 1, 10) <= date('now')
+               AND m.episode_number < COALESCE(
+                   (SELECT MIN(a.episode) FROM episode_airings a
+                     WHERE a.series_id = m.series_id AND a.airing_at > unixepoch()),
+                   2147483647)";
 
 /// The airing schedule's answer to "how many episodes have aired", for
 /// a `GROUP BY series_id` over `episode_airings`: the last episode
 /// whose slot has passed, or the one before the next slot, whichever
-/// is higher (past slots are pruned after 14 days, so a series added
-/// mid-season has future slots only). A provider with no episode list
+/// is higher (a series whose past slots were never stamped has future
+/// slots only). A provider with no episode list
 /// leaves every air date blank (Tenrai for a season in progress), and
 /// without this bound every such episode reads as unaired.
 const SCHEDULE_BOUND: &str = "MAX(
                  COALESCE(MAX(CASE WHEN airing_at <= unixepoch() THEN episode END), 0),
                  COALESCE(MIN(CASE WHEN airing_at > unixepoch() THEN episode END) - 1, 0))";
 
-/// `aired_episode_counts` for one series, for the Wanted page's
-/// per-series search menu, which must not scan the library per open.
-pub async fn aired_episode_count(db: &SqlitePool, series_id: i64) -> Result<i64, sqlx::Error> {
-    let dated = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM series_episode_metadata
-         WHERE series_id = ? AND {DATED_AIRED}"
+/// The cached detail's answer, as `(series_id, n)` rows: the episodes
+/// before its next airing one have aired. All there is to go by for a
+/// series added a moment ago, with no slot and no date yet. Without it
+/// monitoring and the series page, which hold the detail, said four
+/// episodes had aired while Wanted and the searches took all twelve for
+/// aired. An ended series counts in full whatever this says, so its
+/// detail is not read.
+static BEFORE_NEXT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT c.series_id AS series_id,
+                json_extract(c.detail_json, '$.next_airing_episode') - 1 AS n
+         FROM series_metadata_cache c JOIN series s ON s.id = c.series_id
+         WHERE s.status NOT IN ('FINISHED', 'FINISHED_AIRING', 'CANCELLED')
+           AND json_extract(c.detail_json, '$.next_airing_episode') BETWEEN 1 AND {}",
+        crate::services::anilist::MAX_PLAUSIBLE_EPISODES
+    )
+});
+
+/// `aired_episode_counts` for one series, for the readers that hold
+/// one (the Wanted page's per-series search menu, a search's bound,
+/// `aired_through`) and must not scan the library. `None` is a series
+/// that is not in that map: nothing counts for it.
+pub async fn aired_episode_count(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    let dated = sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(format!(
+        "SELECT MAX(m.episode_number) FROM series_episode_metadata m
+         WHERE m.series_id = ? AND {DATED_AIRED}"
     )))
     .bind(series_id)
     .fetch_one(db)
     .await?;
-    Ok(dated.max(scheduled_aired_bound(db, series_id).await?.unwrap_or(0)))
+    let before_next = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+        "SELECT n FROM ({}) WHERE series_id = ?",
+        *BEFORE_NEXT
+    )))
+    .bind(series_id)
+    .fetch_optional(db)
+    .await?;
+    let scheduled = scheduled_aired_bound(db, series_id).await?;
+    Ok([dated, scheduled, before_next].into_iter().flatten().max())
+}
+
+/// How far one library series has aired: [`aired_state`] over
+/// `aired_episode_count`, for monitoring and the series page, which ask
+/// about single episodes. `total` is the series' episode count (0 when
+/// unknown) and `next_airing_episode` the cached detail's, when the
+/// caller holds it: the episodes before it have aired, which is all
+/// there is to go by for a series with neither a schedule row nor a
+/// dated episode.
+pub async fn aired_through(
+    db: &SqlitePool,
+    series_id: i64,
+    status: &str,
+    total: i64,
+    next_airing_episode: Option<i32>,
+) -> Aired {
+    let counted = aired_episode_count(db, series_id).await.unwrap_or(None);
+    aired_through_from(counted, status, total, next_airing_episode)
+}
+
+/// `aired_through` for a caller that has read `aired_episode_count`
+/// already (the series page reads it beside its other queries).
+pub fn aired_through_from(
+    counted: Option<i64>,
+    status: &str,
+    total: i64,
+    next_airing_episode: Option<i32>,
+) -> Aired {
+    let before_next = next_airing_episode.map(|n| i64::from(n) - 1);
+    aired_state(status, total, counted.max(before_next))
 }
 
 /// How many episodes the airing schedule says have aired, or `None`
-/// when the series has no schedule rows. The series page uses it for
-/// an episode with no air date.
+/// when the series has no schedule rows. The schedule half of
+/// `aired_episode_count`.
 pub async fn scheduled_aired_bound(
     db: &SqlitePool,
     series_id: i64,
@@ -1095,6 +1291,75 @@ mod tests {
         assert_eq!(compute_cumulative_prior_episodes(&db, 1).await, 12);
     }
 
+    /// A TV PREQUEL edge with the year the prequel started airing.
+    async fn insert_prequel_aired(
+        db: &SqlitePool,
+        provider_id: i64,
+        related_id: i64,
+        episodes: i32,
+        year: Option<i32>,
+    ) {
+        sqlx::query(
+            "INSERT INTO provider_relations_cache \
+             (provider_id, related_provider_id, episodes, format, relation_type, media_type, season_year) \
+             VALUES (?, ?, ?, 'TV', 'PREQUEL', 'ANIME', ?)",
+        )
+        .bind(provider_id)
+        .bind(related_id)
+        .bind(episodes)
+        .bind(year)
+        .execute(db)
+        .await
+        .expect("insert prequel");
+    }
+
+    /// The year an entry started airing, as its cached detail has it.
+    async fn cache_entry_year(db: &SqlitePool, provider_id: i64, year: i32) {
+        sqlx::query("INSERT INTO provider_metadata_cache (provider_id, detail_json) VALUES (?, ?)")
+            .bind(provider_id)
+            .bind(serde_json::json!({ "season_year": year }).to_string())
+            .execute(db)
+            .await
+            .expect("cache entry");
+    }
+
+    /// AniList's PREQUEL is story order. Nekomonogatari (Kuro) aired in
+    /// 2012 and is listed as the prequel of Bakemonogatari (2009), whose
+    /// releases have never been numbered from 5.
+    #[tokio::test]
+    async fn a_prequel_that_aired_later_is_not_counted() {
+        let db = test_pool().await;
+        let (bake, kuro, nise, second) = (5081, 15689, 11597, 17074);
+        cache_entry_year(&db, bake, 2009).await;
+        insert_prequel_aired(&db, bake, kuro, 4, Some(2012)).await;
+        assert_eq!(compute_cumulative_prior_episodes(&db, bake).await, 0);
+
+        // Monogatari Second Season (2013) still counts all three before
+        // it: each step back is to an entry that aired no later.
+        cache_entry_year(&db, second, 2013).await;
+        insert_prequel_aired(&db, second, kuro, 4, Some(2012)).await;
+        insert_prequel_aired(&db, kuro, nise, 11, Some(2012)).await;
+        insert_prequel_aired(&db, nise, bake, 15, Some(2009)).await;
+        assert_eq!(compute_cumulative_prior_episodes(&db, second).await, 30);
+    }
+
+    /// The year check needs both years. With either unknown the prequel
+    /// counts, as it always did.
+    #[tokio::test]
+    async fn a_prequel_counts_when_a_year_is_unknown() {
+        let db = test_pool().await;
+        insert_prequel_aired(&db, 1, 2, 12, Some(2030)).await;
+        assert_eq!(compute_cumulative_prior_episodes(&db, 1).await, 12);
+        cache_entry_year(&db, 3, 2020).await;
+        insert_prequel_aired(&db, 3, 4, 13, None).await;
+        assert_eq!(compute_cumulative_prior_episodes(&db, 3).await, 13);
+        // A later prequel is passed over for one that came before.
+        cache_entry_year(&db, 5, 2020).await;
+        insert_prequel_aired(&db, 5, 6, 24, Some(2022)).await;
+        insert_prequel_aired(&db, 5, 7, 12, Some(2019)).await;
+        assert_eq!(compute_cumulative_prior_episodes(&db, 5).await, 12);
+    }
+
     /// The aired count takes the airing schedule when the provider's
     /// episode list has no dates, and the higher of the two otherwise.
     #[tokio::test]
@@ -1143,11 +1408,178 @@ mod tests {
         assert_eq!(counts.get(&2), Some(&3));
         assert_eq!(counts.get(&3), Some(&0));
         assert_eq!(counts.get(&4), None);
-        for (sid, want) in [(1, 6), (2, 3), (3, 0), (4, 0)] {
+        // The first episode still to come is a count of none. No schedule
+        // at all is no count.
+        for (sid, want) in [(1, Some(6)), (2, Some(3)), (3, Some(0)), (4, None)] {
             assert_eq!(aired_episode_count(&db, sid).await.expect("count"), want);
         }
         assert_eq!(scheduled_aired_bound(&db, 3).await.expect("bound"), Some(0));
         assert_eq!(scheduled_aired_bound(&db, 4).await.expect("bound"), None);
+    }
+
+    /// A series row and its cached episode dates and airing slots, for
+    /// the aired-count tests. `dates` are days from today, `slots`
+    /// seconds from now.
+    async fn seed_airing_series(
+        db: &SqlitePool,
+        id: i64,
+        dates: &[(i32, Option<i64>)],
+        slots: &[(i32, i64)],
+    ) {
+        sqlx::query(
+            "INSERT INTO series (id, anilist_id, title, title_romaji, title_english,
+                title_native, cover_url, format, status, folder_name)
+             VALUES (?, ?, 't', 't', 't', '', '', 'TV', 'RELEASING', ?)",
+        )
+        .bind(id)
+        .bind(2000 + id)
+        .bind(format!("aired{id}"))
+        .execute(db)
+        .await
+        .expect("series row");
+        for (ep, days) in dates {
+            sqlx::query(
+                "INSERT INTO series_episode_metadata
+                    (series_id, episode_number, title, aired, source)
+                 VALUES (?, ?, 'e', COALESCE(date('now', ? || ' days'), '-'), 'jikan')",
+            )
+            .bind(id)
+            .bind(ep)
+            .bind(days)
+            .execute(db)
+            .await
+            .expect("episode row");
+        }
+        for (ep, offset) in slots {
+            sqlx::query(
+                "INSERT INTO episode_airings (series_id, episode, airing_at)
+                 VALUES (?, ?, unixepoch() + ?)",
+            )
+            .bind(id)
+            .bind(ep)
+            .bind(offset)
+            .execute(db)
+            .await
+            .expect("airing row");
+        }
+    }
+
+    /// A provider's date is a day in Japan and a slot an exact time. An
+    /// evening episode's date arrives in UTC hours before its slot, and
+    /// it has not aired until the slot has passed.
+    #[tokio::test]
+    async fn a_dated_episode_whose_slot_is_still_ahead_has_not_aired() {
+        let db = test_pool().await;
+        seed_airing_series(
+            &db,
+            1,
+            &[(1, Some(-14)), (2, Some(-7)), (3, Some(0)), (4, Some(0))],
+            &[(2, -600_000), (3, 7_200), (4, 612_000)],
+        )
+        .await;
+        assert_eq!(aired_episode_count(&db, 1).await.expect("count"), Some(2));
+        assert_eq!(aired_episode_counts(&db).await.expect("counts")[&1], 2);
+        assert_eq!(
+            aired_through(&db, 1, "RELEASING", 12, None).await,
+            Aired::Through(2)
+        );
+    }
+
+    /// A late-night episode airs on the UTC day before its date in
+    /// Japan: once its slot has passed it has aired, though the cached
+    /// date is tomorrow's.
+    #[tokio::test]
+    async fn an_episode_whose_slot_has_passed_has_aired_before_its_date() {
+        let db = test_pool().await;
+        seed_airing_series(
+            &db,
+            1,
+            &[(1, Some(-7)), (2, Some(1))],
+            &[(1, -608_400), (2, -3_600), (3, 601_200)],
+        )
+        .await;
+        assert_eq!(aired_episode_count(&db, 1).await.expect("count"), Some(2));
+        assert_eq!(
+            aired_through(&db, 1, "RELEASING", 12, None).await,
+            Aired::Through(2)
+        );
+    }
+
+    /// The dated half is the highest dated episode: one undated row in
+    /// the middle of the list does not hold the last aired one back.
+    #[tokio::test]
+    async fn the_aired_count_is_the_highest_dated_episode() {
+        let db = test_pool().await;
+        seed_airing_series(
+            &db,
+            1,
+            &[
+                (1, Some(-35)),
+                (2, Some(-28)),
+                (3, Some(-21)),
+                (4, None),
+                (5, Some(-7)),
+                (6, Some(7)),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(aired_episode_count(&db, 1).await.expect("count"), Some(5));
+        assert_eq!(aired_episode_counts(&db).await.expect("counts")[&1], 5);
+    }
+
+    /// With no slot and no date, the cached detail's next airing episode
+    /// says how far the series has aired.
+    #[tokio::test]
+    async fn the_next_airing_episode_bounds_a_series_with_no_dates() {
+        let db = test_pool().await;
+        seed_airing_series(&db, 1, &[], &[]).await;
+        let through = |status: &'static str, next| {
+            let db = db.clone();
+            async move { aired_through(&db, 1, status, 12, next).await }
+        };
+        assert_eq!(through("RELEASING", Some(5)).await, Aired::Through(4));
+        // The first episode is the next one: none has aired.
+        assert_eq!(through("RELEASING", Some(1)).await, Aired::Through(0));
+        // Nothing at all to go by.
+        assert_eq!(through("RELEASING", None).await, Aired::Unknown);
+        assert_eq!(through("NOT_YET_RELEASED", None).await, Aired::Through(0));
+        assert_eq!(through("FINISHED", Some(5)).await, Aired::Through(12));
+    }
+
+    /// Review bug 12: monitoring and the series page read the cached next
+    /// episode for a series with no dates, while Wanted, the library
+    /// card and the searches counted every episode as aired. The count
+    /// they all read has it now.
+    #[tokio::test]
+    async fn the_aired_count_reads_the_cached_next_episode() {
+        let db = test_pool().await;
+        for (id, next) in [(1_i64, Some(5)), (2, None), (3, Some(5))] {
+            seed_airing_series(&db, id, &[], &[]).await;
+            sqlx::query(
+                "INSERT INTO series_metadata_cache (series_id, provider_id, detail_json) VALUES (?, ?, ?)",
+            )
+            .bind(id)
+            .bind(2000 + id)
+            .bind(serde_json::json!({ "next_airing_episode": next }).to_string())
+            .execute(&db)
+            .await
+            .expect("cached detail");
+        }
+        // A slot that has passed since the detail was cached counts on.
+        sqlx::query(
+            "INSERT INTO episode_airings (series_id, episode, airing_at)
+             VALUES (3, 5, unixepoch() - 60)",
+        )
+        .execute(&db)
+        .await
+        .expect("airing row");
+        let counts = aired_episode_counts(&db).await.expect("counts");
+        for (id, counted) in [(1_i64, Some(4)), (2, None), (3, Some(5))] {
+            assert_eq!(aired_episode_count(&db, id).await.expect("count"), counted);
+            assert_eq!(counts.get(&id).copied(), counted, "series {id}");
+        }
+        assert_eq!(aired_bound("RELEASING", 12, counts.get(&1).copied()), 4);
     }
 
     fn cached_ep(
@@ -1300,5 +1732,54 @@ mod tests {
         assert_eq!(aired_bound("RELEASING", 12, None), 12);
         assert_eq!(aired_bound("NOT_YET_RELEASED", 12, None), 0);
         assert_eq!(aired_bound("NOT_YET_RELEASED", 12, Some(2)), 2);
+    }
+
+    /// "None has aired", "nothing says" and "every one has" are three
+    /// answers. A count of 0 (the first slot is still ahead, or the
+    /// entry's next episode is its first) used to read as no count, and
+    /// with no count every episode had aired.
+    #[test]
+    fn a_count_of_none_is_not_a_missing_count() {
+        assert_eq!(aired_state("RELEASING", 12, Some(0)), Aired::Through(0));
+        assert_eq!(aired_state("RELEASING", 12, None), Aired::Unknown);
+        assert_eq!(aired_state("HIATUS", 0, None), Aired::Unknown);
+        assert_eq!(aired_state("FINISHED", 12, None), Aired::Through(12));
+        // The readers that list aired episodes count every episode of a
+        // series nothing is known of, and none on its first day.
+        assert_eq!(aired_bound("RELEASING", 12, Some(0)), 0);
+        assert_eq!(aired_bound("RELEASING", 0, Some(0)), 0);
+        assert_eq!(aired_bound("RELEASING", 12, None), 12);
+    }
+
+    /// Every provider's word for a series that has not started reads as
+    /// AniList's. MyAnimeList's was taken for "airing, nothing known",
+    /// so its unaired series had aired in full.
+    #[test]
+    fn not_started_in_any_provider_s_words() {
+        for status in [
+            "NOT_YET_RELEASED",
+            "NOT_YET_AIRED",
+            "Not yet aired",
+            "not_yet_aired",
+            "UPCOMING",
+            "UNRELEASED",
+            " tba ",
+        ] {
+            assert!(not_started(status), "{status:?}");
+            assert_eq!(aired_state(status, 12, None), Aired::Through(0), "{status}");
+            assert_eq!(aired_bound(status, 12, None), 0, "{status}");
+        }
+        for status in [
+            "RELEASING",
+            "CURRENTLY_AIRING",
+            "CURRENT",
+            "HIATUS",
+            "FINISHED",
+            "FINISHED_AIRING",
+            "CANCELLED",
+            "",
+        ] {
+            assert!(!not_started(status), "{status:?}");
+        }
     }
 }

@@ -491,6 +491,11 @@ pub async fn settings_indexers_upsert(
         },
         None => None,
     };
+    // An edit of a row that is gone (deleted in another tab) is refused
+    // in words. It used to answer "updated" with nothing written.
+    if form.id.is_some() && stored.is_none() {
+        return error_redirect(is_htmx, "This+indexer+was+deleted.+Nothing+was+saved.");
+    }
     let api_key = match crate::handlers::secret_field::resolve(
         form.api_key.trim(),
         stored
@@ -1534,6 +1539,24 @@ mod tests {
                     || location.contains("msg=Indexer+%27Test+Indexer%27+added"),
                 "expected descriptive 'added' toast in redirect URL; got: {location}"
             );
+        }
+
+        /// o17: a save for an indexer deleted in another tab said
+        /// "updated" with nothing written.
+        #[tokio::test]
+        async fn a_save_for_an_indexer_that_was_deleted_says_so() {
+            let db = in_memory_pool().await;
+            let state = build_test_app_state(db.clone(), None);
+            let resp = settings_indexers_upsert(
+                State(state),
+                HxRequest(false),
+                Form(upsert_form(Some(4242), "Ghost")),
+            )
+            .await;
+            let location = extract_location(resp);
+            assert!(location.contains("err="), "{location}");
+            assert!(location.contains("deleted"), "{location}");
+            assert!(list_all(&db).await.unwrap().is_empty());
         }
 
         #[tokio::test]

@@ -136,6 +136,32 @@ fn every_grab_path_stamps_seed_rules() {
     }
 }
 
+/// A grab's row is written ahead of the send (`AheadGrab::write`), and
+/// the write says when the series was removed meanwhile
+/// (`series_gone`): a search outlives the removal of its series by
+/// seconds, and a release sent then sat in the client with no row and
+/// no series. Every site that writes ahead asks before it sends.
+#[test]
+fn every_grab_written_ahead_asks_whether_its_series_is_gone() {
+    let mut missing = Vec::new();
+    let mut sites = 0;
+    for (rel, text) in production_sources() {
+        if rel == "src/models/grabbed_torrents/mod.rs" {
+            continue;
+        }
+        let writes = text.matches("AheadGrab::write(").count();
+        sites += writes;
+        if text.matches(".series_gone()").count() < writes {
+            missing.push(rel);
+        }
+    }
+    assert!(sites >= 8, "the grab paths were not found");
+    assert!(
+        missing.is_empty(),
+        "these write a grab's row ahead and send without asking `series_gone()`: {missing:?}"
+    );
+}
+
 #[test]
 fn the_two_steps_are_not_written_out_on_their_own() {
     let mut loose = Vec::new();

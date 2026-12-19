@@ -101,8 +101,12 @@ fn gate<'a>(policy: &'a source::UpgradePolicy, item: &'a RssItem) -> UpgradeGate
         incoming_revision: media::parse_release_revision(&item.title),
         incoming_group: &item.group,
         incoming_cf_score: 0,
+        series_monitors_episodes: true,
+        unclear: &NONE_UNCLEAR,
     }
 }
+
+static NONE_UNCLEAR: std::sync::LazyLock<HashSet<i32>> = std::sync::LazyLock::new(HashSet::new);
 
 fn disk_file(ep: i32, quality: &str) -> media::EpisodeFile {
     media::EpisodeFile {
@@ -386,6 +390,67 @@ fn airing_batch_no_range_is_rejected() {
         &quality_tags,
     );
     assert!(decision.reject_reason.is_some());
+}
+
+#[test]
+fn finished_batch_with_a_known_range_and_nothing_monitored_is_rejected() {
+    // `[BHTest] Death Note (01-37) [BD 1080p]` for a finished series set
+    // to None: the range is known (`covered_eps`), and no episode of it
+    // is monitored (`parsed_eps`, the monitored part, is empty). That is
+    // not the "range unknown" case, which this used to fall into.
+    let policy = bluray_policy();
+    let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
+    let found = series("FINISHED");
+    let item = item_with("[BHTest] Test Series (01-12) [BD 1080p]", true);
+    let disk: Vec<media::EpisodeFile> = Vec::new();
+    let monitored_and_covered: HashSet<i32> = HashSet::new();
+    let covered: HashSet<i32> = (1..=12).collect();
+    let quality_tags: HashMap<i32, EpisodeQualityTag> = HashMap::new();
+
+    let decision = evaluate_candidate(
+        &found,
+        &item,
+        &incoming,
+        &disk,
+        &monitored_and_covered,
+        &covered,
+        &gate(&policy, &item),
+        &quality_tags,
+    );
+    assert_eq!(
+        decision.reject_reason.as_deref(),
+        Some("Batch release does not include monitored episodes"),
+    );
+}
+
+#[test]
+fn finished_batch_no_range_is_rejected_when_the_series_monitors_nothing() {
+    // The convenience path for a pack that names no range, on a series
+    // with nothing on disk, is for a series that wants episodes.
+    let policy = bluray_policy();
+    let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
+    let found = series("FINISHED");
+    let item = item_with("[Group] Test Series Season 1 (BD 1080p)", true);
+    let disk: Vec<media::EpisodeFile> = Vec::new();
+    let none: HashSet<i32> = HashSet::new();
+    let quality_tags: HashMap<i32, EpisodeQualityTag> = HashMap::new();
+    let mut gate = gate(&policy, &item);
+    gate.series_monitors_episodes = false;
+
+    let decision = evaluate_candidate(
+        &found,
+        &item,
+        &incoming,
+        &disk,
+        &none,
+        &none,
+        &gate,
+        &quality_tags,
+    );
+    assert_eq!(
+        decision.reject_reason.as_deref(),
+        Some("Series has no monitored episodes"),
+    );
 }
 
 // ── Release revisions (Sonarr's propers / anime `v2`) ────────────────

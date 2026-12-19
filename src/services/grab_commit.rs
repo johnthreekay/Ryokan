@@ -47,12 +47,14 @@ use crate::services::{media, post_processing};
 /// skipped (no series context, empty title, DB insert deduped against
 /// an in-flight row).
 ///
-/// `filenames` is the file list to feed into auto-expand — the
-/// user-selected subset on the confirm path, the full list on the
-/// auto-commit path. Auto-expand writes `grabbed_torrent_series`
-/// routes only for files present in the list, so a subset here
-/// correctly limits sibling library attribution to what's actually
-/// going to import (decision #7's post-confirm timing shift).
+/// `filenames` is the file list to feed into auto-expand
+/// ([`selected_file_names`]): the client's whole list in the client's
+/// order, with an empty name in place of each file the selection left
+/// out. Auto-expand writes `grabbed_torrent_series` routes only for
+/// files named in the list, so sibling library attribution is limited
+/// to what is going to import (decision #7's post-confirm timing
+/// shift), and the routes it writes hold the client's own file indices,
+/// which is what the import reads them as.
 ///
 /// Auto-expand fires as a `tokio::spawn` — the caller returns to the
 /// HTTP response before the metadata-bound relation walk completes.
@@ -65,21 +67,44 @@ pub async fn commit_grab_and_expand(
     release_title: &str,
     is_batch: bool,
 ) -> Option<i64> {
-    // Bare-magnet grab from the global search page with no series
-    // context — we can't attribute the download to a library row, so
-    // skip the write. The torrent still downloads (the caller already
-    // issued the resume); it just won't show up in any series's
-    // grabbed list. Post-processing will ignore it for the same
-    // reason — no `grabbed_torrents` row to key off.
-    let Some(series_id) = row.series_id else {
-        logger::debug(
-            &state.db,
-            LogCategory::Grab,
-            "skipping grab-row write — no series_id on pending grab",
-            &row.info_hash,
-        )
-        .await;
-        return None;
+    // A grab from the Search page carries no series: the library series
+    // its title names is found, or added when the Search page's auto-add
+    // is on, the way the same grab without the picker is linked
+    // (`handlers::search::grab_release`). It used to be skipped here, so
+    // a batch picked on the Search page downloaded with no grab row and
+    // was never imported. `grab_confirm` resolves it first, to report
+    // the outcome; the walkaway auto-commit arrives here with none.
+    let series_id = match row.series_id {
+        Some(id) => id,
+        // The callers pass the info hash for a release with no title,
+        // which names no series to look up.
+        None if release_title == row.info_hash => {
+            logger::debug(
+                &state.db,
+                LogCategory::Grab,
+                "skipping grab-row write — no series_id on pending grab and no title",
+                &row.info_hash,
+            )
+            .await;
+            return None;
+        }
+        None => match link_series(state, release_title, is_batch).await.0 {
+            Some(id) => id,
+            None => {
+                // No library series and none added: the torrent still
+                // downloads (the caller already issued the resume), and
+                // post-processing has no `grabbed_torrents` row to key
+                // off.
+                logger::info(
+                    &state.db,
+                    LogCategory::Grab,
+                    "Grab not linked to a series: no grab row written",
+                    &format!("{} ({})", release_title, row.info_hash),
+                )
+                .await;
+                return None;
+            }
+        },
     };
 
     if release_title.trim().is_empty() {
@@ -99,6 +124,9 @@ pub async fn commit_grab_and_expand(
     let series = GrabSeries::load(&state.db, series_id).await;
     let ep_nums = episode_numbers_for_commit(release_title, &filenames, &series);
 
+    // Set when the release was downloading for this series already and
+    // the pick joined that grab.
+    let mut joined = false;
     let grab_id = match grabbed_torrents::record_grab(
         &state.db,
         &row.info_hash,
@@ -149,18 +177,34 @@ pub async fn commit_grab_and_expand(
             id
         }
         Ok(None) => {
-            // Dedup hit against an in-flight `pending` row — another
-            // flow is mid-commit on this hash. Don't stomp it; the
-            // other flow will drive auto-expand. This matches the
-            // auto_search path's `grab_id.flatten()` behavior.
-            logger::debug(
+            // The release is a `pending` grab already. For this series
+            // the picked episodes join it, by hand, as a pick from an
+            // interactive list does (`join_pending_grab`): they are
+            // tagged below with a grab behind them, and a release
+            // Ryokan had taken by itself is the person's from here on.
+            // The grab's own flow drives auto-expand. For another
+            // series nothing is recorded (the callers refuse that
+            // before the client is asked).
+            let Some(id) = grabbed_torrents::join_pending_grab(
                 &state.db,
-                LogCategory::Grab,
-                "grab dedup hit — skipping auto-expand",
                 &row.info_hash,
+                series_id,
+                &ep_nums,
+                true,
             )
-            .await;
-            return None;
+            .await
+            else {
+                logger::debug(
+                    &state.db,
+                    LogCategory::Grab,
+                    "grab dedup hit — skipping auto-expand",
+                    &row.info_hash,
+                )
+                .await;
+                return None;
+            };
+            joined = true;
+            id
         }
         Err(e) => {
             logger::error(
@@ -196,6 +240,14 @@ pub async fn commit_grab_and_expand(
         if tags.get(ep).is_some_and(|t| t.state == "completed") {
             continue;
         }
+        // Joined: the grab's own rows are there already.
+        if joined
+            && tags
+                .get(ep)
+                .is_some_and(|t| t.state == "grabbed" && t.release_title == release_title)
+        {
+            continue;
+        }
         if let Err(e) = crate::models::episode_tags::record_grab(
             &state.db,
             series_id,
@@ -228,6 +280,11 @@ pub async fn commit_grab_and_expand(
     // both default to None. Episode number is the lowest in the
     // parsed range — single-episode grabs use it directly, batches
     // pick the first.
+    if joined {
+        // Announced, and expanded to its sibling series, by the grab
+        // that was joined.
+        return Some(grab_id);
+    }
     notifications::emit_grabbed(
         state,
         series_id,
@@ -247,7 +304,7 @@ pub async fn commit_grab_and_expand(
     // A failed fetch or panic inside the spawn drops the auto-expand
     // silently; the import-time call in `services::post_processing`
     // is the safety net that guarantees siblings land eventually.
-    if !filenames.is_empty() {
+    if filenames.iter().any(|name| !name.is_empty()) {
         let db_task = state.db.clone();
         let title_task = release_title.to_string();
         let ep_nums_task = ep_nums.clone();
@@ -267,6 +324,71 @@ pub async fn commit_grab_and_expand(
     }
 
     Some(grab_id)
+}
+
+/// The picker's selection as the file list [`commit_grab_and_expand`]
+/// takes: every file of the preview in its place, the ones left
+/// unticked as empty names, which every name-reading pass skips.
+///
+/// The list used to be the ticked names alone. Auto-expand records each
+/// routed file by its position in the list it is given, and the import
+/// reads those positions as the client's file indices, so one unticked
+/// file ahead of a sibling's (a README left out of a two-series pack)
+/// shifted every route by one: the sibling's last file had no route,
+/// fell back to the pack's own series, and replaced that series'
+/// episode of the same number.
+pub(crate) fn selected_file_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    wanted: &[usize],
+) -> Vec<String> {
+    let wanted: std::collections::HashSet<usize> = wanted.iter().copied().collect();
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            if wanted.contains(&index) {
+                name.to_string()
+            } else {
+                String::new()
+            }
+        })
+        .collect()
+}
+
+/// The library series a release grabbed with no series belongs to
+/// (`library_link::resolve_or_add_series_for_grab`: the library match,
+/// else the AniList match, added when the Search page's auto-add is
+/// on), with the outcome for the caller's report. `None` when it names
+/// no series Ryokan may link it to, or has no title to go by.
+pub async fn link_series(
+    state: &AppState,
+    release_title: &str,
+    is_batch: bool,
+) -> (
+    Option<i64>,
+    Option<crate::services::library_link::LibraryLinkOutcome>,
+) {
+    use crate::services::library_link::LibraryLinkOutcome;
+    if release_title.trim().is_empty() {
+        return (None, None);
+    }
+    let outcome = crate::services::library_link::resolve_or_add_series_for_grab(
+        state,
+        release_title,
+        is_batch,
+    )
+    .await;
+    let series_id = match &outcome {
+        LibraryLinkOutcome::LinkedExisting { series, .. }
+        | LibraryLinkOutcome::LinkedByAnilist { series, .. }
+        | LibraryLinkOutcome::AutoAdded { series, .. } => Some(series.id),
+        LibraryLinkOutcome::AmbiguousMatch { .. }
+        | LibraryLinkOutcome::AutoAddDisabled { .. }
+        | LibraryLinkOutcome::DetailFetchFailed { .. }
+        | LibraryLinkOutcome::SearchFailed { .. }
+        | LibraryLinkOutcome::NoMatch { .. } => None,
+    };
+    (series_id, Some(outcome))
 }
 
 /// The episodes a confirmed grab is for: the selected files' own
@@ -713,6 +835,33 @@ mod tests {
     }
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
 
+    /// The list the commit hands auto-expand has every file of the
+    /// preview in its place: a route written from it holds the client's
+    /// own file indices. With the unticked files dropped, every index
+    /// after one was off by the number dropped before it.
+    #[test]
+    fn a_selection_keeps_every_file_in_its_place() {
+        let files = [
+            "README.txt",
+            "[G] Show - 01.mkv",
+            "[G] Show - 02.mkv",
+            "[G] Show II - 01.mkv",
+        ];
+        let names = selected_file_names(files, &[1, 3]);
+        assert_eq!(
+            names,
+            vec!["", "[G] Show - 01.mkv", "", "[G] Show II - 01.mkv"]
+        );
+        assert_eq!(names.len(), files.len());
+        // An index past the list is nobody's file.
+        assert_eq!(selected_file_names(["a.mkv"], &[0, 7]), vec!["a.mkv"]);
+        // The episodes a commit records are still the ticked files'.
+        assert_eq!(
+            episode_numbers_for_commit("[G] Show (Batch)", &names, &GrabSeries::default()),
+            vec![1]
+        );
+    }
+
     fn pending_grab_for(series_id: Option<i64>, info_hash: &str) -> PendingGrab {
         PendingGrab {
             preview_id: "pv-1".to_string(),
@@ -732,14 +881,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commit_returns_none_when_pending_grab_has_no_series_id() {
+    async fn commit_returns_none_when_pending_grab_has_no_series_id_and_no_title() {
         // Bare-magnet grab from the global search page (no series
-        // attribution). The handler still issues the resume — this
-        // helper just bails on the library-attribution write.
+        // attribution) with nothing to look a series up by: the callers
+        // pass the info hash for a release with no title. The handler
+        // still issues the resume — this helper just bails on the
+        // library-attribution write.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db.clone(), None);
         let row = pending_grab_for(None, "deadbeef");
-        let result = commit_grab_and_expand(&state, &row, vec![], "[Group] Show 01", false).await;
+        let result = commit_grab_and_expand(&state, &row, vec![], "deadbeef", false).await;
         assert!(result.is_none());
         // Nothing was written.
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents")
@@ -747,6 +898,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn commit_links_a_grab_with_no_series_to_the_series_its_title_names() {
+        // The Search page's picker (and the walkaway commit of one)
+        // carries no series. It wrote no row, so the download was never
+        // imported.
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 4242, "Linked Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        let row = pending_grab_for(None, "deadbeef");
+        let filenames = vec![
+            "[Group] Linked Show - 01 [1080p].mkv".to_string(),
+            "[Group] Linked Show - 02 [1080p].mkv".to_string(),
+        ];
+        let grab_id = commit_grab_and_expand(
+            &state,
+            &row,
+            filenames,
+            "[Group] Linked Show - 01-02 [1080p]",
+            true,
+        )
+        .await
+        .expect("a grab row");
+        let recorded: (i64, String) =
+            sqlx::query_as("SELECT series_id, episode_numbers FROM grabbed_torrents WHERE id = ?")
+                .bind(grab_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(recorded, (series_id, "[1,2]".to_string()));
     }
 
     #[tokio::test]
@@ -913,32 +1095,62 @@ mod tests {
         assert_eq!(eps, "[]");
     }
 
+    /// A release that is a `pending` grab already gets no second row.
+    /// For its own series the commit joins that grab, by hand: the
+    /// picked episodes go onto its list and are tagged, and a grab Ryokan
+    /// began by itself is the person's from then on. For another series
+    /// nothing is recorded.
     #[tokio::test]
-    async fn commit_dedups_against_inflight_pending_row_by_hash() {
-        // record_grab returns Ok(None) when an in-flight `pending`
-        // row already exists for the same hash (PR 110's dedup
-        // guard). Pin that path: a second commit with the same
-        // hash returns None and doesn't double-insert.
+    async fn commit_joins_the_pending_grab_of_its_own_series_and_no_other() {
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 300, "Show").await;
+        let other = seed_series(&db, 301, "Other Show").await;
         let state = build_test_app_state(db.clone(), None);
         let row = pending_grab_for(Some(series_id), "dup-hash-1");
 
-        let first = commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01.mkv", false).await;
-        assert!(first.is_some());
+        let first = commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01.mkv", false)
+            .await
+            .expect("first commit");
+        // As an automatic path leaves the grab it began.
+        sqlx::query("UPDATE grabbed_torrents SET automatic = 1 WHERE id = ?")
+            .bind(first)
+            .execute(&db)
+            .await
+            .unwrap();
 
-        let second = commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01.mkv", false).await;
-        assert!(
-            second.is_none(),
-            "dedup must return None on the second call"
-        );
+        let second =
+            commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01-02.mkv", false).await;
+        assert_eq!(second, Some(first), "the same grab, joined");
+        let (count, episodes): (i64, String) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(episode_numbers) FROM grabbed_torrents \
+             WHERE hash = 'dup-hash-1'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!((count, episodes.as_str()), (1, "[1,2]"));
+        assert!(!grabbed_torrents::is_automatic(&db, first).await);
+        let tagged: Vec<i32> = sqlx::query_scalar(
+            "SELECT episode_number FROM episode_quality_tags \
+             WHERE series_id = ? AND state = 'grabbed' ORDER BY episode_number",
+        )
+        .bind(series_id)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(tagged, vec![1, 2]);
 
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents WHERE hash = 'dup-hash-1'")
+        let elsewhere = pending_grab_for(Some(other), "dup-hash-1");
+        let third =
+            commit_grab_and_expand(&state, &elsewhere, vec![], "[G] Show - 01.mkv", false).await;
+        assert!(third.is_none(), "another series' download is not joined");
+        let tagged_elsewhere: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ?")
+                .bind(other)
                 .fetch_one(&db)
                 .await
                 .unwrap();
-        assert_eq!(count, 1, "exactly one row should exist after the dedup");
+        assert_eq!(tagged_elsewhere, 0);
     }
 
     #[tokio::test]

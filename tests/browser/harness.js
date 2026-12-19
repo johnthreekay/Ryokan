@@ -49,11 +49,20 @@ function startHost() {
   // A key of its own: without one the host reads, or creates, the
   // checkout's `data/.ryokan-key` the first time a seed encrypts
   // something (the linked account's token).
+  // Nor does the app ask a provider or Nyaa: a page or an action that
+  // would is refused at once (port 9 is the discard port, with nothing
+  // on it), where it used to send a test's made-up ids to the real ones.
   fs.mkdirSync(dataDir, { recursive: true });
+  const nowhere = 'http://127.0.0.1:9';
   const env = {
     ...process.env,
     RYOKAN_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
     RYOKAN_DATA_DIR: dataDir,
+    RYOKAN_ANILIST_API_BASE: nowhere,
+    JIKAN_API_BASE: nowhere,
+    RYOKAN_KITSU_API_BASE: nowhere,
+    RYOKAN_NYAA_API_BASE: nowhere,
+    RYOKAN_ANIBRIDGE_MAPPINGS_URL: `${nowhere}/mappings.json`,
   };
   const child = spawn(hostBinary, [], { cwd: repoRoot, env, stdio: ['pipe', 'pipe', 'inherit'] });
   return new Promise((resolve, reject) => {

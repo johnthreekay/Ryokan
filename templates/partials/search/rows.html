@@ -30,7 +30,7 @@
        timezone conversion and no "5d ago" (`data-ts`): that mixes
        relative and absolute dates by age and reads as inconsistent
        down a column. #}
-    <td class="col-date">{% if !r.upload_date.is_empty() %}<span title="{{ r.upload_date }} UTC">{{ r.upload_date_short() }}</span>{% else %}—{% endif %}</td>
+    <td class="col-date">{% if !r.upload_date.is_empty() %}<span title="{{ r.upload_date }} UTC">{{ r.upload_date_short() }}</span>{% endif %}</td>
     <td class="col-seed"><span class="seed-count">{{ r.seeders }}</span></td>
     <td class="col-leech"><span class="leech-count">{{ r.leechers }}</span></td>
     <td class="col-dl"><span class="dl-count">{{ r.downloads }}</span></td>

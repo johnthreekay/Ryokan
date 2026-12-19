@@ -18,6 +18,7 @@ pub mod media;
 pub mod numbering;
 pub mod nyaa;
 pub mod oauth_state;
+pub mod own_season;
 pub mod paths;
 pub mod sanitize;
 pub mod scoring;
@@ -59,6 +60,7 @@ pub mod html;
 pub mod naming;
 pub mod nfo;
 pub mod notifications;
+pub mod plexmatch;
 pub mod post_processing;
 pub mod recycle;
 

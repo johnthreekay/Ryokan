@@ -590,6 +590,11 @@ pub async fn rebuild_cache(db: &sqlx::SqlitePool) -> crate::IndexerCache {
 /// delete so handler code holding `state.indexers.clone()`
 /// continues to see the new list on the next read.
 pub async fn refresh_cache_in_place(cache: &crate::IndexerCache, db: &sqlx::SqlitePool) {
+    // One rebuild at a time, from the table read to the swap, so the
+    // rebuild of an earlier save never swaps in after a later one's
+    // (`download_client::rebuild_clients_cache` has the reason).
+    static REBUILD_ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _in_order = REBUILD_ORDER.lock().await;
     let rebuilt = rebuild_cache(db).await;
     let new_inner = rebuilt.read().await.clone();
     let mut guard = cache.write().await;

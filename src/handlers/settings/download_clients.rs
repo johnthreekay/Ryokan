@@ -345,29 +345,67 @@ async fn render_section(state: &AppState) -> Response {
 /// of Settings → Connections doesn't flash through the "Probing…"
 /// placeholder. Probes every client in the active pool in parallel
 /// (one tokio task per client) and writes results into the cache.
-/// Failures are silently captured as "Unreachable" entries; the
-/// cache reflects current reality and the user sees a stable pill on
-/// first visit either way.
+/// Failures are captured as "Unreachable" entries; the cache reflects
+/// current reality and the user sees a stable pill on first visit
+/// either way.
 ///
 /// Called once from `main.rs` after `rebuild_clients_cache` populates
 /// the pool. Runs in the background so a slow probe (e.g. SAB on a
 /// tarpitting tracker) can't delay the listener bind.
-pub async fn prewarm_dc_status_cache(
-    pool_cache: &crate::DownloadClientsCache,
-    status_cache: &crate::DcStatusCache,
-) {
-    let pool = pool_cache.read().await.clone();
-    let probes: Vec<_> = pool
-        .clients
+///
+/// **A client that does not answer is asked once more when the startup
+/// grace is over** (`notifications::DC_UNREACHABLE_STARTUP_GRACE_SECS`),
+/// and reported then if it is still down. The first probe runs within a
+/// second of the start, when a client started alongside Ryokan is not
+/// listening yet: its failure is not reported, and the second answer
+/// replaces it in the cache, so the pill does not say "Unreachable" for
+/// ten minutes about a client that came up seconds later.
+pub async fn prewarm_dc_status_cache(state: &AppState) {
+    let pool = state.download_clients.read().await.clone();
+    let all: Vec<i64> = pool.clients.keys().copied().collect();
+    drop(pool);
+    let down = probe_into_status_cache(state, &all).await;
+    if down.is_empty() {
+        return;
+    }
+    // Past the grace already (never at a real start): the failures
+    // above were reported as they came.
+    let Some(wait) = crate::services::notifications::dc_unreachable_grace_left(state) else {
+        return;
+    };
+    tokio::time::sleep(wait).await;
+    probe_into_status_cache(state, &down).await;
+}
+
+/// Probe these clients, as the pool holds them now, store each answer
+/// in the status cache and report each failure ("Download client
+/// unreachable": once an hour for each client, and not inside the
+/// startup grace). Returns the ids that did not answer.
+///
+/// The status pill answers from this cache for its whole TTL, so
+/// without the report a client that was down when Ryokan started was
+/// never reported at all.
+async fn probe_into_status_cache(state: &AppState, ids: &[i64]) -> Vec<i64> {
+    let pool = state.download_clients.read().await.clone();
+    let probes: Vec<_> = ids
         .iter()
-        .map(|(id, client)| {
-            let id = *id;
-            let client = client.clone();
-            async move { (id, client.test().await) }
-        })
+        .filter_map(|id| pool.clients.get(id).map(|client| (*id, client.clone())))
+        .map(|(id, client)| async move { (id, client.test().await) })
         .collect();
+    drop(pool);
     let results = futures_util::future::join_all(probes).await;
-    let mut guard = status_cache.lock().unwrap();
+    let mut down = Vec::new();
+    for (id, res) in &results {
+        let Err(reason) = res else { continue };
+        down.push(*id);
+        if let Ok(Some(row)) = get_by_id(&state.db, *id).await {
+            crate::services::notifications::emit_download_client_unreachable(
+                state, *id, &row.kind, reason,
+            )
+            .await;
+        }
+    }
+    let mut guard = state.dc_status_cache.lock().unwrap();
     let now = std::time::Instant::now();
     for (id, res) in results {
         let entry = match res {
@@ -382,6 +420,7 @@ pub async fn prewarm_dc_status_cache(
         };
         guard.insert(id, (now, entry));
     }
+    down
 }
 
 /// Walk the DC status cache and return only the entries still within
@@ -512,6 +551,14 @@ pub async fn settings_download_clients_upsert(
         },
         None => None,
     };
+    // An edit of a row that is gone (deleted in another tab) is refused
+    // in words. It used to answer as a save with nothing written.
+    if form.id.is_some() && stored.is_none() {
+        return crate::handlers::responses::htmx_aware_redirect(
+            is_htmx,
+            "/settings?tab=downloads&err=This+client+was+deleted.+Nothing+was+saved.",
+        );
+    }
     let password = match crate::handlers::secret_field::resolve(
         &form.password,
         stored
@@ -1187,6 +1234,289 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string())
             .unwrap_or_default()
+    }
+
+    /// A webhook receiver that takes "Download client unreachable",
+    /// installed as the state's one notification provider.
+    async fn unreachable_receiver(state: &AppState, db: &sqlx::SqlitePool) -> wiremock::MockServer {
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let receiver = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("X-Ryokan-Event", "DownloadClientUnreachable"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&receiver)
+            .await;
+        let provider_id: i64 = sqlx::query_scalar(
+            "INSERT INTO notification_providers (name, kind, enabled, config_json)
+             VALUES ('hook', 'webhook', 1, '{}') RETURNING id",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO notification_settings (provider_id, event_kind, enabled)
+             VALUES (?, 'DownloadClientUnreachable', 1)",
+        )
+        .bind(provider_id)
+        .execute(db)
+        .await
+        .unwrap();
+        let hook = crate::services::notifications::webhook::WebhookProvider::new(
+            provider_id,
+            "hook".into(),
+            crate::services::notifications::webhook::WebhookConfig {
+                url: format!("{}/hook", receiver.uri()),
+                secret: None,
+                headers: Vec::new(),
+            },
+        );
+        *state.notification_providers.write().await =
+            std::sync::Arc::new(vec![std::sync::Arc::new(hook)
+                as std::sync::Arc<dyn crate::services::notifications::NotificationProvider>]);
+        receiver
+    }
+
+    /// How many notifications the receiver has, waiting up to two
+    /// seconds for `want` of them: the send runs in a task of its own.
+    async fn received(receiver: &wiremock::MockServer, want: usize) -> usize {
+        let mut count = 0;
+        for _ in 0..40 {
+            count = receiver.received_requests().await.unwrap_or_default().len();
+            if count >= want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        count
+    }
+
+    /// One client, saved as the form saves it (the row, and the pool
+    /// rebuilt), with nothing cached about it. Returns its id.
+    async fn save_client(
+        state: &AppState,
+        db: &sqlx::SqlitePool,
+        form: DownloadClientUpsertForm,
+    ) -> i64 {
+        settings_download_clients_upsert(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Form(form),
+        )
+        .await;
+        let id = list_all(db).await.unwrap()[0].id;
+        state.dc_status_cache.lock().unwrap().clear();
+        crate::services::notifications::reset_dc_unreachable_dedup_for_tests(id);
+        id
+    }
+
+    /// A state whose startup grace for "Download client unreachable"
+    /// has this long left. `build_test_app_state` pins the start to
+    /// 2024, long past any grace.
+    fn state_with_grace_left(db: sqlx::SqlitePool, left_ms: i64) -> AppState {
+        use crate::services::notifications::DC_UNREACHABLE_STARTUP_GRACE_SECS;
+        let mut state = build_test_app_state(db, None);
+        state.start_time = crate::services::datetime::now()
+            - time::SignedDuration::seconds(DC_UNREACHABLE_STARTUP_GRACE_SECS)
+            + time::SignedDuration::milliseconds(left_ms);
+        state
+    }
+
+    /// "Download client unreachable" was sent only by the status pill's
+    /// own probe. The probe at startup stored its failure without a
+    /// word, and the pill then answered from that for ten minutes, so a
+    /// client that was down when Ryokan started was never reported.
+    #[tokio::test]
+    async fn the_startup_probe_reports_a_client_that_does_not_answer() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let receiver = unreachable_receiver(&state, &db).await;
+        // Nothing listens on port 1.
+        let mut form = upsert_form(None, "Down qBit");
+        form.url = "http://127.0.0.1:1".to_string();
+        let client_id = save_client(&state, &db, form).await;
+
+        prewarm_dc_status_cache(&state).await;
+
+        let cached = state
+            .dc_status_cache
+            .lock()
+            .unwrap()
+            .get(&client_id)
+            .cloned();
+        assert!(
+            cached.is_some_and(|(_, entry)| entry.version.is_none() && !entry.error.is_empty()),
+            "the failure is what the pill shows"
+        );
+        assert_eq!(
+            received(&receiver, 1).await,
+            1,
+            "one notification for the client that is down"
+        );
+    }
+
+    /// Ryokan and its download client usually start together, and the
+    /// probe runs within a second of the start: every start of a
+    /// compose stack sent "Download client unreachable" for a client
+    /// that was listening a few seconds later. Inside the startup grace
+    /// a failed probe is not reported; a client still down when the
+    /// grace ends is, by the probe's second try.
+    #[tokio::test]
+    async fn a_client_down_at_the_start_is_reported_only_after_the_grace() {
+        let db = in_memory_pool().await;
+        let state = state_with_grace_left(db.clone(), 1500);
+        let receiver = unreachable_receiver(&state, &db).await;
+        let mut form = upsert_form(None, "Down qBit");
+        form.url = "http://127.0.0.1:1".to_string();
+        let client_id = save_client(&state, &db, form).await;
+
+        let probe = tokio::spawn({
+            let state = state.clone();
+            async move { prewarm_dc_status_cache(&state).await }
+        });
+        // The first try has failed and is what the pill shows, and
+        // nothing has been sent.
+        let mut shown = false;
+        for _ in 0..20 {
+            shown = state
+                .dc_status_cache
+                .lock()
+                .unwrap()
+                .contains_key(&client_id);
+            if shown {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(shown, "the first probe's answer is in the cache");
+        assert_eq!(
+            receiver.received_requests().await.unwrap_or_default().len(),
+            0,
+            "a failed probe inside the startup grace is not reported"
+        );
+        // The status pill's own probe is held to the same grace.
+        crate::services::notifications::emit_download_client_unreachable(
+            &state,
+            client_id,
+            "qbittorrent",
+            "connection refused",
+        )
+        .await;
+
+        probe.await.unwrap();
+        assert_eq!(
+            received(&receiver, 1).await,
+            1,
+            "still down when the grace is over: reported, once"
+        );
+    }
+
+    /// The other half: the client that was only slow to start. Its
+    /// second answer replaces the first in the cache, and nothing is
+    /// sent.
+    #[tokio::test]
+    async fn a_client_that_comes_up_during_the_grace_is_not_reported() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let db = in_memory_pool().await;
+        let state = state_with_grace_left(db.clone(), 1000);
+        let receiver = unreachable_receiver(&state, &db).await;
+
+        // A SABnzbd that refuses its first request and answers after.
+        let sab = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .and(query_param("mode", "version"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&sab)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .and(query_param("mode", "version"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"version": "4.5.5"})),
+            )
+            .mount(&sab)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .and(query_param("mode", "queue"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"queue": {"slots": []}})),
+            )
+            .mount(&sab)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .and(query_param("mode", "get_cats"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"categories": ["*", "anime"]})),
+            )
+            .mount(&sab)
+            .await;
+        let mut form = upsert_form(None, "Slow SAB");
+        form.kind = "sabnzbd".to_string();
+        form.url = sab.uri();
+        let client_id = save_client(&state, &db, form).await;
+
+        prewarm_dc_status_cache(&state).await;
+
+        let cached = state
+            .dc_status_cache
+            .lock()
+            .unwrap()
+            .get(&client_id)
+            .cloned();
+        assert!(
+            cached.is_some_and(|(_, entry)| entry.version.as_deref() == Some("4.5.5")),
+            "the pill shows the client as it is now, not as it was in the first second"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            receiver.received_requests().await.unwrap_or_default().len(),
+            0,
+            "a client that was only slow to start is not reported"
+        );
+    }
+
+    /// o17: Save in the edit dialog of a client that was deleted in
+    /// another tab answered as a save, and cleared the default flag of
+    /// the protocol's real default on the way.
+    #[tokio::test]
+    async fn a_save_for_a_client_that_was_deleted_says_so_and_changes_nothing() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let mut real = upsert_form(None, "Real");
+        real.is_default = Some("on".to_string());
+        settings_download_clients_upsert(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Form(real),
+        )
+        .await;
+        let kept = get_default(&db).await.unwrap().expect("a default").id;
+
+        let mut ghost = upsert_form(Some(kept + 100), "Ghost");
+        ghost.is_default = Some("on".to_string());
+        let resp = settings_download_clients_upsert(
+            State(state),
+            axum_htmx::HxRequest(false),
+            Form(ghost),
+        )
+        .await;
+        let location = extract_location(resp);
+        assert!(location.contains("err="), "{location}");
+        assert!(location.contains("deleted"), "{location}");
+        assert_eq!(list_all(&db).await.unwrap().len(), 1);
+        assert_eq!(
+            get_default(&db).await.unwrap().map(|row| row.id),
+            Some(kept),
+            "the default keeps its flag"
+        );
     }
 
     #[tokio::test]

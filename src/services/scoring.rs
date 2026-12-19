@@ -242,6 +242,7 @@ pub fn score_result_with_breakdown(
     // multi-audio releases.
     let is_dual = lower.contains("dual audio")
         || lower.contains("dual.audio")
+        || lower.contains("dual-audio")
         || lower.contains("multi audio")
         || lower.contains("multi.audio")
         || lower.contains("multi-audio")
@@ -282,6 +283,29 @@ pub fn score_result_with_breakdown(
         add("Compact batch", 10, Some("under 25 GiB".to_string()));
     }
 
+    (total, parts)
+}
+
+/// [`score_result_with_breakdown`] for a torznab / newznab result, with
+/// the subs preference read from `opts`. `has_peers` is false for a
+/// Usenet result: an NZB has no seeders, and the seeder line is left
+/// out for it instead of costing it the "none" penalty.
+pub fn score_indexer_result(
+    r: &SearchResult,
+    opts: &SearchOptions,
+    has_peers: bool,
+) -> (i32, Vec<ScoreComponent>) {
+    let (mut total, mut parts) = score_result_with_breakdown(r, opts, opts.prefer_subs);
+    if !has_peers {
+        parts.retain(|part| {
+            if part.label == "Seeders" {
+                total -= part.delta;
+                false
+            } else {
+                true
+            }
+        });
+    }
     (total, parts)
 }
 
@@ -430,6 +454,40 @@ mod tests {
 
     fn opts() -> SearchOptions {
         SearchOptions::default()
+    }
+
+    #[test]
+    fn a_usenet_result_is_not_scored_on_seeders() {
+        let nzb = result(0, "[Group] Show - 05 (1080p).mkv");
+        let (plain, _) = score_result_with_breakdown(&nzb, &opts(), true);
+        let (score, parts) = score_indexer_result(&nzb, &opts(), false);
+        assert!(parts.iter().all(|p| p.label != "Seeders"), "{parts:?}");
+        assert_eq!(score, plain + 10, "the 'no seeders' penalty is not taken");
+        assert_eq!(parts.iter().map(|p| p.delta).sum::<i32>(), score);
+        // A torrent with no seeders still takes it.
+        assert_eq!(score_indexer_result(&nzb, &opts(), true).0, plain);
+    }
+
+    #[test]
+    fn every_spelling_of_dual_audio_gets_the_audio_line() {
+        // `Dual-Audio` was the one spelling the marker list left out,
+        // though it took all three separators for multi audio.
+        for title in [
+            "[Arid] Show [Dual Audio][BDRip 1280x720 x264 FLAC]",
+            "[Arid] Show [Dual.Audio][BDRip 1280x720 x264 FLAC]",
+            "[Arid] Show [Dual-Audio][BDRip 1280x720 x264 FLAC]",
+        ] {
+            let r = result(20, title);
+            for (prefer_subs, delta) in [(true, -15), (false, 15)] {
+                let (_, parts) = score_result_with_breakdown(&r, &opts(), prefer_subs);
+                assert!(
+                    parts
+                        .iter()
+                        .any(|p| p.label.starts_with("Dub / dual audio") && p.delta == delta),
+                    "{title} prefer_subs={prefer_subs}: {parts:?}"
+                );
+            }
+        }
     }
 
     #[test]

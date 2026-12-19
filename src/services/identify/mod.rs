@@ -165,9 +165,20 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
     // Among equal rivals, the closer one: fewer unsaid words, then an
     // entry on the target's main chain.
     let closeness = |r: &Evidence| (r.unsaid_marked.unwrap_or(usize::MAX), !r.entry.on_chain);
+    // A tag of season 2 or later is the title saying which season it
+    // is. `S01` is also what a group writes on every entry.
+    let later_season = view.claims.season.is_some_and(|s| s > 1);
+    // Only numbers fail the target, and not a later season's tag.
+    let misnumbered =
+        t.fits.misnumbered_only() && !(later_season && t.fits.season == Some(structure::Fit::No));
     let veto = rivals
         .iter()
-        .filter_map(|r| veto(&t, r).map(|(tier, reason)| (tier, r, reason)))
+        .filter_map(|r| {
+            // The title's name is exactly the target's and runs on from
+            // the rival's: the name has said which of the two it is.
+            let past = view.names_past(target, r.entry);
+            veto(&t, r, past && misnumbered, past).map(|(tier, reason)| (tier, r, reason))
+        })
         .min_by_key(|(tier, r, _)| (*tier, closeness(r)));
     if let Some((tier, r, reason)) = veto {
         return Verdict::Rival(Rival {
@@ -203,6 +214,33 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
         });
     }
 
+    // The same, for a rival that says no more of the title's words than
+    // the target because the difference is one `NameForm` drops, a lone
+    // letter: the title's name is exactly the rival's and runs on from
+    // the target's (`Toaru Kagaku no Railgun T - S01E05` for Railgun,
+    // from a group that tags every entry `S01`). The tag fits the target
+    // and fails the rival, or the rival's data can't say; either way the
+    // name has said which entry it is. A tag of a later season is a
+    // real one and stands: `Nisekoi - False Love - S02` is the second
+    // season's, though the name is the first's.
+    if let Some(r) = rivals
+        .iter()
+        .chain(unfit.iter().filter(|r| r.fits.misnumbered_only()))
+        .filter(|r| {
+            r.said.is_superset(&t.said)
+                && !(later_season && r.fits.season == Some(structure::Fit::No))
+                && view.names_past(r.entry, target)
+        })
+        .min_by_key(|r| closeness(r))
+    {
+        return Verdict::Rival(Rival {
+            entry: r.entry.id,
+            title: r.entry.title.clone(),
+            tier: Tier::NamesFully,
+            reason: format!("the title is {}'s name exactly", r.entry.title),
+        });
+    }
+
     // Franchise words, but no entry's name said in full and words no
     // entry has: another show sharing a word (`Mushoku no Eiyuu` beside
     // `Mushoku Tensei`).
@@ -217,22 +255,7 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
         return Verdict::Neither;
     }
 
-    let ties: Vec<&Evidence> = rivals
-        .iter()
-        .filter(|r| {
-            let names_as_well = r.said.is_superset(&t.said)
-                && match (r.unsaid_marked, t.unsaid_marked) {
-                    (Some(ru), Some(tu)) => ru <= tu,
-                    (Some(_), None) => true,
-                    _ => false,
-                };
-            // A rival fits as well only if it shows every claim the target
-            // shows: one whose data can't say (an unannounced entry) is no
-            // tie for a target that fits.
-            let fits_as_well = !(t.fits.confirmed() && !r.fits.confirmed());
-            names_as_well && fits_as_well || t.fits.incompatible() && r.said.is_superset(&t.said)
-        })
-        .collect();
+    let ties: Vec<&Evidence> = rivals.iter().filter(|r| ties_with(&t, r)).collect();
     if ties.is_empty() {
         return Verdict::Target;
     }
@@ -276,6 +299,77 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
     }
 }
 
+/// Whether a rival that fits every claim names the title at least as
+/// well as the target and fits as well.
+fn ties_with(t: &Evidence, r: &Evidence) -> bool {
+    let names_as_well = r.said.is_superset(&t.said)
+        && match (r.unsaid_marked, t.unsaid_marked) {
+            (Some(ru), Some(tu)) => ru <= tu,
+            (Some(_), None) => true,
+            _ => false,
+        };
+    // A rival fits as well only if it shows every claim the target
+    // shows: one whose data can't say (an unannounced entry) is no
+    // tie for a target that fits.
+    let fits_as_well = !(t.fits.confirmed() && !r.fits.confirmed());
+    names_as_well && fits_as_well || t.fits.incompatible() && r.said.is_superset(&t.said)
+}
+
+/// An entry the title fits as well as the target ([`tied_entry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tie {
+    pub entry: i64,
+    pub title: String,
+}
+
+/// The closest entry that fits every claim of the title and that the
+/// title names at least as well as the target. Notes and a stated
+/// marker break no tie here, and an exact name only when it tells the
+/// two apart by more than a word that says no entry: `Little Witch
+/// Academia [BD]` is the 2017 series' as much as the 2013 film's, though
+/// AniList titles the series "Little Witch Academia (TV)" and
+/// [`identify`] answers `Target` for the film; `Bocchi the Rock! Re` is
+/// not `Bocchi the Rock! Re:Re:`.
+///
+/// For a caller whose match rests on less than the title naming the
+/// target: RSS reads a title that names no episode as a one-episode
+/// entry's, and the franchise's name with a number as a sequel's. There
+/// a title another entry can claim as well is not the target's, whether
+/// or not that entry is in the library. `None` when the title says none
+/// of the target's words: missing data never makes a tie.
+pub fn tied_entry(franchise: &Franchise, parsed: &ParsedTitle) -> Option<Tie> {
+    let view = TitleView::of(parsed);
+    let target = franchise.target();
+    let t = Evidence::own(target, &view);
+    if t.said.is_empty() {
+        return None;
+    }
+    // The title's name is exactly the target's, and no title of `other`
+    // is that name give or take a word that says no entry.
+    let told_apart = |other: &EntryCard| {
+        view.exact.iter().any(|(name, _)| {
+            target.exact_names.contains(name)
+                && !other
+                    .exact_names
+                    .iter()
+                    .any(|theirs| names::same_but_for_kind_words(name, theirs))
+        })
+    };
+    franchise
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != franchise.target)
+        .map(|(_, r)| Evidence::against(r, target, &view))
+        .filter(|r| !r.said.is_empty() && !r.fits.incompatible() && ties_with(&t, r))
+        .filter(|r| !told_apart(r.entry))
+        .min_by_key(|r| (r.unsaid_marked.unwrap_or(usize::MAX), !r.entry.on_chain))
+        .map(|r| Tie {
+            entry: r.entry.id,
+            title: r.entry.title.clone(),
+        })
+}
+
 /// The title's side: its main names' tokens, numbers it writes, notes
 /// and claims.
 struct TitleView {
@@ -289,8 +383,9 @@ struct TitleView {
     notes_latin: HashSet<String>,
     notes_text: String,
     claims: Claims,
-    /// The main names as `names::clean_title` reads them.
-    exact: Vec<String>,
+    /// The main names as `names::clean_title` reads them, each with the
+    /// words it was joined from.
+    exact: Vec<(String, Vec<String>)>,
 }
 
 impl TitleView {
@@ -318,15 +413,49 @@ impl TitleView {
             exact: zones
                 .names
                 .iter()
-                .map(|n| names::clean_title(n))
-                .filter(|n| !n.is_empty())
+                .map(|n| names::clean_words(n))
+                .filter(|words| !words.is_empty())
+                .map(|words| (words.concat(), words))
                 .collect(),
         }
     }
 
     /// The title's name is exactly one of the entry's titles.
     fn is_exactly(&self, entry: &EntryCard) -> bool {
-        self.exact.iter().any(|n| entry.exact_names.contains(n))
+        self.exact
+            .iter()
+            .any(|(name, _)| entry.exact_names.contains(name))
+    }
+
+    /// The title's name is exactly one of `entry`'s titles and runs on
+    /// from one of `other`'s by whole words that say which entry it is:
+    /// `Toaru Kagaku no Railgun T` is Railgun T's name and Railgun's
+    /// with a `T` after it, `Grand Blue Season 3` Grand Blue's with a
+    /// season. It names `entry` and not `other`, whatever `NameForm`
+    /// keeps of the difference (it drops a lone letter). Words that name
+    /// no entry don't count: `Show + OVA` is the series and its OVA, not
+    /// the entry titled `Show OVA`.
+    fn names_past(&self, entry: &EntryCard, other: &EntryCard) -> bool {
+        self.exact.iter().any(|(name, words)| {
+            entry.exact_names.contains(name)
+                && other.exact_names.iter().any(|shorter| {
+                    let mut taken = 0;
+                    let rest = words
+                        .iter()
+                        .skip_while(|w| {
+                            let before = taken;
+                            taken += w.len();
+                            before < shorter.len()
+                        })
+                        .collect::<Vec<_>>();
+                    // `shorter` ends on a word of the name, with words
+                    // after it.
+                    name.starts_with(shorter.as_str())
+                        && !rest.is_empty()
+                        && rest.iter().map(|w| w.len()).sum::<usize>() == name.len() - shorter.len()
+                        && rest.iter().any(|w| !names::says_no_entry(w))
+                })
+        })
     }
 
     fn says_latin(&self, token: &str) -> bool {
@@ -443,9 +572,24 @@ fn unsaid_in(form: &NameForm, view: &TitleView) -> Option<usize> {
     Some(form.latin.iter().filter(|t| !view.says_latin(t)).count())
 }
 
-fn veto(t: &Evidence, r: &Evidence) -> Option<(Tier, String)> {
+/// The title's name can be exactly the target's and run on from the
+/// rival's (`TitleView::names_past`). The name then says which of the
+/// two it is, and two tiers stand down:
+/// - `numbers_aside`: only numbers fail the target as well. Numbers
+///   that fit the rival (an `S01` tag on `Railgun T`, on `Grand Blue
+///   Season 3`) do not hand it the title by structure.
+/// - `marker_in_name`: the marker the target's names carry is in the
+///   title's name, whether or not the title states it as a season
+///   (`[Mob Psycho 100 II]` in brackets, where a Roman numeral is no
+///   season), so the marker tier has nothing to go on.
+fn veto(
+    t: &Evidence,
+    r: &Evidence,
+    numbers_aside: bool,
+    marker_in_name: bool,
+) -> Option<(Tier, String)> {
     let r_confirmed = r.fits.confirmed();
-    if t.fits.incompatible() && r_confirmed && r.said.is_superset(&t.said) {
+    if t.fits.incompatible() && r_confirmed && r.said.is_superset(&t.said) && !numbers_aside {
         let failed = t.fits.first_no().unwrap_or("claim");
         return Some((
             Tier::Structure,
@@ -481,6 +625,7 @@ fn veto(t: &Evidence, r: &Evidence) -> Option<(Tier, String)> {
         && r.unsaid == t.unsaid
         && t.marked
         && !r.marked
+        && !marker_in_name
     {
         return Some((
             Tier::Marker,

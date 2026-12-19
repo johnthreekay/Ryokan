@@ -46,7 +46,7 @@ use sqlx::Row;
 use sqlx::SqlitePool;
 
 use crate::models::config::Config;
-use crate::services::media;
+use crate::services::{media, own_season};
 
 /// What an episode on the calendar is: Sonarr's calendar key, in its
 /// words and its order of precedence. A file settles it, then a
@@ -134,11 +134,13 @@ impl EpisodeState {
 
 /// Whether an episode with no row in `episode_monitor_state` is one
 /// the series' mode asks for. The rows cover the episodes Ryokan knows
-/// of (`monitoring::effective_episode_count`), and for a show with no
-/// episode count that is the ones aired so far, so next week's episode
-/// of a long-runner has none. All and Future take episodes as they
-/// come; Missing takes one once it has aired; Existing only what has a
-/// file, which is a state of its own.
+/// of (`monitoring::known_episodes`) and are added as episodes come to
+/// be known, so an episode the schedule has just listed may have none
+/// yet, and under Missing Episodes an episode has none until it has
+/// aired. All and Future take episodes as they come; Missing takes one
+/// once it has aired; Existing only what has a file, which is a state
+/// of its own. The same answers `monitoring::monitored_by_mode` writes
+/// into the row when it is made.
 fn monitored_without_row(monitor_mode: &str, aired: bool) -> bool {
     match monitor_mode {
         "all" | "future" => true,
@@ -246,14 +248,12 @@ pub async fn fetch_upcoming(
         totals.insert(series_id, total.unwrap_or(0));
         folders.push((series_id, r.try_get("folder_name").unwrap_or_default()));
     }
+    let scans = media::scan_series_folders_batch(&config.media_root, folders).await;
     let on_disk: HashMap<i64, HashSet<i32>> =
-        media::scan_series_folders_batch(&config.media_root, folders)
+        own_season::read_batch(db, scans, |id| totals.get(&id).copied().unwrap_or(0))
             .await
             .into_iter()
-            .map(|(id, files)| {
-                let total = totals.get(&id).copied().unwrap_or(0);
-                (id, media::main_list_episodes(&files, total))
-            })
+            .map(|(id, files)| (id, files.shown_episodes()))
             .collect();
 
     let mut out: Vec<UpcomingEpisode> = Vec::with_capacity(rows.len());

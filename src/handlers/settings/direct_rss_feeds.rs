@@ -122,6 +122,16 @@ pub async fn settings_direct_rss_feeds_upsert(
     // hiccup at save time shouldn't let a mismatch through; if
     // we can't read the row, refuse the save with a retry-now
     // toast rather than skipping the gate.
+    // An edit of a feed that is gone (deleted in another tab) is refused
+    // in words. It used to answer "updated" with nothing written.
+    if let Some(id) = form.id
+        && matches!(get_by_id(&state.db, id).await, Ok(None))
+    {
+        return htmx_aware_redirect(
+            is_htmx,
+            "/settings?tab=indexers&err=This+feed+was+deleted.+Nothing+was+saved.",
+        );
+    }
     if let (Some(id), Some(client_id)) = (form.id, download_client_id) {
         let feed_row = match get_by_id(&state.db, id).await {
             Ok(Some(row)) => Some(row),
@@ -276,28 +286,6 @@ pub struct DirectRssFeedTestResponse {
     pub detected_protocol: Option<String>,
 }
 
-/// Detect protocol from a fetched item: magnet URI / .torrent
-/// link → `"torrent"`; .nzb link → `"usenet"`. Empty when neither
-/// signal is present (caller treats as "unknown protocol", pin
-/// save remains permissive).
-fn detect_protocol_from_first_item(item: &crate::services::rss::RssItem) -> Option<&'static str> {
-    if !item.magnet.is_empty() {
-        return Some("torrent");
-    }
-    let link_lower = item.link.to_ascii_lowercase();
-    let torrent_lower = item.torrent.to_ascii_lowercase();
-    if link_lower.contains(".torrent") || torrent_lower.contains(".torrent") {
-        return Some("torrent");
-    }
-    if link_lower.ends_with(".nzb")
-        || torrent_lower.ends_with(".nzb")
-        || link_lower.contains(".nzb?")
-    {
-        return Some("usenet");
-    }
-    None
-}
-
 #[utoipa::path(
     post,
     path = "/settings/direct-rss-feeds/test",
@@ -350,7 +338,7 @@ pub async fn settings_direct_rss_feeds_test(
             let first_title = items.first().map(|i| i.title.clone());
             let detected_protocol = items
                 .first()
-                .and_then(detect_protocol_from_first_item)
+                .and_then(crate::services::rss::item_protocol)
                 .map(str::to_string);
 
             // If the caller supplied a row id and we detected a
@@ -383,6 +371,37 @@ mod tests {
     use super::*;
     use crate::test_support::{build_test_app_state, in_memory_pool};
     use axum::response::IntoResponse;
+
+    /// o17: a save for a feed deleted in another tab said "updated"
+    /// with nothing written.
+    #[tokio::test]
+    async fn a_save_for_a_feed_that_was_deleted_says_so() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let resp = settings_direct_rss_feeds_upsert(
+            State(state),
+            HxRequest(false),
+            Form(DirectRssFeedUpsertForm {
+                id: Some(4242),
+                name: "Ghost".into(),
+                url: "https://x.example/rss".into(),
+                enabled: Some("on".into()),
+                download_client_id: None,
+                request_timeout_secs: None,
+            }),
+        )
+        .await
+        .into_response();
+        let location = resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(location.contains("err="), "{location}");
+        assert!(location.contains("deleted"), "{location}");
+    }
 
     #[tokio::test]
     async fn upsert_rejects_empty_name_or_url() {
@@ -708,43 +727,6 @@ mod tests {
             feed.download_client_id,
             Some(sab_id),
             "untested feed permits any pin; subsequent Test+Save will gate"
-        );
-    }
-
-    #[test]
-    fn detect_protocol_from_first_item_recognizes_magnet_torrent_nzb() {
-        // Pin the protocol-detection mapping. The function is the
-        // single source of truth for turning an RssItem into a
-        // protocol label, and the protocol-guard at pin-save time
-        // keys off this — a regression here silently breaks the
-        // SAB-vs-BT routing.
-        let mk = |magnet: &str, link: &str, torrent: &str| crate::services::rss::RssItem {
-            title: "x".into(),
-            link: link.into(),
-            guid: String::new(),
-            torrent: torrent.into(),
-            magnet: magnet.into(),
-            info_hash: String::new(),
-            group: String::new(),
-            resolution: String::new(),
-            is_batch: false,
-            source: RssSource::Nyaa,
-        };
-        assert_eq!(
-            detect_protocol_from_first_item(&mk("magnet:?xt=urn:btih:abc", "", "")),
-            Some("torrent")
-        );
-        assert_eq!(
-            detect_protocol_from_first_item(&mk("", "https://x/file.torrent", "")),
-            Some("torrent")
-        );
-        assert_eq!(
-            detect_protocol_from_first_item(&mk("", "https://x/file.nzb", "")),
-            Some("usenet")
-        );
-        assert_eq!(
-            detect_protocol_from_first_item(&mk("", "https://x/comments", "")),
-            None
         );
     }
 }

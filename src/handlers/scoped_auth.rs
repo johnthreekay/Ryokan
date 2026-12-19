@@ -76,7 +76,25 @@ pub const KEYED_ROUTES: &[KeyedRoute] = &[
         path: "/api/library/contains",
         scope: "library:read",
     },
+    KeyedRoute {
+        method: "GET",
+        path: "/api/library",
+        scope: "library:read",
+    },
+    // Nyaa only, like the Search page. An indexer's results carry
+    // download links with the indexer's own key in them, which a key
+    // that may only search has no business reading.
+    KeyedRoute {
+        method: "GET",
+        path: "/api/search/page",
+        scope: "search",
+    },
 ];
+
+/// Put on a request [`check_scope`] let through: a key asked, and no
+/// person is known to be waiting on the answer.
+#[derive(Debug, Clone, Copy)]
+pub struct AskedByKey;
 
 /// The scope `req` is answered by, when it shows a key on one of the
 /// [`KEYED_ROUTES`]. `None` is every other request, which the session
@@ -92,9 +110,14 @@ pub(crate) fn keyed_request_scope(req: &Request<axum::body::Body>) -> Option<&'s
         .get::<MatchedPath>()
         .map(MatchedPath::as_str)
         .unwrap_or_else(|| req.uri().path());
+    // A HEAD is answered by the GET route, so it is a GET's row too.
+    let method = match req.method().as_str() {
+        "HEAD" => "GET",
+        other => other,
+    };
     let keyed = KEYED_ROUTES
         .iter()
-        .find(|k| k.path == route && k.method == req.method().as_str())?;
+        .find(|k| k.path == route && k.method == method)?;
     extract_api_key(req).is_some().then_some(keyed.scope)
 }
 
@@ -104,7 +127,7 @@ pub(crate) fn keyed_request_scope(req: &Request<axum::body::Body>) -> Option<&'s
 /// `require_auth`'s keyed branch.
 pub(crate) async fn check_scope(
     state: AppState,
-    req: Request<axum::body::Body>,
+    mut req: Request<axum::body::Body>,
     next: Next,
     required_scope: &'static str,
 ) -> Response {
@@ -205,6 +228,7 @@ pub(crate) async fn check_scope(
     )
     .await;
 
+    req.extensions_mut().insert(AskedByKey);
     next.run(req).await
 }
 
@@ -355,11 +379,11 @@ mod tests {
 
     #[tokio::test]
     async fn key_missing_scope_returns_403() {
-        // A `search`-scoped key shouldn't satisfy `calendar`. Pin
+        // A `library:read` key shouldn't satisfy `calendar`. Pin
         // the default-deny policy: the *exact* required scope (or
         // `admin`) is the only thing that grants access.
         let pool = crate::test_support::in_memory_pool().await;
-        let (_, plaintext) = api_key::create(&pool, "search-only", &["search".to_string()])
+        let (_, plaintext) = api_key::create(&pool, "read-only", &["library:read".to_string()])
             .await
             .unwrap();
         let state = crate::test_support::build_test_app_state(pool, None);
@@ -533,6 +557,31 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
     }
 
+    /// o18: axum answers a HEAD with the GET route, and the keyed-route
+    /// lookup compared the method's name, so a HEAD with a good key (an
+    /// uptime check, a client probing first) got the login redirect.
+    #[tokio::test]
+    async fn a_head_request_on_a_keyed_get_route_is_answered_by_its_key() {
+        let (state, key) = state_with_key(&["library:read"]).await;
+        let res = send(
+            state.clone(),
+            "HEAD",
+            "/api/library/contains?anilist_id=1",
+            &[("X-Api-Key", key.as_str())],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK, "{}", location(&res));
+        // A wrong key is told so on a HEAD too.
+        let res = send(
+            state,
+            "HEAD",
+            "/api/library/contains?anilist_id=1",
+            &[("X-Api-Key", "not-a-key")],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
     /// Each row of the table, by its own scope and by `admin`, and
     /// refused for every other scope: `library:write` doesn't read,
     /// `library:read` doesn't write.
@@ -595,7 +644,7 @@ mod tests {
 
     #[tokio::test]
     async fn library_add_refuses_a_key_without_library_write() {
-        for scopes in [&["library:read"][..], &["calendar", "search"]] {
+        for scopes in [&["library:read"][..], &["calendar"]] {
             let (state, key) = state_with_key(scopes).await;
             let res = post_to(state, "/api/library/add", &[("X-Api-Key", &key)]).await;
             assert_eq!(res.status(), StatusCode::FORBIDDEN, "{scopes:?}");
@@ -714,6 +763,36 @@ mod tests {
                 route.scope
             );
         }
+    }
+
+    /// o18: Settings offered a `search` scope that no route read: a key
+    /// made with it alone got the redirect to `/login` everywhere. A scope a key can be made
+    /// with opens something: the calendar feed's own middleware, or a
+    /// row of `KEYED_ROUTES`.
+    #[test]
+    fn every_scope_a_key_can_be_made_with_opens_a_route() {
+        for scope in api_key::ALL_SCOPES {
+            let opens = *scope == "admin"
+                || *scope == "calendar"
+                || KEYED_ROUTES.iter().any(|route| route.scope == *scope);
+            assert!(opens, "the scope {scope} is offered and opens nothing");
+        }
+    }
+
+    /// The create form's tiles are the scopes a key can be made with,
+    /// no more and no fewer.
+    #[test]
+    fn the_create_form_offers_exactly_the_scopes_that_exist() {
+        let form = include_str!("../../templates/partials/settings/api_keys.html");
+        let mut offered: Vec<&str> = form
+            .split("name=\"scope\" value=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        offered.sort_unstable();
+        let mut scopes = api_key::ALL_SCOPES.to_vec();
+        scopes.sort_unstable();
+        assert_eq!(offered, scopes);
     }
 
     #[tokio::test]

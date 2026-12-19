@@ -21,7 +21,7 @@ use crate::models::local_metadata::relation_identity_key;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, local_metadata, monitoring, series};
 use crate::services::{
-    anilist, artwork, jikan, kitsu, logger, media, monitoring as monitoring_service,
+    anilist, artwork, jikan, kitsu, logger, media, monitoring as monitoring_service, own_season,
 };
 
 use super::reconcile::{populate_series_cover_urls, resolve_series_context_with};
@@ -182,18 +182,22 @@ pub async fn index(
     // (an external account is linked); title sorts and oldest-first
     // are universal. Unknown keys fall through to "recent".
     let sort_key = q.sort.as_deref().unwrap_or("recent");
-    // Tiebreaker for non-title primary sorts: title_english,
-    // case-insensitive, with romaji/native fallback so an entry
-    // missing English doesn't sort under everything.
+    // The title a card shows (`pick_title` with the chosen language, as
+    // the template calls it), case-insensitive: the Title sort's key and
+    // every other sort's tiebreaker. It was the English title whatever
+    // the cards showed, so with romaji titles "A to Z" read as shuffled.
+    let sort_language = cfg
+        .as_ref()
+        .map(|c| c.title_language.clone())
+        .unwrap_or_else(|| "english".to_string());
     let title_key = |s: &series::Series| -> String {
-        let raw = if !s.title_english.is_empty() {
-            &s.title_english
-        } else if !s.title_romaji.is_empty() {
-            &s.title_romaji
-        } else {
-            &s.title_native
-        };
-        raw.to_lowercase()
+        let picked = crate::services::library_link::pick_title(
+            &sort_language,
+            &s.title_english,
+            &s.title_romaji,
+            &s.title_native,
+        );
+        if picked.is_empty() { &s.title } else { picked }.to_lowercase()
     };
     let sort_value = match sort_key {
         "score" if !score_format.is_empty() => {
@@ -260,57 +264,22 @@ pub async fn index(
         _ => ("recent", true),
     };
 
-    // Per-card completeness summaries ("do I have what's aired?").
-    // Three sources, each one round-trip and proportional to the
-    // library: a batched folder scan (single spawn_blocking hop), the
-    // aired-count GROUP BY, and the active-tag-state slice. Computed
-    // AFTER filter + sort so only rendered cards pay for it.
+    // Per-card completeness summaries ("do I have what's aired?"),
+    // computed AFTER filter + sort so only rendered cards pay for it.
     let media_root = cfg
         .as_ref()
         .map(|c| c.media_root.clone())
         .unwrap_or_default();
-    let folder_list: Vec<(i64, String)> = library
-        .iter()
-        .map(|s| (s.id, s.folder_name.clone()))
-        .collect();
-    let (disk_map, aired_map, tag_rows, monitored_map) = tokio::join!(
-        media::scan_series_folders_batch(&media_root, folder_list),
-        local_metadata::aired_episode_counts(&state.db),
-        episode_tags::active_states_all_series(&state.db),
-        monitoring::get_monitored_all_series(&state.db),
-    );
-    let aired_map = aired_map.unwrap_or_default();
-    let monitored_map = monitored_map.unwrap_or_default();
-    let mut completed_by_series: HashMap<i64, std::collections::HashSet<i32>> = HashMap::new();
-    let mut downloading_series: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    for (sid, ep, tag_state) in tag_rows.unwrap_or_default() {
-        if tag_state == "grabbed" {
-            downloading_series.insert(sid);
-        } else {
-            completed_by_series.entry(sid).or_default().insert(ep);
-        }
-    }
+    let counts = super::counts::LibraryCounts::load(&state.db, &media_root, &library).await;
     let mut cards: Vec<(series::Series, super::CardProgress)> = library
         .into_iter()
         .map(|s| {
-            let total = i64::from(s.episodes.unwrap_or(0));
-            // Downloaded = distinct episode numbers on disk or with a
-            // completed grab tag — same union the series page's
-            // `downloaded` flag uses. The season filter mirrors
-            // build_episodes: with a known episode count, only
-            // season-1 / unseasoned files belong to the main list.
-            let mut have: std::collections::HashSet<i32> = disk_map
-                .get(&s.id)
-                .map(|files| media::main_list_episodes(files, total))
-                .unwrap_or_default();
-            if let Some(eps) = completed_by_series.get(&s.id) {
-                have.extend(eps);
-            }
-            let downloaded = have.len() as i64;
-            // The Wanted page's bound too: one rule, in the model.
-            let aired =
-                local_metadata::aired_bound(&s.status, total, aired_map.get(&s.id).copied());
-            let downloading = downloading_series.contains(&s.id);
+            let super::counts::SeriesCounts {
+                aired,
+                downloaded,
+                missing: wanted_missing,
+                downloading,
+            } = counts.of(&s);
             let pct = if aired > 0 {
                 (downloaded * 100 / aired).clamp(0, 100)
             } else {
@@ -320,47 +289,33 @@ pub async fn index(
             // zero on-disk episodes — an invisible "in flight" state
             // defeats the point of the bar.
             let pct = if downloading { pct.max(6) } else { pct };
-            // Aired episodes that are monitored and not here: what
-            // the Wanted page lists for the series, and what Sonarr
-            // means by "missing". An aired episode nobody asked for
-            // (everything before the join point under the default
-            // `future` mode) is absent, not missing: counting those
-            // turned a series red, and listed it under Filter >
-            // Missing, while Wanted had nothing to search for.
-            let wanted_missing = if s.monitor_mode == "none" {
-                0
-            } else {
-                monitored_map.get(&s.id).map_or(0, |eps| {
-                    eps.iter()
-                        .filter(|ep| **ep >= 1 && i64::from(**ep) <= aired && !have.contains(*ep))
-                        .count()
-                })
-            };
             // Sonarr's key: in flight beats everything, then missing
             // (red when a missing episode is monitored, orange when
             // none of them is), then complete (split by whether the
             // series is still airing).
             let ended = series_has_ended(&s.status);
+            // A film's count is one: "1 episode", never "1 episodes".
+            let episodes = if aired == 1 { "episode" } else { "episodes" };
             let (card_state, label) = if downloading && aired == 0 {
                 // A grab ahead of the first air date: no count to give.
                 ("downloading", "Downloading".to_string())
             } else if downloading {
                 (
                     "downloading",
-                    format!("Downloading: {downloaded} of {aired} aired episodes on disk"),
+                    format!("Downloading: {downloaded} of {aired} aired {episodes} on disk"),
                 )
             } else if wanted_missing > 0 {
                 (
                     "missing",
                     format!(
-                        "Missing episodes, monitored: {downloaded} of {aired} aired episodes downloaded"
+                        "Missing episodes, monitored: {downloaded} of {aired} aired {episodes} downloaded"
                     ),
                 )
             } else if downloaded < aired {
                 (
                     "missing-unmonitored",
                     format!(
-                        "Missing episodes, not monitored: {downloaded} of {aired} aired episodes downloaded"
+                        "Missing episodes, not monitored: {downloaded} of {aired} aired {episodes} downloaded"
                     ),
                 )
             } else if aired == 0 {
@@ -379,12 +334,20 @@ pub async fn index(
             } else if ended {
                 (
                     "ended",
-                    format!("Ended: all {aired} episodes downloaded"),
+                    if aired == 1 {
+                        "Ended: 1 episode downloaded".to_string()
+                    } else {
+                        format!("Ended: all {aired} episodes downloaded")
+                    },
                 )
             } else {
                 (
                     "continuing",
-                    format!("Continuing: all {aired} aired episodes downloaded"),
+                    if aired == 1 {
+                        "Continuing: 1 aired episode downloaded".to_string()
+                    } else {
+                        format!("Continuing: all {aired} aired episodes downloaded")
+                    },
                 )
             };
             let progress = super::CardProgress {
@@ -592,6 +555,26 @@ pub async fn series_detail(
     // root and Kitsu switch.
     let cfg = config::get_config(&state.db).await.ok().flatten();
     let force_mal_fallback = cfg.as_ref().map(|c| c.force_mal_fallback).unwrap_or(false);
+    let title_language_fallback = || {
+        cfg.as_ref()
+            .map(|c| c.title_language.clone())
+            .unwrap_or_else(|| "english".to_string())
+    };
+    // A bare id is a library id on this route, and nothing else: every
+    // link the app writes to a series outside the library says
+    // `?by=anilist`. The resolver would read an id no row has as an
+    // AniList id, so the address of a series that was removed (another
+    // tab's grid, a bookmark) opened whichever anime has that number.
+    if !kind.by_anilist() && matches!(series::get_by_id(&state.db, request_id).await, Ok(None)) {
+        let template = ErrorTemplate {
+            page: "library".to_string(),
+            title: "Series Not Found".to_string(),
+            message: "This series is not in the library. It may have been removed.".to_string(),
+            detail: String::new(),
+            title_language: title_language_fallback(),
+        };
+        return Html(template.render().unwrap_or_default());
+    }
     let resolve_res =
         resolve_series_context_with(&state.db, request_id, kind.by_anilist(), force_mal_fallback)
             .await;
@@ -599,11 +582,6 @@ pub async fn series_detail(
         .as_ref()
         .map(|c| !c.recycle_bin_path.trim().is_empty())
         .unwrap_or(false);
-    let title_language_fallback = || {
-        cfg.as_ref()
-            .map(|c| c.title_language.clone())
-            .unwrap_or_else(|| "english".to_string())
-    };
     let (db_series, provider_id, mut detail, detail_from_series_cache) = match resolve_res {
         Ok(v) => v,
         Err(e) => {
@@ -1049,9 +1027,9 @@ where
     missing > JIKAN_MAL_LAG_TOLERANCE
 }
 
-/// The file shown for each episode `1..=ep_count`: the first file in
-/// scan order that is in Ryokan's own numbering (no season or season 1)
-/// and holds the episode. A multi-episode file (issue #246) answers for
+/// The file shown for each episode `1..=ep_count`: the first of the
+/// series' own files (`SeriesFiles::shown`) in scan order that holds the
+/// episode. A multi-episode file (issue #246) answers for
 /// every episode in its span, so `S01E05-E06` fills both rows. Built
 /// once so the page does not scan every file for every episode.
 fn disk_files_by_episode(
@@ -1059,12 +1037,27 @@ fn disk_files_by_episode(
     ep_count: i32,
 ) -> HashMap<i32, &media::EpisodeFile> {
     let mut by_episode = HashMap::new();
-    for f in disk_files.iter().filter(|f| f.is_own_season()) {
+    for f in disk_files {
         for ep in f.episode_number.max(1)..=f.episode_last.min(ep_count) {
             by_episode.entry(ep).or_insert(f);
         }
     }
     by_episode
+}
+
+/// A pinned tag's label, for an episode whose file is on disk: the
+/// user's own word for that file, which the row shows in place of the
+/// quality read from the file's name. A file named `[WEB 1080p]` pinned
+/// to WEB 720p went on reading WEB-1080p beside a red override button.
+/// A tag that is not pinned gives way to the name: nothing says it is
+/// still this file's, and while an upgrade downloads it is the incoming
+/// release's.
+fn pinned_label(
+    on_disk: bool,
+    tag: Option<&crate::models::episode_tags::EpisodeQualityTag>,
+) -> Option<String> {
+    tag.filter(|t| on_disk && t.manual_override && !t.quality_tag.is_empty())
+        .map(|t| t.quality_tag.clone())
 }
 
 /// Build the episode list for a single series (no chain walking).
@@ -1085,7 +1078,11 @@ pub(super) async fn build_episodes(
     //   3. monitored-episode set (DB, only when the series is tracked)
     //   4. per-episode quality tags (DB, only when the series is tracked)
     //   5. the airing schedule's aired bound (DB, only when tracked)
-    let disk_files_fut = media::scan_series_folder(media_root, folder_name);
+    let disk_files_fut = async move {
+        let files = media::scan_series_folder(media_root, folder_name).await;
+        let read = own_season::read_files(db, db_id.unwrap_or(0), i64::from(ep_count), files).await;
+        read.shown().cloned().collect::<Vec<_>>()
+    };
 
     let detail_id = detail.id;
     let cached_eps_fut = async move {
@@ -1129,24 +1126,22 @@ pub(super) async fn build_episodes(
         }
     };
 
-    // For an episode with no air date: how many episodes the airing
-    // schedule says have aired, else the detail's next airing episode.
-    let scheduled_aired_fut = async move {
+    // How far a library series has aired, by its cached dates and the
+    // airing schedule: `local_metadata::aired_through`, the answer
+    // monitoring, Wanted and the library card give.
+    let aired_count_fut = async move {
         match db_id {
-            Some(id) => local_metadata::scheduled_aired_bound(db, id)
-                .await
-                .ok()
-                .flatten(),
+            Some(id) => local_metadata::aired_episode_count(db, id).await.ok(),
             None => None,
         }
     };
 
-    let (disk_files, mut cached_eps, monitored_lookup, quality_tags, scheduled_aired) = tokio::join!(
+    let (disk_files, mut cached_eps, monitored_lookup, quality_tags, aired_count) = tokio::join!(
         disk_files_fut,
         cached_eps_fut,
         monitored_fut,
         quality_tags_fut,
-        scheduled_aired_fut,
+        aired_count_fut,
     );
     let cached_matches_force =
         !force_kitsu_fallback || cached_eps.values().any(|ep| ep.source == "kitsu");
@@ -1235,8 +1230,16 @@ pub(super) async fn build_episodes(
     // For the unaired-vs-missing split below. Date-only, UTC: provider
     // air dates are calendar dates, not timestamps.
     let today = crate::services::datetime::today();
-    let scheduled_aired =
-        scheduled_aired.or_else(|| detail.next_airing_episode.map(|n| i64::from(n) - 1));
+    let aired_through = aired_count.map(|counted| {
+        local_metadata::aired_through_from(
+            counted,
+            &detail.status,
+            i64::from(ep_count),
+            detail.next_airing_episode,
+        )
+        .or_total(i64::from(ep_count))
+    });
+    let before_next_airing = detail.next_airing_episode.map(|n| i64::from(n) - 1);
 
     let disk_by_episode = disk_files_by_episode(&disk_files, ep_count);
     for ep_num in 1..=ep_count.max(0) {
@@ -1384,14 +1387,19 @@ pub(super) async fn build_episodes(
             monitored_count += 1;
         }
 
-        // Quality display: disk file quality takes precedence; fall back to grab tag.
-        let (display_quality, quality_state) = if !quality.is_empty() {
-            (quality.clone(), "disk".to_string())
-        } else if let Some(tag) = quality_tags.get(&ep_num) {
-            (tag.quality_tag.clone(), tag.state.clone())
-        } else {
-            (String::new(), String::new())
-        };
+        // Quality display: a pinned tag is what the user says the file
+        // is and wins over the name's reading; otherwise the disk file's
+        // quality takes precedence, falling back to the grab tag.
+        let (display_quality, quality_state) =
+            if let Some(pinned) = pinned_label(on_disk, quality_tags.get(&ep_num)) {
+                (pinned, "disk".to_string())
+            } else if !quality.is_empty() {
+                (quality.clone(), "disk".to_string())
+            } else if let Some(tag) = quality_tags.get(&ep_num) {
+                (tag.quality_tag.clone(), tag.state.clone())
+            } else {
+                (String::new(), String::new())
+            };
 
         let tag = quality_tags.get(&ep_num);
         let class_source = tag.map(|t| t.source.clone()).unwrap_or_default();
@@ -1406,26 +1414,33 @@ pub(super) async fn build_episodes(
         if downloaded {
             downloaded_count += 1;
         }
-        // Unaired-vs-missing split (display only). Date-only compare:
-        // an episode whose air date is today counts as aired. Unknown
-        // air date defers to the airing schedule (a provider with no
-        // episode list leaves every date blank, and a season in
-        // progress then read as wholly unaired), and with no schedule
-        // to the series status: a still-airing or upcoming series
-        // usually lacks dates for episodes providers haven't seen yet,
-        // while a finished series with missing dates has certainly
-        // aired everything. `quality_state.is_empty()`
+        // Unaired-vs-missing split (display only). A library series
+        // asks the one aired rule, where the airing schedule's exact
+        // time beats the provider's date: read from the date first, a
+        // late-night episode stayed "Unaired" until midnight UTC, hours
+        // after the calendar and Wanted had it as missing. A series
+        // that is not in the library has no schedule rows, so its
+        // episodes go by their own date (date-only: one airing today
+        // counts as aired), then the detail's next airing episode,
+        // then the status: an unfinished series usually lacks dates
+        // for what providers haven't seen yet, and a finished one has
+        // certainly aired everything. `quality_state.is_empty()`
         // keeps failed grabs red: a failed grab on an unaired episode
         // means someone grabbed a release for it, so "actionable" is
         // the right read.
         let unaired = !downloaded
             && quality_state.is_empty()
-            && match crate::services::datetime::parse_date(ep_aired.get(..10).unwrap_or("")) {
-                Some(d) => d > today,
-                None => match scheduled_aired {
-                    Some(aired) => i64::from(ep_num) > aired,
-                    None => !detail.is_finished(),
-                },
+            && match aired_through {
+                Some(aired) => i64::from(ep_num) > aired,
+                None => {
+                    match crate::services::datetime::parse_date(ep_aired.get(..10).unwrap_or("")) {
+                        Some(d) => d > today,
+                        None => match before_next_airing {
+                            Some(aired) => i64::from(ep_num) > aired,
+                            None => !detail.is_finished(),
+                        },
+                    }
+                }
             };
         episodes.push(Episode {
             number: ep_num,
@@ -1477,18 +1492,6 @@ pub(super) async fn build_episodes(
     // doesn't, and we want the "imported" state to win over any stale
     // "grabbed" tag if the user somehow hits this for both sources.
     for f in &disk_files {
-        // Match the main loop's season filter on the ep_count > 0 path:
-        // only render season 1 / unseasoned files. Specials/ or S02
-        // files under a tracked series folder aren't part of the main
-        // episode list. The ep_count == 0 path historically rendered
-        // every file regardless of season — preserve that behavior to
-        // avoid regressions for movies and airing-with-no-episodes shows.
-        if ep_count > 0
-            && let Some(s) = f.season_number
-            && s != 1
-        {
-            continue;
-        }
         if f.episode_number <= 0 {
             continue;
         }
@@ -1507,13 +1510,16 @@ pub(super) async fn build_episodes(
             if monitored {
                 monitored_count += 1;
             }
-            let (display_quality, quality_state) = if !f.quality.is_empty() {
-                (f.quality.clone(), "disk".to_string())
-            } else if let Some(tag) = quality_tags.get(&ep) {
-                (tag.quality_tag.clone(), tag.state.clone())
-            } else {
-                (String::new(), String::new())
-            };
+            let (display_quality, quality_state) =
+                if let Some(pinned) = pinned_label(true, quality_tags.get(&ep)) {
+                    (pinned, "disk".to_string())
+                } else if !f.quality.is_empty() {
+                    (f.quality.clone(), "disk".to_string())
+                } else if let Some(tag) = quality_tags.get(&ep) {
+                    (tag.quality_tag.clone(), tag.state.clone())
+                } else {
+                    (String::new(), String::new())
+                };
             let tag = quality_tags.get(&ep);
             let class_source = tag.map(|t| t.source.clone()).unwrap_or_default();
             let class_resolution = tag.map(|t| t.resolution.clone()).unwrap_or_default();
@@ -2062,8 +2068,10 @@ fn format_size(bytes: u64) -> String {
     let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     if gb >= 1.0 {
         format!("{:.1} GiB", gb)
-    } else {
+    } else if bytes >= 1024 * 1024 {
         format!("{:.0} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0} KiB", (bytes as f64 / 1024.0).max(1.0))
     }
 }
 

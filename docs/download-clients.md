@@ -96,10 +96,10 @@ When you delete or upgrade an episode in Ryokan, a torrent with seeding rules st
 
 ### Removing downloads
 
-Each client has two boxes, both on by default:
+These boxes are on by default:
 
 - **Remove completed downloads**: once a download has been imported and the client reports it has finished seeding, Ryokan removes it from the client along with its files. Your library keeps its own copy. Ryokan removes Usenet downloads, and torrents imported in Move mode, straight after import.
-- **Remove failed downloads**: when the client reports a download as failed, Ryokan removes it before searching for a replacement. Either way, Ryokan blocklists the release.
+- **Remove failed downloads**: when the client reports a download as failed, Ryokan removes it before searching for a replacement. Either way, Ryokan blocklists the release. Only SABnzbd has this box. A torrent that runs into a problem, such as a full disk, stays in the client. Fix the problem, then resume the torrent there.
 
 Ryokan never removes downloads that were only partly imported, or torrents you paused yourself.
 
@@ -147,4 +147,4 @@ docker compose logs qbittorrent | tail -50
 
 ---
 
-*Page last edited: 2026-12-11.*
+*Page last edited: 2026-12-18.*

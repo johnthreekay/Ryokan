@@ -477,7 +477,103 @@ async fn a_series_already_in_the_library_is_found_without_asking_anyone() {
     assert_eq!(count_series(&fx.db).await, 2);
 }
 
+/// An add is not a mode change. A script that posts its whole list with
+/// a mode on every run used to reset each series to that mode, pin it,
+/// and with "auto-grab on add" start a search of the whole series.
+#[tokio::test]
+async fn adding_a_series_that_is_there_leaves_its_monitoring_alone() {
+    let fx = fixture().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&fx.mock)
+        .await;
+    let id = seed_series(&fx.db, 41020, "Chosen Before").await;
+    sqlx::query("UPDATE series SET episodes = 3, monitor_mode = 'none' WHERE id = ?")
+        .bind(id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    ryokan::services::monitoring::recompute_series_monitoring(&fx.db, id)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&fx.db, id, 2, true)
+        .await
+        .unwrap();
+
+    let Json(answer) = add_series(
+        State(fx.state.clone()),
+        form(json!({ "anilist_id": 41020, "monitor_mode": "all" })),
+    )
+    .await
+    .expect("an add of a series that is there");
+    assert_eq!(answer["created"], false);
+    assert_eq!(answer["monitor_mode"], "none");
+    assert_eq!(answer["monitored_count"], 1);
+
+    let row = series::get_by_id(&fx.db, id).await.unwrap().unwrap();
+    assert_eq!(row.monitor_mode, "none");
+    assert!(!row.monitor_mode_manual_override, "nothing was pinned");
+    assert_eq!(
+        ryokan::models::monitoring::get_monitored_episode_numbers(&fx.db, id)
+            .await
+            .unwrap(),
+        [2],
+        "the episode set by hand is still the only one"
+    );
+}
+
 // ─── Through the handler ────────────────────────────────────────────
+
+/// The request that adds a series writes its monitor rows from the
+/// search result's card, which says neither how many episodes there are
+/// nor how far the series has aired. The metadata that arrives a moment
+/// later decides the rows that were a guess. It used to apply the mode
+/// again, over an episode set by hand in between.
+#[tokio::test]
+async fn a_new_series_metadata_decides_its_guessed_rows_and_no_hand_set_one() {
+    use ryokan::models::monitoring::{self, MonitorMode};
+    let fx = fixture().await;
+    let mut node = media(41030, None, "Mid Season");
+    node["format"] = json!("TV");
+    node["status"] = json!("RELEASING");
+    node["episodes"] = json!(12);
+    node["endDate"] = json!({ "year": null });
+    node["nextAiringEpisode"] = json!({
+        "episode": 5,
+        "airingAt": ryokan::services::datetime::now_unix() + 3600,
+    });
+    anilist_has(&fx.mock, 41030, node).await;
+    let id = seed_series(&fx.db, 41030, "Mid Season").await;
+    sqlx::query(
+        "UPDATE series SET format = 'TV', status = 'RELEASING', episodes = 12 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    // The add's request, with nothing cached: every episode may be ahead.
+    ryokan::services::monitoring::set_mode(&fx.db, id, MonitorMode::Future, Some(true))
+        .await
+        .unwrap();
+    let monitored = || monitoring::get_monitored_episode_numbers(&fx.db, id);
+    assert_eq!(monitored().await.unwrap(), (1..=12).collect::<Vec<_>>());
+    // By hand, while the metadata is on its way.
+    monitoring::set_episode_monitored(&fx.db, id, 3, true)
+        .await
+        .unwrap();
+    monitoring::set_episode_monitored(&fx.db, id, 9, false)
+        .await
+        .unwrap();
+
+    let row = series::get_by_id(&fx.db, id).await.unwrap().unwrap();
+    library_add::start_hydration_tracked(&fx.state, &row)
+        .await
+        .expect("the metadata task");
+    // Four have aired: the backlog goes, what is ahead stays, and the
+    // two episodes set by hand are as they were set.
+    assert_eq!(monitored().await.unwrap(), [3, 5, 6, 7, 8, 10, 11, 12]);
+}
 
 #[tokio::test]
 async fn adding_by_anilist_id_writes_the_series_from_anilists_data() {

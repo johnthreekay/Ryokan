@@ -107,6 +107,27 @@ async fn get_files_empty_array_returns_empty_vec() {
     assert!(files.is_empty());
 }
 
+#[tokio::test]
+async fn get_files_for_a_torrent_the_client_does_not_hold_is_an_empty_list() {
+    // qBittorrent answers 404 for a hash that is not in its session:
+    // metadata still on its way right after an add, or a torrent that
+    // was removed. Both read as "no files yet", never as an error
+    // (post-processing fails and blocklists a grab whose file list
+    // errored) and never as a job whose folder should be walked.
+    let (server, client) = new_fixture().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/files"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+        .mount(&server)
+        .await;
+    let files = client
+        .get_files("aabbccddeeff00112233445566778899aabbccdd")
+        .await
+        .expect("a 404 is not an error");
+    assert!(files.is_empty());
+    assert_eq!(client.protocol(), "torrent");
+}
+
 // ─── set_file_wanted form shape ───────────────────────────────────
 
 #[tokio::test]

@@ -691,6 +691,11 @@
     .modal-ep {
         max-width: none;
     }
+    /* Its rows are blocks there (`.table-stacks`): the hover fill is a
+       cell's, and lit the words of a pressed row one by one. */
+    .interactive-search-table.table-stacks tr:hover td {
+        background: none;
+    }
 }
 
 /* Centered spinner + hint text for the interactive-search modal's two

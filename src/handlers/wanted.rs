@@ -9,12 +9,13 @@
 //! target (`auto_search::build_upgrade_targets`). Both are computed on
 //! request from the disk scan and the tag table; nothing is cached.
 //!
-//! The search runs the series' own auto-search (missing episodes plus
-//! upgrade targets, batch probing included) one series at a time in a
-//! detached task under `WANTED_SEARCH_LOCK`, reporting through the
-//! sticky progress toast. Sonarr groups the same way: a season search
-//! when several episodes of one season are missing, an episode search
-//! otherwise; here the per-series auto-search makes that choice.
+//! The search runs the series' own auto-search over exactly the
+//! episodes the tab's row lists for it (`SearchScope::WantedMissing` /
+//! `WantedCutoff`), one series at a time in a detached task under
+//! `WANTED_SEARCH_LOCK`, reporting through the sticky progress toast.
+//! Sonarr groups the same way: a season search when several episodes of
+//! one season are missing, an episode search otherwise; here the
+//! per-series auto-search makes that choice.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -22,7 +23,7 @@ use std::sync::LazyLock;
 use askama::Template;
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Response},
 };
@@ -33,8 +34,12 @@ use crate::AppState;
 use crate::handlers::library::reconcile::populate_series_cover_urls;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, local_metadata, monitoring, series};
+use crate::services::own_season::SeriesFiles;
 use crate::services::source::{self, Resolution};
-use crate::services::{auto_search, logger, media, naming, progress, upgrade};
+use crate::services::{
+    auto_search, logger, media, monitoring as monitoring_service, naming, own_season, progress,
+    upgrade,
+};
 
 /// Most series ids one search request may carry; a library is the
 /// natural ceiling and the lookups run one per id.
@@ -80,9 +85,11 @@ impl WantedRow {
 /// Missing rows from the library-wide inputs. Pure, so the rule is
 /// testable without a database: a series is included when its monitor
 /// mode is not `none`; an episode when it is monitored, has aired
-/// (`aired` count, else the series' episode total, none for a series
-/// not yet released), is not on disk (season 1 or unseasoned files
-/// only, the library card rule), is not a completed tag row, and is
+/// (`aired` count, where a count of 0 is none; with no count the series'
+/// episode total, and none for a series that has not started:
+/// `local_metadata::aired_bound`), is not on disk (the series' own files, and one
+/// whose season is unclear: `services::own_season`, as the searches this
+/// list feeds read it), is not a completed tag row, and is
 /// not a `grabbed` tag row (downloading). Titles follow
 /// `title_language` like every other page.
 ///
@@ -91,7 +98,7 @@ impl WantedRow {
 /// hands out, which is what the library cards assume too.
 pub fn build_missing_rows(
     library: &[series::Series],
-    disk: &HashMap<i64, Vec<media::EpisodeFile>>,
+    disk: &HashMap<i64, SeriesFiles>,
     tag_rows: &[(i64, i32, String)],
     aired: &HashMap<i64, i64>,
     monitored: &HashMap<i64, HashSet<i32>>,
@@ -123,7 +130,7 @@ pub fn build_missing_rows(
         }
         let mut have: HashSet<i32> = disk
             .get(&s.id)
-            .map(|files| media::main_list_episodes(files, total))
+            .map(SeriesFiles::present_episodes)
             .unwrap_or_default();
         if let Some(eps) = completed.get(&s.id) {
             have.extend(eps);
@@ -161,15 +168,18 @@ pub fn build_missing_rows(
 
 /// Cutoff-unmet rows: the upgrade sweep's targets, per series that
 /// allows upgrades, with the file's current quality on each slot. An
-/// episode whose tag row is `grabbed` has an upgrade downloading and
-/// leaves the list, as a missing episode does. Pure: the tag rows
-/// come in (`tags_by_series`), so the page loads them once for the
-/// library and the search menu once for its series.
+/// episode that has an upgrade downloading (its tag row is `grabbed`,
+/// or a grab under way holds it: `downloading`,
+/// `episode_tags::downloading_by_series`) leaves the list, as a missing
+/// episode does. Pure: the tag rows come in (`tags_by_series`), so the
+/// page loads them once for the library and the search menu once for
+/// its series.
 fn build_cutoff_rows(
     cfg: &config::Config,
     library: &[series::Series],
-    disk: &HashMap<i64, Vec<media::EpisodeFile>>,
+    disk: &HashMap<i64, SeriesFiles>,
     tags_by_series: &HashMap<i64, HashMap<i32, episode_tags::EpisodeQualityTag>>,
+    downloading: &HashMap<i64, HashSet<i32>>,
 ) -> Vec<WantedRow> {
     let (cutoff_source, cutoff_is_remux, cutoff_is_bdmv) =
         source::parse_cutoff_source(&cfg.cutoff_source);
@@ -180,11 +190,17 @@ fn build_cutoff_rows(
         if !s.allow_upgrades {
             continue;
         }
-        let Some(files) = disk.get(&s.id).filter(|f| !f.is_empty()) else {
+        // The upgrade search's targets: the series' own files.
+        let Some(files) = disk.get(&s.id).map(|f| &f.own).filter(|f| !f.is_empty()) else {
             continue;
         };
         let tags = tags_by_series.get(&s.id).unwrap_or(&empty);
-        let on_disk: Vec<i32> = files.iter().flat_map(|f| f.episodes()).collect();
+        let on_its_way = downloading.get(&s.id);
+        let on_disk: Vec<i32> = files
+            .iter()
+            .flat_map(|f| f.episodes())
+            .filter(|ep| !on_its_way.is_some_and(|d| d.contains(ep)))
+            .collect();
         let targets = auto_search::build_upgrade_targets(
             files,
             &on_disk,
@@ -233,6 +249,19 @@ fn tab_name(tab: Option<&str>) -> String {
     }
 }
 
+/// The episodes a download is under way for, as `grabbed` rows for
+/// [`build_missing_rows`], which reads what is downloading off the tag
+/// rows.
+fn downloading_as_tag_rows(
+    downloading: &HashMap<i64, HashSet<i32>>,
+) -> impl Iterator<Item = (i64, i32, String)> + '_ {
+    downloading.iter().flat_map(|(series_id, episodes)| {
+        episodes
+            .iter()
+            .map(move |ep| (*series_id, *ep, "grabbed".to_string()))
+    })
+}
+
 /// The folders the Missing tab has to scan: those of series that still
 /// want an episode by the database's account (monitor mode, monitored
 /// rows, aired bound, completed and grabbed tags). Files on disk only
@@ -256,6 +285,21 @@ fn missing_scan_folders(
         .collect()
 }
 
+/// Scan `folders` and read each by its series' own season.
+async fn read_folders(
+    state: &AppState,
+    cfg: &config::Config,
+    library: &[series::Series],
+    folders: Vec<(i64, String)>,
+) -> HashMap<i64, SeriesFiles> {
+    let totals: HashMap<i64, i64> = library
+        .iter()
+        .map(|s| (s.id, i64::from(s.episodes.unwrap_or(0))))
+        .collect();
+    let scans = media::scan_series_folders_batch(&cfg.media_root, folders).await;
+    own_season::read_batch(&state.db, scans, |id| totals.get(&id).copied().unwrap_or(0)).await
+}
+
 /// The rows for one tab over the given series (the whole library for
 /// the page, one series for the search menu): scan their folders, then
 /// apply the tab's rule. The Missing tab applies the database's filters
@@ -271,25 +315,40 @@ async fn rows_for(
         .filter(|s| !s.folder_name.is_empty())
         .map(|s| (s.id, s.folder_name.clone()))
         .collect();
+    // What is on its way, by the grabs under way as well as the tag
+    // rows: an episode one of them holds is neither missing nor due an
+    // upgrade, whatever its one tag row says.
+    let downloading = episode_tags::downloading_by_series(&state.db, None)
+        .await
+        .unwrap_or_default();
     if tab == "cutoff" {
-        let disk = media::scan_series_folders_batch(&cfg.media_root, folders).await;
+        let disk = read_folders(state, cfg, library, folders).await;
         let tags = episode_tags::get_for_all_series(&state.db)
             .await
             .unwrap_or_default();
-        build_cutoff_rows(cfg, library, &disk, &tags)
+        build_cutoff_rows(cfg, library, &disk, &tags, &downloading)
     } else {
         let (aired, tag_rows, monitored) = tokio::join!(
             local_metadata::aired_episode_counts(&state.db),
             episode_tags::active_states_all_series(&state.db),
             monitoring::get_monitored_all_series(&state.db),
         );
-        let (aired, tag_rows, monitored) = (
+        let (aired, mut tag_rows, monitored) = (
             aired.unwrap_or_default(),
             tag_rows.unwrap_or_default(),
             monitored.unwrap_or_default(),
         );
+        tag_rows.extend(downloading_as_tag_rows(&downloading));
+        let gained = monitoring_service::ensure_rows_for_aired(&state.db, library, &aired).await;
+        let monitored = if gained == 0 {
+            monitored
+        } else {
+            monitoring::get_monitored_all_series(&state.db)
+                .await
+                .unwrap_or(monitored)
+        };
         let folders = missing_scan_folders(folders, library, &tag_rows, &aired, &monitored);
-        let disk = media::scan_series_folders_batch(&cfg.media_root, folders).await;
+        let disk = read_folders(state, cfg, library, folders).await;
         build_missing_rows(
             library,
             &disk,
@@ -315,24 +374,39 @@ async fn rows_for_series(
     } else {
         vec![(series.id, series.folder_name.clone())]
     };
-    let disk = media::scan_series_folders_batch(&cfg.media_root, folders).await;
+    let disk = read_folders(state, cfg, library, folders).await;
     let tags = episode_tags::get_for_series(&state.db, series.id)
         .await
         .unwrap_or_default();
+    let downloading = HashMap::from([(
+        series.id,
+        episode_tags::downloading_episodes(&state.db, series.id).await,
+    )]);
     if tab == "cutoff" {
         let tags_by_series = HashMap::from([(series.id, tags)]);
-        build_cutoff_rows(cfg, library, &disk, &tags_by_series)
+        build_cutoff_rows(cfg, library, &disk, &tags_by_series, &downloading)
     } else {
+        // An episode that has just aired gets its row first, as on the
+        // page (`rows_for`).
+        let _ = monitoring_service::ensure_series_monitoring_rows(&state.db, series).await;
         let (aired, monitored_eps) = tokio::join!(
             local_metadata::aired_episode_count(&state.db, series.id),
             monitoring::get_monitored_episode_numbers(&state.db, series.id),
         );
-        let aired = HashMap::from([(series.id, aired.unwrap_or(0))]);
-        let tag_rows: Vec<(i64, i32, String)> = tags
+        // In the map only when something counts for the series, as in
+        // the library-wide one.
+        let aired: HashMap<i64, i64> = aired
+            .ok()
+            .flatten()
+            .map(|counted| (series.id, counted))
+            .into_iter()
+            .collect();
+        let mut tag_rows: Vec<(i64, i32, String)> = tags
             .values()
             .filter(|t| t.state == "completed" || t.state == "grabbed")
             .map(|t| (series.id, t.episode_number, t.state.clone()))
             .collect();
+        tag_rows.extend(downloading_as_tag_rows(&downloading));
         let monitored_eps = monitored_eps.unwrap_or_default();
         let monitored: HashMap<i64, HashSet<i32>> = if monitored_eps.is_empty() {
             HashMap::new()
@@ -509,17 +583,16 @@ pub async fn page(
 pub struct WantedSearchRequest {
     /// Library series ids (`series.id`), searched in the order given.
     pub series_ids: Vec<i64>,
-    /// `missing` (default) or `cutoff`. The cutoff tab's search builds
-    /// its upgrade targets from every file on disk, not only the
-    /// monitored episodes, so it can reach what the tab lists.
+    /// `missing` (default) or `cutoff`: which tab's row of each series
+    /// is searched.
     #[serde(default)]
     pub tab: Option<String>,
 }
 
 /// `POST /api/wanted/search?progress_id=<id>`: run each series' own
-/// auto-search (missing monitored episodes plus upgrade targets), one
-/// series at a time, in a detached task. Returns as soon as the task
-/// is queued; progress arrives on the sticky toast.
+/// auto-search for the episodes the tab lists for it, one series at a
+/// time, in a detached task. Returns as soon as the task is queued;
+/// progress arrives on the sticky toast.
 #[utoipa::path(
     post,
     path = "/api/wanted/search",
@@ -564,7 +637,7 @@ pub async fn search(
         Some(id) => Some(state.progress.register(id).await),
         None => None,
     };
-    let include_disk_upgrades = req.tab.as_deref() == Some("cutoff");
+    let tab = tab_name(req.tab.as_deref());
     let mut seen: HashSet<i64> = HashSet::new();
     let mut targets: Vec<(i64, String)> = Vec::new();
     for id in req.series_ids {
@@ -613,13 +686,12 @@ pub async fn search(
             // reachable every later series would spend its searches
             // and fail the same way. A client found down is not asked
             // again: a refused qBittorrent login counts toward its ban.
-            let nyaa_enabled = config::get_config(&state.db)
+            let cfg = config::get_config(&state.db)
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or_default()
-                .nyaa_enabled;
-            let routes = upgrade::grab_routes(&state, nyaa_enabled).await;
+                .unwrap_or_default();
+            let routes = upgrade::grab_routes(&state, &cfg).await;
             // The check can wait up to 15 s on a client that does not
             // answer: say so rather than leave the toast blank.
             if let Some(h) = &handle
@@ -661,18 +733,39 @@ pub async fn search(
                     )
                     .await;
                 }
+                // What the tab lists for the series now, and nothing
+                // else: the row is computed again here, since a
+                // download may have started or an episode landed since
+                // the page was drawn. The series search has a rule of
+                // its own (monitored and not on disk, plus upgrades),
+                // and run as it was it searched episodes the row left
+                // out: one already downloading, the unaired ones, and
+                // the other tab's.
+                let Ok(Some(row)) = series::get_by_id(&state.db, series_id).await else {
+                    continue;
+                };
+                let Some(wanted) = rows_for_series(&state, &cfg, &row, &tab)
+                    .await
+                    .into_iter()
+                    .next()
+                else {
+                    continue;
+                };
+                let episodes: Vec<i32> = wanted.slots.iter().map(|s| s.episode).collect();
+                let scope = if tab == "cutoff" {
+                    crate::handlers::library::search::SearchScope::WantedCutoff(episodes)
+                } else {
+                    crate::handlers::library::search::SearchScope::WantedMissing(episodes)
+                };
                 // Not wrapped in `progress::scope` on purpose: the
                 // series search's own `progress::emit` calls (its
                 // terminal "done" included) are no-ops here, so only
                 // this task writes to the toast.
-                let result = crate::handlers::library::search::auto_search_series(
-                    State(state.clone()),
-                    Path(series_id),
-                    Query(crate::handlers::library::search::AutoSearchQuery {
-                        progress_id: None,
-                        include_disk_upgrades,
-                        by: None,
-                    }),
+                let result = crate::handlers::library::search::search_series(
+                    state.clone(),
+                    series_id,
+                    crate::handlers::library::search::AutoSearchQuery::default(),
+                    scope,
                 )
                 .await;
                 match result {
@@ -817,6 +910,11 @@ mod tests {
         }
     }
 
+    /// A first season's files, of a known count.
+    fn read(files: Vec<media::EpisodeFile>) -> SeriesFiles {
+        own_season::OwnSeason::first().read(files, 12)
+    }
+
     /// An ended series has aired all of its episodes, whichever of
     /// them the cached list has dates for (`local_metadata::aired_bound`).
     /// With 14 of 28 dated, episodes 15 to 28 were never listed here
@@ -828,7 +926,7 @@ mod tests {
             show(2, "all", Some(28), "RELEASING"),
         ];
         let first_half = || (1..=14).map(|ep| file(ep, ep, Some(1))).collect::<Vec<_>>();
-        let disk = HashMap::from([(1, first_half()), (2, first_half())]);
+        let disk = HashMap::from([(1, read(first_half())), (2, read(first_half()))]);
         let aired = HashMap::from([(1, 14), (2, 14)]);
         let all = || (1..=28).collect::<HashSet<i32>>();
         let monitored = HashMap::from([(1, all()), (2, all())]);
@@ -855,7 +953,7 @@ mod tests {
         let mut disk = HashMap::new();
         // Series 1: E01-E02 on disk (E02 half of a range), E03 as a
         // season-2 file that does not count.
-        disk.insert(1, vec![file(1, 2, Some(1)), file(3, 3, Some(2))]);
+        disk.insert(1, read(vec![file(1, 2, Some(1)), file(3, 3, Some(2))]));
         // Series 4: no files.
         let tag_rows = vec![
             (1, 4, "completed".to_string()),
@@ -917,9 +1015,10 @@ mod tests {
 
         // A file in a folder that is not scanned could not have changed
         // its series' rows: the result matches a scan of every folder.
-        let full_disk: HashMap<i64, Vec<media::EpisodeFile>> =
-            (1..=5).map(|id| (id, vec![file(2, 2, Some(1))])).collect();
-        let scanned_disk: HashMap<i64, Vec<media::EpisodeFile>> = full_disk
+        let full_disk: HashMap<i64, SeriesFiles> = (1..=5)
+            .map(|id| (id, read(vec![file(2, 2, Some(1))])))
+            .collect();
+        let scanned_disk: HashMap<i64, SeriesFiles> = full_disk
             .iter()
             .filter(|(id, _)| scanned.iter().any(|(s, _)| s == *id))
             .map(|(id, f)| (*id, f.clone()))
@@ -1017,6 +1116,71 @@ mod tests {
         .await
         .0;
         assert!(cutoff.contains("Nothing is below the cutoff"), "{cutoff}");
+    }
+
+    /// An episode that has aired since the last RSS sync or page view has
+    /// no monitor row, and with RSS off it stayed off this page until
+    /// somebody opened the series.
+    #[tokio::test]
+    async fn a_newly_aired_episode_is_listed_before_anything_gave_it_a_row() {
+        use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let id = seed_series(&db, 1, "Show").await;
+        sqlx::query(
+            "UPDATE series SET monitor_mode = 'missing', episodes = 12, status = 'RELEASING' \
+             WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        // Episodes 1 and 2 were decided when they aired; 3 aired an hour
+        // ago.
+        for (ep, offset) in [
+            (1, -1_300_000_i64),
+            (2, -700_000),
+            (3, -3_600),
+            (4, 600_000),
+        ] {
+            sqlx::query(
+                "INSERT INTO episode_airings (series_id, episode, airing_at) \
+                 VALUES (?, ?, unixepoch() + ?)",
+            )
+            .bind(id)
+            .bind(ep)
+            .bind(offset)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        for ep in [1, 2] {
+            monitoring::set_episode_monitored(&db, id, ep, false)
+                .await
+                .unwrap();
+        }
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let menu = rows_for_series(&state, &config::Config::default(), &row, "missing").await;
+        let listed: Vec<i32> = menu
+            .iter()
+            .flat_map(|r| r.slots.iter().map(|s| s.episode))
+            .collect();
+        assert_eq!(listed, [3], "the search menu and the row's search");
+
+        sqlx::query("DELETE FROM episode_monitor_state WHERE episode_number = 3")
+            .execute(&db)
+            .await
+            .unwrap();
+        let html = page(
+            State(state),
+            HxRequest(true),
+            HxBoosted(false),
+            Query(WantedQuery::default()),
+        )
+        .await
+        .0;
+        assert!(html.contains("E03") && html.contains("1 missing"), "{html}");
+        assert!(!html.contains("E04"), "{html}");
     }
 
     /// A cover in the art cache is served from it, on the page and on
@@ -1164,6 +1328,106 @@ mod tests {
         )
         .await;
         assert_eq!(nothing.err().map(|e| e.0), Some(StatusCode::NOT_FOUND));
+    }
+
+    /// A merged `Season 02/... S02E05` beside `S01E05` listed the episode
+    /// twice on the cutoff tab.
+    #[test]
+    fn the_cutoff_tab_lists_the_series_own_files() {
+        let low = |season| media::EpisodeFile {
+            filename: format!("Show - S{season:02}E05 (720p) [WEB].mkv"),
+            quality: "720p".into(),
+            ..file(5, 5, Some(season))
+        };
+        let cfg = config::Config {
+            cutoff_source: "bluray".into(),
+            cutoff_resolution: "1080".into(),
+            ..Default::default()
+        };
+        let rows = build_cutoff_rows(
+            &cfg,
+            &[show(1, "all", Some(12), "FINISHED")],
+            &HashMap::from([(1, read(vec![low(1), low(2)]))]),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].count(), 1, "{rows:?}");
+    }
+
+    /// An upgrade that is downloading takes its episode off the cutoff
+    /// tab whatever the episode's tag row says: the row can be the
+    /// file's own again (the `v2` it named was removed) while the `v1`
+    /// is still on its way.
+    #[test]
+    fn the_cutoff_tab_leaves_out_an_episode_a_download_holds() {
+        let low = media::EpisodeFile {
+            filename: "Show - S01E05 (720p) [WEB].mkv".into(),
+            quality: "720p".into(),
+            ..file(5, 5, Some(1))
+        };
+        let cfg = config::Config {
+            cutoff_source: "bluray".into(),
+            cutoff_resolution: "1080".into(),
+            ..Default::default()
+        };
+        let rows = |downloading: &HashMap<i64, HashSet<i32>>| {
+            build_cutoff_rows(
+                &cfg,
+                &[show(1, "all", Some(12), "FINISHED")],
+                &HashMap::from([(1, read(vec![low.clone()]))]),
+                &HashMap::new(),
+                downloading,
+            )
+            .len()
+        };
+        assert_eq!(rows(&HashMap::new()), 1);
+        assert_eq!(rows(&HashMap::from([(1, HashSet::from([5]))])), 0);
+    }
+
+    /// Episode 2 has no tag row and no file, and a download of it is
+    /// under way (the row was the `v2`'s, which was removed in its
+    /// client; the `v1` is still downloading). It is not missing: listed
+    /// here, Search all took a third release of it.
+    #[tokio::test]
+    async fn an_episode_a_download_still_holds_is_not_listed_as_missing() {
+        use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let id = seed_series(&db, 1, "Show").await;
+        sqlx::query(
+            "UPDATE series SET monitor_mode = 'all', episodes = 3, status = 'FINISHED' \
+             WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        for ep in 1..=3 {
+            monitoring::set_episode_monitored(&db, id, ep, true)
+                .await
+                .unwrap();
+        }
+        crate::models::grabbed_torrents::record_grab(&db, "v1", "[G] Show - 02", id, &[2], false)
+            .await
+            .unwrap()
+            .unwrap();
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let cfg = config::Config::default();
+        let episodes = |rows: Vec<WantedRow>| -> Vec<i32> {
+            rows.iter()
+                .flat_map(|r| r.slots.iter().map(|s| s.episode))
+                .collect()
+        };
+
+        let one = rows_for_series(&state, &cfg, &row, "missing").await;
+        assert_eq!(
+            episodes(one),
+            [1, 3],
+            "the search menu and the row's search"
+        );
+        let page = rows_for(&state, &cfg, std::slice::from_ref(&row), "missing").await;
+        assert_eq!(episodes(page), [1, 3], "the page");
     }
 
     #[test]

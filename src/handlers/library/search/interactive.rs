@@ -22,7 +22,9 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags};
 use crate::services::{auto_search, logger, progress};
 
-use super::super::reconcile::{resolve_series_context, resolve_tracked_series};
+use super::super::reconcile::{
+    resolve_error_status, resolve_series_context, resolve_tracked_series,
+};
 use super::auto_search::{AutoSearchQuery, display_title_for_progress};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::group_filter::GroupFilter;
@@ -189,14 +191,14 @@ fn build_interactive_search_partial(
 
 /// A search source, Nyaa or a configured indexer, that failed a query
 /// while an interactive search ran.
-struct FailedSource {
+pub(super) struct FailedSource {
     /// `Nyaa` or the indexer's name.
     name: String,
     error: String,
 }
 
 /// The sources that failed while a search ran.
-struct SearchFailures {
+pub(super) struct SearchFailures {
     failed: Vec<FailedSource>,
     /// Another source answered every query, so the empty list is that
     /// source's answer and only the failed ones are unknown.
@@ -204,25 +206,23 @@ struct SearchFailures {
 }
 
 /// The sources this search asked that failed at or after `started`:
-/// Nyaa (`nyaa::search_failure_since_for`, a person's search, when the
+/// Nyaa (`nyaa::search_failure_since_for` the search's `asked`, when the
 /// built-in search is on)
 /// and every configured indexer (`indexers::search_failures_since`).
 /// The collectors keep only the hits, so this is where a failed query
 /// shows.
-async fn search_failures(
+pub(super) async fn search_failures(
     state: &AppState,
     cfg: &config::Config,
     started: std::time::Instant,
+    asked: crate::services::nyaa::Asked,
 ) -> SearchFailures {
     let indexers = state.indexers.read().await.clone();
     let mut failed = Vec::new();
     // With the Nyaa card off no collector asks Nyaa, and a failure on
     // record is the Search page's.
     if cfg.nyaa_enabled
-        && let Some(error) = crate::services::nyaa::search_failure_since_for(
-            started,
-            crate::services::nyaa::Asked::by_person(),
-        )
+        && let Some(error) = crate::services::nyaa::search_failure_since_for(started, asked)
     {
         failed.push(FailedSource {
             name: "Nyaa".to_string(),
@@ -264,7 +264,8 @@ async fn search_failure_response(
     if !found_nothing {
         return None;
     }
-    let failures = search_failures(state, cfg, started).await;
+    let asked = crate::services::nyaa::Asked::by_person();
+    let failures = search_failures(state, cfg, started, asked).await;
     if failures.failed.is_empty() {
         return None;
     }
@@ -326,6 +327,27 @@ fn failure_detail(failed: &[FailedSource]) -> String {
             })
             .collect::<Vec<_>>()
             .join(". "),
+    }
+}
+
+/// What an automatic search reports when it found nothing: `nothing`
+/// ("no matching release found"), unless a source failed. With no source
+/// left that answered, only that failure is known.
+pub(super) fn nothing_found(nothing: &str, failures: &SearchFailures) -> String {
+    let failed = &failures.failed;
+    if failed.is_empty() {
+        return nothing.to_string();
+    }
+    let names: Vec<&str> = failed.iter().map(|f| f.name.as_str()).collect();
+    let failed = format!(
+        "{} could not be searched ({})",
+        source_list(&names),
+        failure_detail(failed)
+    );
+    if failures.others_answered {
+        format!("{nothing}, and {failed}")
+    } else {
+        failed
     }
 }
 
@@ -594,7 +616,7 @@ pub async fn interactive_search_episodes(
 
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let cfg = config::get_config(&state.db)
         .await
@@ -699,7 +721,7 @@ pub async fn search_batch_releases(
 
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let series_id_for_grab = tracked_row.as_ref().map(|s| s.id);
 
@@ -726,6 +748,7 @@ pub async fn search_batch_releases(
     // post-filtered, which returned None whenever the top-scored result
     // was a single-episode weekly release (i.e. almost every popular show
     // with active weekly seeders).
+    let search_started = std::time::Instant::now();
     let (best, looked_close) = auto_search::find_best_batch_for_target_with_diag(
         &state.db,
         &detail,
@@ -736,11 +759,17 @@ pub async fn search_batch_releases(
     )
     .await;
 
-    // Up-front "any client configured?" check. The per-release client
-    // resolution lives below in the `Some(result)` arm so a newznab
-    // (NZB) result from a SAB-pinned indexer routes to SAB instead of
-    // the torrent default — see `auto_search.rs` for the same fix.
-    if state.default_download_client().await.is_none() {
+    // Up-front "any client configured?" check: is there a client any
+    // result could be sent to (`upgrade::grab_routes`; a torrent default
+    // alone used to be asked for, which refused a setup with SABnzbd
+    // only). The per-release client resolution lives below in the
+    // `Some(result)` arm so a newznab (NZB) result from a SAB-pinned
+    // indexer routes to SAB instead of the torrent default — see
+    // `auto_search.rs` for the same fix.
+    if crate::services::upgrade::grab_routes(&state, &cfg)
+        .await
+        .is_empty()
+    {
         if let Some(h) = &progress_handle {
             let h = h.clone();
             tokio::spawn(async move {
@@ -766,9 +795,14 @@ pub async fn search_batch_releases(
             // gate turned away is worth telling the user about (an
             // alternate title on the series page admits a loose name; a
             // batch that fit another entry better is named as such).
-            let message = looked_close
-                .describe("batch release")
-                .unwrap_or_else(|| "No batch release found".to_string());
+            let message = match looked_close.describe("batch release") {
+                Some(message) => message,
+                None => {
+                    let asked = crate::services::nyaa::Asked::Automatically;
+                    let failures = search_failures(&state, &cfg, search_started, asked).await;
+                    nothing_found("No batch release found", &failures)
+                }
+            };
             if let Some(h) = &progress_handle {
                 h.emit("done", "warn", &message, None, true).await;
             }
@@ -777,32 +811,35 @@ pub async fn search_batch_releases(
         Some(result) => {
             // Per-release client routing: resolve through the indexer
             // pin so an NZB result from a newznab (SAB-pinned)
-            // indexer dispatches to SAB, not to the torrent default.
+            // indexer dispatches to SAB, not to the torrent default,
+            // and a Nyaa result goes to the Nyaa card's client.
             // Mirrors `run_auto_search_targets_with_upgrades` and the
             // manual-grab handler in `grab.rs`.
-            let (qbit, dispatch_client_id) =
-                match state.client_for_indexer_with_id(result.indexer_id).await {
-                    Some(pair) => pair,
-                    None => {
-                        if let Some(h) = &progress_handle {
-                            let h = h.clone();
-                            tokio::spawn(async move {
-                                h.emit(
-                                    "error",
-                                    "error",
-                                    "No download client configured for this indexer",
-                                    None,
-                                    true,
-                                )
-                                .await;
-                            });
-                        }
-                        return Err((
-                            axum::http::StatusCode::BAD_REQUEST,
-                            "No download client configured for this indexer".to_string(),
-                        ));
+            let (qbit, dispatch_client_id) = match state
+                .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
+                .await
+            {
+                Some(pair) => pair,
+                None => {
+                    if let Some(h) = &progress_handle {
+                        let h = h.clone();
+                        tokio::spawn(async move {
+                            h.emit(
+                                "error",
+                                "error",
+                                "No download client configured for this indexer",
+                                None,
+                                true,
+                            )
+                            .await;
+                        });
                     }
-                };
+                    return Err((
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "No download client configured for this indexer".to_string(),
+                    ));
+                }
+            };
             let url = if !result.magnet.is_empty() {
                 result.magnet.clone()
             } else {
@@ -848,13 +885,31 @@ pub async fn search_batch_releases(
                             is_batch: result.is_batch,
                             download_client_id: Some(dispatch_client_id),
                             source_url: &url,
+                            automatic: false,
                         },
                     )
                     .await
                 }
                 None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
             };
-            if let Err(e) = qbit.add_torrent(&url, &result.info_hash).await {
+            // Removed while the search ran: nothing could record the grab.
+            if ahead.series_gone() {
+                let message = "This series is no longer in the library.".to_string();
+                if let Some(h) = &progress_handle {
+                    h.emit("done", "warn", &message, None, true).await;
+                }
+                return Err((axum::http::StatusCode::NOT_FOUND, message));
+            }
+            // The id the client knows the download by: the info hash for
+            // a torrent, SABnzbd's `nzo_id` for an NZB (which has no
+            // hash). `add_torrent` drops it, and a Usenet batch was
+            // recorded under an empty id and marked removed.
+            let added = qbit.add_torrent_returning_id(&url, &result.info_hash).await;
+            let effective_hash = match &added {
+                Ok((_, id)) => id.clone(),
+                Err(_) => String::new(),
+            };
+            if let Err(e) = added {
                 ahead.refused().await;
                 if let Some(h) = &progress_handle {
                     let h = h.clone();
@@ -926,7 +981,7 @@ pub async fn search_batch_releases(
                 );
                 let grab_id = ahead
                     .sent(
-                        &result.info_hash,
+                        &effective_hash,
                         &result.title,
                         sid,
                         &ep_nums,
@@ -935,6 +990,26 @@ pub async fn search_batch_releases(
                     .await
                     .ok()
                     .flatten();
+                // As in `grab::grab_batch_result`: an OK has a grab
+                // behind it.
+                if grab_id.is_none()
+                    && crate::models::grabbed_torrents::join_pending_grab(
+                        &state.db,
+                        &effective_hash,
+                        sid,
+                        &ep_nums,
+                        true,
+                    )
+                    .await
+                    .is_none()
+                {
+                    let message =
+                        "This release is already downloading for another series.".to_string();
+                    if let Some(h) = &progress_handle {
+                        h.emit("done", "warn", &message, None, true).await;
+                    }
+                    return Err((axum::http::StatusCode::CONFLICT, message));
+                }
                 // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
                 if let Some(gid) = grab_id {
                     let _ =
@@ -957,7 +1032,7 @@ pub async fn search_batch_releases(
                         &state.db,
                         &*qbit,
                         gid,
-                        &result.info_hash,
+                        &effective_hash,
                         result.indexer_id,
                     )
                     .await;
@@ -1068,7 +1143,7 @@ pub async fn interactive_search_episode(
 
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let cfg = config::get_config(&state.db)
         .await
@@ -1168,7 +1243,7 @@ pub async fn interactive_search_batches(
 
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let cfg = config::get_config(&state.db)
         .await

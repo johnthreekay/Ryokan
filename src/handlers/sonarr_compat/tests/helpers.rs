@@ -226,7 +226,7 @@ mod from_tracked {
             tvdb_season: 1,
             tmdb_id: 7777,
         };
-        let out = build_sonarr_series_from_tracked(&row, None, ids, &cfg).await;
+        let out = build_sonarr_series_from_tracked(&db, &row, None, ids, &cfg).await;
         assert_eq!(out.title, "Show Title", "expected romaji fallback");
         assert_eq!(out.tvdb_id, 5555);
         assert_eq!(out.tmdb_id, 7777, "the TMDB id has its own field");
@@ -250,9 +250,83 @@ mod from_tracked {
             tvdb_season: 1,
             tmdb_id: 0,
         };
-        let out = build_sonarr_series_from_tracked(&row, Some(&detail), ids, &cfg).await;
+        let out = build_sonarr_series_from_tracked(&db, &row, Some(&detail), ids, &cfg).await;
         // 0-100 ÷ 10 = 9.0 (Sonarr's 0-10 scale).
         assert_eq!(out.ratings.value, 9.0);
+    }
+
+    #[tokio::test]
+    async fn the_file_count_is_the_series_own_episodes() {
+        // f25: 14 files of 12 episodes, 116.67 percent: a merged
+        // `Season 02`, a second file for an episode and an `S01E13` OVA
+        // all counted. Seerr compares the two numbers to call a season
+        // available.
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 4, "Show").await;
+        // Refreshed, with nothing before it: a first season.
+        sqlx::query("UPDATE series SET episodes = 12, cumulative_offset_known = 1 WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let row = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(&row.folder_name);
+        std::fs::create_dir_all(folder.join("Season 01")).unwrap();
+        std::fs::create_dir_all(folder.join("Season 02")).unwrap();
+        for name in [
+            "Season 01/Show - S01E01.mkv",
+            "Season 01/Show - S01E01 (720p).mkv",
+            "Season 01/Show - S01E02-E03.mkv",
+            "Season 01/Show - S01E13 - OVA.mkv",
+            "Season 02/Show - S02E05.mkv",
+            "Season 02/Show - S02E06.mkv",
+        ] {
+            std::fs::write(folder.join(name), b"x").unwrap();
+        }
+        let cfg = Config {
+            media_root: root.path().to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let ids = crate::handlers::sonarr_compat::helpers::ShimIds {
+            tvdb_id: 1,
+            tvdb_season: 1,
+            tmdb_id: 0,
+        };
+        let out = build_sonarr_series_from_tracked(&db, &row, None, ids, &cfg).await;
+        assert_eq!(out.statistics.episode_file_count, 3);
+        assert_eq!(out.seasons[0].statistics.episode_file_count, 3);
+        assert_eq!(out.statistics.percent_of_episodes, 25.0);
+    }
+
+    #[tokio::test]
+    async fn a_sequel_s_own_season_files_are_counted() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 5, "Show Season 2").await;
+        sqlx::query("UPDATE series SET episodes = 2 WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let row = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(&row.folder_name);
+        std::fs::create_dir_all(&folder).unwrap();
+        for ep in [1, 2] {
+            std::fs::write(folder.join(format!("Show - S02E{ep:02}.mkv")), b"x").unwrap();
+        }
+        let cfg = Config {
+            media_root: root.path().to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let ids = crate::handlers::sonarr_compat::helpers::ShimIds {
+            tvdb_id: 1,
+            tvdb_season: 2,
+            tmdb_id: 0,
+        };
+        let out = build_sonarr_series_from_tracked(&db, &row, None, ids, &cfg).await;
+        assert_eq!(out.statistics.episode_file_count, 2);
+        assert_eq!(out.statistics.percent_of_episodes, 100.0);
     }
 
     #[tokio::test]
@@ -273,7 +347,7 @@ mod from_tracked {
             tvdb_season: 1,
             tmdb_id: 0,
         };
-        let out = build_sonarr_series_from_tracked(&row, None, ids, &cfg).await;
+        let out = build_sonarr_series_from_tracked(&db, &row, None, ids, &cfg).await;
         assert!(!out.monitored);
         assert!(!out.seasons[0].monitored);
     }
@@ -309,13 +383,15 @@ mod from_search {
         // Lookup path before the user adds the show: id=0, default
         // monitored=true, no on-disk file count. Title slug encodes
         // the AL id so it survives renames.
+        let db = crate::test_support::in_memory_pool().await;
         let cfg = Config::default();
         let ids = crate::handlers::sonarr_compat::helpers::ShimIds {
             tvdb_id: 9001,
             tvdb_season: 2,
             tmdb_id: 1,
         };
-        let out = build_sonarr_series_from_search(&entry(), "English Title", ids, None, &cfg).await;
+        let out =
+            build_sonarr_series_from_search(&db, &entry(), "English Title", ids, None, &cfg).await;
         assert_eq!(out.seasons[0].season_number, 2, "the TVDB season");
         assert_eq!(out.id, 0);
         assert!(out.monitored);
@@ -334,6 +410,7 @@ mod from_search {
         // spaces drop out, case folds to lowercase. Pin so a future
         // tweak to the regex doesn't accidentally start carrying
         // diacritics through.
+        let db = crate::test_support::in_memory_pool().await;
         let cfg = Config::default();
         let ids = crate::handlers::sonarr_compat::helpers::ShimIds {
             tvdb_id: 0,
@@ -341,7 +418,8 @@ mod from_search {
             tmdb_id: 0,
         };
         let out =
-            build_sonarr_series_from_search(&entry(), "Foo: Bar - Part 2!", ids, None, &cfg).await;
+            build_sonarr_series_from_search(&db, &entry(), "Foo: Bar - Part 2!", ids, None, &cfg)
+                .await;
         assert_eq!(out.clean_title, "foobarpart2");
     }
 }

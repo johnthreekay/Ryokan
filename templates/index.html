@@ -28,7 +28,9 @@
    Right: Sort and Filter, each a menu of plain links back to this
    page (`MenuLink`, built in the handler), so the choice is in the URL
    and survives a refresh. The links also carry `hx-get` + `hx-select`
-   so the grid swaps in place. The page has no visible title: the
+   so the grid swaps in place, and share one queue, the region's own,
+   with index.js's redraw (`hx-sync`): the newest of them is the one
+   shown. The page has no visible title: the
    sidebar says where you are, and the heading stays for screen
    readers. Finding a series is the top bar search box's job. #}
 <div class="page-toolbar library-toolbar">
@@ -56,39 +58,42 @@
         <span id="bulk-select-all-label">Select all</span>
     </button>
     <div class="page-toolbar-end">
+        {# The two menu buttons have ids so index.js can put the focus
+           back on one after a pick from its menu: the pick swaps
+           `#library-page`, this toolbar included. #}
         <div class="dropdown" data-menu>
-            <button type="button" class="btn btn-flat btn-sm" data-menu-trigger aria-haspopup="true" aria-expanded="false">
+            <button type="button" class="btn btn-flat btn-sm" id="library-sort-trigger" data-menu-trigger aria-haspopup="true" aria-expanded="false">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16"/><polyline points="3 8 7 4 11 8"/><path d="M17 20V4"/><polyline points="13 16 17 20 21 16"/></svg>
                 <span>Sort</span>
             </button>
             <div class="dropdown-menu dropdown-menu-end" hidden>
                 {% for l in sort_links %}
                 <a class="dropdown-item{% if l.active %} active{% endif %}" href="{{ l.href }}"{% if l.active %} aria-current="true"{% endif %}
-               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
+               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true" hx-sync="#library-page:replace">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
                 {% endfor %}
             </div>
         </div>
         <div class="dropdown" data-menu>
-            <button type="button" class="btn btn-flat btn-sm{% if filtered %} active{% endif %}" data-menu-trigger aria-haspopup="true" aria-expanded="false">
+            <button type="button" class="btn btn-flat btn-sm{% if filtered %} active{% endif %}" id="library-filter-trigger" data-menu-trigger aria-haspopup="true" aria-expanded="false">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="3 4 21 4 14 12.5 14 19 10 21 10 12.5 3 4"/></svg>
                 <span>Filter</span>
             </button>
             <div class="dropdown-menu dropdown-menu-end" hidden>
                 {% for l in filter_links %}
                 <a class="dropdown-item{% if l.active %} active{% endif %}" href="{{ l.href }}"{% if l.active %} aria-current="true"{% endif %}
-               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
+               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true" hx-sync="#library-page:replace">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
                 {% endfor %}
                 {% if !list_links.is_empty() %}
                 <div class="dropdown-sep" role="separator"></div>
                 {% for l in list_links %}
                 <a class="dropdown-item{% if l.active %} active{% endif %}" href="{{ l.href }}"{% if l.active %} aria-current="true"{% endif %}
-               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
+               hx-get="{{ l.href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true" hx-sync="#library-page:replace">{{ l.label }}{% if !l.hint.is_empty() %}<span class="dropdown-item-hint">{{ l.hint }}</span>{% endif %}</a>
                 {% endfor %}
                 {% endif %}
                 {% if !search_query.is_empty() %}
                 <div class="dropdown-sep" role="separator"></div>
                 <a class="dropdown-item" href="{{ search_clear_href }}"
-                   hx-get="{{ search_clear_href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true">Search: &ldquo;{{ search_query }}&rdquo;<span class="dropdown-item-hint">Clear</span></a>
+                   hx-get="{{ search_clear_href }}" hx-target="#library-page" hx-select="#library-page" hx-swap="outerHTML" hx-push-url="true" hx-sync="#library-page:replace">Search: &ldquo;{{ search_query }}&rdquo;<span class="dropdown-item-hint">Clear</span></a>
                 {% endif %}
             </div>
         </div>
@@ -161,8 +166,12 @@
             {% endif %}
         </div>
         <div class="series-info">
-            <p class="series-title" title="{{ s.title }}">
-                {% let picked = crate::services::library_link::pick_title(title_language.as_str(), s.title_english.as_str(), s.title_romaji.as_str(), s.title_native.as_str()) %}{% if !picked.is_empty() %}{{ picked }}{% else %}{{ s.title }}{% endif %}
+            {# The tooltip is the title as the card shows it, whole (the
+               card cuts it at two lines). It was the stored title, which
+               is in another language whenever the display setting is. #}
+            {% let picked = crate::services::library_link::pick_title(title_language.as_str(), s.title_english.as_str(), s.title_romaji.as_str(), s.title_native.as_str()) %}
+            <p class="series-title" title="{% if !picked.is_empty() %}{{ picked }}{% else %}{{ s.title }}{% endif %}">
+                {% if !picked.is_empty() %}{{ picked }}{% else %}{{ s.title }}{% endif %}
             </p>
             {# #62: the user's own score from the linked account, shown
                only while the grid is sorted by it ("My score"), so the

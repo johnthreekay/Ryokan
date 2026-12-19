@@ -22,6 +22,17 @@ Each series has a monitoring mode, which you pick when you add it. You can chang
 
 To monitor or unmonitor a single episode, click the bookmark at the left of its row.
 
+A mode is applied when you pick it. Episodes that get listed later follow it, and an episode you set by hand stays as you set it until you pick a mode again. With **Missing Episodes**, an episode is picked up once it has aired. With **Future Episodes**, an episode stays monitored after it airs.
+
+A series that hasn't started has no aired episodes. Nothing of it is listed on this page or searched for, and **Future Episodes** monitors all of it.
+
+Sometimes Ryokan can't tell how far a series has aired. This happens when you add a series while AniList is unreachable, and for a series added from MAL whose episodes have no air dates. Until it can tell:
+
+- **Future Episodes** monitors the episodes after the newest one you have.
+- **Missing Episodes** monitors every episode you don't have.
+
+Once the air dates arrive, those episodes follow the mode as usual. Episodes you set by hand are left alone.
+
 ### Future Seasons
 
 On AniList, each new season is a separate entry linked to the previous one as its sequel. A series set to **Future Seasons** watches for those.

@@ -174,6 +174,11 @@ pub async fn load_compiled_cfs(db: &SqlitePool) -> Vec<CompiledCustomFormat> {
 /// Used by the Custom Formats settings page after any create / update /
 /// delete / import.
 pub async fn rebuild_cf_cache(cache: &CompiledCfCache, db: &SqlitePool) {
+    // One rebuild at a time, from the table read to the swap, so the
+    // rebuild of an earlier save never swaps in after a later one's
+    // (`download_client::rebuild_clients_cache` has the reason).
+    static REBUILD_ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _in_order = REBUILD_ORDER.lock().await;
     let fresh = Arc::new(load_compiled_cfs(db).await);
     *cache.write().await = fresh;
 }

@@ -551,3 +551,51 @@ fn an_unclosed_category_neither_swallows_nor_stalls_the_rest() {
         "an unclosed tag never claims a later tag's subcats"
     );
 }
+
+// ── a magnet's hash ──────────────────────────────────────────────
+
+/// One item whose `fields` are its identity: no `infohash` attribute.
+fn item_without_infohash(fields: &str) -> String {
+    format!(
+        r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+<item>
+  <title>[Group] Synthetic Show - 32 (WEB-DL 1080p).mkv</title>
+  <guid>guid-32</guid>
+  {fields}
+  <torznab:attr name="seeders" value="22"/>
+</item></channel></rss>"#
+    )
+}
+
+#[test]
+fn a_magnets_hash_stands_in_for_a_missing_infohash_attribute() {
+    // The parser read only the optional `infohash` attribute, so a
+    // result whose hash is in its magnet alone was grabbed with an
+    // empty hash and then looked for in the client by title.
+    const MAGNET: &str =
+        "magnet:?xt=urn:btih:161538007EDCBD204D78F39DDB50182E5A81A040&amp;dn=Synthetic";
+    for fields in [
+        format!(r#"<torznab:attr name="magneturl" value="{MAGNET}"/>"#),
+        format!(r#"<enclosure url="{MAGNET}" length="1" type="application/x-bittorrent"/>"#),
+        format!("<link>{MAGNET}</link>"),
+    ] {
+        let releases = parse_search_response(&item_without_infohash(&fields), 1, 25, "T")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            releases[0].info_hash, "161538007edcbd204d78f39ddb50182e5a81a040",
+            "{fields}"
+        );
+    }
+    // A `.torrent` link says nothing, and a magnet with no real hash
+    // is still no hash.
+    for fields in [
+        r#"<enclosure url="https://indexer.test/dl/32.torrent" length="1" type="application/x-bittorrent"/>"#,
+        r#"<torznab:attr name="magneturl" value="magnet:?xt=urn:btih:all"/>"#,
+    ] {
+        let releases = parse_search_response(&item_without_infohash(fields), 1, 25, "T")
+            .unwrap()
+            .unwrap();
+        assert_eq!(releases[0].info_hash, "", "{fields}");
+    }
+}

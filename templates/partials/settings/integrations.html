@@ -33,7 +33,7 @@
                 {% call ui::field("Type", for_id = "media_server_kind") %}
                     <select name="media_server_kind" id="media_server_kind">
                         {% for kind in crate::services::jellyfin::MediaServerKind::ALL %}
-                        <option value="{{ kind.as_str() }}" {% if config.media_server_kind == kind.as_str() %}selected{% endif %}>{{ kind.label() }}</option>
+                        <option value="{{ kind.as_str() }}" data-follower-name="{{ kind.files_switch_label() }}" {% if config.media_server_kind == kind.as_str() %}selected{% endif %}>{{ kind.label() }}</option>
                         {% endfor %}
                     </select>
                 {% endcall %}
@@ -57,6 +57,19 @@
                         hx-swap="innerHTML"
                         hx-disable="this">Refresh Library</button>
                 <span id="jellyfin-test-result" class="form-hint" aria-live="polite"></span>
+            </div>
+            {# The files Ryokan writes for the server to read a series
+               by: NFOs, or Plex's `.plexmatch`. The row is named for
+               the saved Type here, and `settings_form.js` renames it
+               from the picked option when the Type changes. The hidden
+               field says the box was on the page (an unticked box posts
+               nothing). #}
+            {% let files_switch %}{{ crate::services::jellyfin::MediaServerKind::parse(config.media_server_kind).files_switch_label() }}{% endlet %}
+            <input type="hidden" name="write_nfo_files_shown" value="1">
+            <div class="setting-rows">
+                {% call ui::setting_row(files_switch) %}
+                    <input type="checkbox" name="write_nfo_files" id="write_nfo_files" value="1" data-name-follows="media_server_kind" {% if config.write_nfo_files %}checked{% endif %}>
+                {% endcall %}
             </div>
         </div>
 

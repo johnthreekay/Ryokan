@@ -120,21 +120,66 @@ fn bencode_end(bytes: &[u8], start: usize, depth: u32) -> Option<usize> {
 /// Fetch a `.torrent` and read its info-hash. `None` on any failure;
 /// the caller goes on without a hash, as before.
 pub async fn fetch_torrent_info_hash(url: &str) -> Option<String> {
+    match read_release_link(url).await {
+        ReleaseLink::Torrent(hash) => Some(hash),
+        ReleaseLink::Nzb | ReleaseLink::NoRelease | ReleaseLink::Unread => None,
+    }
+}
+
+/// What a release's http(s) link answered with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseLink {
+    /// A `.torrent`, with its info-hash.
+    Torrent(String),
+    Nzb,
+    /// The whole body was read and it is neither: a details page, a
+    /// login page, an error page served with a 200.
+    NoRelease,
+    /// Nothing to go by: no answer, an error status, no body, or bytes
+    /// that may yet be a release (a torrent that does not parse, an
+    /// archive). The client may still get the release from the link.
+    Unread,
+}
+
+/// Read a release's link and say what it holds.
+pub async fn read_release_link(url: &str) -> ReleaseLink {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return None;
+        return ReleaseLink::Unread;
     }
-    let resp = HTTP_CLIENT.get(url).send().await.ok()?;
+    let Ok(resp) = HTTP_CLIENT.get(url).send().await else {
+        return ReleaseLink::Unread;
+    };
     if !resp.status().is_success() {
-        return None;
+        return ReleaseLink::Unread;
     }
-    let body = super::http_body::read_capped(resp, TORRENT_BODY_CAP)
-        .await
-        .ok()?;
+    let Ok(body) = super::http_body::read_capped(resp, TORRENT_BODY_CAP).await else {
+        return ReleaseLink::Unread;
+    };
     // A bencode walk and a SHA-1 over up to the cap: off the runtime.
-    tokio::task::spawn_blocking(move || torrent_info_hash(&body))
+    tokio::task::spawn_blocking(move || release_in(&body))
         .await
-        .ok()
-        .flatten()
+        .unwrap_or(ReleaseLink::Unread)
+}
+
+fn release_in(body: &[u8]) -> ReleaseLink {
+    if let Some(hash) = torrent_info_hash(body) {
+        return ReleaseLink::Torrent(hash);
+    }
+    // A bencoded dictionary, gzip and zip: a release's own shapes, so
+    // not being able to read one says nothing.
+    let maybe_release = matches!(body, [b'd', b'0'..=b'9', ..])
+        || body.starts_with(&[0x1f, 0x8b])
+        || body.starts_with(b"PK");
+    if body.is_empty() || maybe_release {
+        return ReleaseLink::Unread;
+    }
+    // An NZB opens with an XML declaration, a doctype and comments.
+    let head = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_ascii_lowercase();
+    if head.contains("<nzb") {
+        ReleaseLink::Nzb
+    } else {
+        ReleaseLink::NoRelease
+    }
 }
 
 #[cfg(test)]
@@ -189,5 +234,35 @@ mod tests {
             "nesting is bounded"
         );
         assert_eq!(torrent_info_hash(b"d99999999999999999999:x"), None);
+    }
+
+    #[test]
+    fn a_links_body_is_a_release_only_when_it_reads_as_one() {
+        assert!(matches!(
+            release_in(b"d4:infod6:lengthi5e4:name5:a.mkvee"),
+            ReleaseLink::Torrent(_)
+        ));
+        assert_eq!(
+            release_in(
+                b"<?xml version=\"1.0\"?>\n<!-- made by x -->\n<NZB xmlns=\"http://www.newzbin.com\">"
+            ),
+            ReleaseLink::Nzb
+        );
+        for page in [
+            &b"<!doctype html><html></html>"[..],
+            b"{\"error\":\"log in\"}",
+            b"Not Found",
+        ] {
+            assert_eq!(release_in(page), ReleaseLink::NoRelease);
+        }
+        // Cut short, packed or empty: no telling.
+        for unclear in [
+            &b"d8:announce15:http://x/4:info"[..],
+            &[0x1f, 0x8b, 8, 0],
+            b"PK\x03\x04",
+            b"",
+        ] {
+            assert_eq!(release_in(unclear), ReleaseLink::Unread);
+        }
     }
 }

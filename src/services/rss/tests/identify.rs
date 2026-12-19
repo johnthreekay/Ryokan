@@ -101,11 +101,11 @@ const SEQUEL_RELEASE: &str =
 fn a_release_the_franchise_gives_an_untracked_entry_matches_nothing() {
     let first = series(1, 113415, "Jujutsu Kaisen", 24, 2020);
     let all = vec![meta(&first, &jjk())];
-    let release = item(SEQUEL_RELEASE);
-    // The plain matcher takes it for the first season (its core name is
-    // inside the title)...
+    // The release names the first season and no more, by its absolute
+    // number: the plain matcher takes it for the first season...
+    let release = item("[SubsPlease] Jujutsu Kaisen - 06 (2026) (1080p) [ABCD1234].mkv");
     assert!(best_series_match(&release, &all).is_some_and(|m| m.series.id == 1));
-    // ...the franchise says it is the untracked third season's.
+    // ...the franchise says the year is the untracked third season's.
     match identified_series_match(&release, &all) {
         SeriesMatch::LooksLike { winner, rival } => {
             assert_eq!(winner.series.id, 1);
@@ -113,6 +113,9 @@ fn a_release_the_franchise_gives_an_untracked_entry_matches_nothing() {
         }
         _ => panic!("expected the third season to be named"),
     }
+    // A release under the third season's own name names more than the
+    // first season, so the matcher gives it to no row at all.
+    assert!(best_series_match(&item(SEQUEL_RELEASE), &all).is_none());
     // The first season's own releases still match.
     assert!(
         identified_series_match(&item("[SubsPlease] Jujutsu Kaisen - 06 (1080p)"), &all)
@@ -133,15 +136,37 @@ fn a_tracked_rival_takes_the_release() {
     );
     let graph = jjk();
     let all = vec![meta(&first, &graph), meta(&third, &graph)];
-    let release = item(SEQUEL_RELEASE);
-    // Both rows match it exactly; the oldest row wins the tie...
-    assert!(best_series_match(&release, &all).is_some_and(|m| m.series.id == 1));
-    // ...and the third season takes it from there.
-    let found = identified_series_match(&release, &all)
-        .found()
-        .expect("the third season takes it");
+    // Under its own name the third season takes the release outright:
+    // it names more than the first season, which used to win the tie.
+    let found = best_series_match(&item(SEQUEL_RELEASE), &all).expect("its own name");
     assert_eq!(found.series.id, 2);
     assert_eq!(found.resolved_eps.iter().copied().collect::<Vec<_>>(), [6]);
+
+    // Two rows one name fits: Fruits Basket and its 2019 remake. The
+    // oldest row wins the tie...
+    let original = series(1, 120, "Fruits Basket", 26, 2001);
+    let remake = series(2, 105334, "Fruits Basket (2019)", 25, 2019);
+    let graph = FranchiseGraph {
+        nodes: vec![
+            node(120, "Fruits Basket", "TV", 26, 2001),
+            node(105334, "Fruits Basket (2019)", "TV", 25, 2019),
+        ],
+        edges: vec![GraphEdge {
+            from: 120,
+            to: 105334,
+            relation: "ALTERNATIVE".to_string(),
+        }],
+        ..FranchiseGraph::default()
+    };
+    let all = vec![meta(&original, &graph), meta(&remake, &graph)];
+    let release = item("[Leopard-Raws] Fruits Basket (2019) - 25 END (TX 1280x720 x264 AAC).mp4");
+    assert!(best_series_match(&release, &all).is_some_and(|m| m.series.id == 1));
+    // ...and the remake, whose year it is, takes it from there.
+    let found = identified_series_match(&release, &all)
+        .found()
+        .expect("the remake takes it");
+    assert_eq!(found.series.id, 2);
+    assert_eq!(found.resolved_eps.iter().copied().collect::<Vec<_>>(), [25]);
 }
 
 #[test]

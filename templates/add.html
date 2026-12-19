@@ -35,12 +35,13 @@
        page's own address instead, each time a search goes out:
        `/library/add?q=<text>`, with `&source=mal` when MyAnimeList is
        asked. It replaces the entry and does not add one, so Back still
-       leaves the page, and a refresh repeats the search. #}
+       leaves the page, and a refresh repeats the search. An emptied
+       box sends nothing and takes the last results away. #}
     <div class="add-search">
         <div class="search-bar anilist-search-bar">
             <label for="anilist-query" class="visually-hidden">Search AniList or MAL</label>
             <input type="text" id="anilist-query" name="q"
-                placeholder="Search AniList / MAL..."
+                placeholder="Search AniList or MAL..."
                 value="{{ query }}"
                 autocomplete="off"
                 hx-get="/api/anilist/search"
@@ -49,7 +50,7 @@
                 hx-swap="innerHTML"
                 hx-vals='js:{source: window.currentSearchSource || "al"}'
                 hx-sync="this:replace"
-                hx-on::config:request="syncAddSearchUrl()"
+                hx-on::config:request="beforeAddSearch(event)"
                 hx-indicator="#anilist-search-indicator">
             <span id="anilist-search-indicator" class="anilist-search-spinner htmx-indicator" aria-hidden="true"></span>
         </div>

@@ -31,7 +31,7 @@ use crate::models::log::LogCategory;
 use crate::services::{anilist, logger};
 
 use super::AnilistSearchQuery;
-use super::reconcile::{force_mal_fallback_enabled, resolve_series_context_by};
+use super::reconcile::{SERIES_GONE, force_mal_fallback_enabled, resolve_series_context_by};
 
 mod auto_search;
 mod grab;
@@ -84,11 +84,11 @@ mod shim_search_queue_tests {
     }
 }
 
-pub(crate) use auto_search::series_still_in_library;
 pub use auto_search::{
     __path_auto_search_episode, __path_auto_search_series, AutoSearchQuery, auto_search_episode,
-    auto_search_series, run_auto_search_targets,
+    auto_search_series, run_auto_search_targets, run_replacement_search,
 };
+pub(crate) use auto_search::{SearchScope, search_series, series_still_in_library};
 pub use grab::{
     __path_grab_batch_result, __path_grab_interactive_result, grab_batch_result,
     grab_interactive_result,
@@ -525,6 +525,7 @@ pub async fn anilist_search(
     ),
     responses(
         (status = 200, description = "Series detail", body = anilist::AnimeDetail),
+        (status = 404, description = "The id is a removed library series'"),
         (status = 500, description = "Failed to fetch detail"),
     ),
 )]
@@ -535,6 +536,13 @@ pub async fn api_series_detail(
 ) -> Result<Json<anilist::AnimeDetail>, (axum::http::StatusCode, String)> {
     let (_, _, detail) = resolve_series_context_by(&state.db, request_id, kind.by_anilist())
         .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(|e| {
+            let status = if e == SERIES_GONE {
+                axum::http::StatusCode::NOT_FOUND
+            } else {
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, e)
+        })?;
     Ok(Json(detail))
 }

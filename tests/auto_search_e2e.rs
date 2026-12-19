@@ -224,6 +224,31 @@ fn unset_nyaa_base() {
     }
 }
 
+/// The metadata providers' bases, pointed at the wiremock server too: a
+/// search that adds a series starts its hydration, which would
+/// otherwise ask AniList itself. Under `ENV_LOCK`, like the Nyaa base.
+const PROVIDER_BASES: [&str; 3] = [
+    "RYOKAN_ANILIST_API_BASE",
+    "JIKAN_API_BASE",
+    "RYOKAN_KITSU_API_BASE",
+];
+
+fn set_provider_bases(uri: &str) {
+    for name in PROVIDER_BASES {
+        unsafe {
+            std::env::set_var(name, uri);
+        }
+    }
+}
+
+fn unset_provider_bases() {
+    for name in PROVIDER_BASES {
+        unsafe {
+            std::env::remove_var(name);
+        }
+    }
+}
+
 // ─── Tests ────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -1352,16 +1377,25 @@ use std::sync::Mutex as StdMutex;
 /// and reports them via `add_calls()`. Other trait methods no-op.
 struct AutoSearchRecordingClient {
     add_calls: StdMutex<Vec<(String, String)>>, // (url, info_hash)
+    /// Info hashes whose add is answered with an error.
+    refused: StdMutex<std::collections::HashMap<String, String>>,
 }
 
 impl AutoSearchRecordingClient {
     fn new() -> Self {
         Self {
             add_calls: StdMutex::new(Vec::new()),
+            refused: StdMutex::default(),
         }
     }
     fn add_calls(&self) -> Vec<(String, String)> {
         self.add_calls.lock().unwrap().clone()
+    }
+    fn refuse(&self, info_hash: &str, error: &str) {
+        self.refused
+            .lock()
+            .unwrap()
+            .insert(info_hash.to_string(), error.to_string());
     }
 }
 
@@ -1371,6 +1405,9 @@ impl DownloadClient for AutoSearchRecordingClient {
         Ok("mock".into())
     }
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
+        if let Some(error) = self.refused.lock().unwrap().get(info_hash) {
+            return Err(error.clone());
+        }
         self.add_calls
             .lock()
             .unwrap()
@@ -1438,6 +1475,16 @@ async fn install_recording_default_torrent_client(
 async fn seed_series_with_cache(state: &AppState, anilist_id: i64, title: &str) -> i64 {
     let series_id = ryokan::test_support::seed_series(&state.db, anilist_id, title).await;
     let detail = detail_for(anilist_id, title);
+    // The row says what its entry says, as a refreshed row does. A
+    // series search gives every episode with no monitor row the one its
+    // mode says, and with no status the default mode cannot tell that
+    // nothing of a finished series is still ahead.
+    sqlx::query("UPDATE series SET status = ? WHERE id = ?")
+        .bind(&detail.status)
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
     ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, None, &detail)
         .await
         .unwrap();
@@ -2763,6 +2810,8 @@ async fn an_untracked_series_page_searches_by_its_anilist_id() {
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
+    // The series search adds Research Show, which starts its hydration.
+    set_provider_bases(&server.uri());
 
     let state = build_state().await;
     let decoy = seed_series_with_cache(&state, 9100, "Decoy Show").await;
@@ -2805,6 +2854,245 @@ async fn an_untracked_series_page_searches_by_its_anilist_id() {
     assert_eq!(client.add_calls().len(), 2);
 
     unset_nyaa_base();
+    unset_provider_bases();
+}
+
+/// Nyaa answers with Research Show's two releases, and the fake client
+/// is the torrent default. Research Show (AniList 1) is in the provider
+/// cache and not in the library.
+async fn untracked_research_show(
+    server: &MockServer,
+) -> (AppState, std::sync::Arc<AutoSearchRecordingClient>) {
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(research_results_page()))
+        .mount(server)
+        .await;
+    set_nyaa_base(&server.uri());
+    set_provider_bases(&server.uri());
+    let state = build_state().await;
+    ryokan::models::metadata_cache::upsert_provider(
+        &state.db,
+        1,
+        None,
+        &detail_for(1, "Research Show"),
+    )
+    .await
+    .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+    (state, client)
+}
+
+async fn search_untracked_research_show(
+    state: &AppState,
+) -> ryokan::services::auto_search::AutoSearchReport {
+    let axum::response::Json(report) = auto_search_series(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(1),
+        axum::extract::Query(AutoSearchQuery {
+            by: Some("anilist".into()),
+            ..AutoSearchQuery::default()
+        }),
+    )
+    .await
+    .expect("series search");
+    report
+}
+
+#[tokio::test]
+async fn a_search_of_a_series_outside_the_library_adds_it_when_it_grabs() {
+    // f24: the toolbar search on the page of a series that is not in the
+    // library sent its picks to the client and recorded nothing: no
+    // series, no grab row, no tags. The downloads finished in the client
+    // and were never imported, and the page went on showing every
+    // episode Missing beside "Add to library".
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let (state, client) = untracked_research_show(&server).await;
+
+    let report = search_untracked_research_show(&state).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(client.add_calls().len(), 1);
+
+    let series_id: Option<i64> = sqlx::query_scalar("SELECT id FROM series WHERE anilist_id = 1")
+        .fetch_optional(&state.db)
+        .await
+        .unwrap();
+    let series_id = series_id.expect("the series is in the library once a release was taken");
+    let grab: (i64, String, String) = sqlx::query_as(
+        "SELECT series_id, state, episode_numbers FROM grabbed_torrents WHERE hash = ?",
+    )
+    .bind(&client.add_calls()[0].1)
+    .fetch_one(&state.db)
+    .await
+    .expect("the download has a grab row");
+    assert_eq!(grab, (series_id, "pending".to_string(), "[3]".to_string()));
+    let tag: String = sqlx::query_scalar(
+        "SELECT state FROM episode_quality_tags WHERE series_id = ? AND episode_number = 3",
+    )
+    .bind(series_id)
+    .fetch_one(&state.db)
+    .await
+    .expect("the episode is marked as downloading");
+    assert_eq!(tag, "grabbed");
+
+    unset_nyaa_base();
+    unset_provider_bases();
+}
+
+#[tokio::test]
+async fn a_bare_id_with_no_library_row_adds_no_series() {
+    // A library id whose series was removed reads as an AniList id (the
+    // resolver's fallback), which is some other anime. Only a request
+    // that says `by=anilist` names an entry outside the library on
+    // purpose, and only that one adds it.
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let (state, client) = untracked_research_show(&server).await;
+
+    let axum::response::Json(report) = auto_search_series(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(1),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("series search");
+    assert_eq!(report.grabbed.len(), 1, "as before: {report:?}");
+    assert_eq!(client.add_calls().len(), 1);
+    let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(series, 0);
+
+    unset_nyaa_base();
+    unset_provider_bases();
+}
+
+#[tokio::test]
+async fn a_removed_series_id_searches_no_other_series() {
+    // Review note: a page left open on a removed series. Its library id
+    // is another library series' AniList id (One Piece is 21), and the
+    // series search looked it up as one after the resolver had refused
+    // to: releases of a show nobody asked about were grabbed.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Grp] Classic Show - 03 (1080p) [WEB].mkv", 0x8921)]).await;
+    let state = build_state().await;
+    ryokan::models::config::save_config(&state.db, &default_config())
+        .await
+        .unwrap();
+    let removed = seed_series_with_cache(&state, 9892, "Removed Show").await;
+    let classic = seed_series_with_cache(&state, removed, "Classic Show").await;
+    assert_ne!(removed, classic);
+    ryokan::models::monitoring::set_episode_monitored(&state.db, classic, 3, true)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM series WHERE id = ?")
+        .bind(removed)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+
+    let (status, message) = auto_search_series(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(removed),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect_err("the series is gone");
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    assert!(message.contains("no longer in the library"), "{message}");
+    let (status, _) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((removed, 3)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect_err("the series is gone");
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    assert!(client.add_calls().is_empty(), "{:?}", client.add_calls());
+
+    // Named as an AniList id it is the classic, on purpose.
+    let axum::response::Json(report) = auto_search_series(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(removed),
+        axum::extract::Query(AutoSearchQuery {
+            by: Some("anilist".into()),
+            ..AutoSearchQuery::default()
+        }),
+    )
+    .await
+    .expect("series search");
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_search_that_finds_nothing_adds_no_series() {
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    ryokan::models::metadata_cache::upsert_provider(
+        &state.db,
+        1,
+        None,
+        &detail_for(1, "Research Show"),
+    )
+    .await
+    .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+
+    let report = search_untracked_research_show(&state).await;
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    assert!(client.add_calls().is_empty());
+    let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        series, 0,
+        "a search that takes nothing leaves the library as it was"
+    );
+
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_search_outside_the_library_adds_nothing_with_auto_add_off() {
+    // "Add the series to the library when grabbing from Search", off:
+    // the release goes to the client and the series is not tracked, as
+    // that setting says.
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let (state, client) = untracked_research_show(&server).await;
+    let cfg = Config {
+        manual_search_auto_add: false,
+        ..default_config()
+    };
+    ryokan::models::config::save_config(&state.db, &cfg)
+        .await
+        .unwrap();
+
+    let report = search_untracked_research_show(&state).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(client.add_calls().len(), 1);
+    let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(series, 0);
+
+    unset_nyaa_base();
+    unset_provider_bases();
 }
 
 #[tokio::test]
@@ -2978,7 +3266,7 @@ async fn a_queued_pack_skips_only_the_episodes_it_covers() {
         report
             .skipped
             .iter()
-            .any(|s| s == "Season pack queued; skipped 1 episode search it covers"),
+            .any(|s| s == "Skipped 1 episode search that a queued release already covers"),
         "episode 2 is in the pack: {report:?}"
     );
 
@@ -4426,6 +4714,7 @@ async fn during_a_nyaa_cooldown_a_persons_search_goes_out_and_an_automatic_one_w
         .unwrap();
     let axum::Json(page) = ryokan::handlers::search::search_page_api(
         axum::extract::State(state.clone()),
+        None,
         axum::extract::Query::try_from_uri(&uri).unwrap(),
     )
     .await
@@ -4437,7 +4726,2205 @@ async fn during_a_nyaa_cooldown_a_persons_search_goes_out_and_an_automatic_one_w
         "{:?}",
         page.results
     );
-    assert!(ryokan::services::nyaa::cooling_down().is_some());
+
+    // The same search asked with an API key may be a loop: it waits,
+    // and goes out once the cooldown is over.
+    let (_, key) = ryokan::models::api_key::create(&state.db, "script", &["search".to_string()])
+        .await
+        .unwrap();
+    let app = axum::Router::new()
+        .route(
+            "/api/search/page",
+            axum::routing::get(ryokan::handlers::search::search_page_api),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            ryokan::handlers::auth::require_auth,
+        ))
+        .with_state(state.clone());
+    let by_key = || {
+        let request = axum::http::Request::get(uri.clone())
+            .header("X-Api-Key", &key)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        tower::ServiceExt::oneshot(app.clone(), request)
+    };
+    let before = sent().await;
+    let refused = by_key().await.unwrap();
+    assert_eq!(refused.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(sent().await, before, "a key's search sent nothing");
+
     ryokan::services::nyaa::end_cooldown_for_tests();
+    let answered = by_key().await.unwrap();
+    assert_eq!(answered.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(answered.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Cooldown Show - 03"));
+    ryokan::services::nyaa::end_cooldown_for_tests();
+    unset_nyaa_base();
+}
+
+// ─── A release and every episode it covers ─────────────────────────
+
+/// A library series whose folder holds `files` (`(episode, tail)`, named
+/// `<title> - NN <tail>.mkv`) under a BluRay 1080p cutoff, with a
+/// recording client. Returns the state, the series id, the client and
+/// the folder's guard.
+async fn series_on_disk(
+    anilist_id: i64,
+    title: &str,
+    files: &[(i32, &str)],
+    cfg: Config,
+) -> (
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, anilist_id, title).await;
+    let media_root = tempfile::tempdir().unwrap();
+    let folder = media_root.path().join(title);
+    std::fs::create_dir_all(&folder).unwrap();
+    for (ep, tail) in files {
+        std::fs::write(folder.join(format!("{title} - {ep:02} {tail}.mkv")), b"x").unwrap();
+    }
+    let cfg = Config {
+        media_root: media_root.path().to_string_lossy().into_owned(),
+        cutoff_source: "bluray".into(),
+        cutoff_resolution: "1080".into(),
+        ..cfg
+    };
+    ryokan::models::config::save_config(&state.db, &cfg)
+        .await
+        .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+    (state, series_id, client, media_root)
+}
+
+/// Pin `episode`'s file as a BluRay 1080p Remux.
+async fn pin_as_remux(db: &sqlx::SqlitePool, series_id: i64, episode: i32) {
+    sqlx::query(
+        "INSERT INTO episode_quality_tags \
+         (series_id, episode_number, quality_tag, source, resolution, is_remux, is_bdmv, \
+          manual_override, state) \
+         VALUES (?, ?, 'BluRay-1080p Remux', 'BluRay', '1080p', 1, 0, 1, 'completed')",
+    )
+    .bind(series_id)
+    .bind(episode)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+/// Nyaa answering every search with `rows` (`(title, hash seed)`).
+async fn nyaa_listing(rows: &[(&str, u64)]) -> MockServer {
+    let server = MockServer::start().await;
+    let items: String = rows
+        .iter()
+        .map(|(title, n)| nyaa_row(&format!("{n:040x}"), *n, title, "2.0 GiB", 40))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&items)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    server
+}
+
+async fn search_series(
+    state: &AppState,
+    series_id: i64,
+) -> ryokan::services::auto_search::AutoSearchReport {
+    let axum::response::Json(report) = auto_search_series(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(series_id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("series search");
+    report
+}
+
+#[tokio::test]
+async fn a_series_search_takes_no_pack_over_a_pinned_episode_it_covers() {
+    // Episode 1 is a pinned Remux and episode 2 is under the cutoff. The
+    // pack found for episode 2 was judged against episode 2 alone and
+    // taken, and the import replaced the pinned file.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Packers] Cover Show - 01-03 [BD 1080p]", 0x8001)]).await;
+    let (state, series_id, client, _root) = series_on_disk(
+        9801,
+        "Cover Show",
+        &[(1, "(1080p) [BD Remux]"), (2, "(720p) [WEB]")],
+        default_config(),
+    )
+    .await;
+    pin_as_remux(&state.db, series_id, 1).await;
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 2, true)
+        .await
+        .unwrap();
+
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert!(client.add_calls().is_empty());
+    assert_eq!(
+        report.skipped,
+        [
+            "Episode 2: skipped a release that would also replace episode 1 (Existing file is pinned)"
+        ],
+        "{report:?}"
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_refused_pack_gives_way_to_the_release_ranked_behind_it() {
+    // The pack is from a preferred group and outranks the single
+    // release of episode 2; it covers the pinned episode 1, so the
+    // single is the one taken.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        ("[Packers] Cover Show - 01-03 [BD 1080p]", 0x8011),
+        ("[Other] Cover Show - 02 [BD 1080p].mkv", 0x8012),
+    ])
+    .await;
+    let (state, series_id, client, _root) = series_on_disk(
+        9802,
+        "Cover Show",
+        &[(1, "(1080p) [BD Remux]"), (2, "(720p) [WEB]")],
+        Config {
+            preferred_groups: "Packers".into(),
+            ..default_config()
+        },
+    )
+    .await;
+    pin_as_remux(&state.db, series_id, 1).await;
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 2, true)
+        .await
+        .unwrap();
+
+    let report = search_series(&state, series_id).await;
+    let titles: Vec<&str> = report
+        .grabbed
+        .iter()
+        .map(|h| h.release_title.as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        ["[Other] Cover Show - 02 [BD 1080p].mkv"],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+}
+
+// ─── What a series search looks for ────────────────────────────────
+
+/// Turn a seeded series into a one-episode film, in its row and its
+/// cached detail.
+async fn make_film(state: &AppState, series_id: i64, anilist_id: i64, title: &str) {
+    sqlx::query(
+        "UPDATE series SET format = 'MOVIE', episodes = 1, status = 'FINISHED' WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let detail = AnimeDetail {
+        format: "MOVIE".into(),
+        episodes: Some(1),
+        ..detail_for(anilist_id, title)
+    };
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_film_on_disk_is_not_a_missing_target() {
+    // The film is on disk, pinned, unmonitored, with upgrades off. The
+    // series search read "nothing monitored" as "search the whole
+    // entry" and never asked whether the file was there, so it took a
+    // 720p WEB-DL over the pinned BluRay.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Quality] Film Show (WEB-DL 720p).mkv", 0x8021)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9803, "Film Show", &[(1, "(1080p) [BD]")], default_config()).await;
+    make_film(&state, series_id, 9803, "Film Show").await;
+    pin_as_remux(&state.db, series_id, 1).await;
+    sqlx::query("UPDATE series SET monitor_mode = 'none', allow_upgrades = 0 WHERE id = ?")
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, false)
+        .await
+        .unwrap();
+
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert!(client.add_calls().is_empty());
+
+    // Monitored, it is still on disk: not missing.
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, true)
+        .await
+        .unwrap();
+    let report = search_series(&state, series_id).await;
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    assert!(client.add_calls().is_empty());
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn an_unmonitored_film_is_not_searched() {
+    // Not on disk and not monitored: nothing to search. Monitored, the
+    // same search takes it.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Quality] Quiet Film (BD 1080p).mkv", 0x8031)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9804, "Quiet Film", &[], default_config()).await;
+    make_film(&state, series_id, 9804, "Quiet Film").await;
+    sqlx::query("UPDATE series SET monitor_mode = 'none' WHERE id = ?")
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, false)
+        .await
+        .unwrap();
+
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert!(client.add_calls().is_empty());
+
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, true)
+        .await
+        .unwrap();
+    let report = search_series(&state, series_id).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+}
+
+/// "Air Show", airing: twelve episodes, the first three aired and the
+/// fourth scheduled, episodes 1 to 4 monitored. Episode 1 is on disk
+/// under the cutoff (an upgrade target), episode 2 is downloading.
+/// Nyaa lists a release of each of the four.
+async fn airing_show_fixture(
+    anilist_id: i64,
+) -> (
+    MockServer,
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    let nyaa = nyaa_listing(&[
+        ("[Grp] Air Show - 01 [BD 1080p].mkv", 0x8041),
+        ("[Grp] Air Show - 02 (1080p) [WEB].mkv", 0x8042),
+        ("[Grp] Air Show - 03 (1080p) [WEB].mkv", 0x8043),
+        ("[Grp] Air Show - 04 (1080p) [WEB].mkv", 0x8044),
+    ])
+    .await;
+    let (state, series_id, client, root) = series_on_disk(
+        anilist_id,
+        "Air Show",
+        &[(1, "(720p) [WEB]")],
+        default_config(),
+    )
+    .await;
+    sqlx::query("UPDATE series SET status = 'RELEASING', episodes = 12 WHERE id = ?")
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let detail = AnimeDetail {
+        status: "RELEASING".into(),
+        ..detail_for(anilist_id, "Air Show")
+    };
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    let now = ryokan::services::datetime::now_unix();
+    for (episode, offset_days) in [(1, -21), (2, -14), (3, -7), (4, 7)] {
+        sqlx::query("INSERT INTO episode_airings (series_id, episode, airing_at) VALUES (?, ?, ?)")
+            .bind(series_id)
+            .bind(episode)
+            .bind(now + offset_days * 86_400)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+    ryokan::models::episode_tags::record_grab(
+        &state.db,
+        series_id,
+        2,
+        &ryokan::services::source::classify_release_sync("[Old] Air Show - 02 (720p) [WEB]", None),
+        "[Old] Air Show - 02 (720p) [WEB].mkv",
+        "Old",
+        0,
+        false,
+    )
+    .await
+    .unwrap();
+    (nyaa, state, series_id, client, root)
+}
+
+fn grabbed_titles(report: &ryokan::services::auto_search::AutoSearchReport) -> Vec<&str> {
+    report
+        .grabbed
+        .iter()
+        .map(|h| h.release_title.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_series_search_skips_what_is_downloading_and_what_has_not_aired() {
+    // Missing targets were "monitored and not on disk": episode 2,
+    // already downloading, got a second release, and episode 4, a week
+    // from airing, was searched too.
+    let _gate = ENV_LOCK.lock().await;
+    let (nyaa, state, series_id, client, _root) = airing_show_fixture(9805).await;
+
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [
+            "[Grp] Air Show - 03 (1080p) [WEB].mkv",
+            "[Grp] Air Show - 01 [BD 1080p].mkv",
+        ],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 2);
+    let queries = received_queries(&nyaa).await;
+    assert!(
+        !queries
+            .iter()
+            .any(|q| q.ends_with(" 02") || q.ends_with(" 04")),
+        "{queries:?}"
+    );
+    unset_nyaa_base();
+}
+
+/// The Wanted page's search of `series_id` on `tab`, awaited to its
+/// last log line.
+async fn wanted_search(state: &AppState, series_id: i64, tab: &str) {
+    let response = ryokan::handlers::wanted::search(
+        axum::extract::State(state.clone()),
+        axum::extract::Query(AutoSearchQuery::default()),
+        axum::Json(ryokan::handlers::wanted::WantedSearchRequest {
+            series_ids: vec![series_id],
+            tab: Some(tab.into()),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+    assert_eq!(
+        wait_for_log_like(&state.db, "Searched 1 series, grabbed 1 release").await,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+}
+
+#[tokio::test]
+async fn the_wanted_missing_search_searches_the_episodes_its_row_lists() {
+    // The Missing row lists episode 3 alone: 1 is on disk, 2 is
+    // downloading, 4 has not aired. Its search ran the whole series
+    // search, upgrade targets included.
+    let _gate = ENV_LOCK.lock().await;
+    let (_nyaa, state, series_id, client, _root) = airing_show_fixture(9806).await;
+    wanted_search(&state, series_id, "missing").await;
+    let calls = client.add_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}\n{}", dump_logs(&state.db).await);
+    assert!(calls[0].1.ends_with("8043"), "{calls:?}");
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn the_wanted_cutoff_search_searches_the_episodes_its_row_lists() {
+    // The cutoff row lists episode 1 alone. Its search also took the
+    // missing episodes.
+    let _gate = ENV_LOCK.lock().await;
+    let (_nyaa, state, series_id, client, _root) = airing_show_fixture(9807).await;
+    wanted_search(&state, series_id, "cutoff").await;
+    let calls = client.add_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}\n{}", dump_logs(&state.db).await);
+    assert!(calls[0].1.ends_with("8041"), "{calls:?}");
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_two_episode_file_is_dispatched_once() {
+    // `- 01-02 (...).mkv` is one file holding both episodes. Only a
+    // batch marked its episodes as covered, so the search for episode 2
+    // found the same file and sent it to the client again.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa =
+        nyaa_listing(&[("[SubsPlease] Twin Show - 01-02 (WEB-DL 1080p).mkv", 0x8051)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9808, "Twin Show", &[], default_config()).await;
+    for episode in [1, 2] {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+
+    let report = search_series(&state, series_id).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(client.add_calls().len(), 1);
+    let history: Vec<(i32, i64)> = sqlx::query_as(
+        "SELECT episode_number, COUNT(*) FROM episode_grab_history WHERE series_id = ? \
+         GROUP BY episode_number ORDER BY episode_number",
+    )
+    .bind(series_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(history, [(1, 1), (2, 1)]);
+    unset_nyaa_base();
+}
+
+// ─── Which client an automatic grab goes to ────────────────────────
+
+/// A recording client of a given protocol whose add answers with `id`
+/// (SABnzbd's `nzo_id`; a torrent client echoes the hash it was given).
+struct RoutedClient {
+    protocol: &'static str,
+    answers: Option<&'static str>,
+    adds: StdMutex<Vec<String>>,
+}
+
+impl RoutedClient {
+    fn new(protocol: &'static str, answers: Option<&'static str>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            protocol,
+            answers,
+            adds: StdMutex::new(Vec::new()),
+        })
+    }
+    fn adds(&self) -> Vec<String> {
+        self.adds.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl DownloadClient for RoutedClient {
+    async fn test(&self) -> Result<String, String> {
+        Ok("mock".into())
+    }
+    async fn add_torrent(&self, url: &str, _info_hash: &str) -> Result<AddOutcome, String> {
+        self.adds.lock().unwrap().push(url.to_string());
+        Ok(AddOutcome::Added)
+    }
+    async fn add_torrent_returning_id(
+        &self,
+        url: &str,
+        info_hash: &str,
+    ) -> Result<(AddOutcome, String), String> {
+        self.adds.lock().unwrap().push(url.to_string());
+        Ok((
+            AddOutcome::Added,
+            self.answers.unwrap_or(info_hash).to_string(),
+        ))
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        _url: &str,
+        _hash: &str,
+        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        Ok(SelectiveOutcome::FullDownload)
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        Ok(vec![])
+    }
+    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+        Ok(vec![])
+    }
+    async fn pause(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn resume(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+        Ok(())
+    }
+    async fn set_file_wanted(
+        &self,
+        _hash: &str,
+        _files: &[usize],
+        _wanted: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn protocol(&self) -> &'static str {
+        self.protocol
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        "Mock"
+    }
+}
+
+async fn install_clients(
+    state: &AppState,
+    clients: &[(i64, std::sync::Arc<RoutedClient>)],
+    default_torrent_id: Option<i64>,
+    default_usenet_id: Option<i64>,
+) {
+    let clients = clients
+        .iter()
+        .map(|(id, c)| (*id, c.clone() as std::sync::Arc<dyn DownloadClient>))
+        .collect();
+    *state.download_clients.write().await = std::sync::Arc::new(DownloadClientPool {
+        clients,
+        default_torrent_id,
+        default_usenet_id,
+    });
+}
+
+#[tokio::test]
+async fn an_automatic_nyaa_grab_goes_to_the_nyaa_cards_client() {
+    // Client 1 is the torrent default; the Nyaa card names client 2.
+    // The interactive grab went to 2 and every automatic one to 1.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        ("[Grp] Pin Route - 03 (1080p) [WEB].mkv", 0x8061),
+        ("[Grp] Pin Route (01-12) [BD 1080p]", 0x8062),
+    ])
+    .await;
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, 9810, "Pin Route").await;
+    ryokan::models::config::save_config(&state.db, &default_config())
+        .await
+        .unwrap();
+    // The Nyaa card's own save is the one writer of this column.
+    sqlx::query("UPDATE config SET nyaa_download_client_id = 2 WHERE id = 1")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let default_client = RoutedClient::new("torrent", None);
+    let nyaa_client = RoutedClient::new("torrent", None);
+    install_clients(
+        &state,
+        &[(1, default_client.clone()), (2, nyaa_client.clone())],
+        Some(1),
+        None,
+    )
+    .await;
+
+    // One episode's search, and the batch grab.
+    let _ = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    let _ = ryokan::handlers::library::search::search_batch_releases(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(series_id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("batch search");
+
+    assert_eq!(default_client.adds(), Vec::<String>::new());
+    assert_eq!(
+        nyaa_client.adds().len(),
+        2,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    let stamped: Vec<Option<i64>> =
+        sqlx::query_scalar("SELECT download_client_id FROM grabbed_torrents ORDER BY id")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(stamped, [Some(2), Some(2)]);
+    unset_nyaa_base();
+}
+
+/// A newznab answer holding one NZB.
+fn newznab_feed(title: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+<channel>
+<item>
+  <title>{title}</title>
+  <guid>guid-nzb</guid>
+  <enclosure url="https://usenet.test/nzb/1.nzb" length="2000000000" type="application/x-nzb"/>
+  <newznab:attr name="category" value="5070"/>
+</item>
+</channel>
+</rss>"#
+    )
+}
+
+/// A library series, a newznab indexer listing `title`, and SABnzbd
+/// alone as the usenet default: no torrent client at all. Nyaa lists
+/// `nyaa_rows`, which nothing here can download.
+async fn usenet_only_fixture(
+    anilist_id: i64,
+    show: &str,
+    title: &str,
+    nyaa_rows: &[(&str, u64)],
+) -> (
+    MockServer,
+    MockServer,
+    AppState,
+    i64,
+    std::sync::Arc<RoutedClient>,
+) {
+    let nyaa = nyaa_listing(nyaa_rows).await;
+    let usenet = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(newznab_feed(title)))
+        .mount(&usenet)
+        .await;
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, anilist_id, show).await;
+    ryokan::models::config::save_config(&state.db, &default_config())
+        .await
+        .unwrap();
+    let url = format!("{}/api", usenet.uri());
+    ryokan::models::indexers::insert(
+        &state.db,
+        ryokan::models::indexers::IndexerForm {
+            name: "Usenet",
+            kind: ryokan::models::indexers::KIND_NEWZNAB,
+            url: &url,
+            api_key: "key",
+            priority: 25,
+            enabled: true,
+            is_private_tracker: false,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            min_seeders: 0,
+            request_timeout_secs: Some(5),
+            download_client_id: None,
+            rss_enabled: false,
+            categories: "",
+        },
+    )
+    .await
+    .unwrap();
+    ryokan::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
+    let sab = RoutedClient::new("usenet", Some("SABnzbd_nzo_abc123"));
+    install_clients(&state, &[(7, sab.clone())], None, Some(7)).await;
+    (nyaa, usenet, state, series_id, sab)
+}
+
+#[tokio::test]
+async fn a_usenet_only_setup_can_auto_search() {
+    // Only SABnzbd is configured. The search was refused up front
+    // ("Download client not configured") because the check asked for a
+    // torrent default, though the result would have gone to SABnzbd.
+    // Nyaa's torrent of the same episode cannot be sent anywhere and is
+    // passed over.
+    let _gate = ENV_LOCK.lock().await;
+    let (_nyaa, _usenet, state, series_id, sab) = usenet_only_fixture(
+        9811,
+        "Usenet Show",
+        "[Grp] Usenet Show - 03 (WEB-DL 1080p).mkv",
+        &[("[Top] Usenet Show - 03 (1080p) [WEB].mkv", 0x8071)],
+    )
+    .await;
+
+    let axum::response::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("a usenet-only search is not refused");
+    assert_eq!(
+        grabbed_titles(&report),
+        ["[Grp] Usenet Show - 03 (WEB-DL 1080p).mkv"],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(sab.adds(), ["https://usenet.test/nzb/1.nzb"]);
+    let row: (String, Option<i64>) =
+        sqlx::query_as("SELECT hash, download_client_id FROM grabbed_torrents")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("SABnzbd_nzo_abc123".to_string(), Some(7)));
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_usenet_batch_grab_records_the_id_sabnzbd_gave() {
+    // The batch grab was the one path left on `add_torrent`, which
+    // drops the id SABnzbd answers with: the grab was stored under the
+    // release's (empty) info hash and marked removed 30 s later.
+    let _gate = ENV_LOCK.lock().await;
+    let (_nyaa, _usenet, state, series_id, sab) = usenet_only_fixture(
+        9812,
+        "Usenet Pack",
+        "[Grp] Usenet Pack (01-12) [BD 1080p]",
+        &[],
+    )
+    .await;
+
+    let _ = ryokan::handlers::library::search::search_batch_releases(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(series_id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("batch search");
+    assert_eq!(sab.adds().len(), 1);
+    let row: (String, Option<i64>) =
+        sqlx::query_as("SELECT hash, download_client_id FROM grabbed_torrents")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("SABnzbd_nzo_abc123".to_string(), Some(7)));
+    unset_nyaa_base();
+}
+
+// ─── Films as upgrade targets ──────────────────────────────────────
+
+#[tokio::test]
+async fn a_series_search_upgrades_a_film_and_judges_the_release() {
+    // The film is on disk as WEB 720p under a BluRay 1080p cutoff. Its
+    // upgrade target was searched as "episode 1", which no film release
+    // names. Searched as one release, the find still has to be an
+    // upgrade: a WEB 480p is not taken.
+    let _gate = ENV_LOCK.lock().await;
+    for (anilist_id, offered, expect_grab) in [
+        (9820, "[Quality] Up Film (BD 1080p).mkv", true),
+        (9821, "[Quality] Up Film (WEB 480p).mkv", false),
+    ] {
+        let _nyaa = nyaa_listing(&[(offered, 0x8100 + anilist_id as u64)]).await;
+        let (state, series_id, client, _root) = series_on_disk(
+            anilist_id,
+            "Up Film",
+            &[(1, "(720p) [WEB]")],
+            default_config(),
+        )
+        .await;
+        make_film(&state, series_id, anilist_id, "Up Film").await;
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, true)
+            .await
+            .unwrap();
+
+        let report = search_series(&state, series_id).await;
+        assert_eq!(
+            grabbed_titles(&report),
+            if expect_grab { vec![offered] } else { vec![] },
+            "{report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+        assert_eq!(client.add_calls().len(), usize::from(expect_grab));
+        unset_nyaa_base();
+    }
+}
+
+// ─── SeaDex picks and the episode searched for ─────────────────────
+
+fn seadex_pick(title: &str, hash: &str) -> ryokan::services::nyaa::SearchResult {
+    ryokan::services::nyaa::SearchResult {
+        match_provenance: None,
+        title: title.to_string(),
+        link: "https://nyaa.si/view/77".into(),
+        magnet: format!("magnet:?xt=urn:btih:{hash}"),
+        torrent: String::new(),
+        size: "1.0 GiB".into(),
+        size_bytes: 1 << 30,
+        seeders: 30,
+        leechers: 0,
+        downloads: 0,
+        group: "nks".into(),
+        resolution: "720".into(),
+        quality_label: String::new(),
+        source: String::new(),
+        web_kind: String::new(),
+        is_remux: false,
+        is_bdmv: false,
+        is_batch: false,
+        is_trusted: false,
+        score: 0,
+        info_hash: hash.to_string(),
+        score_breakdown: Vec::new(),
+        upload_date: String::new(),
+        indexer_id: None,
+        indexer_name: String::new(),
+    }
+}
+
+/// Put a SeaDex answer for `anilist_id` in the lookup cache: `hash` as
+/// the curated release, and `candidates` as the releases fetched from
+/// their Nyaa pages.
+async fn warm_seadex(
+    db: &sqlx::SqlitePool,
+    anilist_id: i64,
+    hash: &str,
+    candidates: &[ryokan::services::nyaa::SearchResult],
+) {
+    let payload = serde_json::json!({ "hashes": [hash], "candidates": candidates });
+    sqlx::query(
+        "INSERT INTO seadex_lookup_cache (anilist_id, payload_json, cached_at) VALUES (?, ?, ?)",
+    )
+    .bind(anilist_id)
+    .bind(payload.to_string())
+    .bind(ryokan::services::datetime::now_unix())
+    .execute(db)
+    .await
+    .unwrap();
+    ryokan::services::auto_search::seadex_warm_cache_from_db(db).await;
+}
+
+#[tokio::test]
+async fn a_seadex_pick_of_another_episode_is_not_grabbed_for_this_one() {
+    // SeaDex says the release is this series', which skips the title
+    // gate, episode check included: a pick titled `- 01` was grabbed
+    // for episode 2 over the episode 2 on offer, and recorded as it.
+    let _gate = ENV_LOCK.lock().await;
+    const PICK: &str = "[nks] Dex Show - 01 (BD 1280x720 10bit AC3) [3D832691].mkv";
+    for (anilist_id, seeded) in [(9830_i64, true), (9831, false)] {
+        let hash = format!("{:040x}", 0x8200 + anilist_id);
+        // Seeded from its Nyaa page, or found by the search itself.
+        let mut rows = vec![(
+            "[SubsPlease] Dex Show - 02 (WEB-DL 1080p).mkv",
+            0x8300 + anilist_id as u64,
+        )];
+        if !seeded {
+            rows.push((PICK, 0x8200 + anilist_id as u64));
+        }
+        let _nyaa = nyaa_listing(&rows).await;
+        let state = build_state().await;
+        let series_id = seed_series_with_cache(&state, anilist_id, "Dex Show").await;
+        ryokan::models::config::save_config(
+            &state.db,
+            &Config {
+                seadex_enabled: true,
+                ..default_config()
+            },
+        )
+        .await
+        .unwrap();
+        let candidates = if seeded {
+            vec![seadex_pick(PICK, &hash)]
+        } else {
+            vec![]
+        };
+        warm_seadex(&state.db, anilist_id, &hash, &candidates).await;
+        let client = install_recording_default_torrent_client(&state).await;
+
+        let axum::response::Json(report) = auto_search_episode(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((series_id, 2)),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await
+        .expect("episode search");
+        assert_eq!(
+            grabbed_titles(&report),
+            ["[SubsPlease] Dex Show - 02 (WEB-DL 1080p).mkv"],
+            "seeded={seeded} {report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+        assert_eq!(client.add_calls().len(), 1);
+        unset_nyaa_base();
+    }
+}
+
+// ─── Base scoring of indexer results, and the subs preference ──────
+
+/// A torznab answer holding `items` (`(title, info hash)`), 22 seeders
+/// each.
+fn torznab_items(items: &[(&str, String)]) -> String {
+    let items: String = items
+        .iter()
+        .map(|(title, hash)| {
+            format!(
+                r#"<item>
+  <title>{title}</title>
+  <guid>guid-{hash}</guid>
+  <enclosure url="https://tracker.test/dl/{hash}.torrent" length="2000000000" type="application/x-bittorrent"/>
+  <torznab:attr name="seeders" value="22"/>
+  <torznab:attr name="infohash" value="{hash}"/>
+  <torznab:attr name="category" value="5070"/>
+</item>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>{items}</channel>
+</rss>"#
+    )
+}
+
+#[tokio::test]
+async fn an_indexers_results_get_the_base_score_nyaas_do() {
+    // A torznab result started from a score of zero: no seeders, no
+    // preferred resolution, no revision. A `v1` tied with its `v2` and
+    // was grabbed when it came first.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[]).await;
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(torznab_items(&[
+            (
+                "[Quality] Base Show - 03 (WEB-DL 1080p).mkv",
+                format!("{:040x}", 0x8401),
+            ),
+            (
+                "[Quality] Base Show - 03v2 (WEB-DL 1080p).mkv",
+                format!("{:040x}", 0x8402),
+            ),
+        ])))
+        .mount(&tracker)
+        .await;
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, 9840, "Base Show").await;
+    ryokan::models::config::save_config(&state.db, &default_config())
+        .await
+        .unwrap();
+    let url = format!("{}/api", tracker.uri());
+    ryokan::models::indexers::insert(
+        &state.db,
+        ryokan::models::indexers::IndexerForm {
+            name: "Tracker",
+            kind: ryokan::models::indexers::KIND_TORZNAB,
+            url: &url,
+            api_key: "key",
+            priority: 25,
+            enabled: true,
+            is_private_tracker: false,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            min_seeders: 0,
+            request_timeout_secs: Some(5),
+            download_client_id: None,
+            rss_enabled: false,
+            categories: "",
+        },
+    )
+    .await
+    .unwrap();
+    ryokan::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
+    let _client = install_recording_default_torrent_client(&state).await;
+
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    let listed = find_all_for_target(
+        &state.db,
+        &detail_for(9840, "Base Show"),
+        &default_config(),
+        &SearchTarget::Episode(3),
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let score_of = |title: &str| {
+        listed
+            .iter()
+            .find(|r| r.title.contains(title))
+            .map(|r| r.score)
+            .unwrap_or_else(|| panic!("{title} not listed: {listed:?}"))
+    };
+    assert_eq!(score_of("- 03v2 ") - score_of("- 03 "), 10, "{listed:?}");
+    let v2 = listed.iter().find(|r| r.title.contains("- 03v2 ")).unwrap();
+    for label in ["Seeders", "Preferred resolution", "Release revision"] {
+        assert!(
+            v2.score_breakdown.iter().any(|c| c.label == label),
+            "{label}: {:?}",
+            v2.score_breakdown
+        );
+    }
+
+    let axum::response::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    assert_eq!(
+        grabbed_titles(&report),
+        ["[Quality] Base Show - 03v2 (WEB-DL 1080p).mkv"],
+        "{report:?}"
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_series_search_scores_by_the_saved_subs_preference() {
+    // Prefer subs is off, so a dual-audio release gets the bonus. The
+    // series searches passed `prefer_subs: true` whatever was saved and
+    // gave it the penalty.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        ("[Grp] Voice Show - 03 (1080p) [WEB].mkv", 0x8501),
+        (
+            "[Grp] Voice Show - 03 (1080p) [WEB] [Dual Audio].mkv",
+            0x8502,
+        ),
+    ])
+    .await;
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, 9850, "Voice Show").await;
+    let cfg = Config {
+        prefer_subs: false,
+        ..default_config()
+    };
+    ryokan::models::config::save_config(&state.db, &cfg)
+        .await
+        .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    let listed = find_all_for_target(
+        &state.db,
+        &detail_for(9850, "Voice Show"),
+        &cfg,
+        &SearchTarget::Episode(3),
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let dual = listed
+        .iter()
+        .find(|r| r.title.contains("Dual Audio"))
+        .expect("the dual-audio release is listed");
+    assert!(
+        dual.score_breakdown
+            .iter()
+            .any(|c| c.label == "Dub / dual audio bonus" && c.delta == 15),
+        "{:?}",
+        dual.score_breakdown
+    );
+
+    let axum::response::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    assert_eq!(
+        grabbed_titles(&report),
+        ["[Grp] Voice Show - 03 (1080p) [WEB] [Dual Audio].mkv"],
+        "{report:?}"
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_show_with_no_count_on_a_break_is_searched() {
+    // Review bug 7, end to end: no count, no next episode, episode 3's
+    // slot has passed.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Grp] Break Show - 03 (1080p) [WEB].mkv", 0x8901)]).await;
+    let (state, series_id, client, _root) = series_on_disk(
+        9890,
+        "Break Show",
+        &[(1, "(1080p) [BD]"), (2, "(1080p) [BD]")],
+        default_config(),
+    )
+    .await;
+    sqlx::query("UPDATE series SET status = 'RELEASING', episodes = NULL WHERE id = ?")
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let detail = AnimeDetail {
+        status: "RELEASING".into(),
+        episodes: None,
+        end_year: None,
+        ..detail_for(9890, "Break Show")
+    };
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, 9890, None, &detail)
+        .await
+        .unwrap();
+    let now = ryokan::services::datetime::now_unix();
+    sqlx::query("INSERT INTO episode_airings (series_id, episode, airing_at) VALUES (?, 3, ?)")
+        .bind(series_id)
+        .bind(now - 86_400)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    for episode in 1..=3 {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        ["[Grp] Break Show - 03 (1080p) [WEB].mkv"],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_series_that_has_not_started_is_not_searched_whatever_its_provider_calls_that() {
+    // A series held under MyAnimeList alone stores MAL's word for "not
+    // started", and Kitsu has three of its own. Only AniList's was read,
+    // so such a series had aired in full: it was on Wanted and searched
+    // episode by episode, and for a remake the release found is the older
+    // show's.
+    let _gate = ENV_LOCK.lock().await;
+    let nyaa = nyaa_listing(&[("[Grp] Unaired Show - 01 (1080p) [WEB].mkv", 0x8f01)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9990, "Unaired Show", &[], default_config()).await;
+    for episode in 1..=3 {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+    for status in ["NOT_YET_RELEASED", "NOT_YET_AIRED", "UPCOMING"] {
+        sqlx::query("UPDATE series SET status = ?, episodes = 12 WHERE id = ?")
+            .bind(status)
+            .bind(series_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let detail = AnimeDetail {
+            status: status.into(),
+            end_year: None,
+            ..detail_for(9990, "Unaired Show")
+        };
+        ryokan::models::metadata_cache::upsert(&state.db, series_id, 9990, None, &detail)
+            .await
+            .unwrap();
+        assert!(
+            !wanted_page(&state, "missing").await.contains("E01"),
+            "{status}: on Wanted"
+        );
+        let report = search_series(&state, series_id).await;
+        assert!(report.grabbed.is_empty(), "{status}: {report:?}");
+        assert!(
+            received_queries(&nyaa).await.is_empty(),
+            "{status}: Nyaa was asked"
+        );
+    }
+    assert!(client.add_calls().is_empty());
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_series_search_gives_an_episode_that_has_just_aired_its_row_first() {
+    // Missing Episodes writes no row for an episode until it has aired,
+    // and the row came from an RSS pass or a view of the series. A search
+    // started before either (a Seerr request made as the episode aired)
+    // read the rows as they stood and found nothing to look for.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Grp] Returning Show - 02 (1080p) [WEB].mkv", 0x8f11)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9991, "Returning Show", &[], default_config()).await;
+    sqlx::query("UPDATE series SET status = 'RELEASING', episodes = 3 WHERE id = ?")
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let detail = AnimeDetail {
+        status: "RELEASING".into(),
+        episodes: Some(3),
+        end_year: None,
+        ..detail_for(9991, "Returning Show")
+    };
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, 9991, None, &detail)
+        .await
+        .unwrap();
+    let slot = |offset: i64| {
+        let db = state.db.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO episode_airings (series_id, episode, airing_at) \
+                 VALUES (?, 2, unixepoch() + ?) \
+                 ON CONFLICT(series_id, episode) DO UPDATE SET airing_at = excluded.airing_at",
+            )
+            .bind(series_id)
+            .bind(offset)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    };
+    slot(3600).await;
+    ryokan::services::monitoring::apply_monitor_mode(
+        &state.db,
+        series_id,
+        ryokan::models::monitoring::MonitorMode::Missing,
+    )
+    .await
+    .unwrap();
+    // The first episode is one its owner does not want.
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, false)
+        .await
+        .unwrap();
+    // The second airs. No page, no RSS pass.
+    slot(-60).await;
+
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        ["[Grp] Returning Show - 02 (1080p) [WEB].mkv"],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    // The row set by hand is as it was.
+    assert_eq!(
+        ryokan::models::monitoring::get_monitored_episode_numbers(&state.db, series_id)
+            .await
+            .unwrap(),
+        [2]
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn another_seasons_file_does_not_stand_for_the_episode() {
+    // f25: `Season 02/... S02E03` in the folder. The series page shows
+    // episode 3 missing, and neither the search nor the daily sweep
+    // ever looked for it: the one thought it was there, the other tried
+    // to upgrade the sequel's file.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Grp] Merged Show - 03 [BD 1080p].mkv", 0x8911)]).await;
+    let (state, series_id, client, root) =
+        series_on_disk(9891, "Merged Show", &[], default_config()).await;
+    // Refreshed, with nothing before it: a first season.
+    sqlx::query("UPDATE series SET episodes = 12, cumulative_offset_known = 1 WHERE id = ?")
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let second = root.path().join("Merged Show/Season 02");
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(second.join("Merged Show - S02E03 (720p) [WEB].mkv"), b"x").unwrap();
+
+    let summary = ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    assert_eq!(
+        summary.episodes_checked,
+        0,
+        "{}",
+        dump_logs(&state.db).await
+    );
+
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 3, true)
+        .await
+        .unwrap();
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        ["[Grp] Merged Show - 03 [BD 1080p].mkv"],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+}
+
+/// `title` on disk as `Season 02/<title> - S02Exx (720p) [WEB].mkv` for
+/// episodes 1 to 3, all it has, every one monitored.
+async fn kept_under_season_2(
+    anilist_id: i64,
+    title: &str,
+) -> (
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    let (state, series_id, client, root) =
+        series_on_disk(anilist_id, title, &[], default_config()).await;
+    sqlx::query("UPDATE series SET episodes = 3, status = 'FINISHED' WHERE id = ?")
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let folder = root.path().join(title).join("Season 02");
+    std::fs::create_dir_all(&folder).unwrap();
+    for ep in 1..=3 {
+        let name = format!("{title} - S02E{ep:02} (720p) [WEB].mkv");
+        std::fs::write(folder.join(name), b"x").unwrap();
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, ep, true)
+            .await
+            .unwrap();
+    }
+    (state, series_id, client, root)
+}
+
+/// The episodes the Wanted page's `tab` lists, as `Enn` chips.
+async fn wanted_page(state: &AppState, tab: &str) -> String {
+    ryokan::handlers::wanted::page(
+        axum::extract::State(state.clone()),
+        axum_htmx::HxRequest(true),
+        axum_htmx::HxBoosted(false),
+        axum::extract::Query(ryokan::handlers::wanted::WantedQuery {
+            tab: Some(tab.to_string()),
+        }),
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn a_sequel_kept_under_its_own_season_has_its_episodes() {
+    // "Season 2" with its files named `S02Exx`, by Sonarr or by its
+    // owner. Read as another season's they were all missing, and the
+    // search and RSS downloaded the season again.
+    let _gate = ENV_LOCK.lock().await;
+    let nyaa = nyaa_listing(&[
+        ("[Grp] Sequel Show Season 2 - 01 (720p) [WEB].mkv", 0x8931),
+        ("[Grp] Sequel Show Season 2 - 02 (720p) [WEB].mkv", 0x8932),
+    ])
+    .await;
+    let (state, series_id, client, _root) = kept_under_season_2(9893, "Sequel Show Season 2").await;
+
+    let missing = wanted_page(&state, "missing").await;
+    assert!(!missing.contains("E01"), "{missing}");
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty() && client.add_calls().is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+
+    // They are its files for an upgrade as well: the cutoff tab lists
+    // them and the sweep takes a better release of one.
+    let cutoff = wanted_page(&state, "cutoff").await;
+    assert!(cutoff.contains("E02") && cutoff.contains("E03"), "{cutoff}");
+    drop(nyaa);
+    let _nyaa = nyaa_listing(&[("[Grp] Sequel Show Season 2 - 02 [BD 1080p].mkv", 0x8933)]).await;
+    let summary = ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    assert_eq!(summary.episodes_checked, 3);
+    assert_eq!(
+        summary.upgrades_grabbed,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_file_whose_season_is_unclear_downloads_nothing() {
+    // A sequel named by a subtitle, not refreshed yet: nothing says
+    // whether `S02Exx` is its own. Not knowing must not cost a download:
+    // no search, no upgrade, nothing on Wanted to search for.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        ("[Grp] Subtitled Show: Farmland - 01 [BD 1080p].mkv", 0x8941),
+        ("[Grp] Subtitled Show: Farmland - 02 [BD 1080p].mkv", 0x8942),
+    ])
+    .await;
+    let (state, series_id, client, _root) =
+        kept_under_season_2(9894, "Subtitled Show: Farmland").await;
+    for tab in ["missing", "cutoff"] {
+        let page = wanted_page(&state, tab).await;
+        assert!(
+            !page.contains("E01") && !page.contains("E02"),
+            "{tab}: {page}"
+        );
+    }
+    let report = search_series(&state, series_id).await;
+    let summary = ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    assert_eq!(summary.episodes_checked, 0);
+    assert!(
+        client.add_calls().is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+// ─── A source that failed ──────────────────────────────────────────
+
+/// An indexer row at `uri`, in the cache the searches read.
+async fn add_torznab(state: &AppState, name: &str, uri: &str) {
+    ryokan::models::indexers::insert(
+        &state.db,
+        ryokan::models::indexers::IndexerForm {
+            name,
+            kind: ryokan::models::indexers::KIND_TORZNAB,
+            url: &format!("{uri}/api"),
+            api_key: "key",
+            priority: 25,
+            enabled: true,
+            is_private_tracker: false,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            min_seeders: 0,
+            request_timeout_secs: Some(5),
+            download_client_id: None,
+            rss_enabled: false,
+            categories: "",
+        },
+    )
+    .await
+    .unwrap();
+    ryokan::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
+}
+
+async fn down_server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(502).set_body_string("<html>down</html>"))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn a_search_whose_only_indexer_failed_says_so() {
+    // o05: with Nyaa off and Prowlarr not answering, the search ended
+    // "no matching release found", as if no such release existed.
+    let _gate = ENV_LOCK.lock().await;
+    let tracker = down_server().await;
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, 9870, "Down Show").await;
+    ryokan::models::config::save_config(
+        &state.db,
+        &Config {
+            nyaa_enabled: false,
+            ..default_config()
+        },
+    )
+    .await
+    .unwrap();
+    add_torznab(&state, "Prowlarr", &tracker.uri()).await;
+    let client = install_recording_default_torrent_client(&state).await;
+
+    let axum::response::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 1)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    assert!(client.add_calls().is_empty());
+    assert_eq!(
+        report.skipped,
+        ["Episode 1: Prowlarr could not be searched (Indexer returned HTTP 502 Bad Gateway)"],
+        "{report:?}"
+    );
+
+    // The batch search reports the same way.
+    let (_, message) = ryokan::handlers::library::search::search_batch_releases(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(series_id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect_err("nothing found");
+    assert!(
+        message.starts_with("Prowlarr could not be searched"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_indexer_beside_one_that_answered_is_named_too() {
+    let _gate = ENV_LOCK.lock().await;
+    let nyaa = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page("")))
+        .mount(&nyaa)
+        .await;
+    set_nyaa_base(&nyaa.uri());
+    let tracker = down_server().await;
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, 9871, "Half Down Show").await;
+    ryokan::models::config::save_config(&state.db, &default_config())
+        .await
+        .unwrap();
+    let search = || async {
+        let axum::response::Json(report) = auto_search_episode(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((series_id, 1)),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await
+        .expect("episode search");
+        report.skipped
+    };
+    install_recording_default_torrent_client(&state).await;
+    // Every source answered: there is no such release.
+    assert_eq!(search().await, ["Episode 1: no matching release found"]);
+    add_torznab(&state, "Prowlarr", &tracker.uri()).await;
+    assert_eq!(
+        search().await,
+        [
+            "Episode 1: no matching release found, and Prowlarr could not be searched (Indexer returned HTTP 502 Bad Gateway)"
+        ]
+    );
+    unset_nyaa_base();
+}
+
+// ─── A missing absolute offset ─────────────────────────────────────
+
+#[tokio::test]
+async fn one_episodes_search_fills_in_a_missing_offset() {
+    // o05: a season the Sonarr shim's fan-out added has no offset yet.
+    // The series search looks it up first, and one episode's button
+    // found nothing when the only release is the absolute-numbered one.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[(
+        "[SubsPlease] Jujutsu Kaisen - 48 (1080p) [ABCD1234].mkv",
+        0x8701,
+    )])
+    .await;
+    let title = "Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen";
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, 172463, title).await;
+    // The rule's source entry is cached, so nothing is asked of AniList.
+    let first = detail_for(113415, "Jujutsu Kaisen");
+    ryokan::models::metadata_cache::upsert_provider(&state.db, 113415, None, &first)
+        .await
+        .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+
+    let axum::response::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 1)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    assert_eq!(
+        grabbed_titles(&report),
+        ["[SubsPlease] Jujutsu Kaisen - 48 (1080p) [ABCD1234].mkv"],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    let offset: i32 =
+        sqlx::query_scalar("SELECT cumulative_prior_episodes FROM series WHERE id = ?")
+            .bind(series_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(offset, 47);
+    unset_nyaa_base();
+}
+
+// ─── Two paths after the same episode ──────────────────────────────
+
+/// Nyaa answering `rows` after a while, so another path can grab in the
+/// meantime.
+async fn slow_nyaa_listing(rows: &[(&str, u64)]) -> MockServer {
+    let server = MockServer::start().await;
+    let items: String = rows
+        .iter()
+        .map(|(title, n)| nyaa_row(&format!("{n:040x}"), *n, title, "2.0 GiB", 40))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(nyaa_results_page(&items))
+                .set_delay(std::time::Duration::from_millis(600)),
+        )
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    server
+}
+
+#[tokio::test]
+async fn a_series_search_leaves_an_episode_another_path_grabbed_meanwhile() {
+    // o12: the upgrade sweep, Wanted's search and RSS each go by what
+    // they read before they searched, so two of them took an upgrade of
+    // one episode. RSS has sent its release of episode 2 and its client
+    // has not answered yet: the row is there, with no episode list.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = slow_nyaa_listing(&[
+        ("[Grp] Race Show - 02 [BD 1080p].mkv", 0x8801),
+        ("[Grp] Race Show - 03 [BD 1080p].mkv", 0x8802),
+    ])
+    .await;
+    let (state, series_id, client, _root) = series_on_disk(
+        9880,
+        "Race Show",
+        &[(2, "(720p) [WEB]"), (3, "(720p) [WEB]")],
+        default_config(),
+    )
+    .await;
+    for ep in [2, 3] {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, ep, true)
+            .await
+            .unwrap();
+    }
+    let other_hash = format!("{:040x}", 0x99);
+    let other = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        ryokan::models::grabbed_torrents::AheadGrab::write(
+            &state.db,
+            ryokan::models::grabbed_torrents::GrabAhead {
+                hash: &other_hash,
+                torrent_name: "[RSS] Race Show - 02 [BD 1080p].mkv",
+                series_id,
+                is_batch: false,
+                download_client_id: Some(1),
+                source_url: "magnet:",
+                automatic: false,
+            },
+        )
+        .await
+    };
+    let (report, _ahead) = tokio::join!(search_series(&state, series_id), other);
+    assert_eq!(
+        grabbed_titles(&report),
+        ["[Grp] Race Show - 03 [BD 1080p].mkv"],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.starts_with("Episode 2: ") && s.contains("in the meantime")),
+        "{report:?}"
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn the_upgrade_sweep_leaves_an_episode_another_path_grabbed_meanwhile() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = slow_nyaa_listing(&[("[Grp] Sweep Race - 02 [BD 1080p].mkv", 0x8811)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9881, "Sweep Race", &[(2, "(720p) [WEB]")], default_config()).await;
+    let other = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Grabbed and imported already: the file the sweep read is gone.
+        let id = ryokan::models::grabbed_torrents::record_grab(
+            &state.db,
+            &format!("{:040x}", 0x98),
+            "[RSS] Sweep Race - 02 [BD 1080p].mkv",
+            series_id,
+            &[2],
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("recorded");
+        sqlx::query("UPDATE grabbed_torrents SET state = 'imported' WHERE id = ?")
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    };
+    let (summary, ()) = tokio::join!(ryokan::services::upgrade::run_once(&state), other);
+    let summary = summary.expect("the sweep runs");
+    assert_eq!(
+        summary.upgrades_grabbed,
+        0,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    assert!(client.add_calls().is_empty());
+
+    // Nothing took it meanwhile: the next pass does.
+    sqlx::query("DELETE FROM grabbed_torrents")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let summary = ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    assert_eq!(
+        summary.upgrades_grabbed,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+/// A second library series under the same media root, with `files` as
+/// in [`series_on_disk`].
+async fn add_series_on_disk(
+    state: &AppState,
+    root: &std::path::Path,
+    anilist_id: i64,
+    title: &str,
+    files: &[(i32, &str)],
+) -> i64 {
+    let id = seed_series_with_cache(state, anilist_id, title).await;
+    let folder = root.join(title);
+    std::fs::create_dir_all(&folder).unwrap();
+    for (ep, tail) in files {
+        std::fs::write(folder.join(format!("{title} - {ep:02} {tail}.mkv")), b"x").unwrap();
+    }
+    id
+}
+
+#[tokio::test]
+async fn the_upgrade_sweep_tags_no_episode_for_another_series_download() {
+    // Review bug 5: one pack covers two library series. The sweep grabs
+    // it for the first, finds it again for the second, and wrote
+    // `grabbed` tags there with no grab behind them. Every search skips
+    // such an episode, and nothing ever clears it.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Packers] Twin Show Side - 01-03 [BD 1080p]", 0x8821)]).await;
+    let (state, first, client, root) =
+        series_on_disk(9882, "Twin Show", &[(2, "(720p) [WEB]")], default_config()).await;
+    let second = add_series_on_disk(
+        &state,
+        root.path(),
+        9883,
+        "Twin Show Side",
+        &[(2, "(720p) [WEB]")],
+    )
+    .await;
+    // The pack is downloading for the first series already.
+    let hash = format!("{:040x}", 0x8821);
+    ryokan::models::grabbed_torrents::record_grab(
+        &state.db,
+        &hash,
+        "[Packers] Twin Show Side - 01-03 [BD 1080p]",
+        first,
+        &[1, 2, 3],
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("recorded");
+    ryokan::models::series::update_allow_upgrades(&state.db, first, false)
+        .await
+        .unwrap();
+
+    let summary = ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    assert_eq!(summary.upgrades_grabbed, 0);
+    assert!(client.add_calls().is_empty(), "{:?}", client.add_calls());
+    let tagged: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ?")
+            .bind(second)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(tagged, 0);
+
+    // Once the first series' download is over, the same release is the
+    // second one's to take.
+    sqlx::query("UPDATE grabbed_torrents SET state = 'removed'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let summary = ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    assert_eq!(
+        summary.upgrades_grabbed,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_release_the_client_refuses_gives_way_and_the_search_goes_on() {
+    // Review bug 6: episode 5's best release sits in qBittorrent under
+    // another app's category, which its add answers with an error. The
+    // whole search ended there, at every try, and episode 6 was never
+    // searched.
+    let _gate = ENV_LOCK.lock().await;
+    let held = format!("{:040x}", 0x8831);
+    let _nyaa = nyaa_listing(&[
+        ("[Best] Held Show - 05 [BD 1080p].mkv", 0x8831),
+        ("[Next] Held Show - 05 (720p) [WEB].mkv", 0x8832),
+        ("[Best] Held Show - 06 [BD 1080p].mkv", 0x8833),
+    ])
+    .await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9884, "Held Show", &[], default_config()).await;
+    for ep in [5, 6] {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, ep, true)
+            .await
+            .unwrap();
+    }
+    client.refuse(
+        &held,
+        "This release is already in qBittorrent under the category \"other\"",
+    );
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [
+            "[Next] Held Show - 05 (720p) [WEB].mkv",
+            "[Best] Held Show - 06 [BD 1080p].mkv"
+        ],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    // Nothing is left of the refused one.
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents WHERE hash = ?")
+        .bind(&held)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_refused_release_with_nothing_behind_it_is_reported() {
+    let _gate = ENV_LOCK.lock().await;
+    let held = format!("{:040x}", 0x8841);
+    let _nyaa = nyaa_listing(&[("[Best] Held Show - 05 [BD 1080p].mkv", 0x8841)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9885, "Held Show", &[], default_config()).await;
+    for ep in [5, 6] {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, ep, true)
+            .await
+            .unwrap();
+    }
+    client.refuse(&held, "This release is already in qBittorrent");
+    let report = search_series(&state, series_id).await;
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    assert_eq!(
+        report.skipped,
+        [
+            "Episode 5: This release is already in qBittorrent",
+            "Episode 6: no matching release found"
+        ],
+        "{report:?}"
+    );
+
+    // A client that cannot be reached still ends the search: every
+    // other add would wait out the same timeout.
+    client.refuse(&held, "qbit add: error sending request for url");
+    let (status, message) = auto_search_series(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(series_id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect_err("the search ends");
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert!(message.contains("error sending request"), "{message}");
+    unset_nyaa_base();
+}
+
+// ─── A release that is no video ────────────────────────────────────
+
+#[tokio::test]
+async fn a_subtitle_file_is_not_taken_as_a_pack() {
+    // `... 01-02.ass` is a torrent of one subtitle file. Its extension
+    // is cut before the title is read, so it read as the pack of
+    // episodes 1-2, was grabbed, and ended the search for the series.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[S&Y-Autism] Sub Show 01-02.ass", 0x8601)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9860, "Sub Show", &[], default_config()).await;
+    for episode in [1, 2] {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert!(client.add_calls().is_empty());
+    unset_nyaa_base();
+}
+
+/// Mark failed asks for another release, but which one is Ryokan's pick:
+/// the import replaces the file on disk with it only as an upgrade. The
+/// row says so from the moment it is written. It was stamped after the
+/// search, and a grab cut off before that read as a person's.
+#[tokio::test]
+async fn mark_failed_grabs_its_replacement_as_ryokans_own_pick() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        ("[One] Replaced Show - 03 (1080p) [WEB].mkv", 0x7a01),
+        ("[Two] Replaced Show - 03 (1080p) [WEB].mkv", 0x7a02),
+    ])
+    .await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9960, "Replaced Show", &[], default_config()).await;
+    let automatic = || async {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT torrent_name, automatic FROM grabbed_torrents WHERE state = 'pending'",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap()
+    };
+
+    let axum::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    let first = automatic().await;
+    assert_eq!(first[0].1, 0, "one episode's own search is the person's");
+
+    let history = ryokan::models::episode_tags::get_grab_history(&state.db, series_id, 3)
+        .await
+        .unwrap();
+    let form = serde_json::from_value(serde_json::json!({ "history_id": history[0].id })).unwrap();
+    let axum::Json(report) = ryokan::handlers::library::episodes::mark_episode_failed(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::Json(form),
+    )
+    .await
+    .expect("mark failed");
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    let second = automatic().await;
+    assert_eq!(second.len(), 1);
+    assert_ne!(second[0].0, first[0].0, "another release");
+    assert_eq!(second[0].1, 1);
+    assert_eq!(client.add_calls().len(), 2);
+    unset_nyaa_base();
+}
+
+// ─── A one-episode entry and a series of the same name ──────────
+
+/// The 2013 film "Little Witch Academia" in the library, missing and
+/// monitored, with the 2017 series as AniList relates and titles it in
+/// the film's cached detail. The series is not in the library.
+async fn film_beside_its_series(
+    anilist_id: i64,
+) -> (
+    AppState,
+    i64,
+    AnimeDetail,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    let title = "Little Witch Academia";
+    let (state, series_id, client, root) =
+        series_on_disk(anilist_id, title, &[], default_config()).await;
+    sqlx::query(
+        "UPDATE series SET format = 'MOVIE', episodes = 1, status = 'FINISHED', \
+         season_year = 2013 WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let detail = AnimeDetail {
+        format: "MOVIE".into(),
+        episodes: Some(1),
+        season_year: Some(2013),
+        end_year: Some(2013),
+        relations: vec![ryokan::services::anilist::RelatedEntry {
+            id: anilist_id + 1,
+            id_mal: None,
+            title_romaji: "Little Witch Academia (TV)".into(),
+            title_english: "Little Witch Academia (TV)".into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(25),
+            relation_type: "ALTERNATIVE".into(),
+            season_year: Some(2017),
+            media_type: "ANIME".into(),
+        }],
+        ..detail_for(anilist_id, title)
+    };
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, true)
+        .await
+        .unwrap();
+    (state, series_id, detail, client, root)
+}
+
+const SERIES_BD: &str = "[Asenshi] Little Witch Academia [BD 810p AAC]";
+const SERIES_PACK: &str = "[MiniMTBB] Little Witch Academia S1 (BD 1080p)";
+const FILM_BD: &str = "[Commie] Little Witch Academia (2013) [BD 1080p AAC]";
+
+/// A series' disc release names no episode, like a film's one release.
+/// The series search of the film took the 25-episode series' BD for it,
+/// titled plainly or as a pack. The film's own release, which names its
+/// year, is still taken.
+#[tokio::test]
+async fn a_series_search_leaves_the_series_disc_release_for_the_film_of_its_name() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[(SERIES_BD, 0x8101), (SERIES_PACK, 0x8102)]).await;
+    let (state, series_id, _detail, client, _root) = film_beside_its_series(9811).await;
+
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert!(client.add_calls().is_empty());
+    assert!(
+        report.skipped.iter().any(|line| line
+            .contains("2 release(s) named no episode and could be a series of the same name")
+            && line.contains("(also Little Witch Academia (TV))")),
+        "{report:?}"
+    );
+    unset_nyaa_base();
+
+    let _nyaa = nyaa_listing(&[
+        (SERIES_BD, 0x8101),
+        (SERIES_PACK, 0x8102),
+        (FILM_BD, 0x8103),
+    ])
+    .await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(report.grabbed[0].release_title, FILM_BD);
+    assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+}
+
+/// One episode's own Auto search button picks by itself too, and the
+/// interactive list still shows the release for a person to take.
+#[tokio::test]
+async fn the_films_own_search_button_leaves_it_and_the_interactive_list_keeps_it() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[(SERIES_BD, 0x8111), (FILM_BD, 0x8113)]).await;
+    let (state, series_id, detail, client, _root) = film_beside_its_series(9821).await;
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+
+    let listed = find_all_for_target(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Single,
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    let tie_of = |title: &str| {
+        let row = listed
+            .iter()
+            .find(|r| r.title == title)
+            .unwrap_or_else(|| panic!("{title} is listed: {listed:?}"));
+        row.score_breakdown
+            .iter()
+            .find(|part| part.label == "Franchise identity")
+            .map(|part| (part.delta, part.detail.clone().unwrap_or_default()))
+    };
+    assert_eq!(
+        tie_of(SERIES_BD),
+        Some((-10, "fits Little Witch Academia (TV) as well".to_string()))
+    );
+    assert_eq!(tie_of(FILM_BD), None);
+
+    let axum::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 1)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(report.grabbed[0].release_title, FILM_BD);
+    assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+}
+
+/// AniList relates no series to this film, but one of the same name is
+/// in the library: its disc release is not the film's either, unless the
+/// title's year says so.
+#[tokio::test]
+async fn a_library_series_of_the_films_name_keeps_its_disc_release() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Group] Blue Summer [BD 1080p]", 0x8121)]).await;
+    let (state, film_id, client, _root) =
+        series_on_disk(9831, "Blue Summer", &[], default_config()).await;
+    make_film(&state, film_id, 9831, "Blue Summer").await;
+    ryokan::models::monitoring::set_episode_monitored(&state.db, film_id, 1, true)
+        .await
+        .unwrap();
+
+    // Alone in the library, the unnumbered BD is the film.
+    let report = search_series(&state, film_id).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(client.add_calls().len(), 1);
+    unset_nyaa_base();
+
+    // The same search with the series in the library, and no grab yet.
+    let _nyaa = nyaa_listing(&[
+        ("[Group] Blue Summer [BD 720p]", 0x8122),
+        ("[Group] Blue Summer (2012) [BD 720p]", 0x8123),
+    ])
+    .await;
+    sqlx::query("DELETE FROM grabbed_torrents")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM episode_quality_tags")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE series SET season_year = 2012 WHERE id = ?")
+        .bind(film_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let series_id = ryokan::test_support::seed_series(&state.db, 9832, "Blue Summer").await;
+    sqlx::query(
+        "UPDATE series SET format = 'TV', episodes = 12, season_year = 2020, \
+         end_year = 2020 WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let report = search_series(&state, film_id).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(
+        report.grabbed[0].release_title,
+        "[Group] Blue Summer (2012) [BD 720p]"
+    );
     unset_nyaa_base();
 }

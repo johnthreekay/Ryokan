@@ -401,6 +401,44 @@ async fn sweep_stamps_an_item_the_client_no_longer_has() {
     assert_eq!(again, SweepReport::default());
 }
 
+/// A grab's client was disabled for a while. The sweep asked the
+/// default client instead, did not find the item there, and wrote the
+/// row off as gone, so the torrent was never removed once it had
+/// finished seeding in the client it is really in.
+#[tokio::test]
+async fn sweep_waits_for_a_grab_whose_client_is_only_disabled() {
+    let db = in_memory_pool().await;
+    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    let id = seed_imported(&db, "elsewherehash").await;
+    let disabled = insert_dc(
+        &db,
+        DownloadClientForm {
+            name: "second",
+            kind: "qbittorrent",
+            url: "http://q2",
+            username: "",
+            password: "",
+            label: "",
+            download_path: "",
+            enabled: false,
+            is_default: false,
+        },
+    )
+    .await
+    .unwrap();
+    grabbed_torrents::set_download_client(&db, id, Some(disabled))
+        .await
+        .unwrap();
+    // The pool holds the default client only, which has no such item.
+    let client = Arc::new(CleanupClient::torrent(vec![], vec![]));
+
+    let report = sweep(&db, client.clone()).await;
+
+    assert_eq!(report.gone, 0, "{report:?}");
+    assert_eq!(report.unresolved, 1, "{report:?}");
+    assert!(client_removed_at(&db, id).await.is_none());
+}
+
 #[tokio::test]
 async fn sweep_removes_move_mode_rows_whose_sources_left_their_folder() {
     // The move-mode rule: the row was imported in move mode (its own

@@ -11,14 +11,14 @@
                     <input type="checkbox" name="post_processing_enabled" id="post_processing_enabled" {% if config.post_processing_enabled %}checked{% endif %}>
                 {% endcall %}
             </div>
-            {% call ui::field("File operation mode", for_id = "post_processing_mode", field_hint = "Hardlink keeps seeding and uses no extra space, and needs downloads and the library on one filesystem. Move stops seeding.") %}
+            {% call ui::field("File operation mode", for_id = "post_processing_mode", field_hint = "Hardlink keeps seeding and uses no extra space, but needs the downloads and the library on one filesystem. Move stops seeding.") %}
                 <select name="post_processing_mode" id="post_processing_mode">
                     <option value="hardlink" {% if config.post_processing_mode == "hardlink" %}selected{% endif %}>Hardlink (recommended)</option>
                     <option value="copy" {% if config.post_processing_mode == "copy" %}selected{% endif %}>Copy</option>
                     <option value="move" {% if config.post_processing_mode == "move" %}selected{% endif %}>Move</option>
                 </select>
             {% endcall %}
-            {% call ui::field("Give up on stuck imports after (hours)", for_id = "import_stall_hours", field_hint = "The download is then marked failed and <a href=\"/downloads?tab=blocklist\">blocklisted</a>. 0 never gives up.") %}
+            {% call ui::field("Give up on stuck imports after (hours)", for_id = "import_stall_hours", field_hint = "The download is then marked failed and <a href=\"/downloads?tab=blocklist\">blocklisted</a>. Set to 0 to keep trying.") %}
                 <input type="number" min="0" max="720" required name="import_stall_hours" id="import_stall_hours" value="{{ config.import_stall_hours }}">
             {% endcall %}
             <div class="setting-rows">
@@ -26,7 +26,7 @@
                     <input type="checkbox" name="import_extra_files" id="import_extra_files" {% if config.import_extra_files %}checked{% endif %}>
                 {% endcall %}
             </div>
-            {% call ui::field("Subtitle file extensions", for_id = "extra_file_extensions", field_hint = "Comma separated.") %}
+            {% call ui::field("Subtitle file extensions", for_id = "extra_file_extensions") %}
                 <input type="text" name="extra_file_extensions" id="extra_file_extensions" value="{{ config.extra_file_extensions }}" placeholder="srt,ass">
             {% endcall %}
         {% endcall %}

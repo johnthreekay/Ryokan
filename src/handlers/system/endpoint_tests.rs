@@ -644,7 +644,7 @@ async fn api_force_metadata_refresh_with_empty_library_reports_zero_zero() {
     .unwrap();
     let (status, detail) = row.expect("scheduled_task_runs row written");
     assert_eq!(status, "ok");
-    assert!(detail.contains("refreshed=0"), "detail: {detail}");
+    assert!(detail.contains("0 series refreshed"), "detail: {detail}");
 }
 
 // ── api_force_post_processing ────────────────────────────────────
@@ -783,8 +783,48 @@ async fn api_rebuild_cached_metadata_with_empty_library_reports_all_zeros() {
 
 // ── api_rss_sync ─────────────────────────────────────────────────
 
+/// The two tests below take the process-wide `RSS_SYNC_LOCK`, which is
+/// shared under plain `cargo test`.
+static RSS_SYNC_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// o04: a Sync now during the scheduled sync marked the task started,
+/// was refused the lock, and wrote `error` over the row of the sync
+/// still going.
+#[tokio::test]
+async fn api_rss_sync_during_a_running_sync_leaves_its_row_alone() {
+    let _serial = RSS_SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    seed_task_definition(&db, "rss_sync").await;
+    crate::models::scheduled_tasks::mark_started(&db, "rss_sync", "Automatic RSS sync started")
+        .await
+        .unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    // The sync that is running.
+    let _held = crate::services::rss::RSS_SYNC_LOCK.lock().await;
+
+    let (status, body) = api_rss_sync(axum::extract::State(state))
+        .await
+        .expect_err("a sync is running");
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert!(body.contains("RSS sync is already running"), "{body}");
+    let row: (String, String) = sqlx::query_as(
+        "SELECT last_status, last_detail FROM scheduled_task_runs WHERE task_key = 'rss_sync'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            "running".to_string(),
+            "Automatic RSS sync started".to_string()
+        )
+    );
+}
+
 #[tokio::test]
 async fn api_rss_sync_with_master_switch_off_returns_friendly_no_op_summary() {
+    let _serial = RSS_SYNC_SERIAL.lock().await;
     // PR 112 review #3: when rss_master_enabled is false, the
     // sync_once early-exits with a SyncSummary whose `detail`
     // explains the kill switch. Pins the handler's success-wrapping
@@ -903,9 +943,17 @@ async fn a_link_from_another_site_never_puts_text_in_the_banner() {
             let mut headers = axum::http::HeaderMap::new();
             headers.insert("sec-fetch-site", site.parse().unwrap());
             let query = axum::extract::Query::<SystemQuery>::try_from_uri(&uri).unwrap();
-            system_page(axum::extract::State(state), headers, query)
+            let resp = system_page(
+                axum::extract::State(state),
+                axum_htmx::HxRequest(false),
+                headers,
+                query,
+            )
+            .await;
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
                 .await
-                .0
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
         }
     };
     assert!(!page("cross-site").await.contains("evil.example"));
@@ -918,4 +966,43 @@ async fn a_link_from_another_site_never_puts_text_in_the_banner() {
         page("same-origin").await.contains("evil.example"),
         "Ryokan's own redirect"
     );
+}
+
+// ── an address naming a section that does not exist ──────────────
+
+/// `/system?tab=general` showed Logs under that address. It goes on
+/// to the address of the section shown: a 303 for a plain request, an
+/// `HX-Redirect` for a boosted one. A real section, and no `tab` at
+/// all, answer with the page.
+#[tokio::test]
+async fn an_unknown_section_goes_on_to_the_one_shown() {
+    let state = build_test_app_state(in_memory_pool().await, None);
+    let ask = |uri: &'static str, is_htmx: bool| {
+        let state = state.clone();
+        async move {
+            let uri: axum::http::Uri = uri.parse().unwrap();
+            let query = axum::extract::Query::<SystemQuery>::try_from_uri(&uri).unwrap();
+            system_page(
+                axum::extract::State(state),
+                axum_htmx::HxRequest(is_htmx),
+                axum::http::HeaderMap::new(),
+                query,
+            )
+            .await
+        }
+    };
+
+    let plain = ask("/system?tab=general", false).await;
+    assert_eq!(plain.status(), StatusCode::SEE_OTHER);
+    assert_eq!(plain.headers()["location"], "/system?tab=logs");
+
+    let boosted = ask("/system?tab=scoring", true).await;
+    assert_eq!(boosted.status(), StatusCode::OK);
+    assert_eq!(boosted.headers()["hx-redirect"], "/system?tab=logs");
+
+    for shown in ["/system?tab=tasks", "/system"] {
+        let page = ask(shown, false).await;
+        assert_eq!(page.status(), StatusCode::OK, "{shown}");
+        assert!(page.headers().get("location").is_none(), "{shown}");
+    }
 }

@@ -84,6 +84,46 @@ mod crud_ci {
     }
 
     #[tokio::test]
+    async fn set_folder_refuses_a_folder_another_series_has() {
+        // Two series naming one folder read each other's files, and a
+        // delete or an upgrade of one recycles the other's episodes.
+        let db = in_memory_pool().await;
+        let first = seed_series(&db, 13, "Show").await;
+        let second = seed_series(&db, 14, "Show Again").await;
+        let state = build_test_app_state(db.clone(), None);
+        let form = super::super::SetFolderForm {
+            series_id: second,
+            folder_name: "show".to_string(),
+        };
+        let err = set_folder(State(state), AxumJson(form))
+            .await
+            .expect_err("the folder is taken");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let folders: Vec<String> =
+            sqlx::query_scalar("SELECT folder_name FROM series WHERE id IN (?, ?) ORDER BY id")
+                .bind(first)
+                .bind(second)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(folders, ["Show", "Show Again"]);
+    }
+
+    #[tokio::test]
+    async fn set_folder_answers_404_for_a_series_that_is_not_there() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db, None);
+        let form = super::super::SetFolderForm {
+            series_id: 99_999,
+            folder_name: "Nobody".to_string(),
+        };
+        let err = set_folder(State(state), AxumJson(form))
+            .await
+            .expect_err("no such series");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn set_folder_rejects_empty_name() {
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 12, "Show").await;
@@ -96,6 +136,174 @@ mod crud_ci {
             .await
             .expect_err("should reject empty folder name");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    async fn monitored(db: &sqlx::SqlitePool, series_id: i64) -> Vec<i32> {
+        crate::models::monitoring::get_monitored_episode_numbers(db, series_id)
+            .await
+            .unwrap()
+    }
+
+    async fn move_to(state: &AppState, series_id: i64, folder_name: &str) {
+        let form = super::super::SetFolderForm {
+            series_id,
+            folder_name: folder_name.to_string(),
+        };
+        let _ = ok_json(set_folder(State(state.clone()), AxumJson(form)).await).await;
+    }
+
+    /// Plex's `.plexmatch` lists the files of the folder the series is
+    /// in: pointed at another folder, the series gets one there.
+    #[tokio::test]
+    async fn set_folder_writes_the_plex_file_of_the_new_folder() {
+        use crate::services::{anibridge, plexmatch};
+        let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tmdb_episode_spans_for_tests(&[(500, 2, 1, 12, 10, 1)]).await;
+        let db = in_memory_pool().await;
+        let media = tempfile::tempdir().unwrap();
+        crate::models::config::save_config(
+            &db,
+            &crate::models::config::Config {
+                media_root: media.path().to_string_lossy().into_owned(),
+                media_server_kind: "plex".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let series_id = seed_series(&db, 10, "Show").await;
+        let kept = media.path().join("Show II (2019)");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("Show II - 03.mkv"), b"video").unwrap();
+        let state = build_test_app_state(db.clone(), None);
+
+        move_to(&state, series_id, "Show II (2019)").await;
+
+        let text = std::fs::read_to_string(kept.join(plexmatch::FILE_NAME)).unwrap();
+        assert!(
+            text.ends_with("tmdbid: 500\nep: S02E03: Show II - 03.mkv\n"),
+            "{text}"
+        );
+        assert!(!media.path().join("Show").exists(), "no folder is made");
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// Another folder is not another mode. Picking one used to apply
+    /// the series' mode again: an episode turned off by hand came back,
+    /// and Future Episodes dropped the episode it had been waiting for
+    /// once that had aired.
+    #[tokio::test]
+    async fn set_folder_keeps_the_monitor_rows_of_a_mode_that_is_not_the_folder_s() {
+        use crate::models::monitoring::MonitorMode;
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let by_hand = seed_series(&db, 13, "Hand Set").await;
+        sqlx::query("UPDATE series SET status = 'FINISHED', episodes = 12 WHERE id = ?")
+            .bind(by_hand)
+            .execute(&db)
+            .await
+            .unwrap();
+        monitoring_service::apply_monitor_mode(&db, by_hand, MonitorMode::All)
+            .await
+            .unwrap();
+        crate::models::monitoring::set_episode_monitored(&db, by_hand, 3, false)
+            .await
+            .unwrap();
+        move_to(&state, by_hand, "Hand Set 2").await;
+        assert!(!monitored(&db, by_hand).await.contains(&3));
+
+        let weekly = seed_series(&db, 14, "Weekly").await;
+        sqlx::query("UPDATE series SET status = 'RELEASING', episodes = 12 WHERE id = ?")
+            .bind(weekly)
+            .execute(&db)
+            .await
+            .unwrap();
+        let slot = |episode: i32, offset: i64| {
+            let db = db.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO episode_airings (series_id, episode, airing_at)
+                     VALUES (?, ?, unixepoch() + ?)
+                     ON CONFLICT(series_id, episode) DO UPDATE SET airing_at = excluded.airing_at",
+                )
+                .bind(weekly)
+                .bind(episode)
+                .bind(offset)
+                .execute(&db)
+                .await
+                .unwrap();
+            }
+        };
+        for episode in 1..=12 {
+            slot(episode, i64::from(episode - 5) * 7 * 86_400 + 3600).await;
+        }
+        monitoring_service::apply_monitor_mode(&db, weekly, MonitorMode::Future)
+            .await
+            .unwrap();
+        assert_eq!(monitored(&db, weekly).await, (5..=12).collect::<Vec<_>>());
+        // The fifth airs, and is not downloaded yet.
+        slot(5, -86_400).await;
+        move_to(&state, weekly, "Weekly 2").await;
+        assert_eq!(monitored(&db, weekly).await, (5..=12).collect::<Vec<_>>());
+    }
+
+    /// The episodes that are in one folder and not in the other are the
+    /// ones a new folder decides again, as the mode reads it: Existing
+    /// Episodes takes the ones that are there now, Missing Episodes
+    /// leaves them. Every other row stands, the ones set by hand too.
+    #[tokio::test]
+    async fn set_folder_decides_again_only_the_episodes_the_folders_differ_in() {
+        use crate::models::monitoring::MonitorMode;
+        let db = in_memory_pool().await;
+        let root = tempfile::tempdir().unwrap();
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: root.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        let folder = root.path().join("Where It Is");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Show - S01E02.mkv"), b"x").unwrap();
+
+        let existing = seed_series(&db, 15, "On Disk").await;
+        let missing = seed_series(&db, 16, "Not On Disk").await;
+        for (id, mode) in [
+            (existing, MonitorMode::Existing),
+            (missing, MonitorMode::Missing),
+        ] {
+            sqlx::query("UPDATE series SET status = 'FINISHED', episodes = 4 WHERE id = ?")
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+            monitoring_service::apply_monitor_mode(&db, id, mode)
+                .await
+                .unwrap();
+        }
+        assert!(monitored(&db, existing).await.is_empty());
+        assert_eq!(monitored(&db, missing).await, [1, 2, 3, 4]);
+        // By hand: one on that Existing leaves off, one off that Missing
+        // takes.
+        crate::models::monitoring::set_episode_monitored(&db, existing, 4, true)
+            .await
+            .unwrap();
+        crate::models::monitoring::set_episode_monitored(&db, missing, 3, false)
+            .await
+            .unwrap();
+
+        move_to(&state, existing, "Where It Is").await;
+        assert_eq!(monitored(&db, existing).await, [2, 4]);
+        // One folder for one series: the other gets its own copy.
+        let other = root.path().join("Where It Is Too");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("Show - S01E02.mkv"), b"x").unwrap();
+        move_to(&state, missing, "Where It Is Too").await;
+        assert_eq!(monitored(&db, missing).await, [1, 4]);
     }
 
     // ─── set_monitoring ──────────────────────────────────────
@@ -211,27 +419,43 @@ mod crud_ci {
         assert_eq!(body["monitored_count"], 0);
     }
 
+    /// A misspelled mode was saved as Future Episodes, with the pin, and
+    /// answered as a success.
     #[tokio::test]
-    async fn set_monitoring_unknown_mode_falls_back_to_future() {
-        // MonitorMode::from_str on unrecognized input defaults to
-        // the `future` bucket (the safest default — monitors
-        // upcoming episodes but doesn't spam back-fill for a
-        // long-finished series). A refactor that changes the
-        // fallback to `all` would silently start mass-grabbing
-        // old releases for every typo in the API body.
+    async fn set_monitoring_refuses_an_unknown_mode_and_writes_nothing() {
         let db = in_memory_pool().await;
-        let series_id = seed_series(&db, 22, "Typo Show").await;
-        let state = build_test_app_state(db, None);
-        let form = super::super::SetMonitoringForm {
-            series_id,
-            monitor_mode: "definitely-not-a-mode".to_string(),
-            auto_grab: None,
-        };
-        let resp = set_monitoring(State(state), axum_htmx::HxRequest(false), axum::Form(form))
+        let series_id = seed_series(&db, 1, "Show").await;
+        sqlx::query("UPDATE series SET monitor_mode = 'all' WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
             .await
-            .expect("non-HTMX call returns Ok");
-        let body = response_json(resp).await;
-        assert_eq!(body["monitor_mode"], "future");
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        for mode in ["gibberish", ""] {
+            let (status, message) = set_monitoring(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(SetMonitoringForm {
+                    series_id,
+                    monitor_mode: mode.into(),
+                    auto_grab: None,
+                }),
+            )
+            .await
+            .expect_err("unknown mode");
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(message, "Unknown monitor mode.");
+            let err = apply_monitor_mode(&db, series_id, mode).await.unwrap_err();
+            assert_eq!(err, "Unknown monitor mode.", "the bulk dialog's write");
+        }
+        let stored: (String, bool) = sqlx::query_as(
+            "SELECT monitor_mode, monitor_mode_manual_override FROM series WHERE id = ?",
+        )
+        .bind(series_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(stored, ("all".to_string(), false));
     }
 
     #[tokio::test]
@@ -1087,10 +1311,172 @@ mod crud_ci {
 
     // ─── set_manual_override ─────────────────────────────────
 
+    fn override_form(series_id: i64, episode_number: i32) -> super::super::SetManualOverrideForm {
+        super::super::SetManualOverrideForm {
+            series_id,
+            episode_number,
+            source: "BluRay".to_string(),
+            resolution: "1080".to_string(),
+            is_remux: false,
+            is_bdmv: false,
+            web_kind: String::new(),
+        }
+    }
+
+    async fn tag_state(db: &sqlx::SqlitePool, series_id: i64, episode: i32) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT state FROM episode_quality_tags WHERE series_id = ? AND episode_number = ?",
+        )
+        .bind(series_id)
+        .bind(episode)
+        .fetch_optional(db)
+        .await
+        .expect("read tag row")
+    }
+
+    /// f24: Override tag, then Apply, on a Missing episode wrote a
+    /// `completed` row, so an episode with no file read as downloaded
+    /// on the series page, the library card and Wanted.
+    #[tokio::test]
+    async fn set_manual_override_refuses_an_episode_with_nothing_to_tag() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 64, "Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        let err = set_manual_override(
+            State(state),
+            axum_htmx::HxRequest(false),
+            axum::Form(override_form(series_id, 9)),
+        )
+        .await
+        .expect_err("nothing to tag");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains("Episode 9"), "names the episode: {}", err.1);
+        assert_eq!(
+            tag_state(&db, series_id, 9).await,
+            None,
+            "no row is written"
+        );
+    }
+
+    /// A file the classifier never saw has no row yet and is still
+    /// tagged: the file is what the override describes.
+    #[tokio::test]
+    async fn set_manual_override_tags_a_file_that_has_no_row() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 65, "Show").await;
+        let season = tmp.path().join("Show").join("Season 01");
+        std::fs::create_dir_all(&season).expect("season folder");
+        std::fs::write(season.join("Show - S01E04.mkv"), b"x").expect("episode file");
+        let cfg = crate::models::config::Config {
+            media_root: tmp.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        crate::models::config::save_config(&db, &cfg)
+            .await
+            .expect("save config");
+        let state = build_test_app_state(db.clone(), None);
+
+        set_manual_override(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            axum::Form(override_form(series_id, 4)),
+        )
+        .await
+        .expect("a file on disk is tagged");
+        assert_eq!(
+            tag_state(&db, series_id, 4).await.as_deref(),
+            Some("completed")
+        );
+
+        // Its neighbor has no file.
+        let err = set_manual_override(
+            State(state),
+            axum_htmx::HxRequest(false),
+            axum::Form(override_form(series_id, 5)),
+        )
+        .await
+        .expect_err("episode 5 has no file");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+    }
+
+    /// A download under way has a row, and can be pinned before it lands.
+    #[tokio::test]
+    async fn set_manual_override_pins_a_row_that_exists_and_keeps_its_state() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 66, "Show").await;
+        sqlx::query(
+            "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state)
+             VALUES (?, 2, 'WEB-1080p', 'grabbed')",
+        )
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .expect("seed tag");
+        let state = build_test_app_state(db.clone(), None);
+        set_manual_override(
+            State(state),
+            axum_htmx::HxRequest(false),
+            axum::Form(override_form(series_id, 2)),
+        )
+        .await
+        .expect("a row that exists is pinned");
+        assert_eq!(
+            tag_state(&db, series_id, 2).await.as_deref(),
+            Some("grabbed")
+        );
+        let pinned: i64 = sqlx::query_scalar(
+            "SELECT manual_override FROM episode_quality_tags WHERE series_id = ? AND episode_number = 2",
+        )
+        .bind(series_id)
+        .fetch_one(&db)
+        .await
+        .expect("read pin");
+        assert_eq!(pinned, 1);
+    }
+
+    /// The Needs Review page's bulk Apply goes through the same rule,
+    /// one item at a time.
+    #[tokio::test]
+    async fn bulk_manual_override_refuses_only_the_item_with_nothing_to_tag() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 67, "Show").await;
+        sqlx::query(
+            "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state)
+             VALUES (?, 1, 'WEB-1080p', 'completed')",
+        )
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .expect("seed tag");
+        let state = build_test_app_state(db.clone(), None);
+        let body = ok_json(
+            bulk_manual_override(
+                State(state),
+                AxumJson(super::super::BulkManualOverrideForm {
+                    items: vec![override_form(series_id, 1), override_form(series_id, 7)],
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["applied"], 1);
+        assert_eq!(body["failed"][0]["episode_number"], 7);
+        assert_eq!(tag_state(&db, series_id, 7).await, None);
+    }
+
     #[tokio::test]
     async fn set_manual_override_accepts_valid_source_and_resolution() {
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 60, "Show").await;
+        sqlx::query(
+            "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state)
+             VALUES (?, 3, 'WEB-1080p', 'completed')",
+        )
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .expect("seed tag");
         let state = build_test_app_state(db, None);
         let form = super::super::SetManualOverrideForm {
             series_id,
@@ -2250,5 +2636,105 @@ async fn add_refuses_a_monitor_choice_it_cannot_apply_and_writes_nothing() {
                 .is_none(),
             "{choice}: nothing was added"
         );
+    }
+}
+
+// ─── library_list ─────────────────────────────────────────────
+mod library_list_route {
+    use super::super::*;
+    use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+
+    async fn list(state: &AppState, search: Option<&str>) -> Vec<LibraryEntry> {
+        let query = LibraryListQuery {
+            search: search.map(str::to_string),
+        };
+        library_list(State(state.clone()), Query(query))
+            .await
+            .expect("the list")
+            .0
+    }
+
+    async fn set(db: &sqlx::SqlitePool, id: i64, assignments: &'static str) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE series SET {assignments} WHERE id = ?"
+        )))
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lists_each_series_with_its_ids_and_counts() {
+        let db = in_memory_pool().await;
+        let root = std::env::temp_dir().join(format!("ryokan-list-{}", rand::random::<u64>()));
+        crate::models::config::save_config(
+            &db,
+            &crate::models::config::Config {
+                media_root: root.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let shown = seed_series(&db, 10, "Finished Show").await;
+        set(
+            &db,
+            shown,
+            "mal_id = 20, episodes = 3, status = 'FINISHED', monitor_mode = 'all', \
+             folder_name = 'Finished Show'",
+        )
+        .await;
+        for ep in 1..=3 {
+            crate::models::monitoring::set_episode_monitored(&db, shown, ep, true)
+                .await
+                .unwrap();
+        }
+        let folder = root.join("Finished Show");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Finished Show - S01E01.mkv"), b"x").unwrap();
+        // Held under MyAnimeList alone: its stored id is Ryokan's own.
+        let mal_only = seed_series(&db, -77, "MAL Show").await;
+        set(&db, mal_only, "mal_id = 77, monitor_mode = 'none'").await;
+
+        let state = build_test_app_state(db, None);
+        let all = list(&state, None).await;
+        assert_eq!(all.len(), 2);
+
+        let one = all.iter().find(|s| s.id == shown).unwrap();
+        assert_eq!((one.anilist_id, one.mal_id), (Some(10), Some(20)));
+        assert!(one.monitored);
+        assert_eq!(one.episodes, Some(3));
+        assert_eq!(
+            (
+                one.episodes_aired,
+                one.episodes_downloaded,
+                one.episodes_missing,
+                one.downloading
+            ),
+            (3, 1, 2, false)
+        );
+
+        let other = all.iter().find(|s| s.id == mal_only).unwrap();
+        assert_eq!((other.anilist_id, other.mal_id), (None, Some(77)));
+        assert!(!other.monitored);
+
+        // The text is looked for in any title, whatever its case.
+        let found = list(&state, Some(" finISHED ")).await;
+        assert_eq!(found.iter().map(|s| s.id).collect::<Vec<_>>(), [shown]);
+        assert!(list(&state, Some("nothing like it")).await.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A script would take an empty list for an empty library.
+    #[tokio::test]
+    async fn a_failed_read_is_not_an_empty_library() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        db.close().await;
+        let (status, _) = library_list(State(state), Query(LibraryListQuery { search: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

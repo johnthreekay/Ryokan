@@ -2544,6 +2544,60 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         }
     }
 
+    // A client row's blank Download path means "no mapping" from here
+    // on. Until now post-processing read a blank one as "use
+    // `config.<active_client>_download_path`", the field of the single
+    // client slot there was before rows, which Settings keeps in a
+    // hidden input: a row could not be given "no mapping", and every
+    // client with a blank path, of any kind, was mapped through the
+    // first one's. Installs that relied on the fallback keep working:
+    // once, that value goes onto every blank row of a torrent client,
+    // where the form shows it and it can be cleared. Every torrent
+    // kind, not only the kind the field belonged to: a second torrent
+    // client of another kind, added later with its path left blank
+    // because it worked, imported through the same value, and without
+    // it its finished downloads wait a day and are then failed. A
+    // usenet row stays blank: the old reading mapped a job's own folder
+    // onto the whole download folder, which was never right. The seed
+    // above copied the value into the row it made, so on most installs
+    // this changes nothing. The config field itself stays as it is;
+    // nothing in post-processing reads it now.
+    {
+        use crate::models::group_source_map::{mark_migration_applied, migration_already_applied};
+        const ID: &str = "legacy_download_path_on_rows_v1";
+        if migration_already_applied(db, "multi_client_seed_default_v1")
+            .await
+            .unwrap_or(false)
+            && !migration_already_applied(db, ID).await.unwrap_or(false)
+            && let Ok(mut tx) = db.begin().await
+            && sqlx::query(
+                "UPDATE download_clients \
+                 SET download_path = ( \
+                     SELECT CASE active_client \
+                         WHEN 'deluge' THEN deluge_download_path \
+                         WHEN 'transmission' THEN transmission_download_path \
+                         WHEN 'rtorrent' THEN rtorrent_download_path \
+                         ELSE qbit_download_path END \
+                     FROM config WHERE id = 1) \
+                 WHERE TRIM(download_path) = '' \
+                   AND kind IN ('qbittorrent', 'deluge', 'transmission', 'rtorrent') \
+                   AND COALESCE(( \
+                     SELECT TRIM(CASE active_client \
+                         WHEN 'deluge' THEN deluge_download_path \
+                         WHEN 'transmission' THEN transmission_download_path \
+                         WHEN 'rtorrent' THEN rtorrent_download_path \
+                         ELSE qbit_download_path END) \
+                     FROM config WHERE id = 1), '') != ''",
+            )
+            .execute(&mut *tx)
+            .await
+            .is_ok()
+        {
+            let _ = mark_migration_applied(&mut tx, ID).await;
+            let _ = tx.commit().await;
+        }
+    }
+
     // Multi-RSS — user-configured RSS feeds (Option A). Custom
     // feeds beyond Nyaa-direct: per-uploader Nyaa filters, SubsPlease's
     // direct per-quality feeds, indexer-of-the-week aggregators, etc.
@@ -3176,6 +3230,14 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         // #303: the TVDB season a split offset was confirmed in; its tags
         // (`S06E07`) count on from the earlier parts.
         "ALTER TABLE series ADD COLUMN cumulative_offset_season INTEGER",
+        // Monitor rows a mode wrote while nothing said how far the
+        // series had aired, to be decided again once something does
+        // (`monitoring::settle_provisional`). 0 on every row from
+        // before the column: those are left as they are.
+        "ALTER TABLE episode_monitor_state ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0",
+        // Under Future Episodes, how many episodes had aired when the
+        // mode was applied (`monitoring::future_after`). NULL: not known.
+        "ALTER TABLE series ADD COLUMN future_after INTEGER",
     ] {
         sqlx::query(sql).execute(db).await.ok();
     }
@@ -3253,6 +3315,35 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await
     .ok();
+    // The Media Server card's "Write NFO files": the NFOs, or for Plex
+    // the `.plexmatch`, that an import leaves beside a series' videos
+    // (`services::jellyfin::MetadataFiles`). On for an install from
+    // before it too: Ryokan always wrote the NFOs.
+    sqlx::query("ALTER TABLE config ADD COLUMN write_nfo_files INTEGER NOT NULL DEFAULT 1")
+        .execute(db)
+        .await
+        .ok();
+    // Whether Ryokan chose the release itself (RSS, the upgrade search,
+    // an automatic search, autobrr; `grabbed_torrents::mark_automatic`).
+    // The import lets such a grab replace a file only when it is an
+    // upgrade over it. 0, which every row from before the column reads
+    // as, is a release a person picked, which lands as it always did.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
+    // Set when a pack's grab is handed to a sibling series because the
+    // series it was grabbed for is leaving
+    // (`grabbed_torrents::hand_shared_grabs_to_siblings`): only the
+    // files a route names are imported from then on. The rest were the
+    // departed series', and without this they fell back to the grab's
+    // own series, which is the sibling now.
+    sqlx::query(
+        "ALTER TABLE grabbed_torrents ADD COLUMN routed_files_only INTEGER NOT NULL DEFAULT 0",
+    )
+    .execute(db)
+    .await
+    .ok();
     // Before the switch, RSS refused every group off a non-empty
     // Preferred Group list. Turn the switch on once for an install that
     // has a list, so RSS goes on filtering; the other automatic paths
@@ -3276,6 +3367,21 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
             let _ = tx.commit().await;
         }
     }
+
+    // The tag row a grab replaced, kept so a grab that ends without
+    // importing can put it back (`episode_tags::restore_displaced_tags`).
+    sqlx::query("ALTER TABLE episode_quality_tags ADD COLUMN displaced_tag TEXT")
+        .execute(db)
+        .await
+        .ok();
+    // Rows earlier versions left wrong when a grab ended. A failure
+    // here is retried on the next start.
+    crate::models::episode_tags::repair_tags_of_ended_grabs(db)
+        .await
+        .ok();
+    crate::models::episode_tags::repair_tags_with_no_grab(db)
+        .await
+        .ok();
 
     Ok(())
 }

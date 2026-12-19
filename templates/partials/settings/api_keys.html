@@ -66,13 +66,14 @@
 
                 <div class="api-keys-form-row">
                     <span class="api-keys-form-label">Scopes</span>
-                    <p class="api-keys-form-hint">Pick at least one. Click a tile to toggle.</p>
+                    <p class="api-keys-form-hint">Pick at least one.</p>
                     <div class="api-keys-scope-tiles">
                         {# Each scope is a clickable tile wrapping a hidden
                            checkbox; the visual state follows :checked.
                            A description says what the scope opens today
                            (`scoped_auth::KEYED_ROUTES` and the calendar
-                           feed), not what it may open later. #}
+                           feed), not what it may open later, and a
+                           scope that opens nothing is not offered. #}
                         <label class="api-keys-scope-tile">
                             <input type="checkbox" name="scope" value="calendar">
                             <span class="api-keys-scope-tile-body">
@@ -87,10 +88,10 @@
                             <input type="checkbox" name="scope" value="search">
                             <span class="api-keys-scope-tile-body">
                                 <span class="api-keys-scope-tile-header">
-                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
                                     <code>search</code>
                                 </span>
-                                <span class="api-keys-scope-tile-desc">Read-only access to manual search.</span>
+                                <span class="api-keys-scope-tile-desc">Search Nyaa for releases.</span>
                             </span>
                         </label>
                         <label class="api-keys-scope-tile">
@@ -100,7 +101,7 @@
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 014 4v14a3 3 0 00-3-3H2z"/><path d="M22 3h-6a4 4 0 00-4 4v14a3 3 0 013-3h7z"/></svg>
                                     <code>library:read</code>
                                 </span>
-                                <span class="api-keys-scope-tile-desc">Check whether a series is in the library.</span>
+                                <span class="api-keys-scope-tile-desc">See the series in the library.</span>
                             </span>
                         </label>
                         <label class="api-keys-scope-tile">

@@ -525,25 +525,29 @@ async fn new_device_cookie(
     headers: &HeaderMap,
 ) -> Option<String> {
     match login_device::create(db, user_id).await {
-        Ok(token) => {
-            let secure = if cookie_secure_for(headers) {
-                "; Secure"
-            } else {
-                ""
-            };
-            Some(format!(
-                "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
-                login_device::COOKIE,
-                token,
-                login_device::MAX_AGE_DAYS * 86_400,
-                secure
-            ))
-        }
+        Ok(token) => Some(device_cookie(&token, headers)),
         Err(e) => {
             tracing::warn!("could not record the login device: {e}");
             None
         }
     }
+}
+
+/// The `Set-Cookie` value that hands a browser its device token for
+/// another [`login_device::MAX_AGE_DAYS`].
+fn device_cookie(token: &str, headers: &HeaderMap) -> String {
+    let secure = if cookie_secure_for(headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
+        login_device::COOKIE,
+        token,
+        login_device::MAX_AGE_DAYS * 86_400,
+        secure
+    )
 }
 
 /// Whether the session cookie should carry `Secure` for this request.
@@ -1178,8 +1182,12 @@ pub async fn login_submit(
     // the incoming form has an empty username.
     let ip = client_ip_from_request(&headers, Some(peer_addr));
     let ip_key = format!("ip:{}", ip_bucket(&ip));
-    let user_key = user_bucket_key(&form.username);
-    let safe_username = sanitize_for_log(&form.username);
+    // The name as setup stores it: trimmed. A phone's keyboard adds a
+    // space after a completed word, and the lookup below also ignores
+    // case (`user::verify_user`), as the throttle's bucket always has.
+    let username = form.username.trim();
+    let user_key = user_bucket_key(username);
+    let safe_username = sanitize_for_log(username);
 
     // A browser that has logged in before is throttled on its own
     // bucket rather than the username's and the IP's, so someone else's
@@ -1234,7 +1242,7 @@ pub async fn login_submit(
         tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
         Ok(None)
     } else {
-        user::verify_user(&state.db, &form.username, &form.password).await
+        user::verify_user(&state.db, username, &form.password).await
     };
 
     // One log row per tripped bucket per minute: a throttled client can
@@ -1301,8 +1309,15 @@ pub async fn login_submit(
                 .header(header::SET_COOKIE, set_session_cookie(&token, &headers));
             match (&known_device, device_token) {
                 // The device's 400 days restart only on a login that
-                // worked, never on an attempt.
-                (Some(_), Some(token)) => login_device::touch(&state.db, token).await,
+                // worked, never on an attempt: in the table, and in the
+                // browser, which is sent the same token again. With
+                // the table alone the browser dropped its cookie 400
+                // days after the first login however often it signed
+                // in, and was a stranger to the throttle again.
+                (Some(_), Some(token)) => {
+                    login_device::touch(&state.db, token).await;
+                    response = response.header(header::SET_COOKIE, device_cookie(token, &headers));
+                }
                 _ => {
                     if let Some(device) = new_device_cookie(&state.db, u.id, &headers).await {
                         response = response.header(header::SET_COOKIE, device);

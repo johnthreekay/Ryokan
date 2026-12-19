@@ -1983,6 +1983,81 @@ mod handler_endpoints {
         assert_eq!(tag_count, 1);
     }
 
+    /// A page open on a series that was then removed sends its library
+    /// id. No library series answered it, and the number was still read
+    /// as an AniList id: the page of removed series 21 searched for One
+    /// Piece, and a pick went to the download client.
+    #[tokio::test]
+    async fn a_removed_series_page_reaches_no_other_anime() {
+        use super::super::super::reconcile;
+        use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+        use axum::extract::{Json, Path, Query, State};
+
+        let db = in_memory_pool().await;
+        let removed = seed_series(&db, 500, "Removed Show").await;
+        sqlx::query("DELETE FROM series WHERE id = ?")
+            .bind(removed)
+            .execute(&db)
+            .await
+            .unwrap();
+        // The AniList entry with that number, not in the library.
+        let classic = empty_anime_detail(removed, "Classic");
+        crate::models::metadata_cache::upsert_provider(&db, removed, None, &classic)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(GrabRecordingClient::new());
+        install_grab_pool(
+            &state,
+            client.clone() as Arc<dyn crate::services::download_client::DownloadClient>,
+        )
+        .await;
+        let body = serde_json::json!({
+            "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "title": "[Group] Removed Show - 03 (1080p) [WEB].mkv",
+            "info_hash": "",
+        });
+
+        let single = super::super::grab::grab_interactive_result(
+            State(state.clone()),
+            Path((removed, 3_i32)),
+            Json(body.clone()),
+        )
+        .await;
+        let batch =
+            super::super::grab::grab_batch_result(State(state.clone()), Path(removed), Json(body))
+                .await;
+        let searched = super::super::interactive::search_batch_releases(
+            State(state.clone()),
+            Path(removed),
+            Query(Default::default()),
+        )
+        .await
+        .map(|_| ());
+        for (what, answer) in [
+            ("grab", single.map(|_| ())),
+            ("batch grab", batch.map(|_| ())),
+            ("batch search", searched),
+        ] {
+            let (status, said) = answer.expect_err(what);
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{what}: {said}");
+            assert_eq!(said, reconcile::SERIES_GONE);
+        }
+        assert!(client.add_calls().is_empty(), "nothing was sent");
+
+        // A link that says it carries an AniList id opens that entry.
+        let Json(detail) = super::super::api_series_detail(
+            State(state),
+            Path(removed),
+            Query(crate::handlers::library::SeriesIdKind {
+                by: Some("anilist".to_string()),
+            }),
+        )
+        .await
+        .expect("by=anilist still resolves");
+        assert_eq!(detail.title_english, "Classic");
+    }
+
     #[tokio::test]
     async fn grab_interactive_result_returns_400_when_url_is_empty() {
         // The handler's url-empty guard is BEFORE the cache /
@@ -2189,6 +2264,249 @@ mod handler_endpoints {
         assert_eq!(tag_count, 0);
     }
 
+    /// A series with a cached detail and a client that takes anything.
+    async fn grab_fixture(db: &sqlx::SqlitePool, anilist_id: i64, title: &str) -> i64 {
+        let series_id = crate::test_support::seed_series(db, anilist_id, title).await;
+        let detail = empty_anime_detail(anilist_id, title);
+        crate::models::metadata_cache::upsert(db, series_id, anilist_id, None, &detail)
+            .await
+            .unwrap();
+        series_id
+    }
+
+    const SHARED_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    async fn grab_shared_release(
+        state: &crate::AppState,
+        anilist_id: i64,
+        episode: i32,
+    ) -> Result<axum::response::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+        let body = serde_json::json!({
+            "url": format!("magnet:?xt=urn:btih:{SHARED_HASH}"),
+            "title": "[Group] Collection Pack (1080p)",
+            "group": "Group",
+            "resolution": "1080p",
+            "info_hash": SHARED_HASH,
+            "size_bytes": 1_400_000_000_i64,
+        });
+        super::super::grab::grab_interactive_result(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((anilist_id, episode)),
+            axum::extract::Json(body),
+        )
+        .await
+    }
+
+    async fn grabbed_tag_episodes(db: &sqlx::SqlitePool, series_id: i64) -> Vec<i32> {
+        sqlx::query_scalar(
+            "SELECT episode_number FROM episode_quality_tags \
+             WHERE series_id = ? AND state = 'grabbed' ORDER BY episode_number",
+        )
+        .bind(series_id)
+        .fetch_all(db)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_release_already_downloading_takes_on_another_episode_of_its_series() {
+        // The same release picked from episode 2's list while it
+        // downloads for episode 1. The answer was OK and episode 2 was
+        // marked grabbed, but the grab's row went on claiming episode 1
+        // alone: the import skipped episode 2's file, and nothing ever
+        // cleared its tag.
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        let series_id = grab_fixture(&db, 810, "Joined Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        install_grab_pool(&state, Arc::new(GrabRecordingClient::new())).await;
+
+        let _ = grab_shared_release(&state, 810, 1)
+            .await
+            .expect("first grab");
+        let _ = grab_shared_release(&state, 810, 2)
+            .await
+            .expect("second grab");
+
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT series_id, episode_numbers FROM grabbed_torrents WHERE hash = ?",
+        )
+        .bind(SHARED_HASH)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(rows, vec![(series_id, "[1,2]".to_string())]);
+        assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_release_downloading_for_another_series_is_not_answered_with_ok() {
+        // The same release grabbed on a second series while it
+        // downloads for the first. The one row is the first series';
+        // the answer was OK all the same, and the second series'
+        // episode read as downloading with no grab behind it.
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        let first = grab_fixture(&db, 811, "First Show").await;
+        let second = grab_fixture(&db, 812, "Second Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        install_grab_pool(&state, Arc::new(GrabRecordingClient::new())).await;
+
+        let _ = grab_shared_release(&state, 811, 9)
+            .await
+            .expect("first grab");
+        let refused = grab_shared_release(&state, 812, 9).await;
+
+        match refused {
+            Err((status, message)) => {
+                assert_eq!(status, axum::http::StatusCode::CONFLICT);
+                assert!(message.contains("already downloading"), "{message}");
+            }
+            Ok(_) => panic!("answered OK with no grab recorded"),
+        }
+        assert_eq!(grabbed_tag_episodes(&db, second).await, Vec::<i32>::new());
+        assert_eq!(grabbed_tag_episodes(&db, first).await, vec![9]);
+        let owner: Vec<i64> =
+            sqlx::query_scalar("SELECT series_id FROM grabbed_torrents WHERE hash = ?")
+                .bind(SHARED_HASH)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(owner, vec![first]);
+    }
+
+    /// A client that writes down each add it is asked for: the plain
+    /// ones and the selective ones, which narrow a torrent to a pick.
+    #[derive(Default)]
+    struct AddRecorder {
+        plain: Mutex<Vec<String>>,
+        selective: Mutex<Vec<String>>,
+    }
+
+    impl AddRecorder {
+        fn asked(&self) -> (usize, usize) {
+            (
+                self.plain.lock().unwrap().len(),
+                self.selective.lock().unwrap().len(),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl crate::services::download_client::DownloadClient for AddRecorder {
+        async fn test(&self) -> Result<String, String> {
+            Ok("mock".into())
+        }
+        async fn add_torrent(
+            &self,
+            _url: &str,
+            hash: &str,
+        ) -> Result<crate::services::download_client::AddOutcome, String> {
+            self.plain.lock().unwrap().push(hash.to_string());
+            Ok(crate::services::download_client::AddOutcome::Added)
+        }
+        async fn add_torrent_with_file_filter(
+            &self,
+            _url: &str,
+            hash: &str,
+            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
+            self.selective.lock().unwrap().push(hash.to_string());
+            Ok(crate::services::download_client::SelectiveOutcome::Filtered(vec![0]))
+        }
+        async fn list_scoped(
+            &self,
+        ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
+            Ok(vec![])
+        }
+        async fn get_files(
+            &self,
+            _hash: &str,
+        ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
+            Ok(vec![])
+        }
+        async fn pause(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn resume(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+            Ok(())
+        }
+        async fn set_file_wanted(
+            &self,
+            _hash: &str,
+            _files: &[usize],
+            _wanted: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn sonarr_impl_name(&self) -> &'static str {
+            "QBittorrent"
+        }
+    }
+
+    /// A release that is another series' download is refused before
+    /// the client is asked. The refusal used to come after the add, and
+    /// for a series with a part of its own that add is selective: it
+    /// set every file of the first series' pack that the second does
+    /// not want to skip, and then answered that nothing was grabbed.
+    #[tokio::test]
+    async fn a_grab_refused_for_another_series_asks_the_client_for_nothing() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        grab_fixture(&db, 821, "First Show").await;
+        grab_fixture(&db, 822, "First Show Part 2").await;
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(AddRecorder::default());
+        install_grab_pool(&state, client.clone()).await;
+
+        // The whole pack, for the first series (no part of its own).
+        let _ = grab_shared_release(&state, 821, 9)
+            .await
+            .expect("first grab");
+        assert_eq!(client.asked(), (1, 0));
+
+        let refused = grab_shared_release(&state, 822, 9).await;
+
+        assert_eq!(
+            refused.err().map(|(status, _)| status),
+            Some(axum::http::StatusCode::CONFLICT)
+        );
+        assert_eq!(client.asked(), (1, 0), "(plain adds, selective adds)");
+    }
+
+    /// The same release picked again for the series it is already
+    /// downloading for joins that grab, and narrows nothing: the files
+    /// the first grab chose, and those a pack routes to a sibling
+    /// series, are not the second pick's to skip.
+    #[tokio::test]
+    async fn a_second_grab_of_a_series_own_download_narrows_nothing() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        let series_id = grab_fixture(&db, 823, "First Show Part 2").await;
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(AddRecorder::default());
+        install_grab_pool(&state, client.clone()).await;
+
+        let _ = grab_shared_release(&state, 823, 1)
+            .await
+            .expect("first grab");
+        assert_eq!(client.asked(), (0, 1), "a grab of its own is selective");
+
+        let _ = grab_shared_release(&state, 823, 2)
+            .await
+            .expect("second grab");
+
+        assert_eq!(client.asked(), (1, 1), "(plain adds, selective adds)");
+        assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
+    }
+
     #[tokio::test]
     async fn interactive_batch_rows_mark_unnumbered_packs_and_force_the_picker() {
         // The batch collector offers a title that names no episodes
@@ -2242,6 +2560,48 @@ mod handler_endpoints {
                 .find(|r| r.contains("[UTW] Show"))
                 .expect("the pack's row");
             assert!(row.contains("data-unnumbered=\"1\""), "{row}");
+        }
+    }
+
+    /// The same pack in one episode's list, where its Grab used to send
+    /// it as that episode's release.
+    #[tokio::test]
+    async fn an_episodes_rows_mark_unnumbered_packs_too() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db, None);
+        let mut pack = empty_search_result(
+            "[UTW] Show [BD][h264-720p AC3]",
+            "fedcba9876543210fedcba9876543210fedcba98",
+        );
+        pack.is_batch = true;
+        let single = empty_search_result(
+            "[Group] Show - 01 (1080p)",
+            "abcdef0123456789abcdef0123456789abcdef01",
+        );
+        interactive_search_cache::insert(
+            &state.interactive_search_cache,
+            interactive_search_cache::Key::Episode(703, 1),
+            vec![pack, single],
+        );
+        for from in [None, Some("wanted".to_string())] {
+            let resp = interactive_search_episode(
+                State(state.clone()),
+                axum_htmx::HxRequest(true),
+                axum::extract::Query(InteractiveOrigin { from }),
+                Path((703, 1)),
+            )
+            .await
+            .expect("cache-hit path must succeed");
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body");
+            let html = String::from_utf8(bytes.to_vec()).expect("utf-8");
+            let marked: Vec<bool> = html
+                .split("<tr>")
+                .filter(|row| row.contains("btn-grab"))
+                .map(|row| row.contains("data-unnumbered=\"1\""))
+                .collect();
+            assert_eq!(marked, [true, false], "{html}");
         }
     }
 

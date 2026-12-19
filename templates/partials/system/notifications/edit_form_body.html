@@ -51,7 +51,9 @@
                 <input id="notif-edit-webhook-url-{{ row.id }}" type="password" name="webhook_url"
                        autocomplete="new-password"
                        placeholder="{% if row.webhook_has_url %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% else %}https://example.com/hook{% endif %}">
+                {% if row.webhook_has_url %}
                 <span class="form-hint">{% if let Some(origin) = row.webhook_origin.as_ref() %}Saved for {{ origin }}. {% endif %}Leave blank to keep it.</span>
+                {% endif %}
             </div>
             <div class="form-group">
                 <label for="notif-edit-webhook-secret-{{ row.id }}">HMAC secret <span class="form-hint">(optional)</span></label>
@@ -62,7 +64,11 @@
                 <button type="button" class="btn btn-danger"
                         data-notif-clear-secret="notif-edit-webhook-secret-{{ row.id }}">Clear secret</button>
                 {% endif %}
+                {% if row.webhook_has_secret %}
                 <span class="form-hint">Leave blank to keep the saved secret. If you change the URL's host, type it again. Use Clear to remove it.</span>
+                {% else %}
+                <span class="form-hint">Signs each delivery in <code>X-Ryokan-Signature</code> and <code>X-Ryokan-Signature-V2</code>.</span>
+                {% endif %}
             </div>
             <div class="form-group">
                 <label for="notif-edit-webhook-headers-{{ row.id }}">Custom headers <span class="form-hint">(optional)</span></label>
@@ -79,7 +85,9 @@
                 <input id="notif-edit-discord-webhook-url-{{ row.id }}" type="password" name="discord_webhook_url"
                        autocomplete="new-password"
                        placeholder="{% if row.discord_has_url %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% else %}https://discord.com/api/webhooks/...{% endif %}">
+                {% if row.discord_has_url %}
                 <span class="form-hint">Leave blank to keep the saved URL.</span>
+                {% endif %}
             </div>
         </div>
 

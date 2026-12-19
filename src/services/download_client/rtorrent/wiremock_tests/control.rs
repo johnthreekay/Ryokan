@@ -130,3 +130,77 @@ async fn fault_response_propagates_error_to_caller() {
         "fault should propagate to caller: {err}"
     );
 }
+
+/// One row of the delete's lookup: hash, base path, directory, name
+/// and whether the item is multi-file.
+fn delete_row(base_path: &str, directory: &str, name: &str, multi_file: bool) -> String {
+    format!(
+        "<array><data>\
+            <value><string>{HASH_UC}</string></value>\
+            <value><string>{base_path}</string></value>\
+            <value><string>{directory}</string></value>\
+            <value><string>{name}</string></value>\
+            <value><i8>{}</i8></value>\
+        </data></array>",
+        i64::from(multi_file)
+    )
+}
+
+async fn erase_ok(server: &wiremock::MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .and(body_string_contains("<methodName>d.erase</methodName>"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(int_response(0)))
+        .mount(server)
+        .await;
+}
+
+/// o08: a pack deleted "with files" was erased from rTorrent and every
+/// file stayed on disk, because the pack's own folder (which is both
+/// its base path and its directory) read as the save root.
+#[tokio::test]
+async fn delete_with_files_removes_a_packs_own_folder() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let pack = tmp.path().join("Show Batch");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(pack.join("Show - 01.mkv"), b"x").unwrap();
+    std::fs::write(tmp.path().join("Neighbor - 01.mkv"), b"x").unwrap();
+    let pack_path = pack.to_string_lossy().into_owned();
+
+    let (server, client) = new_fixture().await;
+    install_xmlrpc(
+        &server,
+        "d.multicall2",
+        super::fixture::array_response(&[delete_row(&pack_path, &pack_path, "Show Batch", true)]),
+    )
+    .await;
+    erase_ok(&server).await;
+    client.delete(HASH_LC, true).await.expect("delete+fs");
+
+    assert!(!pack.exists(), "the pack's folder goes with it");
+    assert!(
+        tmp.path().join("Neighbor - 01.mkv").exists(),
+        "nothing beside it is touched"
+    );
+}
+
+/// The guard's own case: a multi-file item whose files sit in the save
+/// root itself. Nothing on disk is removed.
+#[tokio::test]
+async fn delete_with_files_leaves_a_save_root_alone() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(tmp.path().join("Show - 01.mkv"), b"x").unwrap();
+    let root = tmp.path().to_string_lossy().into_owned();
+
+    let (server, client) = new_fixture().await;
+    install_xmlrpc(
+        &server,
+        "d.multicall2",
+        super::fixture::array_response(&[delete_row(&root, &root, "Show Batch", true)]),
+    )
+    .await;
+    erase_ok(&server).await;
+    client.delete(HASH_LC, true).await.expect("delete");
+
+    assert!(tmp.path().join("Show - 01.mkv").exists());
+}

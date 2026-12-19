@@ -181,9 +181,19 @@ pub async fn restore_misgrab(
             is_batch: row.is_batch,
             download_client_id: row.download_client_id,
             source_url: &url,
+            automatic: false,
         },
     )
     .await;
+    if ahead.series_gone() {
+        return respond(
+            is_htmx,
+            false,
+            id,
+            "restore",
+            "Cannot restore: the series is no longer in the library",
+        );
+    }
     if let Err(e) = client.add_torrent_returning_id(&url, &row.hash).await {
         ahead.refused().await;
         logger::warn(
@@ -544,7 +554,7 @@ mod tests {
         let adds = client.add_calls.lock().unwrap().clone();
         assert_eq!(adds.len(), 1);
         assert_eq!(adds[0].0, format!("magnet:?xt=urn:btih:{HASH}"));
-        assert!(grabbed_torrents::is_whitelisted_hash(&db, HASH).await);
+        assert!(grabbed_torrents::is_whitelisted_hash(&db, HASH, sid).await);
 
         let old_row = grabbed_torrents::get_by_id(&db, old)
             .await
@@ -616,7 +626,7 @@ mod tests {
         );
         assert_eq!(resp.headers().get("HX-Reswap").unwrap(), "none");
         assert!(
-            !grabbed_torrents::is_whitelisted_hash(&db, HASH).await,
+            !grabbed_torrents::is_whitelisted_hash(&db, HASH, sid).await,
             "a failed re-add must not whitelist"
         );
         let row = grabbed_torrents::get_by_id(&db, old)
@@ -647,7 +657,7 @@ mod tests {
         let resp = restore_misgrab(State(state), HxRequest(true), Path(old)).await;
         assert!(trigger(&resp).contains("\"ok\":true"), "{}", trigger(&resp));
         assert_eq!(working.add_calls.lock().unwrap().len(), 1);
-        assert!(grabbed_torrents::is_whitelisted_hash(&db, HASH).await);
+        assert!(grabbed_torrents::is_whitelisted_hash(&db, HASH, sid).await);
         assert!(
             grabbed_torrents::list_misgrabs(&db, "romaji")
                 .await

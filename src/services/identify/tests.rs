@@ -627,3 +627,185 @@ fn a_year_the_rival_fails_still_rules_it_out() {
     let title = "[denisplay] Ranma ½ / Ranma 1/2 (2024) (Season 1) [1080p] [AV1] [Batch]";
     assert!(!verdict(&g, 178533, title).is_veto());
 }
+
+#[test]
+fn a_sequel_named_exactly_takes_a_title_tagged_with_the_first_season() {
+    // One letter apart, which `NameForm` drops; the group tags every
+    // entry `S01`. The automatic search grabbed this for Railgun's
+    // episode 5: the tag fits the first series and fails Railgun T, so
+    // only the whole name tells them apart.
+    let g = graph(
+        &[
+            tv(
+                6213,
+                "Toaru Kagaku no Railgun",
+                "A Certain Scientific Railgun",
+                24,
+                2009,
+            ),
+            tv(
+                16049,
+                "Toaru Kagaku no Railgun S",
+                "A Certain Scientific Railgun S",
+                24,
+                2013,
+            ),
+            tv(
+                104462,
+                "Toaru Kagaku no Railgun T",
+                "A Certain Scientific Railgun T",
+                25,
+                2020,
+            ),
+        ],
+        &[(16049, 6213), (104462, 16049)],
+    );
+    // With the TVDB seasons known (the tag fails the sequels outright),
+    // and without (their data can't say).
+    let with_tvdb = FranchiseGraph {
+        tvdb: [(6213, 1), (16049, 2), (104462, 3)]
+            .into_iter()
+            .map(|(id, season)| TvdbRow {
+                id,
+                tvdb_id: 114921,
+                season,
+                episode_offset: None,
+            })
+            .collect(),
+        ..g.clone()
+    };
+    for g in [&g, &with_tvdb] {
+        let railgun_t = "[AkihitoSubs] Toaru Kagaku no Railgun T (A Certain Scientific Railgun T) - S01E05 [Multi-Subs][1080p][HEVC][x265][10Bit][AAC][W]";
+        assert_rival(verdict(g, 6213, railgun_t), 104462, Tier::NamesFully);
+        assert_eq!(verdict(g, 104462, railgun_t), Verdict::Target);
+        for (title, entry) in [
+            ("[Judas] Toaru Kagaku no Railgun T - S01E05 [1080p]", 104462),
+            ("[Judas] Toaru Kagaku no Railgun S - S01E05 [1080p]", 16049),
+            (
+                "A Certain Scientific Railgun T S01E05 1080p FUNI WEB-DL AAC2.0 H.264-KS",
+                104462,
+            ),
+        ] {
+            assert_rival(verdict(g, 6213, title), entry, Tier::NamesFully);
+            assert_eq!(verdict(g, entry, title), Verdict::Target, "{title}");
+        }
+
+        // The first series' own tagged release stays its own.
+        let railgun = "[Judas] Toaru Kagaku no Railgun - S01E05 [1080p]";
+        assert_eq!(verdict(g, 6213, railgun), Verdict::Target);
+    }
+    // And with the seasons known it is not the sequel's.
+    assert_rival(
+        verdict(
+            &with_tvdb,
+            104462,
+            "[Judas] Toaru Kagaku no Railgun - S01E05 [1080p]",
+        ),
+        6213,
+        Tier::Structure,
+    );
+    // A season tag still moves a title whose name is the first
+    // entry's to the season it names.
+    let g = graph(
+        &[
+            tv(1, "Show Title", "", 12, 2020),
+            tv(2, "Show Title 2nd Season", "", 12, 2021),
+        ],
+        &[(2, 1)],
+    );
+    assert_rival(
+        verdict(&g, 1, "[G] Show Title S02E05 [1080p]"),
+        2,
+        Tier::Structure,
+    );
+}
+
+#[test]
+fn a_name_that_runs_on_decides_only_by_words_that_name_an_entry() {
+    // `Show + OVA` is the series with its OVA, not the entry titled
+    // `Show OVA`, though the two clean to one name.
+    let g = FranchiseGraph {
+        nodes: vec![
+            GraphNode {
+                id: 1,
+                title_romaji: "Uchi no Maid ga Uzasugiru!".to_string(),
+                format: "TV".to_string(),
+                episodes: Some(12),
+                season_year: Some(2018),
+                ..GraphNode::default()
+            },
+            GraphNode {
+                id: 2,
+                title_romaji: "Uchi no Maid ga Uzasugiru! OVA".to_string(),
+                format: "OVA".to_string(),
+                episodes: Some(1),
+                season_year: Some(2019),
+                ..GraphNode::default()
+            },
+        ],
+        edges: vec![GraphEdge {
+            from: 1,
+            to: 2,
+            relation: "SIDE_STORY".to_string(),
+        }],
+        ..FranchiseGraph::default()
+    };
+    assert!(!verdict(&g, 1, "BD Uchi no Maid ga Uzasugiru! + OVA").is_veto());
+
+    // A later season's tag is the title's own word on its season: the
+    // first season's English name with `S02` is the second season's.
+    let g = FranchiseGraph {
+        tvdb: [(18897, 1), (20876, 2)]
+            .into_iter()
+            .map(|(id, season)| TvdbRow {
+                id,
+                tvdb_id: 275670,
+                season,
+                episode_offset: None,
+            })
+            .collect(),
+        ..graph(
+            &[
+                tv(18897, "Nisekoi", "Nisekoi: False Love", 20, 2014),
+                tv(20876, "Nisekoi:", "", 12, 2015),
+            ],
+            &[(20876, 18897)],
+        )
+    };
+    assert!(
+        !verdict(
+            &g,
+            20876,
+            "[BlackRabbit] Nisekoi - False Love - S02 [Bluray-1080p][Opus 2.0][AV1]"
+        )
+        .is_veto()
+    );
+}
+
+#[test]
+fn a_title_that_is_the_sequels_name_exactly_is_not_the_first_seasons_by_its_marker() {
+    // A disc set titled in brackets: the Roman numeral is no season
+    // there (`release_title` reads one at top level only), so every name
+    // of the second season carried a marker the title did not state and
+    // the first season, which has none, took it. The name is the second
+    // season's, word for word.
+    let g = graph(
+        &[
+            tv(21507, "Mob Psycho 100", "Mob Psycho 100", 12, 2016),
+            tv(101338, "Mob Psycho 100 II", "Mob Psycho 100 II", 13, 2019),
+            tv(140439, "Mob Psycho 100 III", "Mob Psycho 100 III", 12, 2022),
+        ],
+        &[(101338, 21507), (140439, 101338)],
+    );
+    let title = "[U2娘@Share][Mob Psycho 100 II][モブサイコ100 II][1080p][Vol.1-Vol.6 Fin][BDMV]";
+    assert!(
+        !verdict(&g, 101338, title).is_veto(),
+        "{:?}",
+        verdict(&g, 101338, title)
+    );
+    assert!(verdict(&g, 21507, title).is_veto());
+    assert!(verdict(&g, 140439, title).is_veto());
+    // The first season's own name is still not the second season's.
+    let first = "[U2娘@Share][Mob Psycho 100][モブサイコ100][1080p][Vol.1-Vol.6 Fin][BDMV]";
+    assert_rival(verdict(&g, 101338, first), 21507, Tier::Marker);
+}

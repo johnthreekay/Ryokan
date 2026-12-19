@@ -198,6 +198,24 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
             report.unresolved += 1;
             continue;
         };
+        // The grab names another client than the one resolved, which
+        // means its own is not in the pool and the default stood in.
+        // That is right for a client that was deleted. One that is only
+        // disabled still holds the item: asked about it, the default
+        // says "not here", and the row was stamped as gone for good, so
+        // the torrent was never removed after it finished seeding. Such
+        // a row waits for its client; so does one whose client's row
+        // could not be read.
+        if let Some(stamped) = grab.download_client_id
+            && stamped != client_id
+            && !matches!(
+                crate::models::download_clients::get_by_id(&state.db, stamped).await,
+                Ok(None)
+            )
+        {
+            report.unresolved += 1;
+            continue;
+        }
         if let std::collections::hash_map::Entry::Vacant(slot) = switches.entry(client_id) {
             slot.insert(client_allows_removal(&state.db, client_id).await);
         }

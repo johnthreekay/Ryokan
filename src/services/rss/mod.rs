@@ -12,14 +12,15 @@ use crate::{
     models::{config, episode_tags, mal_entry_titles, monitoring, rss, series},
     services::group_filter::GroupFilter,
     services::source::{self, ClassificationResult, Resolution, Source},
+    services::upgrade::GrabsSeen,
     services::{
-        auto_search, identify, logger, media, monitoring as monitoring_service, numbering, quality,
-        release_title,
+        anilist::AnimeDetail, auto_search, identify, logger, media,
+        monitoring as monitoring_service, numbering, own_season, quality, release_title,
     },
 };
 
 pub mod feed;
-use feed::{build_item_key, fetch_feeds};
+use feed::{build_item_key, fetch_feeds, hashless_item_key};
 
 /// multi-rss commit F — flatten an `RssSource` to the
 /// `(source_str, source_id_opt)` pair `rss_seen.source` +
@@ -71,13 +72,55 @@ async fn resolve_dispatch_for_item(
             // Direct-feed pin lookup via the pre-loaded HashMap —
             // no DB round-trip per item.
             let pin = direct_feed_pins.get(id).copied().unwrap_or(None);
-            state.client_for_nyaa_with_id(pin).await
+            let pool = state.download_clients.read().await.clone();
+            if let Some(pinned) = pin
+                && let Some(client) = pool.clients.get(&pinned)
+            {
+                return Some((client.clone(), pinned));
+            }
+            // No pin: the default for what the item is. An NZB went to
+            // the torrent default with everything else, which answered
+            // Ok and added nothing.
+            let default_id = pool.default_for_protocol(item_protocol(item).unwrap_or("torrent"))?;
+            let client = pool.clients.get(&default_id)?.clone();
+            Some((client, default_id))
         }
     }
 }
 
-static RSS_SYNC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+/// What a feed item's download is, read off its links: a magnet or a
+/// `.torrent` is a torrent, a `.nzb` is Usenet. `None` when the links
+/// don't say. The feed's Test button reads the first item with it, and
+/// the client pin is checked against its answer.
+pub fn item_protocol(item: &RssItem) -> Option<&'static str> {
+    if !item.magnet.is_empty() {
+        return Some("torrent");
+    }
+    let link = item.link.to_ascii_lowercase();
+    let download = item.torrent.to_ascii_lowercase();
+    if link.contains(".torrent") || download.contains(".torrent") {
+        return Some("torrent");
+    }
+    let nzb = |url: &str| {
+        url.split(['?', '#'])
+            .next()
+            .is_some_and(|p| p.ends_with(".nzb"))
+    };
+    if nzb(&link) || nzb(&download) {
+        return Some("usenet");
+    }
+    None
+}
+
+pub(crate) static RSS_SYNC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Whether a sync is running right now. The Sync now handler and the
+/// scheduled loop ask before they mark a run started, so a refused run
+/// does not write over the row of the one still going.
+pub fn is_running() -> bool {
+    RSS_SYNC_LOCK.try_lock().is_err()
+}
 
 // ── Pre-compiled regexes ───────────────────────────────────────────────────
 // Core-title normalisation
@@ -161,6 +204,8 @@ pub struct SyncSummary {
 #[derive(Clone)]
 struct ParsedRelease {
     normalized_title: String,
+    /// `normalized_title`'s words in order.
+    normalized_words: Vec<String>,
     core_title: String,
     collapsed_title: String,
     collapsed_core_title: String,
@@ -174,6 +219,10 @@ struct ParsedRelease {
     series_title_normalized: String,
     series_title_words: Vec<String>,
     season_hint: Option<i32>,
+    /// A later part of a season (2 or more) that the release's own show
+    /// name states (`Show S02 Part 2 - E01`), never one an episode's
+    /// title holds (`S03E11 Tokyo No 1 Colony Part 5`).
+    name_part: Option<i32>,
     /// The episode claim is bound to a season (`S02E05`, `S2 - 05`).
     season_bound: bool,
     parse_mode: &'static str,
@@ -216,6 +265,10 @@ struct SeriesMeta {
     /// less of an alias (`AliasSet::own_season_words`). A split part's
     /// TVDB season opens the same rule (`own_season_words_for`).
     named_season: Option<i32>,
+    /// The parts of a season the row's own names give (`Part 2`, `Cour
+    /// 2`). A release naming another part of the row's season is that
+    /// part's (`named_by_season`).
+    named_parts: HashSet<i32>,
     /// What an alias may hold beyond a release's name when the release
     /// names `named_season`: every word of the entry's own names
     /// (`auto_search::entry_name_segments`, from the cached detail) and
@@ -248,6 +301,32 @@ struct SeriesMeta {
     /// when its metadata is cached: the matcher's winner is checked
     /// against it.
     franchise: Option<Arc<identify::Franchise>>,
+    /// The row's own titles and alternate titles, normalized. A release
+    /// that holds one whole is named by the entry itself, not by its
+    /// franchise (`resolve_episode_numbers`).
+    own_names: Vec<String>,
+    /// The row's names cut at their season marker
+    /// (`auto_search::sequel_base`), collapsed, with the season: "mob
+    /// psycho 100" and 3 for "Mob Psycho 100 III". Only for the season
+    /// the row's own names give (`named_season`). A release naming that
+    /// season names the series by one of these (`named_by_season`).
+    season_bases: Vec<(String, i32)>,
+    /// The same for a name that goes on after its season marker with a
+    /// side entry's word ("One Punch Man 2nd Season OVA",
+    /// `SequelBase::side_entry`): the season's OVA or specials, named by
+    /// the season only in a release that says it is a special.
+    side_season_bases: Vec<(String, i32)>,
+    /// The names the franchise's absolute-numbered releases carry,
+    /// collapsed: every cut name, the franchise names of the cached
+    /// detail, and the titles of the entries before this one
+    /// (`auto_search::franchise_aliases_for_row`, added by
+    /// `series_metas`). They name the series only for a number past its
+    /// offset (`named_by_franchise`).
+    franchise_names: HashSet<String>,
+    /// Every word of the names above and of the alias forms: what a
+    /// release's show name may hold without naming more than the series
+    /// (`names_more`).
+    known_words: HashSet<String>,
 }
 
 /// One alias form, prepared once per sweep.
@@ -343,7 +422,11 @@ impl SeriesMeta {
             .find_map(|alias| release_title::season_marker(alias));
         let named_season = own_aliases
             .iter()
-            .find_map(|alias| named_season_marker(alias));
+            .find_map(|alias| release_title::named_season(alias));
+        let named_parts = own_aliases
+            .iter()
+            .filter_map(|alias| release_title::parse(alias).seasons.part)
+            .collect();
         alias_input.extend(extra_aliases.iter().cloned());
         let aliases = auto_search::dedupe_strings(alias_input);
 
@@ -382,12 +465,52 @@ impl SeriesMeta {
             .filter(|normalized| !normalized.is_empty() && seen_forms.insert(normalized.clone()))
             .map(AliasForm::new)
             .collect();
+        let alias_forms: Vec<AliasForm> = alias_forms;
         let core_aliases = auto_search::dedupe_strings(core_aliases);
         let core_tokens = core_aliases
             .iter()
             .map(|core| auto_search::token_set(core))
             .collect();
+        let own_names: Vec<String> = aliases
+            .iter()
+            .map(|alias| auto_search::normalize_title(alias))
+            .filter(|name| !name.is_empty())
+            .collect();
+        let mut season_bases: Vec<(String, i32)> = Vec::new();
+        let mut side_season_bases: Vec<(String, i32)> = Vec::new();
+        let mut franchise_names: HashSet<String> = HashSet::new();
+        let mut known_words: HashSet<String> = alias_forms
+            .iter()
+            .flat_map(|form| form.words.iter().cloned())
+            .collect();
+        for alias in &own_aliases {
+            let Some(cut) = auto_search::sequel_base(alias) else {
+                continue;
+            };
+            let base = auto_search::normalize_title(&cut.name);
+            let collapsed = collapse_alias(&base);
+            if collapsed.is_empty() {
+                continue;
+            }
+            let own_season = named_season == i32::try_from(cut.position).ok();
+            if cut.side_entry {
+                if own_season {
+                    side_season_bases.push((collapsed, cut.position as i32));
+                }
+                continue;
+            }
+            known_words.extend(auto_search::name_words(&base));
+            if own_season {
+                season_bases.push((collapsed.clone(), cut.position as i32));
+            }
+            franchise_names.insert(collapsed);
+        }
         Self {
+            own_names,
+            season_bases,
+            side_season_bases,
+            franchise_names,
+            known_words,
             series: series.clone(),
             alias_forms,
             core_aliases,
@@ -396,6 +519,7 @@ impl SeriesMeta {
             collapsed_core_aliases: auto_search::dedupe_strings(collapsed_core_aliases),
             season_num,
             named_season,
+            named_parts,
             own_season_words: named_season.iter().map(i32::to_string).collect(),
             aliases,
             anchors,
@@ -432,6 +556,7 @@ impl SeriesMeta {
             return self;
         };
         let franchise_names = auto_search::franchise_names(detail);
+        self = self.with_franchise_names(&franchise_names);
         for name in &franchise_names {
             let words: Vec<String> = auto_search::normalize_title(name)
                 .split_whitespace()
@@ -473,6 +598,234 @@ impl SeriesMeta {
     fn with_franchise(mut self, franchise: Option<Arc<identify::Franchise>>) -> Self {
         self.franchise = franchise;
         self
+    }
+
+    /// More names the franchise's absolute-numbered releases carry
+    /// (`franchise_names`).
+    fn with_franchise_names(mut self, names: &[String]) -> Self {
+        for name in names {
+            let normalized = auto_search::normalize_title(name);
+            let collapsed = collapse_alias(&normalized);
+            if !collapsed.is_empty() {
+                self.known_words
+                    .extend(auto_search::name_words(&normalized));
+                self.franchise_names.insert(collapsed);
+            }
+        }
+        self
+    }
+
+    /// Whether the release's show name still has a word left once the
+    /// series' own words are taken out: `Death Note The Musical` for
+    /// Death Note, `Toaru Majutsu no Index II` for the first series. The
+    /// search gate's rule (`auto_search::names_more_than_the_series`),
+    /// episode titles after the name excepted there. Such a release
+    /// holds the alias and is not the series.
+    fn names_more(&self, parsed: &ParsedRelease) -> bool {
+        let Some(claimed) = parsed.title.series_title.as_deref() else {
+            return false;
+        };
+        if !auto_search::series_title_names_more(claimed, &self.known_words) {
+            return false;
+        }
+        // Spacing aside: a word of the show name that one of the series'
+        // names accounts for when its own words are written together is
+        // the series' too ("ReZero" for "Re:Zero", "JoJos" for "JoJo's").
+        let words = &parsed.series_title_words;
+        let mut known = self.known_words.clone();
+        known.extend(
+            words
+                .iter()
+                .filter(|w| self.franchise_glued.contains(*w))
+                .cloned(),
+        );
+        for name in self
+            .collapsed_aliases
+            .iter()
+            .chain(&self.collapsed_core_aliases)
+            .chain(&self.franchise_names)
+        {
+            for (start, end) in collapsed_runs(words, name) {
+                known.extend(words[start..=end].iter().cloned());
+            }
+        }
+        auto_search::series_title_names_more(claimed, &known)
+    }
+
+    /// Whether the release names the season the row's own names give
+    /// and, that season's words aside, is named by the row's name cut at
+    /// its season marker: `Mob Psycho 100 S3 - 07` and `Mob Psycho 100
+    /// S03E07 ...` for "Mob Psycho 100 III", `Jujutsu Kaisen Season 3 -
+    /// 08` for "JUJUTSU KAISEN Season 3: The Culling Game Part 1". What
+    /// the search gate matches through `sequel_variant_aliases`. Without
+    /// the season, or with another one, the cut name names no entry, and
+    /// a release that names a later part of the season than the row's
+    /// own names give is that part's: `Diamond no Ace Act II S02 Part 2 -
+    /// E01` is not "Diamond no Ace act II: Second Season". A season's OVA
+    /// or specials (`side_season_bases`) are named this way only by a
+    /// release that says it is a special: `One Punch Man S2 - OVA4`, not
+    /// the season's own `S2 - 04`.
+    fn named_by_season(&self, parsed: &ParsedRelease) -> bool {
+        let Some(season) = parsed.season_hint else {
+            return false;
+        };
+        if parsed
+            .name_part
+            .is_some_and(|part| !self.named_parts.contains(&part))
+        {
+            return false;
+        }
+        let name = collapse_alias(&normalize_core_title(&parsed.series_title_normalized));
+        let named = |bases: &[(String, i32)]| {
+            bases
+                .iter()
+                .any(|(base, of)| *of == season && *base == name)
+        };
+        !name.is_empty()
+            && (named(&self.season_bases)
+                || (parsed.title.special && named(&self.side_season_bases)))
+    }
+
+    /// Whether the release is named by the franchise alone, with no
+    /// season, and the row reads absolute numbers (a rule or walk
+    /// offset, never a split or AniList numbering:
+    /// `auto_search::franchise_offset`): `Jujutsu Kaisen - 55` for the
+    /// third season. It names the series only for a number past the
+    /// offset, as in the search's franchise pass, so the caller takes
+    /// the match only when the number maps.
+    fn named_by_franchise(&self, parsed: &ParsedRelease) -> bool {
+        parsed.season_hint.is_none()
+            && auto_search::franchise_offset(&self.series) > 0
+            && self
+                .franchise_names
+                .contains(&collapse_alias(&parsed.series_title_normalized))
+    }
+
+    /// The row's alias lists as `alias_holds_item` and its siblings read
+    /// them for one release.
+    fn alias_set(&self, parsed: &ParsedRelease) -> AliasSet<'_> {
+        AliasSet {
+            alias_forms: &self.alias_forms,
+            core_aliases: &self.core_aliases,
+            core_tokens: &self.core_tokens,
+            collapsed_aliases: &self.collapsed_aliases,
+            collapsed_core_aliases: &self.collapsed_core_aliases,
+            franchise_words: &self.franchise_words,
+            own_season_words: self.own_season_words_for(parsed.season_hint),
+        }
+    }
+
+    /// Whether an alias of the row names the release exactly: the title
+    /// sits inside an alias (`alias_holds_item`), or holds one and names
+    /// no more than the series (`names_more`).
+    fn alias_names(&self, parsed: &ParsedRelease, item_view: &ItemView<'_>) -> bool {
+        let alias_set = self.alias_set(parsed);
+        alias_holds_item(item_view, &alias_set)
+            || (alias_in_item(item_view, &alias_set) >= 1.0 && !self.names_more(parsed))
+    }
+
+    /// Whether another entry of the row's franchise fits the release as
+    /// well as the row does (`identify::tied_entry`), in the library or
+    /// not. Unknown without a cached detail, which is no tie.
+    fn tied_in_franchise(&self, parsed: &ParsedRelease) -> bool {
+        self.franchise
+            .as_ref()
+            .is_some_and(|franchise| identify::tied_entry(franchise, &parsed.title).is_some())
+    }
+
+    /// How much of the release's title the row's aliases account for:
+    /// the length, in letters and digits, of the longest alias the title
+    /// holds whole, or of the whole title when it sits inside an alias.
+    /// "Jujutsu Kaisen 0 (1080p)" holds more of the film's name than of
+    /// the series'.
+    fn alias_reach(&self, parsed: &ParsedRelease, item_view: &ItemView<'_>) -> usize {
+        let whole = if alias_holds_item(item_view, &self.alias_set(parsed)) {
+            item_view.collapsed.len()
+        } else {
+            0
+        };
+        let spaced = self
+            .alias_forms
+            .iter()
+            .filter(|form| holds_whole_words(item_view.normalized, &form.normalized))
+            .map(|form| form.collapsed.len());
+        let glued = self
+            .collapsed_aliases
+            .iter()
+            .filter(|alias| {
+                !alias.is_empty()
+                    && item_view.collapsed.contains(alias.as_str())
+                    && (!alias.is_ascii()
+                        || collapsed_run_with_only(item_view.words, alias, |_| true))
+            })
+            .map(String::len);
+        spaced.chain(glued).fold(whole, usize::max)
+    }
+
+    /// What keeps a release that names no episode from being this
+    /// one-episode entry's one release, if anything. A series' disc
+    /// release names no episode either (`[Asenshi] Little Witch Academia
+    /// [BD 810p AAC]` is the 25-episode series, and the 2013 film has the
+    /// same name), so not when another entry of the franchise fits the
+    /// title as well. The franchise says nothing of a library row it does
+    /// not hold (two entries AniList does not relate, or a row with no
+    /// cached detail): there, not when such a row holds several episodes
+    /// and is named by the title exactly, by as much of it
+    /// (`alias_reach`), in a year the title does not rule out. And a
+    /// series with its OVA (`Show + OVA`) is a pack.
+    ///
+    /// One rule for RSS, autobrr and the searches
+    /// (`resolve_episode_numbers`, [`WholeEntry`]).
+    fn whole_entry_refusal(
+        &self,
+        parsed: &ParsedRelease,
+        item_view: &ItemView<'_>,
+        all_meta: &[SeriesMeta],
+    ) -> Option<WholeEntryRefusal> {
+        if parsed.title.includes_specials {
+            return Some(WholeEntryRefusal::WithSpecials);
+        }
+        if let Some(tie) = self
+            .franchise
+            .as_ref()
+            .and_then(|franchise| identify::tied_entry(franchise, &parsed.title))
+        {
+            return Some(WholeEntryRefusal::Claimed(tie));
+        }
+        let in_franchise = |other: &series::Series| {
+            self.franchise.as_ref().is_some_and(|franchise| {
+                franchise.entries().iter().any(|entry| {
+                    entry.id == other.anilist_id
+                        || (other.anilist_id < 0
+                            && entry.mal_id.is_some()
+                            && entry.mal_id == other.mal_id)
+                })
+            })
+        };
+        let year_fits = |other: &series::Series| match (parsed.title.year, other.season_year) {
+            (Some(year), Some(start)) => {
+                (start..=other.end_year.unwrap_or(start).max(start)).contains(&year)
+            }
+            _ => true,
+        };
+        let reach = self.alias_reach(parsed, item_view);
+        all_meta
+            .iter()
+            .find(|other| {
+                other.series.id != self.series.id
+                    && !media::EntryShape::of(&other.series.format, other.series.episodes)
+                        .is_single()
+                    && !in_franchise(&other.series)
+                    && year_fits(&other.series)
+                    && other.alias_names(parsed, item_view)
+                    && other.alias_reach(parsed, item_view) >= reach
+            })
+            .map(|other| {
+                WholeEntryRefusal::Claimed(identify::Tie {
+                    entry: other.series.anilist_id,
+                    title: other.series.title.clone(),
+                })
+            })
     }
 
     /// Whether the release's own show name (`release_title`'s series
@@ -532,29 +885,33 @@ fn collapsed_run_with_only(
     collapsed: &str,
     beside_ok: impl Fn(&str) -> bool,
 ) -> bool {
-    if collapsed.is_empty() {
-        return false;
-    }
-    for start in 0..words.len() {
+    collapsed_runs(words, collapsed).any(|(start, end)| {
+        words[..start]
+            .iter()
+            .chain(&words[end + 1..])
+            .all(|w| beside_ok(w))
+    })
+}
+
+/// Every run of whole words of `words` that, joined, is `collapsed`:
+/// the first and last word's index.
+fn collapsed_runs<'a>(
+    words: &'a [String],
+    collapsed: &'a str,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    (0..words.len()).filter_map(move |start| {
+        if collapsed.is_empty() {
+            return None;
+        }
         let mut rest = collapsed;
-        for end in start..words.len() {
-            let Some(after) = rest.strip_prefix(words[end].as_str()) else {
-                break;
-            };
-            rest = after;
+        for (end, word) in words.iter().enumerate().skip(start) {
+            rest = rest.strip_prefix(word.as_str())?;
             if rest.is_empty() {
-                if words[..start]
-                    .iter()
-                    .chain(&words[end + 1..])
-                    .all(|w| beside_ok(w))
-                {
-                    return true;
-                }
-                break;
+                return Some((start, end));
             }
         }
-    }
-    false
+        None
+    })
 }
 
 /// Every library row as the matcher reads it: its aliases (a split part's
@@ -567,23 +924,189 @@ async fn series_metas(db: &sqlx::SqlitePool, rows: &[series::Series]) -> Vec<Ser
     }
     let details = identify::cached_series_details(db).await;
     let franchises = identify::load_franchises_for_details(db, rows, &details).await;
-    let mal_titles = mal_entry_titles::all(db).await;
-    rows.iter()
-        .map(|row| {
-            // A MAL-fallback row's titles are its MAL entry's already.
-            let extra: &[String] = if row.anilist_id > 0 {
-                row.mal_id
-                    .and_then(|mal| mal_titles.get(&mal))
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-            } else {
-                &[]
-            };
-            SeriesMeta::from_series_with(row, extra)
-                .with_detail(details.get(&row.id))
-                .with_franchise(franchises.get(&row.id).cloned())
+    named_metas(db, rows, &details)
+        .await
+        .into_iter()
+        .map(|meta| {
+            let franchise = franchises.get(&meta.series.id).cloned();
+            meta.with_franchise(franchise)
         })
         .collect()
+}
+
+/// `series_metas` without the franchises: each row with its aliases and
+/// the names its detail in `details` (by series id) gives it.
+async fn named_metas(
+    db: &sqlx::SqlitePool,
+    rows: &[series::Series],
+    details: &HashMap<i64, AnimeDetail>,
+) -> Vec<SeriesMeta> {
+    let mal_titles = mal_entry_titles::all(db).await;
+    let mut metas = Vec::with_capacity(rows.len());
+    for row in rows {
+        // A MAL-fallback row's titles are its MAL entry's already.
+        let extra: &[String] = if row.anilist_id > 0 {
+            row.mal_id
+                .and_then(|mal| mal_titles.get(&mal))
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        } else {
+            &[]
+        };
+        metas.push(
+            SeriesMeta::from_series_with(row, extra)
+                .with_detail(details.get(&row.id))
+                // Empty, and no query, for a row with no franchise offset.
+                .with_franchise_names(&auto_search::franchise_aliases_for_row(db, row).await),
+        );
+    }
+    metas
+}
+
+/// What keeps a title that names no episode from being a one-episode
+/// entry's one release (`SeriesMeta::whole_entry_refusal`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WholeEntryRefusal {
+    /// A series with its specials (`Show + OVA`): a pack.
+    WithSpecials,
+    /// Another entry of the franchise, or a library series outside it,
+    /// can claim the title as well.
+    Claimed(identify::Tie),
+}
+
+impl WholeEntryRefusal {
+    /// For a report line and the log.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::WithSpecials => "a series with its specials".to_string(),
+            Self::Claimed(tie) => format!("also {}", tie.title),
+        }
+    }
+}
+
+/// A film or one-episode entry and the library rows beside it, for the
+/// search gate (`auto_search::GatePrecompute::with_whole_entry`): the
+/// matcher's rule for a title that names no episode
+/// (`SeriesMeta::whole_entry_refusal`), asked by a caller outside the
+/// matcher. Loaded once per search of such an entry.
+pub struct WholeEntry {
+    /// The entry, then every other library row.
+    metas: Vec<SeriesMeta>,
+}
+
+impl std::fmt::Debug for WholeEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WholeEntry")
+            .field("entry", &self.metas[0].series.title)
+            .field("library_rows", &(self.metas.len() - 1))
+            .finish()
+    }
+}
+
+impl WholeEntry {
+    /// `detail` is the entry as the search holds it, `row` its library
+    /// row when it has one (a search from an untracked series' page has
+    /// none), `franchise` the one the search's gate judges by. The other
+    /// rows are read as a sweep reads them, without their franchises,
+    /// which the rule never asks.
+    pub async fn load(
+        db: &sqlx::SqlitePool,
+        detail: &AnimeDetail,
+        row: Option<series::Series>,
+        franchise: Arc<identify::Franchise>,
+    ) -> Self {
+        let own_id = row.as_ref().map(|r| r.id);
+        let entry = row.unwrap_or_else(|| unlisted_row(detail));
+        let others = series::get_all(db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|other| Some(other.id) != own_id);
+        let mut details = identify::cached_series_details(db).await;
+        details.insert(entry.id, detail.clone());
+        let rows: Vec<series::Series> = std::iter::once(entry).chain(others).collect();
+        let mut metas = named_metas(db, &rows, &details).await;
+        metas[0].franchise = Some(franchise);
+        Self { metas }
+    }
+
+    /// The rule over an entry and library rows built from their details.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        entry: &AnimeDetail,
+        franchise: Option<Arc<identify::Franchise>>,
+        others: &[AnimeDetail],
+    ) -> Self {
+        let meta = |id: i64, detail: &AnimeDetail| {
+            let row = series::Series {
+                id,
+                ..unlisted_row(detail)
+            };
+            SeriesMeta::from_series(&row).with_detail(Some(detail))
+        };
+        let mut metas = vec![meta(0, entry).with_franchise(franchise)];
+        metas.extend(others.iter().zip(1..).map(|(detail, id)| meta(id, detail)));
+        Self { metas }
+    }
+
+    /// What keeps `title`, which names no episode, from being the
+    /// entry's one release.
+    pub fn refusal(&self, title: &str) -> Option<WholeEntryRefusal> {
+        let parsed = parse_release(&title_item(title));
+        let item_tokens = auto_search::token_set(&parsed.normalized_title);
+        let item_core_tokens = auto_search::token_set(&parsed.core_title);
+        let item_view = ItemView {
+            normalized: &parsed.normalized_title,
+            words: &parsed.normalized_words,
+            tokens: &item_tokens,
+            core: &parsed.core_title,
+            core_tokens: &item_core_tokens,
+            collapsed: &parsed.collapsed_title,
+            collapsed_core: &parsed.collapsed_core_title,
+        };
+        self.metas[0].whole_entry_refusal(&parsed, &item_view, &self.metas)
+    }
+}
+
+/// An entry that is not in the library as a row for the matcher: its
+/// names and shape, and id 0, which no library row has.
+fn unlisted_row(detail: &AnimeDetail) -> series::Series {
+    let title = if detail.title_romaji.is_empty() {
+        &detail.title_english
+    } else {
+        &detail.title_romaji
+    };
+    series::Series {
+        id: 0,
+        anilist_id: detail.id,
+        mal_id: detail.id_mal,
+        title: title.clone(),
+        title_romaji: detail.title_romaji.clone(),
+        title_english: detail.title_english.clone(),
+        title_native: detail.title_native.clone(),
+        cover_url: String::new(),
+        format: detail.format.clone(),
+        status: detail.status.clone(),
+        episodes: detail.episodes,
+        season_year: detail.season_year,
+        end_year: detail.end_year,
+        is_adult: detail.is_adult,
+        folder_name: String::new(),
+        monitor_mode: String::new(),
+        allow_upgrades: true,
+        allow_pt_upgrades: false,
+        custom_query_tokens: String::new(),
+        restrict_to_uploader: String::new(),
+        alternate_titles: String::new(),
+        only_groups: String::new(),
+        cumulative_prior_episodes: 0,
+        cumulative_offset_source: String::new(),
+        cumulative_offset_season: None,
+        episode_numbering: String::new(),
+        monitor_mode_manual_override: false,
+        user_score: None,
+        added_at: String::new(),
+    }
 }
 
 pub async fn sync_once(state: &AppState, trigger: &str) -> Result<SyncSummary, String> {
@@ -694,6 +1217,14 @@ pub fn nyaa_rss_enabled(cfg: &config::Config) -> bool {
     cfg.nyaa_enabled && cfg.rss_enabled && !cfg.disable_nyaa_rss
 }
 
+/// Whether the scheduled sync runs: the switch for all RSS
+/// (`rss_master_enabled`, General). The loop used to ask `rss_enabled`,
+/// the Nyaa card's own box, so with Nyaa's feed off no indexer or direct
+/// feed was polled on schedule while System showed auto sync as on.
+pub fn scheduled_sync_enabled(cfg: &config::Config) -> bool {
+    cfg.rss_master_enabled
+}
+
 async fn fetch_all_sources(
     state: &AppState,
     cfg: &config::Config,
@@ -708,17 +1239,16 @@ async fn fetch_all_sources(
     //    want indexer-RSS / direct-RSS feeds polled). Master flag
     //    has already been honored at the sync_once_inner top.
     if nyaa_rss_enabled(cfg) {
-        match fetch_feeds(cfg.allow_non_english, has_music_series).await {
-            Ok(nyaa_items) => items.extend(nyaa_items),
-            Err(err) => {
-                logger::warn(
-                    &state.db,
-                    LogCategory::Rss,
-                    "Nyaa RSS fetch failed; skipping",
-                    &err,
-                )
-                .await;
-            }
+        let (nyaa_items, failed) = fetch_feeds(cfg.allow_non_english, has_music_series).await;
+        items.extend(nyaa_items);
+        if !failed.is_empty() {
+            logger::warn(
+                &state.db,
+                LogCategory::Rss,
+                "Nyaa RSS fetch failed; skipping",
+                &failed.join(". "),
+            )
+            .await;
         }
     }
 
@@ -867,29 +1397,10 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     for row in &tracked {
         let _ = monitoring_service::ensure_series_monitoring_rows(&state.db, row).await;
     }
-    // multi-rss commit F — `nyaa_client` is used only for the
-    // Nyaa-specific `load_canonical_history` lookup (description-
-    // body fetches against nyaa.si). The per-item grab dispatch
-    // resolves a per-source client via `resolve_dispatch_for_item`
-    // inside the grab loop below — Nyaa items route through the
-    // Nyaa pin, indexer-RSS items through the indexer's pin,
-    // direct-feed items through the feed's own pin.
-    let (nyaa_client, _nyaa_client_id) = match state
-        .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
-        .await
-    {
-        Some((c, id)) => (Some(c), Some(id)),
-        None => (None, None),
-    };
-
-    // One compiled-CF snapshot for the whole RSS pass so each item's
-    // score reflects the user's CF profile. Without this thread-through
-    // the auto-search path applied CFs but the RSS path silently
-    // bypassed them — a 10-bit/x265/FLAC release the user explicitly
-    // boosted via CF would tie or lose to a plain release on the
-    // every-60s auto-grab path while ranking correctly in the manual
-    // search UI.
-    let cfs = state.custom_formats.read().await.clone();
+    // Everything an item is judged against, loaded once for the sweep
+    // (`Gates`): the settings, the library as the matcher reads it, and
+    // what is already downloading.
+    let mut gates = Gates::load(state, &cfg, &tracked).await;
     // SeaDex, gated as the searches gate it: looked up only when the
     // `seadex_enabled` switch or a SeaDex Custom Format asks for it,
     // and the built-in bonus only when no such CF owns that number.
@@ -897,11 +1408,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     // the lookup covers only series with an item about to be scored
     // and is one batched request for all of them
     // (`auto_search::seadex_hashes_for_rss`).
-    let (seadex_needs_lookup, seadex_boost_enabled) = auto_search::seadex_gates(&cfg, &cfs);
-    // The upgrade gate scores both sides without SeaDex, as the sweep
-    // does (`upgrade::judge_release_for_episode`): the file on disk
-    // carries no hash to look up, so a pick on the incoming side only
-    // would tilt every comparison.
+    let (seadex_needs_lookup, seadex_boost_enabled) = auto_search::seadex_gates(&cfg, &gates.cfs);
     let no_seadex_hashes: HashSet<String> = HashSet::new();
 
     // PR 112 review #5 — pre-load every direct feed's
@@ -919,28 +1426,6 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .into_iter()
             .map(|row| (row.id, row.download_client_id))
             .collect();
-
-    let all_meta = series_metas(&state.db, &tracked).await;
-    let mut canonical_history =
-        load_canonical_history(&state.db, nyaa_client.as_deref(), &all_meta).await;
-
-    // Cache on-disk episode scans per folder to avoid repeated filesystem walks.
-    let mut disk_cache: HashMap<String, Vec<media::EpisodeFile>> = HashMap::new();
-    let mut monitored_cache: HashMap<i64, HashSet<i32>> = HashMap::new();
-    let mut quality_tags_cache: HashMap<
-        i64,
-        HashMap<i32, crate::models::episode_tags::EpisodeQualityTag>,
-    > = HashMap::new();
-
-    // Upgrade policy for the on-disk gate: quality cutoff, proper
-    // policy, and the Custom Format cutoff / increment, read once per
-    // sync. `now_secs` anchors the RSS revision window.
-    let policy = source::UpgradePolicy::from_config(&cfg);
-    // The private trackers' ids, for the upgrade gate: RSS replaced a
-    // file from one whatever the series' own box said, which only the
-    // daily upgrade search honored.
-    let private_trackers = crate::services::indexers::private_tracker_ids(&state.indexers).await;
-    let now_secs = crate::services::datetime::now_unix();
 
     let mut items_seen = 0;
     let mut matched = 0;
@@ -966,12 +1451,24 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     let already_grabbed = rss::grabbed_item_keys_scoped(&state.db)
         .await
         .map_err(|e| e.to_string())?;
+    // A hash is one torrent whichever feed lists it, so it is the one
+    // key that counts across sources.
+    let grabbed_hashes: HashSet<&str> = already_grabbed
+        .iter()
+        .map(|(key, _, _)| key.as_str())
+        .filter(|key| key.starts_with("hash:"))
+        .collect();
 
     for item in items {
         items_seen += 1;
         let item_key = build_item_key(&item);
         let (src_str, src_id) = source_dedup_key(&item.source);
-        if already_grabbed.contains(&(item_key.clone(), src_str.to_string(), src_id)) {
+        // `hashless_item_key` is `item_key` again for an item with no
+        // hash, and for one that has a hash the key its grab was stored
+        // under before the hash was read out of the magnet.
+        if grabbed_hashes.contains(item_key.as_str())
+            || already_grabbed.contains(&(hashless_item_key(&item), src_str.to_string(), src_id))
+        {
             // Counted, never recorded: the `grabbed` row is this
             // check's own tombstone and the log's record of the grab.
             // Writing "skipped" over it dropped the item from
@@ -981,7 +1478,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             continue;
         }
 
-        let found = match identified_series_match(&item, &all_meta) {
+        let found = match identified_series_match(&item, &gates.all_meta) {
             SeriesMatch::Found(found) => Some(found),
             SeriesMatch::LooksLike { winner, rival } => {
                 skipped += 1;
@@ -1103,225 +1600,33 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
 
         matched += 1;
 
-        // #330 — The series' group filter: its own "Only grab from
-        // groups" list, else the strict Preferred Group list, and the
-        // Blocked Group list (a group the series' own list names passes
-        // it). Before the switch this gate treated any non-empty
-        // Preferred Group list as strict; the migration turned the
-        // switch on for installs that had one.
-        if let Err(refusal) = GroupFilter::new(&cfg, &found.series.only_groups).check(&item.group) {
-            skipped += 1;
-            let reason = format!(
-                "{} | {}",
-                refusal.reason(&item.group),
-                build_match_diag(&item, Some(&found), 0)
-            );
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &item_key,
-                    title: &item.title,
-                    link: &item.link,
-                    series_id: Some(found.series.id),
-                    series_title: &found.series.title,
-                    group_name: &item.group,
-                    is_batch: item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
-            continue;
-        }
-
-        // A special (`OVA 01`, `- SP1`) of a TV series is not one of its
-        // episodes. The interactive picker is the way to grab one; the
-        // import then files it under Specials.
-        if media::is_tv_format(&found.series.format) && media::is_special_release(&item.title) {
-            skipped += 1;
-            let reason = format!(
-                "Special release of a TV series | {}",
-                build_match_diag(&item, Some(&found), 0)
-            );
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &item_key,
-                    title: &item.title,
-                    link: &item.link,
-                    series_id: Some(found.series.id),
-                    series_title: &found.series.title,
-                    group_name: &item.group,
-                    is_batch: item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
-            continue;
-        }
-        let monitored_eps = if let Some(cached) = monitored_cache.get(&found.series.id) {
-            cached.clone()
-        } else {
-            let values: HashSet<i32> =
-                monitoring::get_monitored_episode_numbers(&state.db, found.series.id)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-            monitored_cache.insert(found.series.id, values.clone());
-            values
+        // The group filter, monitoring, the file on disk and what is
+        // downloading: one refusal, in the gate's own words.
+        let accepted = match gates.judge(&item, &found).await {
+            Ok(accepted) => accepted,
+            Err(reason) => {
+                skipped += 1;
+                let reason = format!("{} | {}", reason, build_match_diag(&item, Some(&found), 0));
+                let _ = rss::record_decision(
+                    &state.db,
+                    rss::DecisionRecord {
+                        item_key: &item_key,
+                        title: &item.title,
+                        link: &item.link,
+                        series_id: Some(found.series.id),
+                        series_title: &found.series.title,
+                        group_name: &item.group,
+                        is_batch: item.is_batch,
+                        decision: "rejected",
+                        reason: &reason,
+                        source: src_str,
+                        source_id: src_id,
+                    },
+                )
+                .await;
+                continue;
+            }
         };
-
-        let actionable_eps: HashSet<i32> = found
-            .resolved_eps
-            .iter()
-            .copied()
-            .filter(|ep| monitored_eps.contains(ep))
-            .collect();
-
-        let disk_files = if let Some(cached) = disk_cache.get(&found.series.folder_name) {
-            cached
-        } else {
-            let files = media::scan_series_folder(&cfg.media_root, &found.series.folder_name).await;
-            disk_cache
-                .entry(found.series.folder_name.clone())
-                .or_insert(files)
-        };
-        let qtags = if let Some(cached) = quality_tags_cache.get(&found.series.id) {
-            cached
-        } else {
-            let tags = episode_tags::get_for_series(&state.db, found.series.id)
-                .await
-                .unwrap_or_default();
-            quality_tags_cache.entry(found.series.id).or_insert(tags)
-        };
-        // Classify the incoming release once per item using the full
-        // pre-disk pipeline (filename + group-map + temporal +
-        // description-body-when-ambiguous). Stashed on
-        // `PendingCandidate` below so the grab path can reuse it for
-        // `episode_tags::record_grab` without re-classifying.
-        //
-        // Description-body fetching inside `classify_release` is
-        // already self-gated: clean L1+L3+L4 verdicts skip the HTTP
-        // entirely; ambiguous items fetch once and cache via
-        // `nyaa_description_cache` so downstream (scoring, grab) hits
-        // the cache.
-        let incoming_classification = source::classify_release(
-            &state.db,
-            &item.title,
-            Some(&item.resolution),
-            Some(source::NyaaContext {
-                info_hash: &item.info_hash,
-                view_url: &item.link,
-                is_batch: item.is_batch,
-            }),
-            Some(source::SeriesContext {
-                status: &found.series.status,
-                season_year: found.series.season_year,
-                end_year: found.series.end_year,
-            }),
-        )
-        .await;
-        // The release's own Custom Format total, compared against the
-        // on-disk file's inside the upgrade gate. Same evaluator call
-        // `score_candidate` makes; RssItem carries no size, so Size
-        // specs stay unmatched on this side too.
-        let incoming_cf_score = crate::services::custom_formats::total_cf_score_for_release(
-            &cfs,
-            &incoming_classification,
-            &item.title,
-            &item.group,
-            0,
-            &item.info_hash,
-            &no_seadex_hashes,
-        );
-        let gate = UpgradeGate {
-            series_allows_upgrades: found.series.allow_upgrades,
-            private_tracker_blocked: !found.series.allow_pt_upgrades
-                && matches!(&item.source, RssSource::Indexer { id, .. } if private_trackers.contains(id)),
-            policy: &policy,
-            cfs: &cfs,
-            now_secs,
-            incoming_revision: media::parse_release_revision(&item.title),
-            incoming_group: &item.group,
-            incoming_cf_score,
-        };
-        let decision = evaluate_candidate(
-            &found.series,
-            &item,
-            &incoming_classification,
-            disk_files,
-            &actionable_eps,
-            &found.resolved_eps,
-            &gate,
-            qtags,
-        );
-        if let Some(reason) = decision.reject_reason {
-            skipped += 1;
-            let reason = format!("{} | {}", reason, build_match_diag(&item, Some(&found), 0));
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &item_key,
-                    title: &item.title,
-                    link: &item.link,
-                    series_id: Some(found.series.id),
-                    series_title: &found.series.title,
-                    group_name: &item.group,
-                    is_batch: item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
-            continue;
-        }
-
-        // The exact-revision history check, then Sonarr's queue check:
-        // the gate above judged disk files only, and a lower revision
-        // of the same item still in history while the episode is not
-        // on disk is the `v1` downloading when its `v2` posts. The
-        // release would replace it at import, so the rules for a file
-        // apply here too (`judge_queued_revision`).
-        let incoming_version = media::parse_release_revision(&item.title).version;
-        let history_reason = if canonical_history.contains(&found, incoming_version) {
-            Some("Logical episode is already queued or was grabbed earlier".to_string())
-        } else if !decision.is_upgrade
-            && let Some(queued) = canonical_history.lower_revision(&found, incoming_version)
-        {
-            judge_queued_revision(&policy, queued, &item.group).err()
-        } else {
-            None
-        };
-        if let Some(reason) = history_reason {
-            skipped += 1;
-            let reason = format!("{} | {}", reason, build_match_diag(&item, Some(&found), 0));
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &item_key,
-                    title: &item.title,
-                    link: &item.link,
-                    series_id: Some(found.series.id),
-                    series_title: &found.series.title,
-                    group_name: &item.group,
-                    is_batch: item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
-            continue;
-        }
 
         pending.push(PendingCandidate {
             item,
@@ -1329,9 +1634,9 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             found,
             // Scored below, once the SeaDex hashes are in.
             score: 0,
-            new_episode_count: decision.new_episode_count,
-            is_upgrade: decision.is_upgrade,
-            classification: incoming_classification,
+            new_episode_count: accepted.new_episode_count,
+            is_upgrade: accepted.is_upgrade,
+            classification: accepted.classification,
         });
     }
 
@@ -1342,11 +1647,16 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     let seadex_hashes =
         auto_search::seadex_hashes_for_rss(&state.db, seadex_needs_lookup, &pending_anilist_ids)
             .await;
-    for cand in &mut pending {
+    // The Custom Format minimum, as the automatic search applies it
+    // (`apply_cf_seadex_overlay`): a release whose Custom Format total is
+    // under it is not taken, whatever else it scores. Read here, where
+    // the SeaDex hashes a SeaDex Custom Format needs are in.
+    let mut scored: Vec<PendingCandidate> = Vec::with_capacity(pending.len());
+    for mut cand in pending {
         let hashes = seadex_hashes
             .get(&cand.found.series.anilist_id)
             .unwrap_or(&no_seadex_hashes);
-        cand.score = score_candidate(
+        let (score, cf_score) = score_candidate(
             &state.db,
             &cfg,
             &cand.item,
@@ -1354,34 +1664,74 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             &cand.found.resolved_eps,
             cand.found.alias_score,
             cand.found.parsed.parse_mode,
-            &cfs,
+            &gates.cfs,
             SeaDexScoring {
                 hashes,
                 boost_enabled: seadex_boost_enabled,
             },
         )
         .await;
+        cand.score = score;
+        if cf_score < cfg.custom_format_minimum_score {
+            skipped += 1;
+            let reason = format!(
+                "Custom Format score {} is under the minimum of {} | {}",
+                cf_score,
+                cfg.custom_format_minimum_score,
+                build_match_diag(&cand.item, Some(&cand.found), cand.score)
+            );
+            let (src_str, src_id) = source_dedup_key(&cand.item.source);
+            let _ = rss::record_decision(
+                &state.db,
+                rss::DecisionRecord {
+                    item_key: &cand.item_key,
+                    title: &cand.item.title,
+                    link: &cand.item.link,
+                    series_id: Some(cand.found.series.id),
+                    series_title: &cand.found.series.title,
+                    group_name: &cand.item.group,
+                    is_batch: cand.item.is_batch,
+                    decision: "rejected",
+                    reason: &reason,
+                    source: src_str,
+                    source_id: src_id,
+                },
+            )
+            .await;
+            continue;
+        }
+        scored.push(cand);
     }
+    let pending = scored;
 
-    let mut bucket_best: HashMap<String, usize> = HashMap::new();
+    // Each logical item's candidates, best first, the items in the order
+    // the feeds listed them. The best one that can be grabbed is: a
+    // blocklisted release, one no client resolves for, or one the client
+    // refuses gives way to the next. The winner used to be fixed here
+    // and the rest refused for their lower score before it was known to
+    // be grabbable, so a blocklisted release that outscored the others
+    // kept its episode from being grabbed at every sync.
+    let mut bucket_order: Vec<String> = Vec::new();
+    let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, cand) in pending.iter().enumerate() {
         let bucket = logical_bucket_key(cand);
-        match bucket_best.get(&bucket).copied() {
-            Some(prev_idx) => {
-                if compare_candidates(cand, &pending[prev_idx]) == Ordering::Greater {
-                    bucket_best.insert(bucket, idx);
-                }
-            }
-            None => {
-                bucket_best.insert(bucket, idx);
-            }
+        if !buckets.contains_key(&bucket) {
+            bucket_order.push(bucket.clone());
         }
+        buckets.entry(bucket).or_default().push(idx);
+    }
+    let mut grab_order: Vec<usize> = Vec::with_capacity(pending.len());
+    for bucket in &bucket_order {
+        let mut ranked = buckets.remove(bucket).unwrap_or_default();
+        ranked.sort_by(|a, b| compare_candidates(&pending[*b], &pending[*a]));
+        grab_order.extend(ranked);
     }
 
-    // multi-rss commit F — top-level guard is now "any client at
-    // all configured" (default exists). Per-item dispatch routing
-    // happens inside the grab loop via `resolve_dispatch_for_item`.
-    if state.default_download_client().await.is_none() {
+    // No client at all. Per-item dispatch routing happens inside the
+    // grab loop via `resolve_dispatch_for_item`. This asked for the
+    // torrent default, so a setup with SABnzbd alone had every item
+    // refused here before its own routing was tried.
+    if state.download_clients.read().await.clients.is_empty() {
         for cand in pending {
             skipped += 1;
             let reason = format!(
@@ -1421,13 +1771,51 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         });
     }
 
-    for (idx, cand) in pending.into_iter().enumerate() {
+    let mut pending: Vec<Option<PendingCandidate>> = pending.into_iter().map(Some).collect();
+    // Items a release was sent for in this sweep.
+    let mut taken: HashSet<String> = HashSet::new();
+    // Clients whose add could not reach them (`upgrade::client_unreachable`).
+    // Their next candidates are not sent: each would wait out the same
+    // timeout.
+    let mut unreachable: HashMap<i64, String> = HashMap::new();
+    for idx in grab_order {
+        let Some(cand) = pending[idx].take() else {
+            continue;
+        };
         let (cand_src_str, cand_src_id) = source_dedup_key(&cand.item.source);
         let bucket = logical_bucket_key(&cand);
-        if bucket_best.get(&bucket).copied() != Some(idx) {
+        if taken.contains(&bucket) {
             skipped += 1;
             let reason = format!(
                 "Lower score than selected candidate for the same logical episode | {}",
+                build_match_diag(&cand.item, Some(&cand.found), cand.score)
+            );
+            let _ = rss::record_decision(
+                &state.db,
+                rss::DecisionRecord {
+                    item_key: &cand.item_key,
+                    title: &cand.item.title,
+                    link: &cand.item.link,
+                    series_id: Some(cand.found.series.id),
+                    series_title: &cand.found.series.title,
+                    group_name: &cand.item.group,
+                    is_batch: cand.item.is_batch,
+                    decision: "rejected",
+                    reason: &reason,
+                    source: cand_src_str,
+                    source_id: cand_src_id,
+                },
+            )
+            .await;
+            continue;
+        }
+        // Another item sent earlier in this sweep holds some of this
+        // one's episodes (`- 20` and `- 21` before the file holding
+        // both).
+        if gates.history.overlaps(&cand.found) {
+            skipped += 1;
+            let reason = format!(
+                "A release grabbed in this sync already holds episodes of this one | {}",
                 build_match_diag(&cand.item, Some(&cand.found), cand.score)
             );
             let _ = rss::record_decision(
@@ -1463,7 +1851,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         // the magnet and is all Nyaa's feed carries, names no hash, and
         // a grab recorded without one skips the client's and
         // `record_grab`'s hash dedup and hash-keyed post-processing.
-        let info_hash = if cand.item.info_hash.is_empty() {
+        let mut info_hash = if cand.item.info_hash.is_empty() {
             crate::services::nyaa::extract_hash(&grab_url)
         } else {
             cand.item.info_hash.clone()
@@ -1503,6 +1891,59 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .await;
             continue;
         };
+        // No hash in the feed or in a magnet: read it from the .torrent,
+        // as the autobrr receiver does. Recorded without one, the grab
+        // could only be found in the client by name, which a single-file
+        // torrent named after its file never matches, and it was marked
+        // removed while it downloaded. Torrent clients only: fetching an
+        // NZB can count against an indexer's daily grab limit. A link
+        // that can't be read goes on without a hash, as before. One that
+        // was read and holds no torrent is not sent: the client answers
+        // Ok, adds nothing, and the item was recorded as grabbed and
+        // never tried again.
+        if info_hash.is_empty() && client.protocol() == "torrent" {
+            use crate::services::torrent_file::ReleaseLink;
+            let no_torrent = match crate::services::torrent_file::read_release_link(&grab_url).await
+            {
+                ReleaseLink::Torrent(hash) => {
+                    info_hash = hash;
+                    None
+                }
+                ReleaseLink::Unread => None,
+                ReleaseLink::NoRelease => {
+                    Some("The link is a web page, neither a torrent nor an NZB")
+                }
+                ReleaseLink::Nzb => {
+                    Some("The link is an NZB, and its download client takes torrents")
+                }
+            };
+            if let Some(why) = no_torrent {
+                skipped += 1;
+                let reason = format!(
+                    "{} | {}",
+                    why,
+                    build_match_diag(&cand.item, Some(&cand.found), cand.score)
+                );
+                let _ = rss::record_decision(
+                    &state.db,
+                    rss::DecisionRecord {
+                        item_key: &cand.item_key,
+                        title: &cand.item.title,
+                        link: &cand.item.link,
+                        series_id: Some(cand.found.series.id),
+                        series_title: &cand.found.series.title,
+                        group_name: &cand.item.group,
+                        is_batch: cand.item.is_batch,
+                        decision: "rejected",
+                        reason: &reason,
+                        source: cand_src_str,
+                        source_id: cand_src_id,
+                    },
+                )
+                .await;
+                continue;
+            }
+        }
         // use the returning-id variant so SAB grabs persist
         // their `nzo_id` instead of the pre-computed BT-style hash.
         // For BT clients the returned id equals `info_hash` (default
@@ -1543,6 +1984,98 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .await;
             continue;
         }
+        // A pack that is another library series' download: nothing could
+        // be recorded for this one.
+        if crate::services::upgrade::downloading_for_another_series(
+            &state.db,
+            &info_hash,
+            cand.found.series.id,
+        )
+        .await
+        {
+            skipped += 1;
+            let reason = format!(
+                "Already downloading for another series | {}",
+                build_match_diag(&cand.item, Some(&cand.found), cand.score)
+            );
+            let _ = rss::record_decision(
+                &state.db,
+                rss::DecisionRecord {
+                    item_key: &cand.item_key,
+                    title: &cand.item.title,
+                    link: &cand.item.link,
+                    series_id: Some(cand.found.series.id),
+                    series_title: &cand.found.series.title,
+                    group_name: &cand.item.group,
+                    is_batch: cand.item.is_batch,
+                    decision: "rejected",
+                    reason: &reason,
+                    source: cand_src_str,
+                    source_id: cand_src_id,
+                },
+            )
+            .await;
+            continue;
+        }
+        if let Some(err) = unreachable.get(&dispatch_client_id) {
+            skipped += 1;
+            let reason = format!(
+                "{} | {}",
+                err,
+                build_match_diag(&cand.item, Some(&cand.found), cand.score)
+            );
+            let _ = rss::record_decision(
+                &state.db,
+                rss::DecisionRecord {
+                    item_key: &cand.item_key,
+                    title: &cand.item.title,
+                    link: &cand.item.link,
+                    series_id: Some(cand.found.series.id),
+                    series_title: &cand.found.series.title,
+                    group_name: &cand.item.group,
+                    is_batch: cand.item.is_batch,
+                    decision: "error",
+                    reason: &reason,
+                    source: cand_src_str,
+                    source_id: cand_src_id,
+                },
+            )
+            .await;
+            continue;
+        }
+        // What is downloading was read when the sync started. The
+        // upgrade search, Wanted's or a person may have grabbed the
+        // episode since.
+        let covered: Vec<i32> = cand.found.resolved_eps.iter().copied().collect();
+        if let Some(other) = gates
+            .grabs_seen
+            .taken_since(&state.db, cand.found.series.id, &covered)
+            .await
+        {
+            skipped += 1;
+            let reason = format!(
+                "Grabbed by another search while the sync ran ({other}) | {}",
+                build_match_diag(&cand.item, Some(&cand.found), cand.score)
+            );
+            let _ = rss::record_decision(
+                &state.db,
+                rss::DecisionRecord {
+                    item_key: &cand.item_key,
+                    title: &cand.item.title,
+                    link: &cand.item.link,
+                    series_id: Some(cand.found.series.id),
+                    series_title: &cand.found.series.title,
+                    group_name: &cand.item.group,
+                    is_batch: cand.item.is_batch,
+                    decision: "rejected",
+                    reason: &reason,
+                    source: cand_src_str,
+                    source_id: cand_src_id,
+                },
+            )
+            .await;
+            continue;
+        }
         // The row first, then the client (`AheadGrab`): a process that
         // dies between the two leaves a grab that is found again, not a
         // download nobody knows about.
@@ -1555,12 +2088,21 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 is_batch: cand.item.is_batch,
                 download_client_id: Some(dispatch_client_id),
                 source_url: &grab_url,
+                // Ryokan's own pick: the import replaces a file with it
+                // only as an upgrade.
+                automatic: true,
             },
         )
         .await;
+        // Removed while the sync ran: nothing could record the grab.
+        if ahead.series_gone() {
+            skipped += 1;
+            continue;
+        }
         match client.add_torrent_returning_id(&grab_url, &info_hash).await {
             Ok((_outcome, canonical_id)) => {
                 grabbed += 1;
+                taken.insert(bucket);
                 let action = if cand.is_upgrade { "upgrade" } else { "new" };
                 let reason = if cand.item.is_batch {
                     format!(
@@ -1577,7 +2119,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                         build_match_diag(&cand.item, Some(&cand.found), cand.score)
                     )
                 };
-                canonical_history.insert(&cand.found, &cand.item.title);
+                gates.history.insert(&cand.found, &cand.item.title);
                 let _ = rss::record_decision(
                     &state.db,
                     rss::DecisionRecord {
@@ -1611,6 +2153,20 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     .await
                     .ok()
                     .flatten();
+                gates.grabs_seen.add_own(grab_id);
+                // Tag rows only with a grab behind them: this one's own
+                // row, or the pending grab of this series the release
+                // already is.
+                let recorded = grab_id.is_some()
+                    || crate::models::grabbed_torrents::join_pending_grab(
+                        &state.db,
+                        &canonical_id,
+                        cand.found.series.id,
+                        &ep_list,
+                        false,
+                    )
+                    .await
+                    .is_some();
                 // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
                 if let Some(gid) = grab_id {
                     let _ =
@@ -1669,7 +2225,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 // candidate). Saves a second DB + potential HTTP round
                 // trip per grabbed item.
                 let classification = &cand.classification;
-                for ep_num in &ep_list {
+                for ep_num in ep_list.iter().filter(|_| recorded) {
                     // RSS items don't carry size info in the feed — the
                     // grab history row starts at 0 and post-processing
                     // fills it in with the actual imported file size at
@@ -1720,7 +2276,8 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 {
                     let db_task = state.db.clone();
                     let client_arc = client.clone();
-                    let info_hash_task = cand.item.info_hash.clone();
+                    // The grab's hash, which the feed item may not carry.
+                    let info_hash_task = info_hash.clone();
                     let provider_id = cand.found.series.anilist_id;
                     let parent_series_id = cand.found.series.id;
                     let ep_list_task = ep_list.clone();
@@ -1772,6 +2329,9 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             }
             Err(err) => {
                 ahead.refused().await;
+                if crate::services::upgrade::client_unreachable(&err) {
+                    unreachable.insert(dispatch_client_id, err.clone());
+                }
                 skipped += 1;
                 let reason = format!(
                     "{} | {}",
@@ -1813,6 +2373,385 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     })
 }
 
+/// What a release that named a series exactly is judged against, loaded
+/// once: for a sweep's every feed item, or for one pushed release
+/// (`judge_push`). One set of checks for both, since the autobrr
+/// receiver had none of them: it grabbed a push for an unmonitored
+/// episode, for one already on disk, and for one already downloading.
+struct Gates<'a> {
+    state: &'a AppState,
+    cfg: &'a config::Config,
+    /// One compiled Custom Format snapshot for the whole pass, so every
+    /// item is scored against the same profile.
+    cfs: Arc<Vec<crate::services::custom_formats::CompiledCustomFormat>>,
+    /// Upgrade policy for the on-disk gate: quality cutoff, proper
+    /// policy, and the Custom Format cutoff / increment.
+    policy: source::UpgradePolicy,
+    /// The private trackers' ids, for the upgrade gate: RSS replaced a
+    /// file from one whatever the series' own box said, which only the
+    /// daily upgrade search honored.
+    private_trackers: HashSet<i64>,
+    /// Anchors the revision window.
+    now_secs: i64,
+    /// The grabs that were there when the rest of this was read, for the
+    /// look right before each grab.
+    grabs_seen: GrabsSeen,
+    bd_only: bool,
+    all_meta: Vec<SeriesMeta>,
+    history: CanonicalHistory,
+    /// Each series' files with the episodes only a file of an unclear
+    /// season holds, its tag rows and monitored episodes: read once each.
+    disk_cache: HashMap<i64, (Vec<media::EpisodeFile>, HashSet<i32>)>,
+    monitored_cache: HashMap<i64, HashSet<i32>>,
+    quality_tags_cache: HashMap<i64, HashMap<i32, crate::models::episode_tags::EpisodeQualityTag>>,
+}
+
+/// A release that passed the gates.
+struct Accepted {
+    new_episode_count: i32,
+    is_upgrade: bool,
+    /// Full pre-disk classification of the release (filename layer,
+    /// group map, temporal, and the description body when ambiguous),
+    /// computed once and reused by the grab's tag rows.
+    classification: ClassificationResult,
+}
+
+impl<'a> Gates<'a> {
+    async fn load(
+        state: &'a AppState,
+        cfg: &'a config::Config,
+        tracked: &[series::Series],
+    ) -> Gates<'a> {
+        // The client the queue is read from: the built-in Nyaa's (the
+        // torrent default unless the Nyaa card names another). Every
+        // grab still pending is read from the database, whichever
+        // client it went to.
+        let queue_client = state
+            .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
+            .await
+            .map(|(client, _)| client);
+        let grabs_seen = GrabsSeen::read(&state.db, None).await;
+        let all_meta = series_metas(&state.db, tracked).await;
+        let history = load_canonical_history(&state.db, queue_client.as_deref(), &all_meta).await;
+        Gates {
+            state,
+            cfg,
+            cfs: state.custom_formats.read().await.clone(),
+            policy: source::UpgradePolicy::from_config(cfg),
+            private_trackers: crate::services::indexers::private_tracker_ids(&state.indexers).await,
+            now_secs: crate::services::datetime::now_unix(),
+            grabs_seen,
+            bd_only: quality::FinishedSeriesMode::from_str(&cfg.finished_series_quality)
+                == quality::FinishedSeriesMode::BdOnly,
+            all_meta,
+            history,
+            disk_cache: HashMap::new(),
+            monitored_cache: HashMap::new(),
+            quality_tags_cache: HashMap::new(),
+        }
+    }
+
+    /// Every check between "the title names this series exactly" and
+    /// scoring. `Err` is the reason the release is not taken, as the
+    /// decision log words it.
+    async fn judge(&mut self, item: &RssItem, found: &MatchResult) -> Result<Accepted, String> {
+        let db = &self.state.db;
+        // A film or one-episode entry, and a title that names no episode
+        // and that a series of the same name can claim as well. Read as
+        // no episode it was refused further down, unless it was titled
+        // as a pack: `[MiniMTBB] Little Witch Academia S1 (BD 1080p)`,
+        // the series' first season, went to the film as a finished
+        // entry's pack with nothing on disk.
+        if found.resolution_mode == CLAIMED_BY_ANOTHER {
+            return Err("Names no episode and could be a series of the same name".to_string());
+        }
+        // #330 — The series' group filter: its own "Only grab from
+        // groups" list, else the strict Preferred Group list, and the
+        // Blocked Group list (a group the series' own list names passes
+        // it). Before the switch this gate treated any non-empty
+        // Preferred Group list as strict; the migration turned the
+        // switch on for installs that had one.
+        if let Err(refusal) =
+            GroupFilter::new(self.cfg, &found.series.only_groups).check(&item.group)
+        {
+            return Err(refusal.reason(&item.group));
+        }
+
+        // A special (`OVA 01`, `- SP1`) of a TV series is not one of its
+        // episodes. The interactive picker is the way to grab one; the
+        // import then files it under Specials.
+        if media::is_tv_format(&found.series.format) && media::is_special_release(&item.title) {
+            return Err("Special release of a TV series".to_string());
+        }
+
+        let monitored_eps = if let Some(cached) = self.monitored_cache.get(&found.series.id) {
+            cached.clone()
+        } else {
+            let values: HashSet<i32> =
+                monitoring::get_monitored_episode_numbers(db, found.series.id)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+            self.monitored_cache.insert(found.series.id, values.clone());
+            values
+        };
+        let actionable_eps: HashSet<i32> = found
+            .resolved_eps
+            .iter()
+            .copied()
+            .filter(|ep| monitored_eps.contains(ep))
+            .collect();
+
+        let (disk_files, unclear) = if let Some(cached) = self.disk_cache.get(&found.series.id) {
+            cached
+        } else {
+            let files = own_season::read_files(
+                db,
+                found.series.id,
+                i64::from(found.series.episodes.unwrap_or(0)),
+                media::scan_series_folder(&self.cfg.media_root, &found.series.folder_name).await,
+            )
+            .await;
+            self.disk_cache
+                .entry(found.series.id)
+                .or_insert((files.present(), files.unclear_episodes()))
+        };
+        let qtags = if let Some(cached) = self.quality_tags_cache.get(&found.series.id) {
+            cached
+        } else {
+            let tags = episode_tags::get_for_series(db, found.series.id)
+                .await
+                .unwrap_or_default();
+            self.quality_tags_cache
+                .entry(found.series.id)
+                .or_insert(tags)
+        };
+        // Classify the incoming release once per item using the full
+        // pre-disk pipeline (filename + group-map + temporal +
+        // description-body-when-ambiguous).
+        //
+        // Description-body fetching inside `classify_release` is
+        // already self-gated: clean L1+L3+L4 verdicts skip the HTTP
+        // entirely; ambiguous items fetch once and cache via
+        // `nyaa_description_cache` so downstream (scoring, grab) hits
+        // the cache.
+        let classification = source::classify_release(
+            db,
+            &item.title,
+            Some(&item.resolution),
+            Some(source::NyaaContext {
+                info_hash: &item.info_hash,
+                view_url: &item.link,
+                is_batch: item.is_batch,
+            }),
+            Some(source::SeriesContext {
+                status: &found.series.status,
+                season_year: found.series.season_year,
+                end_year: found.series.end_year,
+            }),
+        )
+        .await;
+        // BD only, as the automatic search applies it: a finished
+        // series takes no release classified as anything but BluRay (an
+        // unknown source passes). RSS read the setting for a pack's
+        // score alone and queued the WEB-DL the search had just refused.
+        if self.bd_only
+            && matches!(
+                found.series.status.as_str(),
+                "FINISHED" | "FINISHED_AIRING" | "CANCELLED"
+            )
+            && !source::passes_bd_only_filter(&classification)
+        {
+            return Err("Not a BluRay release, and finished series take BluRay only".to_string());
+        }
+        // The release's own Custom Format total, compared against the
+        // on-disk file's inside the upgrade gate. Same evaluator call
+        // `score_candidate` makes; RssItem carries no size, so Size
+        // specs stay unmatched on this side too. Both sides are scored
+        // without SeaDex, as the sweep scores them
+        // (`upgrade::judge_release_for_episode`): the file on disk
+        // carries no hash to look up, so a pick on the incoming side
+        // only would tilt every comparison.
+        let incoming_cf_score = crate::services::custom_formats::total_cf_score_for_release(
+            &self.cfs,
+            &classification,
+            &item.title,
+            &item.group,
+            0,
+            &item.info_hash,
+            &HashSet::new(),
+        );
+        let gate = UpgradeGate {
+            series_allows_upgrades: found.series.allow_upgrades,
+            private_tracker_blocked: !found.series.allow_pt_upgrades
+                && matches!(&item.source, RssSource::Indexer { id, .. } if self.private_trackers.contains(id)),
+            policy: &self.policy,
+            cfs: &self.cfs,
+            now_secs: self.now_secs,
+            incoming_revision: media::parse_release_revision(&item.title),
+            incoming_group: &item.group,
+            incoming_cf_score,
+            series_monitors_episodes: !monitored_eps.is_empty(),
+            unclear,
+        };
+        let decision = evaluate_candidate(
+            &found.series,
+            item,
+            &classification,
+            disk_files,
+            &actionable_eps,
+            &found.resolved_eps,
+            &gate,
+            qtags,
+        );
+        if let Some(reason) = decision.reject_reason {
+            return Err(reason);
+        }
+
+        // What is already downloading, then Sonarr's queue check: the
+        // gate above judged disk files only. The item itself queued at
+        // this revision or a later one, or another queued release that
+        // holds some of its episodes, keeps it out. A lower revision of
+        // the item queued while the episode is not on disk is the `v1`
+        // downloading when its `v2` posts: the release would replace it
+        // at import, so the rules for a file apply here too
+        // (`judge_queued_revision`).
+        let incoming_version = media::parse_release_revision(&item.title).version;
+        if let Some(queued) = self.history.queued(found, incoming_version) {
+            return Err(if queued.revision > incoming_version {
+                format!("A v{} of this episode is already queued", queued.revision)
+            } else {
+                "Logical episode is already queued".to_string()
+            });
+        }
+        if self.history.overlaps(found) {
+            return Err("A queued release already holds episodes of this one".to_string());
+        }
+        if !decision.is_upgrade
+            && let Some(queued) = self.history.lower_revision(found, incoming_version)
+        {
+            judge_queued_revision(&self.policy, queued, &item.group)?;
+        }
+
+        Ok(Accepted {
+            new_episode_count: decision.new_episode_count,
+            is_upgrade: decision.is_upgrade,
+            classification,
+        })
+    }
+}
+
+/// A pushed release (autobrr) that Ryokan takes.
+pub struct PushedGrab {
+    pub series: series::Series,
+    /// Series-relative, in order. Empty for a pack that names no range.
+    pub episodes: Vec<i32>,
+    /// The title says it is a pack (`release_title::release_fields`).
+    pub is_batch: bool,
+    /// For the grab's tag rows.
+    pub classification: ClassificationResult,
+    pub group: String,
+    /// The grabs that stood when the push was judged, for the receiver's
+    /// look right before it sends (`GrabsSeen::taken_since`), as the
+    /// sweep looks before each grab.
+    pub(crate) grabs_seen: GrabsSeen,
+}
+
+/// Judge a release pushed to Ryokan the way the sweep judges a feed
+/// item: the same matcher, then the same gates (`Gates::judge`), then
+/// the Custom Format minimum. `indexer_id` is the push's indexer row,
+/// when it matched one, for the private-tracker rule. `Err` is the
+/// reason the push is not taken.
+pub async fn judge_push(
+    state: &AppState,
+    cfg: &config::Config,
+    title: &str,
+    info_hash: &str,
+    indexer_id: Option<i64>,
+) -> Result<PushedGrab, String> {
+    const NO_SERIES: &str = "no tracked series matched the release title";
+    let tracked = series::get_all(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    if tracked.is_empty() {
+        return Err(NO_SERIES.to_string());
+    }
+    let mut gates = Gates::load(state, cfg, &tracked).await;
+    let mut item = title_item(title);
+    item.info_hash = info_hash.to_string();
+    if let Some(id) = indexer_id {
+        item.source = RssSource::Indexer {
+            id,
+            name: String::new(),
+            kind: String::new(),
+        };
+    }
+    let found = match identified_series_match(&item, &gates.all_meta) {
+        SeriesMatch::Found(found) => found,
+        SeriesMatch::LooksLike { rival, .. } => {
+            return Err(format!(
+                "Looks like {} ({}: {})",
+                rival.title,
+                rival.tier.as_str(),
+                rival.reason
+            ));
+        }
+        SeriesMatch::Shared { other, .. } => {
+            return Err(format!("Fits {other} as well, also in the library"));
+        }
+        SeriesMatch::None => return Err(NO_SERIES.to_string()),
+    };
+    // As for a feed item: an automatic grab takes a release only when
+    // its title names the series, not when it merely shares words.
+    if found.alias_score < 1.0 {
+        return Err("Title does not name the series exactly".to_string());
+    }
+    let _ = monitoring_service::ensure_series_monitoring_rows(&state.db, &found.series).await;
+    let accepted = gates.judge(&item, &found).await?;
+
+    // The Custom Format minimum, with the SeaDex picks a SeaDex Custom
+    // Format reads. Looked up only when a minimum is set.
+    if cfg.custom_format_minimum_score > i32::MIN {
+        let (seadex_needs_lookup, _) = auto_search::seadex_gates(cfg, &gates.cfs);
+        let seadex_hashes = auto_search::seadex_hashes_for_rss(
+            &state.db,
+            seadex_needs_lookup,
+            &[found.series.anilist_id],
+        )
+        .await;
+        let no_hashes = HashSet::new();
+        let cf_score = crate::services::custom_formats::total_cf_score_for_release(
+            &gates.cfs,
+            &accepted.classification,
+            &item.title,
+            &item.group,
+            0,
+            &item.info_hash,
+            seadex_hashes
+                .get(&found.series.anilist_id)
+                .unwrap_or(&no_hashes),
+        );
+        if cf_score < cfg.custom_format_minimum_score {
+            return Err(format!(
+                "Custom Format score {} is under the minimum of {}",
+                cf_score, cfg.custom_format_minimum_score
+            ));
+        }
+    }
+
+    let mut episodes: Vec<i32> = found.resolved_eps.iter().copied().collect();
+    episodes.sort_unstable();
+    Ok(PushedGrab {
+        series: found.series,
+        episodes,
+        is_batch: item.is_batch,
+        classification: accepted.classification,
+        group: item.group,
+        grabs_seen: gates.grabs_seen,
+    })
+}
+
 async fn load_canonical_history(
     db: &sqlx::SqlitePool,
     client: Option<&dyn crate::services::download_client::DownloadClient>,
@@ -1820,17 +2759,41 @@ async fn load_canonical_history(
 ) -> CanonicalHistory {
     let mut history = CanonicalHistory::default();
 
-    if let Ok(titles) = rss::grabbed_titles(db, 5000).await {
-        for title in titles {
-            history.insert_title(&title, all_meta);
+    // Every grab still in flight, whichever path made it. Not a
+    // flagged misgrab: it is waiting for the user, not for an import.
+    let pending = crate::models::grabbed_torrents::get_all_pending(db)
+        .await
+        .unwrap_or_default();
+    let ids: Vec<i64> = pending.iter().map(|grab| grab.id).collect();
+    let mut routes = crate::models::grabbed_torrents::get_series_routes_for_grabs(db, &ids)
+        .await
+        .unwrap_or_default();
+    for grab in &pending {
+        history.insert_grab(grab, all_meta);
+        // What a pack holds for another library series than the one it
+        // was grabbed for (auto-expand's routes) is downloading for that
+        // series too, under its own numbering.
+        for route in routes.remove(&grab.id).unwrap_or_default() {
+            if route.series_id != grab.series_id {
+                history.insert_route(&route, &grab.torrent_name, all_meta);
+            }
         }
     }
 
+    // What the client holds beyond that. A torrent some grab accounts
+    // for is left to the grab: pending, it is in above; imported,
+    // failed or removed, Ryokan knows what became of it, and the seeding
+    // copy of an imported file must not keep that file's upgrade out.
+    // One no grab knows (added by hand to Ryokan's category) is taken
+    // to be downloading.
     if let Some(client) = client
         && let Ok(torrents) = client.list_scoped().await
     {
+        let grabs = rss::grab_identities(db).await.unwrap_or_default();
         for torrent in torrents {
-            history.insert_title(&torrent.name, all_meta);
+            if !grabs.accounts_for(&torrent.hash, &torrent.name) {
+                history.insert_title(&torrent.name, all_meta);
+            }
         }
     }
 
@@ -1883,82 +2846,226 @@ pub async fn match_library_title(
 
 /// A release the history holds for a logical item: its revision and
 /// group, so a later revision of the same item can be judged against
-/// the one already queued or grabbed.
+/// the one already queued.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HistoryRelease {
     pub revision: u32,
     pub group: String,
 }
 
-/// What the sweep already has, keyed by `logical_episode_key`: the
-/// grabbed titles and the client's queue, one entry per release. The
-/// revision lives on the entry rather than in the key, so a `v2` is
-/// not swallowed as "already grabbed" by its `v1` (`contains`) while
-/// the `v1` is still there to judge the `v2` against
-/// (`lower_revision`, the queue check).
+/// One release in flight and what it delivers.
+#[derive(Debug)]
+struct HistoryEntry {
+    series_id: i64,
+    /// Its episodes, numbered across the family as `logical_episode_key`
+    /// numbers them. Empty for a pack that names no range, which holds
+    /// its whole series.
+    episodes: HashSet<i32>,
+    release: HistoryRelease,
+}
+
+/// What is downloading or waiting to be imported, by series family: the
+/// grabs still pending (`load_canonical_history`), what the client holds
+/// that no grab accounts for, and what this sweep has sent. The revision
+/// lives on the entry, so a `v2` is not swallowed as "already queued" by
+/// its `v1` (`queued`) while the `v1` is still there to judge the `v2`
+/// against (`lower_revision`, the queue check).
+///
+/// It used to be read from every title RSS ever grabbed (`rss_seen`),
+/// whatever became of the grab. A grab that failed, was removed or was
+/// flagged a misgrab then kept every other release of its episode out
+/// for 30 days, and an imported one kept out the upgrade of its own
+/// file, which is the file gate's to judge (`episode_is_upgradeable`).
 #[derive(Debug, Default)]
 struct CanonicalHistory {
-    items: HashMap<String, Vec<HistoryRelease>>,
+    /// By series family (`MatchResult::family_key`).
+    items: HashMap<String, Vec<HistoryEntry>>,
 }
 
 impl CanonicalHistory {
     fn insert(&mut self, found: &MatchResult, title: &str) {
-        let key = logical_episode_key(found);
-        if key.is_empty() {
-            return;
-        }
-        self.items.entry(key).or_default().push(HistoryRelease {
-            revision: media::parse_release_revision(title).version,
-            group: release_title::release_fields(title).group,
-        });
+        self.push(
+            &found.family_key,
+            found.series.id,
+            logical_episodes(found).clone(),
+            title,
+        );
     }
 
-    /// A title from the grab history or the client's queue, matched
-    /// against the library the way the sweep matches a feed item.
+    fn push(&mut self, family_key: &str, series_id: i64, episodes: HashSet<i32>, title: &str) {
+        self.items
+            .entry(family_key.to_string())
+            .or_default()
+            .push(HistoryEntry {
+                series_id,
+                episodes,
+                release: HistoryRelease {
+                    revision: media::parse_release_revision(title).version,
+                    group: release_title::release_fields(title).group,
+                },
+            });
+    }
+
+    /// A title from the client's queue, matched against the library the
+    /// way the sweep matches a feed item.
     fn insert_title(&mut self, title: &str, all_meta: &[SeriesMeta]) {
-        // Same synthetic-item pattern as `find_series_for_title` —
-        // matcher inputs only, no real grab.
-        let fields = release_title::release_fields(title);
-        let pseudo = RssItem {
-            title: title.to_string(),
-            link: String::new(),
-            guid: String::new(),
-            torrent: String::new(),
-            magnet: String::new(),
-            info_hash: String::new(),
-            group: fields.group,
-            resolution: fields.resolution,
-            is_batch: fields.is_batch,
-            source: RssSource::Nyaa,
-        };
-        if let Some(found) = identified_series_match(&pseudo, all_meta).found() {
+        if let Some(found) = identified_series_match(&title_item(title), all_meta).found() {
             self.insert(&found, title);
         }
     }
 
-    /// True when this revision of the item was queued or grabbed.
-    fn contains(&self, found: &MatchResult, revision: u32) -> bool {
-        let key = logical_episode_key(found);
-        !key.is_empty()
-            && self
-                .items
-                .get(&key)
-                .is_some_and(|held| held.iter().any(|r| r.revision == revision))
+    /// A grab still pending: its own series and episode list, which say
+    /// more than its title does (a pick of three files from a pack, a
+    /// release grabbed by hand under a name the matcher would not take).
+    /// A grab with no list (a pack that names no range, or one whose
+    /// client has not answered yet) is read from its title, and holds
+    /// its whole series when that names no episode either.
+    fn insert_grab(
+        &mut self,
+        grab: &crate::models::grabbed_torrents::GrabbedTorrent,
+        all_meta: &[SeriesMeta],
+    ) {
+        let Some(meta) = all_meta.iter().find(|m| m.series.id == grab.series_id) else {
+            return;
+        };
+        let mut resolved: HashSet<i32> = grab.episode_numbers.iter().copied().collect();
+        if resolved.is_empty()
+            && let Some(found) =
+                identified_series_match(&title_item(&grab.torrent_name), all_meta).found()
+            && found.series.id == grab.series_id
+        {
+            resolved = found.resolved_eps;
+        }
+        self.push_resolved(meta, resolved, &grab.torrent_name, all_meta);
     }
 
-    /// The highest revision of the item below `revision` that was
-    /// queued or grabbed, if any: what a `v2` would replace before the
-    /// `v1` reaches the disk.
-    fn lower_revision(&self, found: &MatchResult, revision: u32) -> Option<&HistoryRelease> {
-        let key = logical_episode_key(found);
-        if key.is_empty() {
-            return None;
-        }
+    /// The files of a pending pack that go to another library series
+    /// (`grabbed_torrent_series`, written by auto-expand once the client
+    /// lists the pack's files): that series' own episodes, numbered as
+    /// it numbers them. The grab's row names only the series the pack
+    /// was grabbed for, so a routed episode read as not downloading and
+    /// a single release of it was taken beside the pack. A route that
+    /// lists no episode holds its whole series, as a pack does.
+    fn insert_route(
+        &mut self,
+        route: &crate::models::grabbed_torrents::GrabSeriesRoute,
+        title: &str,
+        all_meta: &[SeriesMeta],
+    ) {
+        let Some(meta) = all_meta.iter().find(|m| m.series.id == route.series_id) else {
+            return;
+        };
+        let resolved = route.episode_numbers.iter().copied().collect();
+        self.push_resolved(meta, resolved, title, all_meta);
+    }
+
+    /// `push` for a series' own (relative) episodes: under its family,
+    /// numbered across it.
+    fn push_resolved(
+        &mut self,
+        meta: &SeriesMeta,
+        resolved: HashSet<i32>,
+        title: &str,
+        all_meta: &[SeriesMeta],
+    ) {
+        let family = related_family(meta, all_meta);
+        let canonical = canonical_absolute_numbers(meta, &family, &resolved);
+        self.push(
+            &canonical_family_key(&family),
+            meta.series.id,
+            if canonical.is_empty() {
+                resolved
+            } else {
+                canonical
+            },
+            title,
+        );
+    }
+
+    /// The entries that deliver exactly what `found` does.
+    fn same_item(&self, found: &MatchResult) -> Vec<&HistoryEntry> {
+        let episodes = logical_episodes(found);
         self.items
-            .get(&key)?
-            .iter()
+            .get(&found.family_key)
+            .into_iter()
+            .flatten()
+            .filter(|held| {
+                if episodes.is_empty() || held.episodes.is_empty() {
+                    episodes.is_empty()
+                        && held.episodes.is_empty()
+                        && held.series_id == found.series.id
+                } else {
+                    held.episodes == *episodes
+                }
+            })
+            .collect()
+    }
+
+    /// The highest revision of the item at or above `revision` that is
+    /// queued, if any. A `v1` posting after its `v2` was queued is that.
+    fn queued(&self, found: &MatchResult, revision: u32) -> Option<&HistoryRelease> {
+        self.same_item(found)
+            .into_iter()
+            .map(|held| &held.release)
+            .filter(|r| r.revision >= revision)
+            .max_by_key(|r| r.revision)
+    }
+
+    /// True when this revision of the item, or a later one, is queued.
+    #[cfg(test)]
+    fn contains(&self, found: &MatchResult, revision: u32) -> bool {
+        self.queued(found, revision).is_some()
+    }
+
+    /// The highest revision of the item below `revision` that is
+    /// queued, if any: what a `v2` would replace before the `v1`
+    /// reaches the disk.
+    fn lower_revision(&self, found: &MatchResult, revision: u32) -> Option<&HistoryRelease> {
+        self.same_item(found)
+            .into_iter()
+            .map(|held| &held.release)
             .filter(|r| r.revision < revision)
             .max_by_key(|r| r.revision)
+    }
+
+    /// Whether a queued release that is another item holds some of
+    /// `found`'s episodes: a single while the file holding it and its
+    /// neighbor downloads, or the other way round, or an episode while
+    /// its pack does. A pack that names no range holds every episode of
+    /// its series. One sweep used to send three downloads for two
+    /// episodes (`- 20`, `- 21`, `- 20-21`).
+    fn overlaps(&self, found: &MatchResult) -> bool {
+        let episodes = logical_episodes(found);
+        self.items
+            .get(&found.family_key)
+            .into_iter()
+            .flatten()
+            .any(|held| {
+                if episodes.is_empty() || held.episodes.is_empty() {
+                    held.series_id == found.series.id
+                        && !(episodes.is_empty() && held.episodes.is_empty())
+                } else {
+                    held.episodes != *episodes && !held.episodes.is_disjoint(episodes)
+                }
+            })
+    }
+}
+
+/// A title as a feed item, for the matcher only: a queued torrent's
+/// name or a grab's title.
+fn title_item(title: &str) -> RssItem {
+    let fields = release_title::release_fields(title);
+    RssItem {
+        title: title.to_string(),
+        link: String::new(),
+        guid: String::new(),
+        torrent: String::new(),
+        magnet: String::new(),
+        info_hash: String::new(),
+        group: fields.group,
+        resolution: fields.resolution,
+        is_batch: fields.is_batch,
+        source: RssSource::Nyaa,
     }
 }
 
@@ -2014,24 +3121,32 @@ fn compare_candidates(a: &PendingCandidate, b: &PendingCandidate) -> Ordering {
 /// (`compare_candidates` prefers the higher revision at equal score).
 /// The revision is deliberately not part of this key; it belongs to
 /// the history (`CanonicalHistory`), where it keeps a later `v2` from
-/// being swallowed as "already grabbed".
+/// being swallowed as "already queued".
 fn logical_bucket_key(cand: &PendingCandidate) -> String {
     logical_episode_key(&cand.found)
 }
 
-/// The logical item a release delivers: series family and the episode
-/// set. Empty when no episode resolved. A pack and a single file holding
-/// the same episodes are one item, so a sweep never grabs both.
-fn logical_episode_key(found: &MatchResult) -> String {
-    let episode_key = if !found.canonical_abs_eps.is_empty() {
-        format_episode_set(&found.canonical_abs_eps)
+/// The episodes a release delivers, numbered across its family. Empty
+/// when none resolved: a pack that names no range.
+fn logical_episodes(found: &MatchResult) -> &HashSet<i32> {
+    if found.canonical_abs_eps.is_empty() {
+        &found.resolved_eps
     } else {
-        format_episode_set(&found.resolved_eps)
-    };
-    if episode_key == "none" {
-        return String::new();
+        &found.canonical_abs_eps
     }
-    format!("{}|{}", found.family_key, episode_key)
+}
+
+/// The logical item a release delivers: series family and the episode
+/// set. A pack and a single file holding the same episodes are one item,
+/// so a sweep never grabs both. A pack that names no range is its
+/// series' own item: keyed by nothing, every such pack in the library
+/// shared one bucket and one sweep took one of them.
+fn logical_episode_key(found: &MatchResult) -> String {
+    let episodes = logical_episodes(found);
+    if episodes.is_empty() {
+        return format!("{}|series:{}|all", found.family_key, found.series.id);
+    }
+    format!("{}|{}", found.family_key, format_episode_set(episodes))
 }
 
 /// The series' SeaDex picks for scoring one item: `hashes` feed the
@@ -2054,7 +3169,7 @@ async fn score_candidate(
     parse_mode: &str,
     cfs: &[crate::services::custom_formats::CompiledCustomFormat],
     seadex: SeaDexScoring<'_>,
-) -> i32 {
+) -> (i32, i32) {
     let preferred_source = Source::from_str(&cfg.preferred_source);
     let preferred_resolution = Resolution::from_str(&cfg.preferred_resolution);
     // Scoring uses the coarse Source rank, so collapse any BluRay sub-tier
@@ -2137,7 +3252,7 @@ async fn score_candidate(
     // negative on overflow. RssItem doesn't carry size_bytes today, so
     // CFs with a Size spec (rare in TRaSH-anime) won't match — known
     // limitation, separable from this fix.
-    score = score.saturating_add(crate::services::custom_formats::total_cf_score_for_release(
+    let cf_score = crate::services::custom_formats::total_cf_score_for_release(
         cfs,
         &classification,
         &item.title,
@@ -2145,7 +3260,8 @@ async fn score_candidate(
         0,
         &item.info_hash,
         seadex.hashes,
-    ));
+    );
+    score = score.saturating_add(cf_score);
     // The searches' SeaDex bonus (`apply_cf_seadex_overlay`), so a
     // curated pick wins its episode's bucket here as it wins a search.
     if seadex.boost_enabled
@@ -2155,7 +3271,7 @@ async fn score_candidate(
         score = score.saturating_add(crate::services::seadex::SEADEX_SCORE_BOOST);
     }
 
-    score
+    (score, cf_score)
 }
 
 fn resolution_rank(value: &str) -> i32 {
@@ -2199,6 +3315,13 @@ pub(crate) struct UpgradeGate<'a> {
     pub incoming_revision: media::ReleaseRevision,
     pub incoming_group: &'a str,
     pub incoming_cf_score: i32,
+    /// The series has a monitored episode. A pack that names no range
+    /// is taken for a finished series with an empty folder only then:
+    /// nothing monitored is nothing wanted.
+    pub series_monitors_episodes: bool,
+    /// The episodes only a file of an unclear season holds
+    /// (`own_season::SeriesFiles::unclear_episodes`).
+    pub unclear: &'a HashSet<i32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2291,7 +3414,29 @@ fn evaluate_candidate(
             };
         }
 
+        // The pack's range is known and none of it is monitored. Only a
+        // pack that names no range goes on to the finished-series path
+        // below: `parsed_eps` is the monitored part of the range, so it
+        // is empty here for a series set to None too, and that series
+        // got the whole pack.
+        if !covered_eps.is_empty() {
+            return CandidateDecision {
+                reject_reason: Some(
+                    "Batch release does not include monitored episodes".to_string(),
+                ),
+                new_episode_count: 0,
+                is_upgrade: false,
+            };
+        }
+
         if is_finished_status(&found.status) {
+            if !gate.series_monitors_episodes {
+                return CandidateDecision {
+                    reject_reason: Some("Series has no monitored episodes".to_string()),
+                    new_episode_count: 0,
+                    is_upgrade: false,
+                };
+            }
             // Finished-series batch with no parsed range. The convenience
             // path is: user adds an old series, a BD batch shows up,
             // grab it. But we can only grab blindly when nothing is on
@@ -2424,6 +3569,9 @@ fn episode_is_upgradeable(
         // practice; "unclassified" is the conservative one.
         return Err(source::UpgradeRejection::ExistingUnclassified);
     };
+    if gate.unclear.contains(ep) {
+        return Err(source::UpgradeRejection::SeasonUnclear);
+    }
     if !gate.series_allows_upgrades {
         return Err(source::UpgradeRejection::SeriesUpgradesOff);
     }
@@ -2500,6 +3648,7 @@ fn best_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> Option<MatchRes
     let item_core_tokens = auto_search::token_set(&parsed.core_title);
     let item_view = ItemView {
         normalized: &parsed.normalized_title,
+        words: &parsed.normalized_words,
         tokens: &item_tokens,
         core: &parsed.core_title,
         core_tokens: &item_core_tokens,
@@ -2535,23 +3684,34 @@ fn match_against(
     meta: &SeriesMeta,
     all_meta: &[SeriesMeta],
 ) -> Option<(f32, MatchTie, MatchResult)> {
-    let alias_set = AliasSet {
-        alias_forms: &meta.alias_forms,
-        core_aliases: &meta.core_aliases,
-        core_tokens: &meta.core_tokens,
-        collapsed_aliases: &meta.collapsed_aliases,
-        collapsed_core_aliases: &meta.collapsed_core_aliases,
-        franchise_words: &meta.franchise_words,
-        own_season_words: meta.own_season_words_for(parsed.season_hint),
+    // `score_alias_overlap`, except that an alias in a title that names
+    // more is another show's or another entry's (`names_more`): only
+    // the words the two share count then.
+    let mut alias_score = if meta.alias_names(parsed, item_view) {
+        1.0
+    } else {
+        alias_token_overlap(item_view, &meta.alias_set(parsed))
     };
-    let mut alias_score = score_alias_overlap(item_view, &alias_set);
-    // A real alias wins a tie over an entry name.
+    // A real alias wins a tie over a name cut at its season and over an
+    // entry name: the season's own row over its OVA's, whose name was
+    // cut to the same season.
     let exact_alias = alias_score >= 1.0;
-    // An entry name standing alone, or beside franchise and generic
-    // words, names the series exactly too (`named_by_entry_name`):
-    // "JoJo no Kimyou na Bouken: Steel Ball Run - 09" for 2nd - 3rd STAGE,
-    // which no alias holds whole.
-    if !exact_alias && meta.named_by_entry_name(parsed) {
+    // The series' name cut at its season marker, in a release naming
+    // that season, names the series exactly too (`named_by_season`).
+    if !exact_alias && meta.named_by_season(parsed) {
+        alias_score = 1.0;
+    }
+    // So does an entry name standing alone, or beside franchise and
+    // generic words (`named_by_entry_name`): "JoJo no Kimyou na Bouken:
+    // Steel Ball Run - 09" for 2nd - 3rd STAGE, which no alias holds
+    // whole.
+    if alias_score < 1.0 && meta.named_by_entry_name(parsed) {
+        alias_score = 1.0;
+    }
+    // The franchise's name alone names the series for an absolute
+    // number only (`named_by_franchise`).
+    let by_franchise = alias_score < 1.0 && meta.named_by_franchise(parsed);
+    if by_franchise {
         alias_score = 1.0;
     }
     if alias_score < 0.82 {
@@ -2560,8 +3720,30 @@ fn match_against(
 
     let siblings = related_family(meta, all_meta);
     let reading = parsed.title.for_series(&meta.anchors);
-    let (resolved_eps, resolution_mode) =
-        resolve_episode_numbers(parsed, &reading.episodes, meta, &siblings);
+    // The release holds one of the row's own titles whole: its number
+    // is the entry's own.
+    let own_name = meta
+        .own_names
+        .iter()
+        .any(|name| holds_whole_words(&parsed.normalized_title, name));
+    let (resolved_eps, resolution_mode) = resolve_episode_numbers(
+        parsed,
+        &reading.episodes,
+        meta,
+        &siblings,
+        own_name,
+        &|| {
+            meta.whole_entry_refusal(parsed, item_view, all_meta)
+                .is_none()
+        },
+    );
+    // The franchise's name says nothing of which entry, so the number
+    // has to: one that another entry holds under its own numbering is
+    // not this series' (`Mushoku Tensei - 18` is the first season's,
+    // though the second season's second cour counts from 13).
+    if by_franchise && (resolution_mode != "absolute_mapped" || meta.tied_in_franchise(parsed)) {
+        return None;
+    }
     let canonical_abs_eps = canonical_absolute_numbers(meta, &siblings, &resolved_eps);
     let family_key = canonical_family_key(&siblings);
 
@@ -2707,6 +3889,7 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
         let item_core_tokens = auto_search::token_set(&parsed.core_title);
         let item_view = ItemView {
             normalized: &parsed.normalized_title,
+            words: &parsed.normalized_words,
             tokens: &item_tokens,
             core: &parsed.core_title,
             core_tokens: &item_core_tokens,
@@ -2821,6 +4004,8 @@ fn compare_series_meta(a: &SeriesMeta, b: &SeriesMeta) -> Ordering {
 /// compiler can't protect you from at the call site.
 struct ItemView<'a> {
     normalized: &'a str,
+    /// `normalized`'s words in order.
+    words: &'a [String],
     tokens: &'a HashSet<String>,
     core: &'a str,
     core_tokens: &'a HashSet<String>,
@@ -2846,62 +4031,78 @@ struct AliasSet<'a> {
     own_season_words: Option<&'a HashSet<String>>,
 }
 
+#[cfg(test)]
 fn score_alias_overlap(item: &ItemView<'_>, meta: &AliasSet<'_>) -> f32 {
     // The item's title inside an alias names the series only when the
     // rest of the alias says nothing more about which entry it is.
     if alias_holds_item(item, meta) {
         return 1.0;
     }
+    alias_in_item(item, meta).max(alias_token_overlap(item, meta))
+}
 
-    let alias_max = meta
+/// The "item contains the alias" direction of `score_alias_overlap`: 1.0
+/// when an alias form, a core alias or a collapsed alias is in the
+/// item's title on word boundaries, else 0.
+fn alias_in_item(item: &ItemView<'_>, meta: &AliasSet<'_>) -> f32 {
+    let verbatim = meta
         .alias_forms
         .iter()
-        .map(|form| {
-            let mut score = 0.0f32;
-            if !item.normalized.is_empty() && item.normalized.contains(form.normalized.as_str()) {
-                score = score.max(1.0);
-            }
-            let overlap_ab = auto_search::token_overlap_ratio(item.tokens, &form.tokens);
-            let overlap_ba = auto_search::token_overlap_ratio(&form.tokens, item.tokens);
-            score.max(overlap_ab.min(overlap_ba))
-        })
-        .fold(0.0f32, f32::max);
-
-    let core_max = meta
-        .core_aliases
-        .iter()
-        .zip(meta.core_tokens)
-        .map(|(alias_core, core_tokens)| {
-            let mut score = 0.0f32;
-            if !alias_core.is_empty() && !item.core.is_empty() && item.core.contains(alias_core) {
-                score = score.max(1.0);
-            }
-            let overlap_ab = auto_search::token_overlap_ratio(item.core_tokens, core_tokens);
-            let overlap_ba = auto_search::token_overlap_ratio(core_tokens, item.core_tokens);
-            score.max(overlap_ab.min(overlap_ba))
-        })
-        .fold(0.0f32, f32::max);
-
-    let collapsed_max = meta
-        .collapsed_aliases
+        .any(|form| holds_whole_words(item.normalized, &form.normalized))
+        || meta
+            .core_aliases
+            .iter()
+            .any(|core| holds_whole_words(item.core, core));
+    if verbatim {
+        return 1.0;
+    }
+    meta.collapsed_aliases
         .iter()
         .chain(meta.collapsed_core_aliases.iter())
         .map(|alias| {
             if alias.is_empty() {
                 return 0.0;
             }
-            if item.collapsed == *alias
-                || item.collapsed_core == *alias
-                || item.collapsed.contains(alias)
-            {
+            // Spacing and punctuation aside, the alias is the title, or
+            // a run of its whole words (`ReZero kara ...` for "Re:Zero
+            // kara ..."). A name with no word breaks of its own (kanji,
+            // kana) counts anywhere in the title, as it always did.
+            let inside = item.collapsed.contains(alias.as_str())
+                && (!alias.is_ascii() || collapsed_run_with_only(item.words, alias, |_| true));
+            if item.collapsed == *alias || item.collapsed_core == *alias || inside {
                 1.0
             } else {
                 0.0
             }
         })
+        .fold(0.0f32, f32::max)
+}
+
+/// The share of words an item's title and an alias have in common, the
+/// lower of the two directions: what a title that holds no alias whole
+/// scores, always under 1.0 unless the two are the same words.
+fn alias_token_overlap(item: &ItemView<'_>, meta: &AliasSet<'_>) -> f32 {
+    let alias_max = meta
+        .alias_forms
+        .iter()
+        .map(|form| {
+            let overlap_ab = auto_search::token_overlap_ratio(item.tokens, &form.tokens);
+            let overlap_ba = auto_search::token_overlap_ratio(&form.tokens, item.tokens);
+            overlap_ab.min(overlap_ba)
+        })
         .fold(0.0f32, f32::max);
 
-    alias_max.max(core_max).max(collapsed_max)
+    let core_max = meta
+        .core_tokens
+        .iter()
+        .map(|core_tokens| {
+            let overlap_ab = auto_search::token_overlap_ratio(item.core_tokens, core_tokens);
+            let overlap_ba = auto_search::token_overlap_ratio(core_tokens, item.core_tokens);
+            overlap_ab.min(overlap_ba)
+        })
+        .fold(0.0f32, f32::max);
+
+    alias_max.max(core_max)
 }
 
 /// The "alias contains the item" direction of `score_alias_overlap`, for
@@ -2944,6 +4145,25 @@ fn alias_holds_item(item: &ItemView<'_>, meta: &AliasSet<'_>) -> bool {
         .any(|form| holds(form, item.collapsed) || holds(form, item.collapsed_core))
 }
 
+/// Whether `needle` is in `haystack` as whole words, both normalized
+/// (words split by single spaces): "nana" is in "nana 02", not in
+/// "banana fish 01". Any substring used to count, so NANA took Banana
+/// Fish. A needle that starts or ends in a character outside ASCII has
+/// no word break to ask for on that side (kanji and kana run together).
+fn holds_whole_words(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let open_start = needle.chars().next().is_some_and(|c| !c.is_ascii());
+    let open_end = needle.chars().next_back().is_some_and(|c| !c.is_ascii());
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(needle).any(|(start, _)| {
+        let end = start + needle.len();
+        (open_start || start == 0 || bytes[start - 1] == b' ')
+            && (open_end || end == bytes.len() || bytes[end] == b' ')
+    })
+}
+
 fn normalize_core_title(value: &str) -> String {
     RE_CORE_TITLE
         .replace_all(value, " ")
@@ -2951,18 +4171,6 @@ fn normalize_core_title(value: &str) -> String {
         .filter(|token| !matches!(*token, "season" | "part" | "cour"))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// `release_title::season_marker`, except a season read only from a
-/// `Part N` / `Cour N` (`seasons.hint_only`): "Made in Abyss: Mezameru
-/// Shinpi Part 2" is a movie's second part, not season 2.
-fn named_season_marker(name: &str) -> Option<i32> {
-    let parsed = release_title::parse(name);
-    match parsed.season_hint().filter(|s| *s > 0) {
-        Some(_) if parsed.seasons.hint_only => None,
-        Some(season) => Some(season),
-        None => release_title::season_marker(name),
-    }
 }
 
 fn collapse_alias(value: &str) -> String {
@@ -3007,7 +4215,19 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
         .split_whitespace()
         .map(str::to_string)
         .collect();
+    // Read from the name alone, and only when the title holds a part at
+    // all.
+    let name_part = title
+        .seasons
+        .part
+        .and(title.series_title.as_deref())
+        .and_then(|name| release_title::parse(name).seasons.part)
+        .filter(|part| *part > 1);
     ParsedRelease {
+        normalized_words: normalized_title
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
         normalized_title,
         core_title,
         collapsed_title,
@@ -3015,11 +4235,17 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
         series_title_normalized,
         series_title_words,
         season_hint: title.season_hint(),
+        name_part,
         season_bound,
         parse_mode,
         title,
     }
 }
+
+/// `MatchResult::resolution_mode` for a title that names no episode,
+/// matched by a one-episode entry, that something else can claim as well
+/// (`SeriesMeta::whole_entry_refusal`).
+const CLAIMED_BY_ANOTHER: &str = "claimed_by_another";
 
 /// The series-relative episodes `reading` (the title's episodes for
 /// this series) holds. A season-bound claim (`S02E05`) is relative. An
@@ -3034,6 +4260,8 @@ fn resolve_episode_numbers(
     reading: &HashSet<i32>,
     meta: &SeriesMeta,
     family: &[SeriesMeta],
+    own_name: bool,
+    nothing_else_claims: &dyn Fn() -> bool,
 ) -> (HashSet<i32>, &'static str) {
     // #303 — Under a single absolute reading (a split part) every number
     // counts on from the earlier parts, the TVDB season the split counts
@@ -3056,7 +4284,28 @@ fn resolve_episode_numbers(
         }
     }
     let Some(&first) = reading.iter().min() else {
-        return (HashSet::new(), "unresolved");
+        // A film or a one-episode entry is one release, and that release
+        // names no episode: it is the entry's episode 1, as the grab
+        // side records it (`grab_commit::grab_episode_list`). Not a
+        // trailer or a creditless ending, which name the entry and are
+        // not it. Not a title a series of the same name can claim, or
+        // one that is the series with its OVA
+        // (`SeriesMeta::whole_entry_refusal`): that is nothing of the
+        // entry's, a pack of it included (`Gates::judge`). And not a
+        // pack nothing else claims, whose rules are the pack's own.
+        let title = &parsed.title;
+        let single = media::EntryShape::of(&meta.series.format, meta.series.episodes).is_single();
+        if !single || title.extra || title.half_episode || title.special {
+            return (HashSet::new(), "unresolved");
+        }
+        if !nothing_else_claims() {
+            return (HashSet::new(), CLAIMED_BY_ANOTHER);
+        }
+        return if title.is_batch() {
+            (HashSet::new(), "unresolved")
+        } else {
+            (HashSet::from([1]), "single_entry")
+        };
     };
     let fits = |eps: &HashSet<i32>| {
         meta.series
@@ -3101,7 +4350,11 @@ fn resolve_episode_numbers(
             (HashSet::new(), "absolute_miss")
         };
     }
-    if offset > 0 && (absolute_only || meta.season_num.is_some_and(|s| s > 1)) {
+    // `own_name`: the release is named by the entry's own title, not
+    // by the franchise's, so the number is the entry's own (Erai-raws'
+    // `Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 08` is the third
+    // season's episode 8). A split part's numbers always count on.
+    if offset > 0 && (absolute_only || (meta.season_num.is_some_and(|s| s > 1) && !own_name)) {
         return (HashSet::new(), "absolute_miss");
     }
     if fits(reading) {
@@ -3213,5 +4466,24 @@ mod nyaa_gate_tests {
         cfg.disable_nyaa_rss = false;
         cfg.rss_enabled = false;
         assert!(!nyaa_rss_enabled(&cfg));
+    }
+
+    #[test]
+    fn the_scheduled_sync_follows_the_master_switch_not_the_nyaa_box() {
+        // Nyaa's own feed off, RSS on: indexer and direct feeds are
+        // still polled on schedule.
+        let mut cfg = config::Config {
+            rss_master_enabled: true,
+            rss_enabled: false,
+            ..Default::default()
+        };
+        assert!(scheduled_sync_enabled(&cfg));
+        cfg.nyaa_enabled = false;
+        assert!(scheduled_sync_enabled(&cfg), "Nyaa off altogether too");
+        // The master switch off stops it whatever the Nyaa card says.
+        cfg.rss_master_enabled = false;
+        cfg.rss_enabled = true;
+        cfg.nyaa_enabled = true;
+        assert!(!scheduled_sync_enabled(&cfg));
     }
 }

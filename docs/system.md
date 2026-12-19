@@ -78,7 +78,7 @@ This section lists what was caught and what happened to it.
 
 Ryokan never treats files as misgrabs if they have no title in their name, like `01.mkv`, or share a word with the series title.
 
-To keep misgrabs in the download client until you decide, turn off **Remove and blocklist detected misgrabs** under Settings → General. They're then listed here and never imported.
+To keep misgrabs in the download client until you decide, turn off **Remove and blocklist detected misgrabs** under Settings → General. They're then listed here and never imported. If you delete one in the download client, Ryokan blocklists the release, as **Dismiss** does.
 
 ## Notifications
 
@@ -89,6 +89,8 @@ This section sets where Ryokan sends notifications.
 - **Custom script**: runs a program on the machine Ryokan runs on, for jobs like re-encoding a file once it's imported. See [Custom scripts](#custom-scripts).
 
 For each one, choose which events it gets: Grabbed, Imported, Import failed, Misgrab detected, Needs review, Indexer down, Download client unreachable, Account re-link required, and Test. A new one starts with Grabbed, Imported, Import failed, Misgrab detected and Account re-link required ticked. **Send test** sends a test event.
+
+Download client unreachable is not sent in the first minute and a half after Ryokan starts. A client that starts together with Ryokan needs a moment before it answers. One that is still down after that is reported.
 
 ??? note "Verifying webhook signatures"
     Set a secret and Ryokan signs each request so the receiver can check where it came from.

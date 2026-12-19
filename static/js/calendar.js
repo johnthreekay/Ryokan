@@ -40,14 +40,17 @@
         if (!days || askedAgain || !window.htmx) return false;
         if (parseInt(days.dataset.tz, 10) === tzMinutes) return false;
         askedAgain = true;
-        // The header is written out: htmx.ajax fills `HX-Target` from
-        // its source element (the body) before it reads `target`, and
-        // the handler answers with the whole page for any target but
-        // the grid.
+        // The grid is the request's source, so `HX-Target` names it,
+        // which the handler looks at, and the request is in the queue
+        // the toolbar's links use (`hx-sync` in nav.html and
+        // views.html): a press on one replaces it. In a queue of its
+        // own it answered after the press and put the old days back,
+        // and in `document.body`'s, where it was, Back waited for it.
+        grid.setAttribute('hx-sync', 'this:replace');
         window.htmx.ajax('GET', window.location.pathname + window.location.search, {
-            target: '#calendar-grid',
+            source: grid,
+            target: grid,
             swap: 'innerHTML',
-            headers: { 'HX-Target': 'div#calendar-grid' },
         });
         return true;
     }

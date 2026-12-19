@@ -11,9 +11,10 @@
 //!    calendar, and a classify scan of files already in the folder.
 //!
 //! The mode goes in between because the metadata task reads it when it
-//! is done: it recomputes monitoring against the air dates it just
-//! stored, and for a Future Seasons series it runs the sequel check,
-//! which needs the relations the fetch cached.
+//! is done: it gives the episodes the fetch brought their monitor rows,
+//! decides the ones the request could only guess at, and for a Future
+//! Seasons series it runs the sequel check, which needs the relations
+//! the fetch cached.
 
 use crate::AppState;
 use crate::models::log::LogCategory;
@@ -351,89 +352,170 @@ pub fn start_hydration(state: &AppState, tracked: &series::Series) {
 }
 
 /// The same, handing back the metadata task: it ends once the series'
-/// metadata is cached and its monitoring recomputed from it, which is
+/// metadata is cached and its monitor rows written from it, which is
 /// what a caller that wants to search the monitored episodes has to
 /// wait for (the Add New handler).
 pub fn start_hydration_tracked(
     state: &AppState,
     tracked: &series::Series,
 ) -> tokio::task::JoinHandle<()> {
-    let id = tracked.id;
+    Hydration::start(state, std::slice::from_ref(tracked)).of(state, tracked)
+}
 
-    let meta_state = state.clone();
-    let meta_row = tracked.clone();
-    let metadata_task = tokio::spawn(async move {
-        let db = &meta_state.db;
-        let force_fallback = crate::models::config::get_config(db)
-            .await
-            .ok()
-            .flatten()
-            .map(|c| c.force_mal_fallback)
-            .unwrap_or(false);
-        match metadata_sync::refresh_series_metadata(db, &meta_row, force_fallback).await {
-            Ok(detail) => {
-                logger::info(
-                    db,
-                    LogCategory::AniList,
-                    &format!("Hydrated local metadata for {}", meta_row.title),
-                    &format!(
-                        "provider_id={}, mal_id={:?}, episodes={:?}",
-                        detail.id, detail.id_mal, detail.episodes
-                    ),
-                )
-                .await;
-                // Re-derive monitoring now that the episode map (with
-                // aired dates) is populated. `load_episode_info` is
-                // cache-only by design (no blocking Jikan walk inside
-                // the request handlers), so the recompute the caller
-                // ran against an empty map used the degraded heuristic
-                // for the aired-date-aware modes (Missing / Future).
-                // Quiet on failure; the next monitor-mode change or
-                // series-page render recomputes.
-                let _ = monitoring::recompute_series_monitoring(db, id).await;
-                // The relations are cached now, which is what the
-                // sequel check reads.
-                let mode = series::get_by_id(db, id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|row| row.monitor_mode_enum());
-                if mode == Some(MonitorMode::FutureSeasons) {
-                    future_seasons::check_series(&meta_state, id).await;
-                }
-            }
-            Err(err) => {
+/// [`start_hydration_tracked`] for every series one request added (a
+/// Seerr request for a show of several seasons), as `(series id,
+/// metadata task)`. Their air dates are one question to AniList for all
+/// of them, and their metadata is fetched one series after another, so
+/// each one's relation walk reuses the entries the one before it cached.
+/// Started all at once, seven seasons asked for the same franchise seven
+/// times over.
+pub fn start_hydration_group(
+    state: &AppState,
+    added: &[series::Series],
+) -> Vec<(i64, tokio::task::JoinHandle<()>)> {
+    if added.is_empty() {
+        return Vec::new();
+    }
+    let hydration = Hydration::start(state, added);
+    added
+        .iter()
+        .map(|tracked| (tracked.id, hydration.of(state, tracked)))
+        .collect()
+}
+
+/// What the series of one add share.
+struct Hydration {
+    /// True once their air dates are stamped, or could not be.
+    airings: tokio::sync::watch::Receiver<bool>,
+    /// Held by the series whose metadata is being fetched.
+    turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Hydration {
+    fn start(state: &AppState, added: &[series::Series]) -> Self {
+        // Stamp upcoming episode air dates inline so the calendar's
+        // local-DB read returns these series on the very next request
+        // rather than waiting for the next 12h `airing_refresh` tick.
+        // One question for all of them, and for the kept past only
+        // where a series can have a slot in it
+        // (`airing_refresh::refresh_for_added`). Quiet on failure; the
+        // supervised task will pick it up later.
+        let db = state.db.clone();
+        let ids: Vec<i64> = added.iter().map(|s| s.id).collect();
+        let titles = added
+            .iter()
+            .map(|s| s.title.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (done, airings) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            if let Err(err) = airing_refresh::refresh_for_added(&db, &ids).await {
                 logger::warn(
-                    db,
+                    &db,
                     LogCategory::AniList,
-                    &format!("Failed to hydrate local metadata for {}", meta_row.title),
+                    &format!("Failed to stamp airings for {titles}"),
                     &err,
                 )
                 .await;
             }
+            let _ = done.send(true);
+        });
+        Self {
+            airings,
+            turn: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         }
-    });
+    }
 
-    // Stamp upcoming episode air dates inline so the calendar's
-    // local-DB read returns this series on the very next request
-    // rather than waiting for the next 12h `airing_refresh` tick. One
-    // AL roundtrip (single mediaId_in element), negligible against the
-    // 30/min budget. Quiet on failure; the supervised task will pick
-    // it up later.
-    let airing_db = state.db.clone();
-    let airing_title = tracked.title.clone();
-    tokio::spawn(async move {
-        if let Err(err) = airing_refresh::refresh_for_series(&airing_db, id).await {
-            logger::warn(
-                &airing_db,
+    /// Start one series' part, and hand back its metadata task.
+    fn of(&self, state: &AppState, tracked: &series::Series) -> tokio::task::JoinHandle<()> {
+        start_classify_scan(state, tracked);
+        tokio::spawn(hydrate_metadata(
+            state.clone(),
+            tracked.clone(),
+            self.airings.clone(),
+            self.turn.clone(),
+        ))
+    }
+}
+
+/// One series' metadata fetch and what follows it. `turn` is held for
+/// the fetch, so the series of one request go one at a time.
+async fn hydrate_metadata(
+    state: AppState,
+    tracked: series::Series,
+    mut airings: tokio::sync::watch::Receiver<bool>,
+    turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+) {
+    let db = &state.db;
+    let id = tracked.id;
+    let force_fallback = crate::models::config::get_config(db)
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.force_mal_fallback)
+        .unwrap_or(false);
+    let fetched = {
+        let _turn = turn.lock().await;
+        metadata_sync::refresh_series_metadata(db, &tracked, force_fallback).await
+    };
+    match fetched {
+        Ok(detail) => {
+            logger::info(
+                db,
                 LogCategory::AniList,
-                &format!("Failed to stamp airings for {}", airing_title),
+                &format!("Hydrated local metadata for {}", tracked.title),
+                &format!(
+                    "provider_id={}, mal_id={:?}, episodes={:?}",
+                    detail.id, detail.id_mal, detail.episodes
+                ),
+            )
+            .await;
+            // After the air dates are stamped, which say exactly how
+            // far the series has aired. Not waited for long: with
+            // AniList throttled the stamp can take minutes, and the
+            // cached detail's next episode is a bound of its own.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                airings.wait_for(|done| *done),
+            )
+            .await;
+            // The rows the request wrote were decided from the search
+            // result's card, which knows neither the count nor the air
+            // dates. Now that both are cached, the episodes that came
+            // with them get their rows, and the rows that were a guess
+            // are decided (`monitoring::settle`). Not a rebuild, which
+            // turned back an episode set by hand while this ran. A
+            // fetch that failed changes nothing here, and the next pass
+            // that finds the metadata cached does the same (an RSS
+            // sync, the series' page, a search).
+            if let Ok(Some(row)) = series::get_by_id(db, id).await {
+                let _ = monitoring::ensure_series_monitoring_rows(db, &row).await;
+            }
+            // The relations are cached now, which is what the
+            // sequel check reads.
+            let mode = series::get_by_id(db, id)
+                .await
+                .ok()
+                .flatten()
+                .map(|row| row.monitor_mode_enum());
+            if mode == Some(MonitorMode::FutureSeasons) {
+                future_seasons::check_series(&state, id).await;
+            }
+        }
+        Err(err) => {
+            logger::warn(
+                db,
+                LogCategory::AniList,
+                &format!("Failed to hydrate local metadata for {}", tracked.title),
                 &err,
             )
             .await;
         }
-    });
+    }
+}
 
+fn start_classify_scan(state: &AppState, tracked: &series::Series) {
+    let id = tracked.id;
     // Issue #53: kick off a one-shot classification scan for just this
     // series. If the user's media root already has files for this show
     // (pre-existing rip, manual drop, migration from another PVR), they
@@ -462,6 +544,4 @@ pub fn start_hydration_tracked(
             .await;
         }
     });
-
-    metadata_task
 }

@@ -1052,7 +1052,7 @@ pub async fn settings_custom_formats_install_defaults(
     }
 
     let summary = match (report.installed, report.skipped, report.failed) {
-        (0, _, 0) => "All defaults already present — nothing to install.".to_string(),
+        (0, _, 0) => "All defaults are already installed.".to_string(),
         (n, 0, 0) => format!("Installed {n} default Custom Format(s)."),
         (n, s, 0) => format!("Installed {n}, skipped {s} already-present."),
         (0, _, f) => format!(

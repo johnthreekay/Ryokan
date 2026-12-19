@@ -449,6 +449,11 @@ async fn restore_series_folder_round_trips() {
     let media_root = tmp.path().join("media");
     let (_season, video) = seed_series(tmp.path());
     let series_root = tmp.path().join("media").join("Show (2020)");
+    // What Ryokan wrote for the media server goes with the folder and
+    // comes back with it: the series NFO, and Plex's file, whose name
+    // starts with a dot.
+    write(&series_root.join("tvshow.nfo"), b"<tvshow/>");
+    write(&series_root.join(".plexmatch"), b"tmdbid: 1\n");
     let bin = tmp.path().join("recycle");
     let bin_s = bin.to_str().unwrap();
     let RecycleOutcome::Recycled { entry_id } = recycle(
@@ -475,6 +480,14 @@ async fn restore_series_folder_round_trips() {
         }
     );
     assert_eq!(fs::read(&video).unwrap(), b"video-bytes-0123456789");
+    assert_eq!(
+        fs::read(series_root.join("tvshow.nfo")).unwrap(),
+        b"<tvshow/>"
+    );
+    assert_eq!(
+        fs::read(series_root.join(".plexmatch")).unwrap(),
+        b"tmdbid: 1\n"
+    );
 
     // Folder present again: a second entry for the same folder refuses.
     let RecycleOutcome::Recycled { entry_id } = recycle(
@@ -735,4 +748,103 @@ async fn restore_refuses_a_link_planted_in_the_entry() {
         "the entry is left as it was"
     );
     assert!(secret.is_file());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_works_when_the_media_root_is_reached_through_a_link() {
+    // The delete handlers recycle the resolved path, so the manifest
+    // names the real folder, while the configured media root was the
+    // link (`/data/anime` -> a pool path). Restore compared the two as
+    // text and refused every entry as "outside the media root": no
+    // Undo, no Restore.
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_season, video) = seed_series(tmp.path());
+    let linked_root = tmp.path().join("medialink");
+    std::os::unix::fs::symlink(tmp.path().join("media"), &linked_root).unwrap();
+    let bin = tmp.path().join("recycle");
+    let bin_s = bin.to_str().unwrap();
+    let resolved = fs::canonicalize(&video).unwrap();
+    let RecycleOutcome::Recycled { entry_id } =
+        recycle(&db, bin_s, RecycleKind::Episode, Some(1), "Show", &resolved)
+            .await
+            .unwrap()
+    else {
+        panic!("expected Recycled");
+    };
+
+    let out = restore(bin_s, &entry_id, linked_root.to_str().unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        out,
+        RestoreOutcome::Restored {
+            final_path: resolved.clone()
+        }
+    );
+    assert!(resolved.is_file());
+}
+
+#[test]
+fn another_video_is_never_a_companion() {
+    // Everything named `<stem>.` or `<stem>-` went with the episode,
+    // videos included: deleting episode 6 of a library kept under plain
+    // names took the `06.5` recap with it, and `S01E05` took the
+    // `S01E05-E06` file.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for name in [
+        "DEATH NOTE - 06.mkv",
+        "DEATH NOTE - 06.5.mkv",
+        "DEATH NOTE - 06-E07.mp4",
+        "DEATH NOTE - 06.strm",
+        "DEATH NOTE - 06.en.ass",
+        "DEATH NOTE - 06-thumb.jpg",
+    ] {
+        write(&dir.join(name), b"x");
+    }
+    let found: Vec<String> = companions(&dir.join("DEATH NOTE - 06.mkv"))
+        .into_iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            "DEATH NOTE - 06-thumb.jpg".to_string(),
+            "DEATH NOTE - 06.en.ass".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn restore_never_recreates_a_series_folder_that_is_gone() {
+    // An episode that sat directly in its series folder (no season
+    // folder). The "season folder was pruned" allowance looked one
+    // level up, found the media root, and made the folder of a series
+    // that was removed.
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let media_root = tmp.path().join("media");
+    let series = media_root.join("Show (2020)");
+    let video = series.join("Show - 07.mkv");
+    write(&video, b"video");
+    let bin = tmp.path().join("recycle");
+    let bin_s = bin.to_str().unwrap();
+    let RecycleOutcome::Recycled { entry_id } =
+        recycle(&db, bin_s, RecycleKind::Episode, Some(1), "Show", &video)
+            .await
+            .unwrap()
+    else {
+        panic!("expected Recycled");
+    };
+    fs::remove_dir_all(&series).unwrap();
+
+    let out = restore(bin_s, &entry_id, media_root.to_str().unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(out, RestoreOutcome::OriginalLocationMissing);
+    assert!(!series.exists());
 }

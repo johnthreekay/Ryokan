@@ -50,6 +50,14 @@ pub const DEFAULT_EPISODE_FILE_FORMAT: &str =
 
 /// Longest single path component ext4 / NTFS accept (NAME_MAX).
 pub const MAX_COMPONENT_BYTES: usize = 255;
+
+/// Bytes an episode file's name leaves free under [`MAX_COMPONENT_BYTES`]
+/// for the names Ryokan derives from it: the upgrade staging name
+/// (`.` + `.ryokan-new`, 12 bytes) with the copy's temp name on top
+/// (`.ryokan-tmp`, 11), 23 together, and a subtitle's language and tags
+/// in place of the video extension (`.2.en.forced.ass` is 12 more than
+/// `.mkv`).
+const EPISODE_NAME_HEADROOM: usize = 24;
 /// Windows' path ceiling without the long-path opt-in. A preview-time
 /// warning only; Linux paths run to 4096 and work fine past 260.
 pub const WINDOWS_MAX_PATH: usize = 260;
@@ -643,7 +651,17 @@ pub fn render(kind: TemplateKind, template: &str, ctx: &NameContext) -> Result<R
         TemplateKind::EpisodeFile if !ctx.ext.is_empty() => format!(".{}", ctx.ext),
         _ => String::new(),
     };
-    let budget = MAX_COMPONENT_BYTES.saturating_sub(ext_suffix.len());
+    // An episode file is not only made under its own name. A copy is
+    // written to `<name>.ryokan-tmp`, an upgrade is staged at
+    // `.<name>.ryokan-new`, and a subtitle imported with it is
+    // `<stem>.<lang>.<tags>.<ext>`. A name cut to exactly NAME_MAX left
+    // room for none of them, and each failed with "File name too long":
+    // a two-episode file's joined titles get there.
+    let reserved = match kind {
+        TemplateKind::EpisodeFile => EPISODE_NAME_HEADROOM,
+        _ => 0,
+    };
+    let budget = MAX_COMPONENT_BYTES.saturating_sub(ext_suffix.len() + reserved);
 
     let mut stem = render_stem(&pieces, ctx);
     let mut truncated = false;

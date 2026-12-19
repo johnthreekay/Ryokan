@@ -156,21 +156,25 @@ fn fake_torrent(hash: &str, state_kind: DownloadItemState) -> DownloadItem {
 /// `state_kind = Downloading` (incomplete) — that means `run_once`
 /// hits the `if !torrent.state_kind.is_complete() { continue; }`
 /// guard for every match and never enters `import_torrent`.
+///
+/// The media root is a folder that is there: a missing one is a wait of
+/// its own, which the stall timer does not count.
 async fn seed_config(db: &sqlx::SqlitePool) {
     sqlx::query(
         "INSERT INTO config (id, post_processing_enabled, media_root, auto_redownload_failed) \
-         VALUES (1, 1, '/tmp/test-media-root', 0) \
+         VALUES (1, 1, ?1, 0) \
          ON CONFLICT(id) DO UPDATE SET \
              post_processing_enabled = 1, \
-             media_root = '/tmp/test-media-root', \
+             media_root = ?1, \
              auto_redownload_failed = 0",
     )
+    .bind(std::env::temp_dir().to_string_lossy().to_string())
     .execute(db)
     .await
     .expect("seed config row");
 }
 
-async fn install_pool(
+pub(super) async fn install_pool(
     state: &crate::AppState,
     entries: Vec<(i64, Arc<dyn DownloadClient>, bool)>, // (id, client, is_default)
 ) {
@@ -509,6 +513,155 @@ async fn run_once_does_not_null_stamp_on_transient_list_scoped_failure() {
     );
 }
 
+/// o20: "Download client unreachable" was sent only by the Settings
+/// page's status pill, so a client that stopped answering while nobody
+/// had that page open was never reported. The pass that cannot list a
+/// client holding downloads reports it.
+#[tokio::test]
+async fn a_client_that_cannot_be_listed_is_reported() {
+    use wiremock::matchers::{header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let receiver = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header("X-Ryokan-Event", "DownloadClientUnreachable"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    let db = in_memory_pool().await;
+    seed_config(&db).await;
+    let series_id = seed_series(&db, 1, "Show").await;
+    let g = grabbed_torrents::record_grab(&db, "unlisted", "rel", series_id, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    insert_dc(
+        &db,
+        DownloadClientForm {
+            name: "down",
+            kind: "deluge",
+            url: "http://down",
+            username: "",
+            password: "",
+            label: "",
+            download_path: "",
+            enabled: true,
+            is_default: true,
+        },
+    )
+    .await
+    .unwrap();
+    // An id of its own: the "sent in the last hour" record is kept per
+    // client id for the whole process, and plain `cargo test` runs the
+    // tests of one binary in one process.
+    const CLIENT: i64 = 7_701;
+    sqlx::query("UPDATE download_clients SET id = ?")
+        .bind(CLIENT)
+        .execute(&db)
+        .await
+        .unwrap();
+    grabbed_torrents::set_download_client(&db, g, Some(CLIENT))
+        .await
+        .unwrap();
+    let provider_id: i64 = sqlx::query_scalar(
+        "INSERT INTO notification_providers (name, kind, enabled, config_json)
+         VALUES ('hook', 'webhook', 1, '{}') RETURNING id",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO notification_settings (provider_id, event_kind, enabled)
+         VALUES (?, 'DownloadClientUnreachable', 1)",
+    )
+    .bind(provider_id)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let state = build_test_app_state(db.clone(), None);
+    let down = Arc::new(RecordingClient::failing());
+    install_pool(
+        &state,
+        vec![(CLIENT, down.clone() as Arc<dyn DownloadClient>, true)],
+    )
+    .await;
+    let hook = crate::services::notifications::webhook::WebhookProvider::new(
+        provider_id,
+        "hook".into(),
+        crate::services::notifications::webhook::WebhookConfig {
+            url: format!("{}/hook", receiver.uri()),
+            secret: None,
+            headers: Vec::new(),
+        },
+    );
+    *state.notification_providers.write().await = Arc::new(vec![
+        Arc::new(hook) as Arc<dyn crate::services::notifications::NotificationProvider>
+    ]);
+    crate::services::notifications::reset_dc_unreachable_dedup_for_tests(CLIENT);
+
+    post_processing::run_once(&state).await;
+    // A second pass inside the hour says nothing more.
+    post_processing::run_once(&state).await;
+    assert_eq!(down.list_call_count(), 2);
+
+    // The send runs in a task of its own.
+    let mut received = 0;
+    for _ in 0..40 {
+        received = receiver.received_requests().await.unwrap_or_default().len();
+        if received > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let received_after = receiver.received_requests().await.unwrap_or_default().len();
+    assert_eq!(
+        (received, received_after),
+        (1, 1),
+        "one notification, not one a pass"
+    );
+}
+
+/// o19: Run now during the minute tick's import. The pass it asked for
+/// returned at once on the lock, and the handler then stamped the row
+/// `ok`, "Manual run completed", and said "Post-processing run
+/// completed", with nothing run.
+#[tokio::test]
+async fn a_run_now_during_a_pass_says_one_is_running_and_leaves_its_row() {
+    use crate::models::scheduled_tasks;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let db = in_memory_pool().await;
+    seed_config(&db).await;
+    scheduled_tasks::touch_definition(&db, "post_processing", "Post-processing", "1m", true)
+        .await
+        .unwrap();
+    scheduled_tasks::mark_started(&db, "post_processing", "Checking downloads")
+        .await
+        .unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    // The pass that is running.
+    let _held = post_processing::POST_PROC_LOCK.lock().await;
+
+    let axum::Json(answer) =
+        crate::handlers::system::api_force_post_processing(axum::extract::State(state))
+            .await
+            .expect("an answer");
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["message"], "Post-processing is already running");
+    let row: (String, String) = sqlx::query_as(
+        "SELECT last_status, last_detail FROM scheduled_task_runs WHERE task_key = 'post_processing'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        ("running".to_string(), "Checking downloads".to_string())
+    );
+}
+
 #[tokio::test]
 async fn run_once_isolates_failures_per_client() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -841,8 +994,8 @@ async fn run_once_does_not_mark_fresh_grab_removed_when_client_has_not_seen_it_y
 #[tokio::test]
 async fn run_once_marks_grab_failed_when_client_reports_torrent_in_error_state() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // A torrent that the client reports as `Error` / `Failed` /
-    // `MissingFiles` (any `state_kind.is_errored()`) → mark_failed.
+    // A download the client reports as failed (any
+    // `state_kind.is_errored()`) → mark_failed.
     // Pre-multi-client this branch logged a qBit-specific tag; now
     // the message normalizes across all five clients via state_kind
     // slug. The `is_errored()` -> `mark_failed` chain itself is
@@ -875,9 +1028,7 @@ async fn run_once_marks_grab_failed_when_client_reports_torrent_in_error_state()
 
     let state = build_test_app_state(db.clone(), None);
     // The `Errored` variant is the sole `is_errored()` mapping
-    // — every wire-level failure (qBit `error`, SAB `Failed`,
-    // Transmission status<0, etc.) lands here in the normalized
-    // state_kind enum.
+    // in the normalized state_kind enum (SABnzbd's `Failed`).
     let default_client = Arc::new(RecordingClient::new(vec![fake_torrent(
         "errhash",
         DownloadItemState::Errored,
@@ -1069,9 +1220,9 @@ async fn run_once_falls_back_to_default_for_null_stamps() {
 /// canned complete torrent + a canned `get_files` payload so the test
 /// can probe how `import_torrent` handles a mixed legit + malicious
 /// file list.
-struct ImportingClient {
-    torrent: DownloadItem,
-    files: Vec<DownloadFile>,
+pub(super) struct ImportingClient {
+    pub(super) torrent: DownloadItem,
+    pub(super) files: Vec<DownloadFile>,
 }
 
 #[async_trait]
@@ -1381,7 +1532,10 @@ async fn backdate_completed_seen(db: &sqlx::SqlitePool, id: i64, hours: i64) {
         .unwrap();
 }
 
-async fn state_and_reason(db: &sqlx::SqlitePool, id: i64) -> (String, String, Option<String>) {
+pub(super) async fn state_and_reason(
+    db: &sqlx::SqlitePool,
+    id: i64,
+) -> (String, String, Option<String>) {
     sqlx::query_as(
         "SELECT state, failure_reason, completed_seen_at FROM grabbed_torrents WHERE id = ?",
     )
@@ -1543,14 +1697,14 @@ async fn run_once_holds_the_stall_timer_during_the_boot_grace() {
 // failed and its release blocklisted on the first tick. It now waits
 // like the empty-list case above, on the same stall timer.
 
-struct ImportFixture {
-    db: sqlx::SqlitePool,
-    state: crate::AppState,
-    series_id: i64,
-    grab_id: i64,
+pub(super) struct ImportFixture {
+    pub(super) db: sqlx::SqlitePool,
+    pub(super) state: crate::AppState,
+    pub(super) series_id: i64,
+    pub(super) grab_id: i64,
     /// Where the client says the download is. Not created here.
-    source_dir: std::path::PathBuf,
-    media_root: tempfile::TempDir,
+    pub(super) source_dir: std::path::PathBuf,
+    pub(super) media_root: tempfile::TempDir,
     _parent: tempfile::TempDir,
 }
 
@@ -1559,7 +1713,7 @@ const UNSEEN_FILE: &str = "Show Title - 01.mkv";
 /// One complete grab of `title` for "Show Title" whose client lists
 /// `files` (all wanted, all done) under a folder the caller decides
 /// whether to create.
-async fn seed_import_fixture(
+pub(super) async fn seed_import_fixture(
     hash: &str,
     title: &str,
     episodes: &[i32],
@@ -1765,6 +1919,7 @@ async fn a_grab_that_died_before_the_client_answered_is_imported_when_the_downlo
             is_batch: false,
             download_client_id: Some(1),
             source_url: "magnet:?xt=urn:btih:diedmidgrab",
+            automatic: false,
         },
     )
     .await;
@@ -1834,7 +1989,7 @@ async fn run_once_gives_up_on_an_unseen_download_only_after_the_stall_window() {
 
 impl ImportFixture {
     /// The tag and history rows the grab paths write at grab time.
-    async fn seed_grab_tags(&self, title: &str, episodes: &[i32]) {
+    pub(super) async fn seed_grab_tags(&self, title: &str, episodes: &[i32]) {
         let class = crate::services::source::classify_release_sync(title, Some("1080p"));
         for ep in episodes {
             crate::models::episode_tags::record_grab(
@@ -1852,7 +2007,7 @@ impl ImportFixture {
         }
     }
 
-    async fn tag_states(&self) -> Vec<(i32, String)> {
+    pub(super) async fn tag_states(&self) -> Vec<(i32, String)> {
         sqlx::query_as(
             "SELECT episode_number, state FROM episode_quality_tags \
              WHERE series_id = ? ORDER BY episode_number",
@@ -1863,7 +2018,7 @@ impl ImportFixture {
         .unwrap()
     }
 
-    async fn history_states(&self) -> Vec<String> {
+    pub(super) async fn history_states(&self) -> Vec<String> {
         sqlx::query_scalar(
             "SELECT state FROM episode_grab_history WHERE series_id = ? ORDER BY episode_number",
         )
@@ -1948,7 +2103,7 @@ async fn run_once_leaves_another_releases_tag_alone_when_a_grab_fails() {
 // and the upgrade sweep read them as downloading and never searched.
 
 /// Writes `files` into the fixture's download folder.
-fn write_sources(fx: &ImportFixture, files: &[&str]) {
+pub(super) fn write_sources(fx: &ImportFixture, files: &[&str]) {
     std::fs::create_dir_all(&fx.source_dir).unwrap();
     for name in files {
         std::fs::write(fx.source_dir.join(name), b"video content").unwrap();

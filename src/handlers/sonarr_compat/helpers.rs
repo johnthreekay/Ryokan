@@ -7,7 +7,7 @@ use axum::{Json, http::StatusCode};
 
 use crate::AppState;
 use crate::models::{config, metadata_cache, series};
-use crate::services::{anibridge, anilist, media};
+use crate::services::{anibridge, anilist, media, own_season};
 
 use super::types::{
     SonarrImage, SonarrRatings, SonarrSeason, SonarrSeasonStats, SonarrSeries, SonarrStatistics,
@@ -264,6 +264,7 @@ pub(super) async fn fetch_anime_detail(ids: &anibridge::AnimeIds) -> Option<anil
 }
 
 pub(super) async fn build_sonarr_series_from_search(
+    db: &sqlx::SqlitePool,
     r: &anilist::AnimeEntry,
     title: &str,
     ids: ShimIds,
@@ -285,14 +286,11 @@ pub(super) async fn build_sonarr_series_from_search(
         )
     });
 
-    let disk_files = if is_in_library {
-        media::scan_series_folder(&cfg.media_root, &folder_name).await
+    let on_disk = if is_in_library {
+        episodes_on_disk(db, cfg, internal_id, &folder_name, total_eps).await
     } else {
-        Vec::new()
+        0
     };
-    // Episodes, not files: a multi-episode file counts for each
-    // episode it holds (issue #246).
-    let on_disk: i32 = disk_files.iter().map(|f| f.span().count()).sum();
 
     let path = if cfg.media_root.is_empty() {
         format!("/media/{}", folder_name)
@@ -373,17 +371,36 @@ pub(super) async fn build_sonarr_series_from_search(
     }
 }
 
+/// How many of a series' own episodes its files hold, as the library
+/// card counts them: each episode once whatever number of files has it, a
+/// multi-episode file for every one it holds (#246), no other season's
+/// file (`services::own_season`) and no number past the count. Seerr
+/// compares this with the episode count to call a season available.
+async fn episodes_on_disk(
+    db: &sqlx::SqlitePool,
+    cfg: &config::Config,
+    series_id: i64,
+    folder_name: &str,
+    total_eps: i32,
+) -> i32 {
+    let files = media::scan_series_folder(&cfg.media_root, folder_name).await;
+    own_season::read_files(db, series_id, i64::from(total_eps), files)
+        .await
+        .shown_episodes()
+        .into_iter()
+        .filter(|ep| total_eps <= 0 || *ep <= total_eps)
+        .count() as i32
+}
+
 pub(super) async fn build_sonarr_series_from_tracked(
+    db: &sqlx::SqlitePool,
     s: &series::Series,
     detail: Option<&anilist::AnimeDetail>,
     ids: ShimIds,
     cfg: &config::Config,
 ) -> SonarrSeries {
     let total_eps = s.episodes.unwrap_or(0).max(0);
-    let disk_files = media::scan_series_folder(&cfg.media_root, &s.folder_name).await;
-    // Episodes, not files: a multi-episode file counts for each
-    // episode it holds (issue #246).
-    let on_disk: i32 = disk_files.iter().map(|f| f.span().count()).sum();
+    let on_disk = episodes_on_disk(db, cfg, s.id, &s.folder_name, total_eps).await;
     let monitored = s.monitor_mode_enum().monitors_own_episodes();
 
     let path = if cfg.media_root.is_empty() {

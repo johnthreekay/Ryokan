@@ -33,7 +33,7 @@ function monitorBookmarkSvg(filled) {
 function setEpisodePill(btn, monitored) {
     const cls = 'ep-mon-btn ' + (monitored ? 'ep-mon-yes' : 'ep-mon-no');
     const pressed = monitored ? 'true' : 'false';
-    const title = monitored ? 'Monitored. Click to stop monitoring.' : 'Not monitored. Click to monitor.';
+    const title = monitored ? 'Monitored' : 'Not monitored';
     if (btn.className !== cls) btn.className = cls;
     if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
     if (btn.title !== title) btn.title = title;
@@ -213,9 +213,7 @@ function toggleMonitorAll(dbId, currentlyAllMonitored) {
         body: new URLSearchParams({ series_id: dbId, monitor_mode: newMode }),
     })
     .then(async r => {
-        let data = {};
-        try { data = await r.json(); } catch (_) {}
-        if (!r.ok) throw new Error(data.message || 'Failed');
+        const data = await readAnswer(r, 'Failed');
         const newState = newMode === 'all';
         document.querySelectorAll('.ep-mon-btn').forEach(monBtn => setEpisodePill(monBtn, newState));
         setMonitorAllButton(dbId, newState);
@@ -364,19 +362,18 @@ function autoSearchEpisode(episodeNumber, btn) {
         body: seriesTitle,
     });
 
+    const page = seriesPage();
     fetch(`/api/series/${SD.id}/auto-search/${episodeNumber}?progress_id=${encodeURIComponent(pid)}${seriesIdKindParam()}`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'}
     })
     .then(async resp => {
-        let data = {};
-        try { data = await resp.json(); } catch (_) {}
-        if (!resp.ok) {
-            throw new Error(data.message || 'Episode search failed');
-        }
+        const data = await readAnswer(resp, 'Episode search failed');
         const first = Array.isArray(data.grabbed) ? data.grabbed[0] : null;
         if (first) {
             setEpisodeButtonState(btn, 'success', `Queued: ${first.release_title}`);
+            // The rows are this series' only while its page is showing.
+            if (seriesPage() !== page) return;
             updateEpisodeRow(episodeNumber, 'grabbed', first.release_group);
             ensureDlPollRunning();
             refreshEpisodeRows({ force: true });
@@ -406,19 +403,23 @@ function autoSearchSeries(btn) {
         body: seriesTitle,
     });
 
+    const page = seriesPage();
     fetch(`/api/series/${SD.id}/auto-search?progress_id=${encodeURIComponent(pid)}${seriesIdKindParam()}`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'}
     })
     .then(async resp => {
-        let data = {};
-        try { data = await resp.json(); } catch (_) {}
-        if (!resp.ok) {
-            throw new Error(data.message || 'Auto search failed');
-        }
+        const data = await readAnswer(resp, 'Auto search failed');
         const grabbed = Array.isArray(data.grabbed) ? data.grabbed.length : 0;
         setBusyButton(btn, false);
-        if (grabbed > 0) {
+        if (grabbed > 0 && seriesPage() === page) {
+            // A series that was not in the library is added when its
+            // search takes a release: load its page as the library's.
+            // The search's toast is restored on the new page.
+            if (!SD.dbId) {
+                window.location.reload();
+                return;
+            }
             ensureDlPollRunning();
             refreshEpisodeRows({ force: true });
         }

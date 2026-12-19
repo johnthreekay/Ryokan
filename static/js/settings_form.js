@@ -21,6 +21,11 @@
 //  3. Refresh Library is off while the media server's fields differ
 //     from the saved ones: it works on the saved connection, and Test
 //     beside it on what is typed.
+//  4. A setting named after a choice (the media server's files switch,
+//     which is NFOs for one Type and Plex's own file for another) takes
+//     the picked option's name for it. The names are the server's: the
+//     row is drawn with the saved one, and each option carries its own
+//     (`data-follower-name`).
 //
 // A save swaps the form for a new one, so "what it held when it
 // arrived" is kept on the form element itself and read the first time
@@ -133,6 +138,16 @@ var ryokanSettingsRefresh = function () {
                 row.removeAttribute('title');
             }
         });
+    });
+
+    // A row named after a choice.
+    form.querySelectorAll('[data-name-follows]').forEach(function (control) {
+        const choice = form.elements[control.dataset.nameFollows];
+        const picked = choice && choice.selectedOptions ? choice.selectedOptions[0] : null;
+        const row = ryokanSettingRow(control);
+        const name = row ? row.querySelector('.setting-row-title') : null;
+        const wanted = picked ? picked.dataset.followerName : '';
+        if (name && wanted && name.textContent !== wanted) name.textContent = wanted;
     });
 
     // Refresh Library works on the saved connection.

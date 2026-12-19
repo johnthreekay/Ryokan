@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::names::NameForm;
+use crate::models::local_metadata::aired_later;
+use crate::services::anime_relations;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FranchiseGraph {
@@ -274,7 +276,16 @@ impl FranchiseGraph {
         let target_index = self.nodes.iter().position(|n| n.id == target)?;
         let by_id: HashMap<i64, &GraphNode> = self.nodes.iter().map(|n| (n.id, n)).collect();
         let prequels = self.tv_prequels(&by_id);
-        let curated: HashMap<i64, i32> = self.offsets.iter().map(|o| (o.id, o.episodes)).collect();
+        let curated: HashMap<i64, i32> = self
+            .offsets
+            .iter()
+            .filter(|row| {
+                by_id
+                    .get(&row.id)
+                    .is_none_or(|n| self.rule_describes(n, row))
+            })
+            .map(|o| (o.id, o.episodes))
+            .collect();
 
         let mut entries: Vec<EntryCard> = self
             .nodes
@@ -327,9 +338,15 @@ impl FranchiseGraph {
             entry.on_chain = chain.contains(&entry.id);
         }
         // A first TV entry with no season marker and no TVDB row is
-        // season 1 by convention.
+        // season 1 by convention. Not one whose TV prequels were passed
+        // over because they aired later: Tsukimonogatari, "Monogatari
+        // (Season 6)" to one group, is no first season.
         for entry in &mut entries {
-            if entry.seasons.is_empty() && entry.is_tv() && entry.frames.absolute == 0 {
+            if entry.seasons.is_empty()
+                && entry.is_tv()
+                && entry.frames.absolute == 0
+                && !prequels.contains_key(&entry.id)
+            {
                 entry.seasons.push(1);
             }
         }
@@ -367,6 +384,43 @@ impl FranchiseGraph {
         seen
     }
 
+    /// False when `row` is an anime-relations rule for another entry than
+    /// AniList's, as `anime_relations::offset_for_entry` decides it for
+    /// the library's own offset: there the cached rows say how the entry
+    /// and the rule's source are related, here this graph's edges do.
+    fn rule_describes(&self, node: &GraphNode, row: &OffsetRow) -> bool {
+        let Some(rule) = anime_relations::offset_for(node.id, node.mal_id)
+            .filter(|rule| rule.episodes == row.episodes)
+        else {
+            return true;
+        };
+        let relations: Vec<Relation> = self
+            .edges
+            .iter()
+            .filter_map(|edge| {
+                let relation = Relation::parse(&edge.relation);
+                if edge.from == node.id && Some(edge.to) == rule.source.anilist {
+                    Some(relation)
+                } else if edge.to == node.id && Some(edge.from) == rule.source.anilist {
+                    // Read from the source's side.
+                    Some(match relation {
+                        Relation::Sequel => Relation::Prequel,
+                        Relation::Prequel => Relation::Sequel,
+                        other => other,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let source_relation = if relations.contains(&Relation::Prequel) {
+            Some("PREQUEL")
+        } else {
+            (!relations.is_empty()).then_some("OTHER")
+        };
+        rule.describes(node.episodes, source_relation)
+    }
+
     /// Each node's TV prequels (the related node's format TV), from
     /// `PREQUEL` edges and reversed `SEQUEL` edges.
     fn tv_prequels(&self, by_id: &HashMap<i64, &GraphNode>) -> HashMap<i64, Vec<i64>> {
@@ -390,7 +444,8 @@ impl FranchiseGraph {
 }
 
 /// The TV PREQUEL walk of `local_metadata::compute_cumulative_prior_episodes`:
-/// the longest TV prequel at each step, at most 20 hops.
+/// the longest TV prequel at each step that did not air later
+/// (`local_metadata::aired_later`), at most 20 hops.
 fn walk_offset(
     id: i64,
     prequels: &HashMap<i64, Vec<i64>>,
@@ -400,9 +455,11 @@ fn walk_offset(
     let mut current = id;
     let mut visited: HashSet<i64> = HashSet::from([id]);
     for _ in 0..20 {
+        let year = |id: &i64| by_id.get(id).and_then(|n| n.season_year);
         let Some(prev) = prequels.get(&current).and_then(|list| {
             list.iter()
                 .copied()
+                .filter(|p| !aired_later(year(p), year(&current)))
                 .max_by_key(|p| by_id.get(p).and_then(|n| n.episodes).unwrap_or(0))
         }) else {
             break;
@@ -576,6 +633,73 @@ mod tests {
         let f = curated.build(3, &[]).unwrap();
         assert_eq!(f.entry(3).unwrap().frames.absolute, 50);
         assert!(graph.build(99, &[]).is_none());
+    }
+
+    /// The two wrong offsets the library's own rule no longer makes
+    /// (`local_metadata::compute_cumulative_prior_episodes`,
+    /// `anime_relations::offset_for_entry`), by the same two checks.
+    #[test]
+    fn a_prequel_that_aired_later_and_a_rule_for_another_entry_give_no_offset() {
+        // Nekomonogatari (Kuro), 2012, is Bakemonogatari's prequel by
+        // story. Bakemonogatari's own episodes count from 1; the second
+        // season's count on from every entry before it.
+        let graph = FranchiseGraph {
+            nodes: vec![
+                node(5081, "Bakemonogatari", "TV", 15, 2009),
+                node(11597, "Nisemonogatari", "TV", 11, 2012),
+                node(15689, "Nekomonogatari (Kuro)", "TV", 4, 2012),
+                node(17074, "Monogatari Series: Second Season", "TV", 26, 2013),
+            ],
+            edges: vec![
+                prequel(5081, 15689),
+                prequel(11597, 5081),
+                prequel(15689, 11597),
+                prequel(17074, 15689),
+            ],
+            ..FranchiseGraph::default()
+        };
+        let f = graph.build(5081, &[]).unwrap();
+        let abs = |id| f.entry(id).unwrap().frames.absolute;
+        assert_eq!((abs(5081), abs(11597), abs(17074)), (0, 15, 30));
+        // It has prequels, so nothing says it is a first season.
+        assert!(f.entry(5081).unwrap().seasons.is_empty());
+
+        // Taiga's rule describes MAL's 14 new Haruhi episodes; AniList's
+        // 2009 entry is all 28, with the 2006 series an alternative.
+        let offset = |relation: &str, episodes| {
+            let graph = FranchiseGraph {
+                nodes: vec![
+                    node(849, "Suzumiya Haruhi no Yuuutsu", "TV", 14, 2006),
+                    GraphNode {
+                        mal_id: Some(4382),
+                        ..node(
+                            4382,
+                            "Suzumiya Haruhi no Yuuutsu (2009)",
+                            "TV",
+                            episodes,
+                            2009,
+                        )
+                    },
+                ],
+                edges: vec![GraphEdge {
+                    from: 4382,
+                    to: 849,
+                    relation: relation.to_string(),
+                }],
+                offsets: vec![OffsetRow {
+                    id: 4382,
+                    episodes: 14,
+                }],
+                ..FranchiseGraph::default()
+            };
+            let f = graph.build(4382, &[]).unwrap();
+            f.entry(4382).unwrap().frames.absolute
+        };
+        assert_eq!(offset("ALTERNATIVE", 28), 0);
+        // An entry of the length the rule gives keeps it, and so does a
+        // longer one that follows its source.
+        assert_eq!(offset("ALTERNATIVE", 14), 14);
+        assert_eq!(offset("PREQUEL", 28), 14);
     }
 
     #[test]

@@ -687,9 +687,26 @@ impl DownloadClient for RtorrentClient {
         // `base_path != directory` so a torrent dumped at the save
         // root doesn't take the entire download dir down with it.
         let paths = if delete_files {
-            let rows = self
-                .main_view(&["d.hash=", "d.base_path=", "d.directory=", "d.name="])
-                .await?;
+            // `d.is_multi_file=` tells a pack's own folder from a save
+            // root (`safe_delete_target`). Should a build not know the
+            // command, the lookup is made without it and every item
+            // reads as single-file, which only ever removes less.
+            let rows = match self
+                .main_view(&[
+                    "d.hash=",
+                    "d.base_path=",
+                    "d.directory=",
+                    "d.name=",
+                    "d.is_multi_file=",
+                ])
+                .await
+            {
+                Ok(rows) => rows,
+                Err(_) => {
+                    self.main_view(&["d.hash=", "d.base_path=", "d.directory=", "d.name="])
+                        .await?
+                }
+            };
             let hash_uc = info_hash.to_ascii_uppercase();
             rows.into_iter().find_map(|cols| {
                 if cols.len() < 4 {
@@ -702,7 +719,8 @@ impl DownloadClient for RtorrentClient {
                 let base = cols[1].as_string().unwrap_or_default().to_string();
                 let dir = cols[2].as_string().unwrap_or_default().to_string();
                 let name = cols[3].as_string().unwrap_or_default().to_string();
-                Some((base, dir, name))
+                let multi_file = cols.get(4).and_then(|v| v.as_int()).unwrap_or(0) != 0;
+                Some((base, dir, name, multi_file))
             })
         } else {
             None
@@ -710,8 +728,8 @@ impl DownloadClient for RtorrentClient {
 
         self.call_on_torrent("d.erase", info_hash, &[]).await?;
 
-        if let Some((base_path, directory, name)) = paths
-            && let Some(effective) = safe_delete_target(&base_path, &directory, &name)
+        if let Some((base_path, directory, name, multi_file)) = paths
+            && let Some(effective) = safe_delete_target(&base_path, &directory, &name, multi_file)
         {
             tokio::task::spawn_blocking(move || {
                 let p = std::path::Path::new(&effective);
@@ -807,18 +825,40 @@ impl DownloadClient for RtorrentClient {
 ///
 /// Returns `None` if no safe removal target exists. Callers treat
 /// `None` as "client-side erase already happened; disk unchanged."
-fn safe_delete_target(base_path: &str, directory: &str, name: &str) -> Option<String> {
+fn safe_delete_target(
+    base_path: &str,
+    directory: &str,
+    name: &str,
+    multi_file: bool,
+) -> Option<String> {
+    let norm = |p: &str| p.trim_end_matches('/').to_string();
+    let d = norm(directory);
+    // A multi-file item's own folder: rTorrent says the item is
+    // multi-file, and the directory it reports ends in the item's name.
+    // `d.directory.set` appends the name for such an item, so its
+    // `d.directory` is that folder, the same path as its `d.base_path`
+    // (and its only path while the item is closed and has none). A
+    // multi-file item whose files sit in the save root itself
+    // (`d.directory_base.set`) reports a directory that is not named
+    // after it, and is still refused below.
+    let own_folder = multi_file
+        && !name.is_empty()
+        && std::path::Path::new(&d)
+            .file_name()
+            .and_then(|n| n.to_str())
+            == Some(name);
+
     let effective = if !base_path.is_empty() && !base_path.ends_with(".meta") {
         base_path.to_string()
+    } else if own_folder {
+        d.clone()
     } else if !directory.is_empty() && !name.is_empty() {
         format!("{}/{}", directory.trim_end_matches('/'), name)
     } else {
         return None;
     };
 
-    let norm = |p: &str| p.trim_end_matches('/').to_string();
     let e = norm(&effective);
-    let d = norm(directory);
     // Empty after normalization catches the `effective = "/"` case
     // (no explicit root check needed — `trim_end_matches('/')` strips
     // the single slash leaving "") plus the degenerate empty-input
@@ -826,9 +866,12 @@ fn safe_delete_target(base_path: &str, directory: &str, name: &str) -> Option<St
     if e.is_empty() || d.is_empty() {
         return None;
     }
-    // Equal-after-normalization: dumped at save root. Refuse.
+    // Equal-after-normalization: dumped at save root. Refuse, unless
+    // it is the multi-file item's own folder. Without that exception
+    // every pack was refused: the item was erased from the client and
+    // all of its files stayed on disk.
     if e == d {
-        return None;
+        return own_folder.then_some(e);
     }
     // Effective is an ancestor of directory. `d.starts_with("e/")`
     // catches cases like effective="/downloads", directory="/downloads/anime".
@@ -1206,7 +1249,7 @@ mod tests {
         // Normal case: base_path points at the real content location,
         // different from the save root.
         assert_eq!(
-            safe_delete_target("/downloads/sintel", "/downloads", "sintel"),
+            safe_delete_target("/downloads/sintel", "/downloads", "sintel", false),
             Some("/downloads/sintel".into())
         );
     }
@@ -1215,7 +1258,7 @@ mod tests {
     fn safe_delete_target_refuses_save_root() {
         // base_path == directory: save-root collision. Must return None.
         assert_eq!(
-            safe_delete_target("/downloads", "/downloads", "sintel"),
+            safe_delete_target("/downloads", "/downloads", "sintel", false),
             None
         );
     }
@@ -1225,11 +1268,11 @@ mod tests {
         // base_path="/downloads/", directory="/downloads" — normalize
         // both before comparing, still collides, still refuse.
         assert_eq!(
-            safe_delete_target("/downloads/", "/downloads", "sintel"),
+            safe_delete_target("/downloads/", "/downloads", "sintel", false),
             None
         );
         assert_eq!(
-            safe_delete_target("/downloads", "/downloads/", "sintel"),
+            safe_delete_target("/downloads", "/downloads/", "sintel", false),
             None
         );
     }
@@ -1239,7 +1282,7 @@ mod tests {
         // base_path is an ancestor of directory — even more dangerous
         // than equality. Refuse.
         assert_eq!(
-            safe_delete_target("/downloads", "/downloads/anime/airing", "sintel"),
+            safe_delete_target("/downloads", "/downloads/anime/airing", "sintel", false),
             None
         );
     }
@@ -1247,14 +1290,19 @@ mod tests {
     #[test]
     fn safe_delete_target_refuses_root() {
         // `effective = "/"` would spawn `remove_dir_all("/")` — no.
-        assert_eq!(safe_delete_target("/", "/downloads", "sintel"), None);
+        assert_eq!(safe_delete_target("/", "/downloads", "sintel", false), None);
     }
 
     #[test]
     fn safe_delete_target_refuses_meta_sentinel() {
         // Pre-metadata .meta sentinel: nothing real to delete yet.
         assert_eq!(
-            safe_delete_target("/downloads/incoming/ABC.meta", "/downloads", "sintel"),
+            safe_delete_target(
+                "/downloads/incoming/ABC.meta",
+                "/downloads",
+                "sintel",
+                false
+            ),
             Some("/downloads/sintel".into())
         );
     }
@@ -1263,16 +1311,62 @@ mod tests {
     fn safe_delete_target_falls_back_to_directory_plus_name() {
         // Closed/stopped torrent: base_path is empty. Reconstruct.
         assert_eq!(
-            safe_delete_target("", "/downloads", "sintel"),
+            safe_delete_target("", "/downloads", "sintel", false),
             Some("/downloads/sintel".into())
         );
     }
 
     #[test]
     fn safe_delete_target_none_when_no_inputs() {
-        assert_eq!(safe_delete_target("", "", ""), None);
-        assert_eq!(safe_delete_target("", "/downloads", ""), None);
-        assert_eq!(safe_delete_target("", "", "sintel"), None);
+        assert_eq!(safe_delete_target("", "", "", false), None);
+        assert_eq!(safe_delete_target("", "/downloads", "", false), None);
+        assert_eq!(safe_delete_target("", "", "sintel", false), None);
+    }
+
+    /// o08: for a multi-file item rTorrent's `d.directory` is the
+    /// item's own folder (`d.directory.set` appends the name), the same
+    /// path as `d.base_path`. Read as "dumped at the save root", that
+    /// refused every pack: the item was erased from the client and all
+    /// of its files stayed on disk. The item's own folder is the one
+    /// whose last part is the item's name.
+    #[test]
+    fn safe_delete_target_takes_a_multi_file_items_own_folder() {
+        assert_eq!(
+            safe_delete_target(
+                "/downloads/Show Batch",
+                "/downloads/Show Batch",
+                "Show Batch",
+                true
+            ),
+            Some("/downloads/Show Batch".into())
+        );
+        // Closed (at its ratio, after a restart): no base path, and the
+        // folder is not `directory/name` a second time.
+        assert_eq!(
+            safe_delete_target("", "/downloads/Show Batch/", "Show Batch", true),
+            Some("/downloads/Show Batch".into())
+        );
+    }
+
+    /// The guard's own case stays refused: a multi-file item whose
+    /// files sit in the save root itself (`d.directory_base.set`), where
+    /// the folder is not named after the item.
+    #[test]
+    fn safe_delete_target_still_refuses_a_multi_file_item_at_the_save_root() {
+        assert_eq!(
+            safe_delete_target("/downloads", "/downloads", "Show Batch", true),
+            None
+        );
+        assert_eq!(
+            safe_delete_target("", "/downloads", "Show Batch", true),
+            Some("/downloads/Show Batch".into()),
+            "a directory that is the parent keeps the old reading"
+        );
+        // What rTorrent calls single-file is never read this way.
+        assert_eq!(
+            safe_delete_target("/downloads/sintel", "/downloads/sintel", "sintel", false),
+            None
+        );
     }
 
     /// Live smoke test against a running rtorrent at

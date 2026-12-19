@@ -240,6 +240,20 @@ pub fn detect_sibling_entries_in_pack(
     filenames: &[String],
     parent_detail: &AnimeDetail,
 ) -> Vec<SiblingMatch> {
+    detect_siblings_numbered_from(filenames, parent_detail, 0)
+}
+
+/// [`detect_sibling_entries_in_pack`] for a pack whose files number the
+/// parent's own episodes on from `parent_offset` earlier ones: a second
+/// season after twelve episodes is `13` to `25` in it, and the third
+/// begins at `26`. Read as if the second began at `1`, the files past
+/// its count were taken for the third season's: most of its own run,
+/// in a pack of it alone.
+pub fn detect_siblings_numbered_from(
+    filenames: &[String],
+    parent_detail: &AnimeDetail,
+    parent_offset: i32,
+) -> Vec<SiblingMatch> {
     if parent_detail.id <= 0 {
         return Vec::new();
     }
@@ -411,7 +425,11 @@ pub fn detect_sibling_entries_in_pack(
     // we defer to that path and accept the known limitation that this
     // fallback can't supplement partial matches.
     if out.is_empty() {
-        out.extend(detect_sibling_via_episode_range(filenames, parent_detail));
+        out.extend(detect_sibling_via_episode_range(
+            filenames,
+            parent_detail,
+            parent_offset,
+        ));
     }
 
     // Episode-offset pass: for every detected sibling (regardless of
@@ -424,9 +442,13 @@ pub fn detect_sibling_entries_in_pack(
     // and no offset is needed.
     let parent_cap = parent_detail.episodes.unwrap_or(0);
     if parent_cap > 0 {
-        for m in out.iter_mut() {
-            m.episode_offset =
-                compute_sibling_episode_offset(&m.file_indices, filenames, parent_cap);
+        // The numeric packing has set its siblings' offsets already.
+        for m in out.iter_mut().filter(|m| m.episode_offset == 0) {
+            m.episode_offset = compute_sibling_episode_offset(
+                &m.file_indices,
+                filenames,
+                parent_offset + parent_cap,
+            );
         }
     }
 
@@ -500,9 +522,14 @@ fn compute_sibling_episode_offset(
 /// and the loop terminates — we'd rather return partial results
 /// than guess. A first-round bail returns an empty `Vec`; a later-
 /// round bail keeps results from previous rounds.
+///
+/// `parent_cap` is the number the parent's last episode has in the pack:
+/// its count, after the `parent_offset` episodes the pack numbers it on
+/// from.
 fn detect_sibling_via_episode_range(
     filenames: &[String],
     parent_detail: &AnimeDetail,
+    parent_offset: i32,
 ) -> Vec<SiblingMatch> {
     let parent_cap = parent_detail.episodes.unwrap_or(0);
     tracing::debug!(
@@ -516,6 +543,7 @@ fn detect_sibling_via_episode_range(
         );
         return Vec::new();
     }
+    let parent_cap = parent_cap + parent_offset;
 
     // Parse episodes per file (media files only).
     let mut overflow: Vec<(usize, i32)> = Vec::new();
@@ -983,7 +1011,10 @@ fn detect_sibling_via_episode_range(
                 base + winner.sib_cap
             ),
             file_indices,
-            episode_offset: 0, // populated by the offset pass in the caller
+            // Where its range begins, not its lowest file: a pack short
+            // of the sibling's first episode would file every later one
+            // an episode too low.
+            episode_offset: base,
         });
         base += winner.sib_cap;
     }

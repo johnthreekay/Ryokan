@@ -78,11 +78,15 @@
     {% else %}
     {# A series that is not in the library yet can still be searched,
        as it could before the toolbar: a sequel opened from a Relations
-       card, grabbed without adding it first. The request carries the
-       AniList id (`seriesIdKindParam`, `?by=anilist`). #}
+       card, searched without adding it first. The request carries the
+       AniList id (`seriesIdKindParam`, `?by=anilist`). A search that
+       takes a release adds the series (`add_searched_series`), as a
+       grab from the Search page does, and the page then loads again
+       as a library series'. Nothing is monitored here yet, so the
+       button does not say "monitored". #}
     <button type="button" class="btn btn-flat btn-sm" id="btn-auto-search" onclick="autoSearchSeries(this)" title="Search for this series' aired episodes">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-        <span class="btn-label">Search monitored episodes</span>
+        <span class="btn-label">Search</span>
     </button>
     <button type="button" class="btn btn-primary btn-sm" id="btn-track" onclick="addSeries()">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -125,7 +129,7 @@
         <div class="detail-tags">
             <span class="tag tag-res">{% if !detail.format.is_empty() %}{{ detail.format.replace("_", " ") }}{% else %}TBA{% endif %}</span>
             <span class="tag tag-status-{{ detail.status|lowercase }}">{{ detail.status_display }}</span>
-            {% if let Some(eps) = detail.episodes %}<span class="tag tag-res">{{ eps }} eps</span>{% endif %}
+            {% if let Some(eps) = detail.episodes %}<span class="tag tag-res">{{ eps }} {% if *eps == 1 %}ep{% else %}eps{% endif %}</span>{% endif %}
             {% if let Some(dur) = detail.duration %}<span class="tag tag-res">{{ dur }} min</span>{% endif %}
             {% if let Some(year) = detail.season_year %}
             <span class="tag tag-res">{% if !detail.season.is_empty() %}{{ detail.season }} {% endif %}{{ year }}</span>
@@ -244,7 +248,7 @@
                 </p>
                 <div class="relation-card-meta">
                     <span class="tag tag-res">{% if !card.format.is_empty() %}{{ card.format.replace("_", " ") }}{% else %}TBA{% endif %}</span>
-                    {% if let Some(eps) = card.episodes %}<span class="tag tag-res">{{ eps }} eps</span>{% endif %}
+                    {% if let Some(eps) = card.episodes %}<span class="tag tag-res">{{ eps }} {% if *eps == 1 %}ep{% else %}eps{% endif %}</span>{% endif %}
                 </div>
             </div>
         </a>
@@ -526,9 +530,13 @@
                         {#- -#}
                         <button class="icon-btn btn-episode-isearch" title="Interactive search episode {{ ep.number }}"></button>
                         {#- -#}
-                        <button class="icon-btn btn-episode-override{% if ep.manual_override %} is-manual-override{% endif %}"{% if !ep.class_source.is_empty() %} data-class="{{ ep.class_source }}|{{ ep.class_resolution }}|{{ ep.class_is_remux }}|{{ ep.class_is_bdmv }}|{{ ep.class_web_kind }}"{% endif %} title="{% if ep.manual_override %}Edit pinned tag{% else %}Override tag{% endif %}" aria-label="{% if ep.manual_override %}Edit pinned source/resolution tag for episode {{ ep.number }}{% else %}Override source/resolution tag for episode {{ ep.number }}{% endif %}"></button>
-                        {%- else -%}
-                        <span class="ep-action-placeholder">—</span>
+                        {#- Off while the episode has nothing to tag: no
+                           file and no tag row (a download under way, an
+                           earlier pin). The handler refuses the same
+                           (`require_something_to_tag`); `syncEpisodeDataset`
+                           (series.js) turns it on when a grab starts or
+                           a file lands. -#}
+                        <button class="icon-btn btn-episode-override{% if ep.manual_override %} is-manual-override{% endif %}"{% if !ep.class_source.is_empty() %} data-class="{{ ep.class_source }}|{{ ep.class_resolution }}|{{ ep.class_is_remux }}|{{ ep.class_is_bdmv }}|{{ ep.class_web_kind }}"{% endif %} title="{% if ep.manual_override %}Edit pinned tag{% else %}Override tag{% endif %}" aria-label="{% if ep.manual_override %}Edit pinned source/resolution tag for episode {{ ep.number }}{% else %}Override source/resolution tag for episode {{ ep.number }}{% endif %}"{% if !ep.on_disk && ep.quality.is_empty() && ep.quality_state.is_empty() %} disabled{% endif %}></button>
                         {%- endif -%}
                     </td>
                     {#- -#}
@@ -707,13 +715,18 @@
                and the empty 200 + `HX-Trigger: ryokan-episode-deleted`
                from the handler drives the toast + row update via the
                listener in `series_episode_modal.js`. The `hx-on::after:request`
-               handler closes the modal on success. #}
+               handler closes the modal on success, when it is still the
+               opening the delete was pressed in (`ryokanModal.opening`,
+               noted on the request as it goes out): moving a file to
+               the recycle bin can take a while, and the dialog may show
+               another episode by then. #}
             <button class="btn btn-sm btn-danger-quiet" id="btn-delete-file" style="display:none"
                 hx-swap="none"
                 data-ryokan-confirm-title="Delete episode file"
                 data-ryokan-confirm-yes="Delete"
                 data-ryokan-confirm-danger="1"
-                hx-on::after:request="if (event.detail.ctx.response.status < 400) ryokanModal.close('ep-detail-modal')">
+                hx-on::before:request="event.detail.ctx.dialogOpening = ryokanModal.opening('ep-detail-modal')"
+                hx-on::after:request="if (event.detail.ctx.response.status < 400 && event.detail.ctx.dialogOpening === ryokanModal.opening('ep-detail-modal')) ryokanModal.close('ep-detail-modal')">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:4px"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2"/></svg>
                 Delete file
             </button>

@@ -236,10 +236,12 @@ pub async fn update(
     form: DownloadClientForm<'_>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
-    if form.is_default {
-        clear_other_defaults_in_protocol(&mut tx, form.kind, Some(id)).await?;
-    }
-    sqlx::query(
+    // The row first: one that is gone (deleted in another tab) is
+    // `RowNotFound`, and the transaction ends with nothing written. The
+    // other defaults were cleared before the update and the result was
+    // not looked at, so a save for a deleted row said "updated" and
+    // left its protocol with no default.
+    let updated = sqlx::query(
         "UPDATE download_clients
          SET name = ?, kind = ?, url = ?, username = ?, password = ?, label = ?,
              download_path = ?, enabled = ?, is_default = ?,
@@ -258,6 +260,12 @@ pub async fn update(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    if form.is_default {
+        clear_other_defaults_in_protocol(&mut tx, form.kind, Some(id)).await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -313,7 +321,12 @@ pub async fn set_remove_failed(db: &SqlitePool, id: i64, on: bool) -> Result<(),
 /// is skipped when no rows remain (deleting the last client) — caller
 /// is on their own to add a new one.
 pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
-    let mut tx = db.begin().await?;
+    // `BEGIN IMMEDIATE`: this transaction reads before it writes. A
+    // deferred one that has read is refused the write lock at once in
+    // WAL mode when another connection wrote meanwhile ("database is
+    // locked", with no wait for the busy timeout); taking the write
+    // lock up front waits its turn instead. `set_default` is the same.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     // Read the deleted row's (default-flag, kind) BEFORE the row is
     // gone so we know whether (and within which protocol) to promote
     // a replacement after the DELETE commits. None means "row didn't
@@ -390,7 +403,8 @@ pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
 /// level (a re-call on an already-default row leaves the flag at
 /// 1); `updated_at` is bumped on every call regardless.
 pub async fn set_default(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
-    let mut tx = db.begin().await?;
+    // `BEGIN IMMEDIATE`, as in `delete`: a read comes before the writes.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     // Look up the row's kind to scope the clear by protocol.
     // Missing row (concurrent delete) → bail without touching
     // anything; the caller's UPDATE below would be a no-op too.
@@ -916,5 +930,87 @@ mod tests {
             .unwrap()
             .expect("usenet default must remain after a torrent delete");
         assert_eq!(usenet_default.id, sab_id);
+    }
+
+    /// o17: a save for a client that was deleted in another tab matched
+    /// no row and said nothing, after it had already cleared the
+    /// protocol's default flag for the row it thought it was saving.
+    #[tokio::test]
+    async fn update_of_a_row_that_is_gone_changes_nothing() {
+        let db = in_memory_pool().await;
+        let mut first = form("first", "qbittorrent", "http://a");
+        first.is_default = true;
+        let kept = insert(&db, first).await.unwrap();
+
+        let mut ghost = form("ghost", "qbittorrent", "http://b");
+        ghost.is_default = true;
+        let result = update(&db, kept + 100, ghost).await;
+        assert!(
+            matches!(result, Err(sqlx::Error::RowNotFound)),
+            "{result:?}"
+        );
+        let row = get_by_id(&db, kept).await.unwrap().unwrap();
+        assert!(row.is_default, "the real default keeps its flag");
+    }
+
+    /// A pool on a file in WAL mode with the busy timeout `main.rs`
+    /// sets, which is what makes two connections wait for each other.
+    async fn wal_pool(dir: &std::path::Path) -> SqlitePool {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.join("clients.db"))
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(6)
+            .connect_with(options)
+            .await
+            .expect("open the database file");
+        crate::models::migrations::migrate(&pool)
+            .await
+            .expect("run migrations");
+        pool
+    }
+
+    /// f23: Set default and Delete read a row inside a deferred
+    /// transaction and then wrote. In WAL mode a transaction that has
+    /// read is refused the write lock at once, busy timeout or not,
+    /// when another connection wrote meanwhile: of eight Set default
+    /// clicks at once, seven answered "database is locked".
+    #[tokio::test]
+    async fn set_default_and_delete_wait_for_other_writers() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db = wal_pool(tmp.path()).await;
+        let mut ids = Vec::new();
+        for n in 0..8 {
+            let name = format!("client {n}");
+            let url = format!("http://{n}");
+            ids.push(insert(&db, form(&name, "qbittorrent", &url)).await.unwrap());
+        }
+
+        let mut tasks = Vec::new();
+        for id in ids.clone() {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move { set_default(&db, id).await }));
+        }
+        for task in tasks {
+            task.await.unwrap().expect("set_default waits for its turn");
+        }
+        let defaults: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM download_clients WHERE is_default = 1")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(defaults, 1);
+
+        let mut tasks = Vec::new();
+        for id in ids {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move { delete(&db, id).await }));
+        }
+        for task in tasks {
+            task.await.unwrap().expect("delete waits for its turn");
+        }
+        assert!(list_all(&db).await.unwrap().is_empty());
     }
 }

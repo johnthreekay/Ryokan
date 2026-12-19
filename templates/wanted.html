@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% import "ui.html" as ui %}
 
-{% block title %} - Wanted{% endblock %}
+{% block title %} - Wanted - {% if tab == "cutoff" %}Quality Cutoff Unmet{% else %}Missing{% endif %}{% endblock %}
 
 {% block content %}
 {# Missing and Quality Cutoff Unmet are two sub-pages of Wanted in the

@@ -37,7 +37,7 @@ function showSearchSource() {
 // Keep the page's address in step with what it is showing: the text in
 // the box as `?q=`, and `&source=mal` while MyAnimeList is the source
 // (AniList, the default, is left out). Called as each search goes out
-// (the input's `hx-on::config:request`), when the source changes, and
+// (`beforeAddSearch`), when the source changes, and
 // when the page opens. Typing used to leave the address as it was, so
 // a refresh brought back an empty page, or whatever search the page
 // had been opened with. The entry is replaced, never added to: a
@@ -56,6 +56,21 @@ function syncAddSearchUrl() {
     try {
         window.history.replaceState(window.history.state, '', url);
     } catch (_) {}
+}
+
+// As a search goes out (the input's `hx-on::config:request`): the
+// address follows it, and a box with nothing in it searches for
+// nothing. That used to be asked of the provider all the same, and the
+// page said "No results found." under an empty box.
+function beforeAddSearch(ev) {
+    syncAddSearchUrl();
+    var input = document.getElementById('anilist-query');
+    if (!input || (input.value || '').trim()) return;
+    ev.preventDefault();
+    // The search for what was there a moment ago may still be out.
+    window.htmx.trigger(input, 'htmx:abort');
+    var results = document.getElementById('anilist-results');
+    if (results) results.innerHTML = '';
 }
 
 function setSearchSource(btn) {
@@ -131,6 +146,12 @@ function confirmAddSeries() {
     if (!entry || _addInFlight) return;
     _addInFlight = true;
     setMonitorConfirmBusy(true);
+    // The dialog as it is open now. It cannot be closed while the
+    // request is out, but the page can be left and come back to (Back
+    // and Forward), with the dialog open for another series by the
+    // time this one answers.
+    const opening = window.ryokanModal.opening('monitor-modal');
+    const shown = () => !!opening && window.ryokanModal.opening('monitor-modal') === opening;
     const lang = document.documentElement.getAttribute('data-title-language') || 'english';
     const shownTitle = getTitleByLang(entry, lang) || entry.title_romaji || entry.title_english || '';
 
@@ -165,10 +186,12 @@ function confirmAddSeries() {
         return data;
     })
     .then(data => {
-        _addInFlight = false;
-        _pendingEntry = null;
-        setMonitorConfirmBusy(false);
-        window.ryokanModal.close('monitor-modal');
+        if (shown()) {
+            _addInFlight = false;
+            _pendingEntry = null;
+            setMonitorConfirmBusy(false);
+            window.ryokanModal.close('monitor-modal');
+        }
         // `warning`: the series is in, and something about it is not
         // as asked (its monitor mode could not be saved).
         const warning = data && data.warning ? String(data.warning) : '';
@@ -193,8 +216,10 @@ function confirmAddSeries() {
         }
     })
     .catch(err => {
-        _addInFlight = false;
-        setMonitorConfirmBusy(false);
+        if (shown()) {
+            _addInFlight = false;
+            setMonitorConfirmBusy(false);
+        }
         window.ryokanToast({
             kind: 'error',
             category: 'library',

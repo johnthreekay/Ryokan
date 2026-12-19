@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::services::download_client::DownloadFile;
 use crate::services::post_processing::{
-    planned_sources, ready_wanted_video_indices, requires_episode_map_preflight,
+    PackSeries, planned_sources, ready_wanted_video_indices, requires_episode_map_preflight,
     span_from_grab_episodes, validate_batch_episode_map, validate_batch_episode_map_with_anchors,
 };
 use crate::services::release_title::SeriesAnchors;
@@ -612,7 +612,13 @@ fn a_number_in_the_series_name_takes_no_slot() {
     let anchors = [(42, SeriesAnchors::new(&["Mob Psycho 100"]))]
         .into_iter()
         .collect();
-    let with = validate_batch_episode_map_with_anchors(&files, &HashSet::new(), &anchors).unwrap();
+    let with = validate_batch_episode_map_with_anchors(
+        &files,
+        &HashSet::new(),
+        &anchors,
+        &Default::default(),
+    )
+    .unwrap();
     assert!(with.slots.contains_key(&0));
     assert!(with.slots.contains_key(&1));
     assert!(!with.slots.contains_key(&2));
@@ -799,4 +805,214 @@ fn only_planned_claimed_files_are_probed_ahead() {
     // the superseded `- 02` or the unparsed NCOP.
     grab.is_batch = true;
     assert_eq!(picked(&grab, &HashMap::new()), vec![at(0), at(2), at(5)]);
+}
+
+// ── A pack read as a whole (bug hunt 2026-12-17) ─────────────────────
+
+use crate::services::numbering::Numbering;
+
+const MOB: i64 = 25;
+
+fn bare_pack(title: &str, numbers: std::ops::RangeInclusive<i32>, offset: i32) -> Vec<PackFile> {
+    numbers
+        .map(|n| {
+            (
+                n as usize,
+                MOB,
+                None,
+                Numbering::either(offset),
+                format!("[Erai-raws] {title} - {n:02} [1080p][Multiple Subtitle].mkv"),
+            )
+        })
+        .collect()
+}
+
+type PackFile = (usize, i64, Option<i32>, Numbering, String);
+
+fn plan_with(
+    files: &[PackFile],
+    facts: PackSeries,
+) -> Result<crate::services::post_processing::BatchPlan, String> {
+    validate_batch_episode_map_with_anchors(
+        files,
+        &HashSet::from([MOB]),
+        &Default::default(),
+        &[(MOB, facts)].into_iter().collect(),
+    )
+}
+
+fn count(episode_count: i32) -> PackSeries {
+    PackSeries {
+        episode_count,
+        first_season_only: false,
+    }
+}
+
+fn episode_of(plan: &crate::services::post_processing::BatchPlan, file: usize) -> Option<i32> {
+    plan.slots
+        .get(&file)
+        .map(|slot| slot.episodes().next().unwrap())
+}
+
+/// Mob Psycho 100 II: 13 episodes after a 12-episode first season. Its
+/// own pack numbers `01` to `13`, and `13`, being past the offset, was
+/// read as absolute 13: episode 1, where `01` already was. The whole
+/// pack failed and was blocklisted.
+#[test]
+fn a_sequels_own_pack_longer_than_its_offset_reads_relative() {
+    let files = bare_pack("Mob Psycho 100 II", 1..=13, 12);
+    let plan = plan_with(&files, count(13)).unwrap();
+    for n in 1..=13 {
+        assert_eq!(episode_of(&plan, n as usize), Some(n), "file {n:02}");
+    }
+    // Part of it, too: `13` beside `05` is no episode 1.
+    let files = bare_pack("Mob Psycho 100 II", 5..=13, 12);
+    let plan = plan_with(&files, count(13)).unwrap();
+    assert_eq!(episode_of(&plan, 13), Some(13));
+    assert_eq!(episode_of(&plan, 5), Some(5));
+}
+
+/// The same sequel numbered on from the first season still reads
+/// absolute.
+#[test]
+fn a_sequels_pack_numbered_on_from_the_first_season_still_reads_absolute() {
+    let files = bare_pack("Mob Psycho 100", 13..=25, 12);
+    let plan = plan_with(&files, count(13)).unwrap();
+    assert_eq!(episode_of(&plan, 13), Some(1));
+    assert_eq!(episode_of(&plan, 25), Some(13));
+}
+
+/// Both seasons numbered through, grabbed for the second: its numbers
+/// do not fit the series as its own, so nothing says `01` to `12` are
+/// this series' episodes. The pack fails closed as it did.
+#[test]
+fn a_pack_numbered_through_two_seasons_is_not_read_as_one_series() {
+    let files = bare_pack("Mob Psycho 100", 1..=25, 12);
+    assert!(plan_with(&files, count(13)).is_err());
+    // And with no count to go by, the same.
+    let files = bare_pack("Mob Psycho 100 II", 1..=13, 12);
+    assert!(plan_with(&files, count(0)).is_err());
+}
+
+/// A pack of the sequel and the season after it, numbered through from
+/// the first season: `13` to `25` are this series', `26` to `37` the
+/// next one's. They were filed here as episodes 14 to 25.
+#[test]
+fn a_run_past_the_series_last_episode_is_another_entrys() {
+    let files = bare_pack("Mob Psycho 100", 13..=37, 12);
+    let plan = plan_with(&files, count(13)).unwrap();
+    assert_eq!(episode_of(&plan, 13), Some(1));
+    assert_eq!(episode_of(&plan, 25), Some(13));
+    for n in 26..=37 {
+        assert_eq!(episode_of(&plan, n as usize), None, "file {n}");
+        assert!(plan.skipped.contains_key(&(n as usize)), "file {n}");
+    }
+}
+
+/// A file or two past the end is the disc's own: a split episode, an
+/// OVA numbered on.
+#[test]
+fn a_few_files_past_the_end_still_land() {
+    let files = bare_pack("Show", 1..=14, 0);
+    let plan = plan_with(&files, count(12)).unwrap();
+    assert_eq!(episode_of(&plan, 13), Some(13));
+    assert_eq!(episode_of(&plan, 14), Some(14));
+    assert!(plan.skipped.is_empty());
+}
+
+fn tagged(idx: usize, name: &str) -> PackFile {
+    (idx, MOB, None, Numbering::relative(), name.to_string())
+}
+
+/// A season 2 pack grabbed for the first season: `S02E01` was read as
+/// episode 1 of whatever series the grab named, and replaced the first
+/// season's own episode 1.
+#[test]
+fn a_later_seasons_tag_is_no_episode_of_a_first_season() {
+    let first_season = PackSeries {
+        episode_count: 24,
+        first_season_only: true,
+    };
+    let files = vec![
+        tagged(0, "[Judas] Jujutsu Kaisen - S02E01.mkv"),
+        tagged(1, "[Judas] Jujutsu Kaisen - S02E02.mkv"),
+    ];
+    let plan = plan_with(&files, first_season).unwrap();
+    assert!(plan.slots.is_empty(), "{:?}", plan.slots);
+    assert_eq!(plan.skipped.len(), 2);
+
+    // Both seasons in one pack: the first lands, the second is left.
+    let files = vec![
+        tagged(0, "[Judas] Jujutsu Kaisen - S01E01.mkv"),
+        tagged(1, "[Judas] Jujutsu Kaisen - S02E01.mkv"),
+    ];
+    let plan = plan_with(&files, first_season).unwrap();
+    assert_eq!(episode_of(&plan, 0), Some(1));
+    assert_eq!(episode_of(&plan, 1), None);
+
+    // A series that may be a later season keeps reading a tag within
+    // its season.
+    let plan = plan_with(&files[1..], count(24)).unwrap();
+    assert_eq!(episode_of(&plan, 1), Some(1));
+}
+
+/// Creditless openings and endings in a pack's `Specials/` folder were
+/// filed as specials: each took `S00E01`, and the real OVA beside them
+/// found its slot taken.
+#[test]
+fn an_extra_in_a_packs_specials_folder_is_no_special() {
+    let files = vec![
+        tagged(0, "Specials/[Judas] Sousou no Frieren - NCED.mkv"),
+        tagged(1, "Specials/[Judas] Sousou no Frieren - NCOP1.mkv"),
+        tagged(2, "Specials/[Judas] Sousou no Frieren - PV.mkv"),
+        tagged(3, "Specials/[Judas] Sousou no Frieren - OVA.mkv"),
+        tagged(4, "Specials/[Judas] Sousou no Frieren - S00E02.mkv"),
+        tagged(5, "[Judas] Sousou no Frieren - S01E07.mkv"),
+    ];
+    let plan = plan_with(&files, count(28)).unwrap();
+    assert_eq!(plan.specials, HashSet::from([3, 4]));
+    assert_eq!(plan.slots.keys().copied().collect::<Vec<_>>(), vec![5]);
+}
+
+/// The number glued onto the label, the label alone with no show's name
+/// beside it, and a version after the number: still extras.
+#[test]
+fn an_extra_with_a_glued_number_is_no_special_either() {
+    let extras = [
+        "Specials/[Judas] Sousou no Frieren - PV2.mkv",
+        "Specials/PV2.mkv",
+        "Specials/[Judas] PV2 [1080p].mkv",
+        "Specials/PV.mkv",
+        "Specials/OP1.mkv",
+        "Specials/CM01v2 (1080p).mkv",
+        "Specials/Sousou no Frieren - PV2v2.mkv",
+        "Specials/Sousou no Frieren - Trailer2.mkv",
+        "Specials/Sousou no Frieren - TV-CM2.mkv",
+    ];
+    let files: Vec<_> = extras
+        .iter()
+        .enumerate()
+        .map(|(i, name)| tagged(i, name))
+        .collect();
+    let plan = plan_with(&files, count(28)).unwrap();
+    assert_eq!(
+        plan.specials.iter().map(|i| extras[*i]).collect::<Vec<_>>(),
+        Vec::<&str>::new()
+    );
+    assert!(plan.slots.is_empty(), "{:?}", plan.slots);
+
+    // A special is still one, whatever its title is.
+    let specials = [
+        "Specials/OVA.mkv",
+        "Specials/Sousou no Frieren - OVA2.mkv",
+        "Specials/Sousou no Frieren - S00E05 - PV2.mkv",
+        "Specials/Mini Anime 02.mkv",
+    ];
+    let files: Vec<_> = specials
+        .iter()
+        .enumerate()
+        .map(|(i, name)| tagged(i, name))
+        .collect();
+    let plan = plan_with(&files, count(28)).unwrap();
+    assert_eq!(plan.specials, HashSet::from([0, 1, 2, 3]));
 }

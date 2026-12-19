@@ -514,14 +514,15 @@ pub enum DownloadItemState {
     PausedComplete,
     /// The client reports a problem it may recover from on its own or
     /// with the user's help, and the item is not moving: qBittorrent's
-    /// `missingFiles` (an unmounted download path), a Transmission
+    /// `error` (a full disk) and `missingFiles` (an unmounted download
+    /// path), a Transmission
     /// local error, Deluge's `Error`, an rtorrent item stopped with a
     /// message. Sonarr's `DownloadItemStatus::Warning`. Post-processing
     /// waits on it (neither complete nor errored), so a dropped mount
     /// never turns into a blocklisted grab whose data is deleted.
     Warning,
     /// The client's own failed-download verdict (SABnzbd `Failed`,
-    /// qBittorrent `error`): the grab fails, the release is
+    /// no torrent client has one): the grab fails, the release is
     /// blocklisted, the item is removed with its data, and a
     /// replacement is searched for. Sonarr's `DownloadItemStatus::
     /// Failed`; a client state Sonarr does not fail belongs in
@@ -662,6 +663,18 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
     use crate::models::download_clients;
     use std::collections::HashMap;
     use std::sync::Arc;
+    // One rebuild at a time, from the table read to the swap. Two saves
+    // a moment apart each rebuilt on their own, and the first one's
+    // rebuild, which had read the table before the second save
+    // committed, could swap its pool in last: the page showed the
+    // second save and every grab used the first until the next save or
+    // a restart. Held in order, the last rebuild to start reads the
+    // table after every save that came before it. The other
+    // swap-on-write caches do the same (`custom_formats::rebuild_cf_cache`,
+    // `indexers::refresh_cache_in_place`,
+    // `notifications::rebuild_notification_providers_cache`).
+    static REBUILD_ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _in_order = REBUILD_ORDER.lock().await;
     let rows = match download_clients::list_enabled(db).await {
         Ok(r) => r,
         Err(e) => {
@@ -852,6 +865,85 @@ pub fn compute_content_path(save_path: &str, files: &[DownloadFile]) -> String {
         return format!("{save}/{}", candidate.trim_end_matches('/'));
     }
     save.to_string()
+}
+
+#[cfg(test)]
+mod rebuild_order_tests {
+    use super::rebuild_clients_cache;
+    use crate::models::download_clients::{DownloadClientForm, insert, update};
+    use std::sync::Arc;
+
+    fn form(enabled: bool) -> DownloadClientForm<'static> {
+        DownloadClientForm {
+            name: "client",
+            kind: "qbittorrent",
+            url: "http://127.0.0.1:1",
+            username: "",
+            password: "",
+            label: "",
+            download_path: "",
+            enabled,
+            is_default: true,
+        }
+    }
+
+    /// f23: two saves of one client a moment apart. Each rebuild read
+    /// the table and then swapped its pool in, with nothing ordering
+    /// the two, so the first save's rebuild could swap last: the page
+    /// showed the second save and every grab used the first, until the
+    /// next save or a restart. Here one save turns the client off and
+    /// the other on; whichever committed last, the pool has to agree
+    /// with the table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_pool_is_never_older_than_the_table() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(tmp.path().join("pool.db"))
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(6)
+            .connect_with(options)
+            .await
+            .expect("open the database file");
+        crate::models::migrations::migrate(&db)
+            .await
+            .expect("run migrations");
+        let id = insert(&db, form(true)).await.unwrap();
+        let cache: crate::DownloadClientsCache = Arc::new(tokio::sync::RwLock::new(Arc::new(
+            crate::DownloadClientPool {
+                clients: Default::default(),
+                default_torrent_id: None,
+                default_usenet_id: None,
+            },
+        )));
+
+        for round in 0..150 {
+            let mut saves = Vec::new();
+            for enabled in [round % 2 == 0, round % 2 != 0] {
+                let (db, cache) = (db.clone(), cache.clone());
+                saves.push(tokio::spawn(async move {
+                    update(&db, id, form(enabled)).await.unwrap();
+                    rebuild_clients_cache(&cache, &db).await;
+                }));
+            }
+            for save in saves {
+                save.await.unwrap();
+            }
+            let saved: bool =
+                sqlx::query_scalar("SELECT enabled FROM download_clients WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            let live = cache.read().await.clients.contains_key(&id);
+            assert_eq!(
+                live, saved,
+                "round {round}: the pool is not what was saved last"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

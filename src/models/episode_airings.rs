@@ -68,6 +68,92 @@ pub async fn upsert_for_series(
     tx.commit().await
 }
 
+/// The highest episode the schedule lists for a series, aired or not.
+/// For a series with no episode count this is how far ahead its
+/// episodes are known.
+pub async fn last_scheduled_episode(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT MAX(episode) FROM episode_airings WHERE series_id = ?")
+        .bind(series_id)
+        .fetch_one(db)
+        .await
+}
+
+/// Remove a series' slots inside `from..to` (both exclusive, the
+/// bounds the schedule was asked with) for every episode not in
+/// `listed`: the slots AniList stopped listing. The caller answers for
+/// the answer being whole; a slot outside the stretch is never touched.
+pub async fn delete_unlisted(
+    db: &SqlitePool,
+    series_id: i64,
+    from: i64,
+    to: i64,
+    listed: &[i32],
+) -> Result<u64, sqlx::Error> {
+    let placeholders = vec!["?"; listed.len()].join(", ");
+    let sql = format!(
+        "DELETE FROM episode_airings \
+         WHERE series_id = ? AND airing_at > ? AND airing_at < ? \
+           AND episode NOT IN ({placeholders})"
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(series_id)
+        .bind(from)
+        .bind(to);
+    for episode in listed {
+        query = query.bind(episode);
+    }
+    Ok(query.execute(db).await?.rows_affected())
+}
+
+/// Whether a series has a slot inside `from..to` (both exclusive).
+pub async fn has_slot_within(
+    db: &SqlitePool,
+    series_id: i64,
+    from: i64,
+    to: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM episode_airings \
+          WHERE series_id = ? AND airing_at > ? AND airing_at < ?)",
+    )
+    .bind(series_id)
+    .bind(from)
+    .bind(to)
+    .fetch_one(db)
+    .await
+}
+
+/// Remove a series' slots inside `from..to` (both exclusive) that were
+/// still ahead at `read_at`, when its provider entry was read and named
+/// no next episode; with `nothing_aired`, the ones before it too. A slot
+/// stamped after that reading is newer than it and stays.
+pub async fn delete_ahead_of(
+    db: &SqlitePool,
+    series_id: i64,
+    from: i64,
+    to: i64,
+    read_at: i64,
+    nothing_aired: bool,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM episode_airings \
+         WHERE series_id = ? AND airing_at > ? AND airing_at < ? \
+           AND refreshed_at <= ? AND (airing_at > ? OR ?)",
+    )
+    .bind(series_id)
+    .bind(from)
+    .bind(to)
+    .bind(read_at)
+    .bind(read_at)
+    .bind(nothing_aired)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Drop airings whose `airing_at` is more than `older_than_secs`
 /// seconds in the past. Called from the refresh task to keep the
 /// table from growing unbounded — there's no value in retaining

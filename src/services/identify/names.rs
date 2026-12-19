@@ -145,14 +145,56 @@ pub(super) fn is_cjk(c: char) -> bool {
 /// `Fruits Basket 1st Season` and `Fruits Basket` are different names, as
 /// are `Ranma 1/2 (2024)` and `Ranma 1/2`.
 pub(super) fn clean_title(text: &str) -> String {
+    clean_words(text).concat()
+}
+
+/// [`clean_title`]'s words, before they are joined.
+pub(super) fn clean_words(text: &str) -> Vec<String> {
     let folded = fold(text).replace('&', " and ");
     folded
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .enumerate()
         .filter(|(i, w)| *i == 0 || !matches!(*w, "a" | "an" | "the" | "and" | "or" | "of"))
-        .map(|(_, w)| w)
+        .map(|(_, w)| w.to_string())
         .collect()
+}
+
+/// A word that says what kind of thing a name is and not which one: a
+/// format word (`OVA`, `Specials`, `Movie`) or a generic one (`series`).
+pub(super) fn says_no_entry(word: &str) -> bool {
+    FORMAT_WORDS.contains(&word) || IDENTIFY_GENERIC.contains(&word) || is_generic_title_token(word)
+}
+
+/// Whether two clean titles ([`clean_title`]) are one name, give or take
+/// words written after it that say what kind of thing it is and not
+/// which one: `littlewitchacademia` and `littlewitchacademiatv` (AniList's
+/// "(TV)", which no release writes), `show` and `showova`. `showre` and
+/// `showrere` are two names.
+pub(super) fn same_but_for_kind_words(a: &str, b: &str) -> bool {
+    // Longest first, so `specials` is not read as `special` and an `s`.
+    const KIND_WORDS: &[&str] = &[
+        "gekijouban",
+        "specials",
+        "special",
+        "movie",
+        "film",
+        "ova",
+        "oad",
+        "ona",
+        "tv",
+    ];
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let Some(mut rest) = long.strip_prefix(short) else {
+        return false;
+    };
+    while !rest.is_empty() {
+        let Some(after) = KIND_WORDS.iter().find_map(|word| rest.strip_prefix(word)) else {
+            return false;
+        };
+        rest = after;
+    }
+    true
 }
 
 /// Lowercase, apostrophes deleted, diacritics folded.

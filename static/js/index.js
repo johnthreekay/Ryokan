@@ -144,8 +144,6 @@ function syncRefreshAllButton() {
         : 'Refresh metadata for every series';
 }
 
-// Draw the grid again from the server with the page's current choices,
-// the same in-place swap the Sort and Filter menus do.
 // The top bar's search form carries this page's sort, list and filter
 // as hidden fields, written when the page was rendered. A Sort or
 // Filter choice swaps `#library-page` only and puts the new choice in
@@ -174,13 +172,23 @@ function syncTopbarSearchScope() {
     });
 }
 
+// Draw the grid again from the server with the page's current choices,
+// the same in-place swap the Sort and Filter menus do.
 function refreshLibraryGrid() {
-    if (!window.htmx || !document.getElementById('library-page')) return;
+    var page = document.getElementById('library-page');
+    if (!window.htmx || !page) return;
+    // `#library-page` is the request's source, and the newest request
+    // for it replaces one still out: the menus' links name the same
+    // queue (`hx-sync` in index.html). With no source it waited in
+    // `document.body`'s queue, where Back and Forward waited behind it
+    // (static/js/AGENTS.md).
+    page.setAttribute('hx-sync', 'this:replace');
     window.htmx.ajax('GET', window.location.pathname + window.location.search, {
-        target: '#library-page',
+        source: page,
+        target: page,
         select: '#library-page',
         swap: 'outerHTML',
-    }).catch(function () {});
+    });
 }
 
 // The add-series flow (search, add, choose what to monitor) lives on
@@ -224,10 +232,38 @@ function toggleBulkSelectMode() {
     }
 }
 
+// One card's selected state, everywhere it shows: the class the
+// stylesheet reads, the chip's own box, and `aria-checked` on the card
+// itself, which is the element the keyboard is on (the chip is out of
+// the tab order).
+function setCardSelected(card, on) {
+    card.classList.toggle('selected', on);
+    var cb = card.querySelector('.series-card-select');
+    if (cb) cb.checked = on;
+    if (card.getAttribute('role') === 'checkbox') {
+        card.setAttribute('aria-checked', on ? 'true' : 'false');
+    }
+}
+
+// While selecting, a card is not a link: Enter and Space tick it. Say
+// so to a screen reader, and take it back when the mode ends.
+function setCardsSelectable(on) {
+    document.querySelectorAll('#library-grid .series-card').forEach(function (card) {
+        if (on) {
+            card.setAttribute('role', 'checkbox');
+            card.setAttribute('aria-checked', card.classList.contains('selected') ? 'true' : 'false');
+        } else {
+            card.removeAttribute('role');
+            card.removeAttribute('aria-checked');
+        }
+    });
+}
+
 function enterBulkSelectMode() {
     bulkSelectMode = true;
     var grid = document.getElementById('library-grid');
     if (grid) grid.classList.add('selecting');
+    setCardsSelectable(true);
     // Marks the mode on the body for the page's own handlers.
     document.body.classList.add('bulk-selecting');
     var toggle = document.getElementById('bulk-select-toggle');
@@ -256,6 +292,7 @@ function exitBulkSelectMode() {
     var selectAll = document.getElementById('bulk-select-all');
     if (selectAll) selectAll.hidden = true;
     clearBulkSelection();
+    setCardsSelectable(false);
     renderBulkToolbar();
 }
 
@@ -265,15 +302,12 @@ function exitBulkSelectMode() {
 function toggleSeriesSelectById(seriesId) {
     var card = document.getElementById('series-' + seriesId);
     if (!card) return;
-    var checkbox = card.querySelector('.series-card-select');
     if (bulkSelectedIds.has(seriesId)) {
         bulkSelectedIds.delete(seriesId);
-        card.classList.remove('selected');
-        if (checkbox) checkbox.checked = false;
+        setCardSelected(card, false);
     } else {
         bulkSelectedIds.add(seriesId);
-        card.classList.add('selected');
-        if (checkbox) checkbox.checked = true;
+        setCardSelected(card, true);
     }
     renderBulkToolbar();
 }
@@ -284,9 +318,7 @@ function selectAllVisibleSeries() {
         var id = parseInt(card.id.slice(7), 10);
         if (!id || bulkSelectedIds.has(id)) return;
         bulkSelectedIds.add(id);
-        card.classList.add('selected');
-        var cb = card.querySelector('.series-card-select');
-        if (cb) cb.checked = true;
+        setCardSelected(card, true);
     });
     renderBulkToolbar();
 }
@@ -321,9 +353,7 @@ function toggleSelectAllVisible() {
             var id = parseInt(card.id.slice(7), 10);
             if (!id || !bulkSelectedIds.has(id)) return;
             bulkSelectedIds.delete(id);
-            card.classList.remove('selected');
-            var cb = card.querySelector('.series-card-select');
-            if (cb) cb.checked = false;
+            setCardSelected(card, false);
         });
     } else {
         selectAllVisibleSeries();
@@ -364,11 +394,7 @@ function renderBulkToolbar() {
 function clearBulkSelection() {
     bulkSelectedIds.forEach(function (id) {
         var card = document.getElementById('series-' + id);
-        if (card) {
-            card.classList.remove('selected');
-            var cb = card.querySelector('.series-card-select');
-            if (cb) cb.checked = false;
-        }
+        if (card) setCardSelected(card, false);
     });
     bulkSelectedIds.clear();
     renderBulkToolbar();
@@ -406,6 +432,18 @@ function selectBulkMonitorMode(btn) {
     if (confirmBtn) confirmBtn.disabled = false;
 }
 
+// Whether a dialog still shows what a request was sent from: asked as
+// the request goes out, answered when it comes back. A bulk delete can
+// take minutes, and by then its dialog may have been closed and this
+// one or the other opened for another selection. Only the opening that
+// sent a request is closed by its answer, or given its button back.
+function bulkDialogShown(id) {
+    var opening = window.ryokanModal.opening(id);
+    return function () {
+        return !!opening && window.ryokanModal.opening(id) === opening;
+    };
+}
+
 function confirmBulkMonitor() {
     if (!bulkPendingMode || bulkSelectedIds.size === 0) return;
     var ids = Array.from(bulkSelectedIds);
@@ -415,6 +453,7 @@ function confirmBulkMonitor() {
         confirmBtn.disabled = true;
         confirmBtn.textContent = 'Applying…';
     }
+    var shown = bulkDialogShown('bulk-monitor-modal');
     fetch('/api/library/bulk/monitor', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -422,6 +461,7 @@ function confirmBulkMonitor() {
     })
     .then(function (r) { return r.json(); })
     .then(function (outcome) {
+        if (shown()) window.ryokanModal.close('bulk-monitor-modal');
         renderBulkOutcome(outcome, 'Monitor mode updated');
         // A card's bar says whether its missing episodes are monitored
         // (red or orange), and the Monitored / Unmonitored filters go
@@ -431,7 +471,7 @@ function confirmBulkMonitor() {
         if (!(outcome.failed || []).length) refreshLibraryGrid();
     })
     .catch(function (e) {
-        if (confirmBtn) {
+        if (confirmBtn && shown()) {
             confirmBtn.disabled = false;
             confirmBtn.textContent = 'Apply';
         }
@@ -452,20 +492,9 @@ function confirmBulkMonitor() {
 function renderBulkOutcome(outcome, verb, action) {
     var ok = (outcome.succeeded || []).length;
     var bad = (outcome.failed || []).length;
-    // Close any open bulk modal FIRST — the early-return below on
-    // missing toast helper would otherwise leave the modal open with
-    // a stuck "Applying…" button. Modal cleanup is independent of
-    // toast availability.
-    ['bulk-monitor-modal', 'bulk-delete-modal'].forEach(function (id) {
-        window.ryokanModal.close(id);
-    });
-    // Defensive: reset the bulk-monitor confirm button so a subsequent
-    // openBulkMonitorModal opens with "Apply", not stale "Applying…".
-    var confirmBtn = document.getElementById('bulk-monitor-confirm-btn');
-    if (confirmBtn) {
-        confirmBtn.disabled = true;
-        confirmBtn.textContent = 'Apply';
-    }
+    // The dialog is closed by the caller, which knows the one its
+    // request was sent from (`bulkDialogShown`). Each dialog's button
+    // is put right when it next opens.
     if (!window.ryokanToast) return;
 
     if (bad === 0) {
@@ -490,11 +519,7 @@ function renderBulkOutcome(outcome, verb, action) {
                 stillSelected.add(id);
             } else {
                 var c = document.getElementById('series-' + id);
-                if (c) {
-                    c.classList.remove('selected');
-                    var cb = c.querySelector('.series-card-select');
-                    if (cb) cb.checked = false;
-                }
+                if (c) setCardSelected(c, false);
             }
         });
         bulkSelectedIds = stillSelected;
@@ -542,12 +567,31 @@ if (!window.__ryokanBulkSelectInit) {
         // its posters did nothing until a reload.
         var card = ev.target.closest && ev.target.closest('#library-grid .series-card');
         if (!card) return;
-        ev.preventDefault();
+        // A click on the box itself is left to tick the box: a
+        // cancelled click on a checkbox is put back by the browser to
+        // what it was before, after this listener has set it, so the
+        // card was selected with its box empty. The box, not the link
+        // around it, is what such a click activates, so nothing
+        // navigates.
+        var onBox = ev.target.matches && ev.target.matches('.series-card-select');
+        if (!onBox) ev.preventDefault();
         ev.stopPropagation();
         var id = parseInt(card.id.slice(7), 10);
         if (!id) return;
         toggleSeriesSelectById(id);
     }, true);
+
+    // Which toolbar menu a Sort or Filter pick came from, by its
+    // button's id, until the swap that pick starts has landed. A click
+    // that opens the link somewhere else (a modifier key, the middle
+    // button) swaps nothing here.
+    document.addEventListener('click', function (ev) {
+        if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+        var item = ev.target.closest && ev.target.closest('#library-page [data-menu] .dropdown-item');
+        if (!item) return;
+        var trigger = item.closest('[data-menu]').querySelector('[data-menu-trigger]');
+        window.__ryokanLibraryMenuPick = trigger ? trigger.id : '';
+    });
 
     // A sort or filter choice swaps #library-page in place, which
     // re-renders the toolbar and the grid and so drops any selection.
@@ -560,6 +604,15 @@ if (!window.__ryokanBulkSelectInit) {
         syncRefreshAllButton();
         syncTopbarSearchScope();
         if (bulkSelectMode) exitBulkSelectMode();
+        // The link that was picked went with the old toolbar, and the
+        // focus with it: the next Tab started from the top of the
+        // page. It goes to the button of the menu the pick came from.
+        var picked = window.__ryokanLibraryMenuPick;
+        window.__ryokanLibraryMenuPick = '';
+        var trigger = picked ? document.getElementById(picked) : null;
+        if (trigger) {
+            try { trigger.focus({ preventScroll: true }); } catch (_) {}
+        }
     });
 
     // Esc leaves selecting mode (clearing the selection on the way
@@ -569,6 +622,19 @@ if (!window.__ryokanBulkSelectInit) {
     // before this one), and an open dialog is the dialog controller's
     // to close. In both cases the selection stays.
     document.addEventListener('keydown', function (ev) {
+        // Space on a card ticks it while selecting, as Enter does (a
+        // link takes Enter as a click, which the listener above turns
+        // into a tick). A link does nothing with Space, so the key
+        // scrolled the page instead.
+        if (ev.key === ' ' && bulkSelectMode && !ev.defaultPrevented
+            && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+            var card = ev.target.closest && ev.target.closest('#library-grid .series-card');
+            if (!card) return;
+            ev.preventDefault();
+            var id = parseInt(card.id.slice(7), 10);
+            if (id && !ev.repeat) toggleSeriesSelectById(id);
+            return;
+        }
         if (ev.key !== 'Escape' || ev.defaultPrevented) return;
         if (window.ryokanModal.anyOpen()) return;
         if (bulkSelectMode) {
@@ -647,6 +713,7 @@ function confirmBulkDelete() {
     var action = (choice.files && recycleOn)
         ? { label: 'View recycle bin', onClick: function () { window.location.href = '/library/recycle'; } }
         : undefined;
+    var shown = bulkDialogShown('bulk-delete-modal');
     fetch('/api/library/bulk/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -659,6 +726,7 @@ function confirmBulkDelete() {
     })
     .then(function (r) { return r.json(); })
     .then(function (outcome) {
+        if (shown()) window.ryokanModal.close('bulk-delete-modal');
         if (!choice.remove) {
             // Files only: every series is still in the library, so no
             // card goes. The grid is drawn again for the bars, which
@@ -712,7 +780,7 @@ function confirmBulkDelete() {
         if (!stillThere.length) refreshLibraryGrid();
     })
     .catch(function (e) {
-        syncBulkDeleteChoices();
+        if (shown()) syncBulkDeleteChoices();
         if (window.ryokanToast) {
             window.ryokanToast({ kind: 'error', title: 'Bulk delete failed', body: (e && e.message) || 'Network error', log: true });
         }

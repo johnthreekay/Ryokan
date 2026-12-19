@@ -875,15 +875,18 @@ pub async fn search_page(
     path = "/api/search/page",
     tag = "Search",
     summary = "Search Nyaa torrents",
-    description = "Search Nyaa.si for anime torrents with pagination and filtering options.",
+    description = "Search Nyaa.si for anime torrents with pagination and filtering options. Besides the login session, this endpoint takes a key from Settings → API Keys with the `search` or `admin` scope, in the `X-Api-Key` header or as `?apikey=`. A search made with a key is refused while Nyaa is limiting requests.",
     params(PageQuery),
     responses(
         (status = 200, description = "Paginated search results", body = nyaa::SearchResponse),
-        (status = 500, description = "Search failed"),
+        (status = 401, description = "The API key is unknown or disabled"),
+        (status = 403, description = "The API key lacks the `search` scope"),
+        (status = 502, description = "Nyaa did not answer the search"),
     ),
 )]
 pub async fn search_page_api(
     State(state): State<AppState>,
+    by_key: Option<axum::Extension<super::scoped_auth::AskedByKey>>,
     Query(params): Query<PageQuery>,
 ) -> Result<Json<nyaa::SearchResponse>, (axum::http::StatusCode, String)> {
     let opts = build_opts(
@@ -895,8 +898,14 @@ pub async fn search_page_api(
     )
     .await;
 
+    // A person waits on the page and goes out during a Nyaa cooldown. A
+    // script may be a loop, and has to wait it out.
+    let asked = match by_key {
+        Some(_) => nyaa::Asked::Automatically,
+        None => nyaa::Asked::by_person(),
+    };
     // Nyaa's failure, not Ryokan's: 502, like the other upstream errors.
-    let mut response = nyaa::search(&opts, params.p, nyaa::Asked::by_person())
+    let mut response = nyaa::search(&opts, params.p, asked)
         .await
         .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
 
@@ -1235,6 +1244,8 @@ pub async fn grab_release(
                 )
                 .await;
             }
+            // The resolver has logged the failure with its reason.
+            crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. } => {}
             crate::services::library_link::LibraryLinkOutcome::NoMatch { parsed_title } => {
                 logger::info(
                     &state.db,
@@ -1304,7 +1315,11 @@ pub async fn grab_release(
             al_title,
             ..
         }) => Some(al_title.clone()),
-        Some(crate::services::library_link::LibraryLinkOutcome::NoMatch { .. }) | None => None,
+        Some(
+            crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. }
+            | crate::services::library_link::LibraryLinkOutcome::NoMatch { .. },
+        )
+        | None => None,
     };
     let detail = match &link_outcome {
         Some(crate::services::library_link::LibraryLinkOutcome::AmbiguousMatch {

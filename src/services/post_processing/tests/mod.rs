@@ -11,6 +11,9 @@
 //!   * `lock.rs` — `POST_PROC_LOCK` serialization: the `try_lock` in
 //!     `run_once` means a second run during an in-progress first
 //!     returns early without stepping on the first's state.
+//!   * `media_server_files.rs` — which files an import and a refresh
+//!     leave for the media server (NFOs, Plex's `.plexmatch`, none),
+//!     and what a refresh may write over.
 //!
 //! Cross-filesystem test paths (EXDEV hardlink fallback, cross-fs
 //! move via `.ryokan-tmp`) need a second mounted filesystem to
@@ -21,11 +24,18 @@
 
 mod batch_import_live;
 mod batch_preflight;
+mod classify_scan;
 mod client_cleanup;
+mod ended_grab_rows;
 mod file_ops;
 mod filenames;
 mod grab_claims_episode;
+mod hashless;
+mod import_guards;
+mod import_places;
 mod lock;
+mod media_server_files;
+mod own_season;
 mod run_once;
 mod walk_video_files;
 

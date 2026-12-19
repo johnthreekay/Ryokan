@@ -17,18 +17,17 @@
 //!
 //! ## Scopes
 //!
-//! Five scope strings define the vocabulary up front so it's stable
-//! from day one. Three are wired: `calendar` (the iCal feed at
-//! `/api/calendar.ics`), `library:read` (`GET /api/library/contains`)
-//! and `library:write` (`POST /api/library/add`). `search` is reserved
-//! for a future consumer (Recyclarr-equivalent, etc.). See
+//! Five scope strings: `calendar` (the iCal feed at
+//! `/api/calendar.ics`), `search` (`GET /api/search/page`),
+//! `library:read` (`GET /api/library` and `GET /api/library/contains`),
+//! `library:write` (`POST /api/library/add`) and `admin`. See
 //! [`ALL_SCOPES`].
 //!
 //! Scope semantics:
 //! - `calendar` — read-only access to the iCal feed.
-//! - `search` — read-only access to manual search.
-//! - `library:read` — read-only access to library state; whether a
-//!   series is in the library so far.
+//! - `search` — search Nyaa for releases. Nothing is downloaded.
+//! - `library:read` — read-only access to library state: the list of
+//!   series, and whether one is in it.
 //! - `library:write` — library mutation; adding a series so far.
 //! - `admin` — equivalent to holding every other scope. Not a session:
 //!   it opens the routes some scope opens, and no others.
@@ -93,8 +92,9 @@ impl ApiKey {
         format_unix_ts(self.created_at)
     }
 
-    /// Same shape as [`created_at_display`] but with a `"never"`
-    /// fallback for keys that have never been used. Treats `Some(0)`
+    /// Same shape as [`created_at_display`] but with a `"Never"`
+    /// fallback for keys that have never been used (capitalized, as
+    /// the linked account's last sync writes it). Treats `Some(0)`
     /// as "never" too — `touch_last_used` always writes a real epoch
     /// timestamp, but a restored backup or a hand-edited row could
     /// still produce that shape and "Jan 01, 1970 00:00" reads as a
@@ -102,7 +102,7 @@ impl ApiKey {
     pub fn last_used_display(&self) -> String {
         match self.last_used_at {
             Some(ts) if ts > 0 => format_unix_ts(ts),
-            _ => "never".to_string(),
+            _ => "Never".to_string(),
         }
     }
 }
@@ -511,7 +511,7 @@ mod tests {
         // sleep, both rows can land in the same epoch second and
         // the ORDER BY tiebreaker is undefined.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let (b, _) = create(&pool, "second", &["search".to_string()])
+        let (b, _) = create(&pool, "second", &["library:read".to_string()])
             .await
             .unwrap();
         let keys = list(&pool).await.unwrap();

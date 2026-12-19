@@ -27,6 +27,7 @@
 // A link in running text is not a control and keeps the text's size,
 // as does a release's name on the Search page.
 
+import fs from 'node:fs';
 import { test, expect, assertHtmxLoaded, withMessage } from './harness.js';
 
 const TAP = 44;
@@ -280,6 +281,47 @@ test('what_a_phone_opens_is_the_tap_size_too', async ({ page, app }) => {
   await expect(page.locator('.import-group')).toHaveCount(3);
   for (const summary of await page.locator('.import-files-summary').all()) await summary.click();
   await expectTapSized(page, 'the Library Import review');
+});
+
+// The interactive search's table, from its own template with its values
+// filled in: the fixture app has no indexer to search. Every branch of
+// the template is kept, so the row holds all its labels at once.
+function interactiveSearchTable() {
+  const values = {
+    title: '[LongGroupName] Interactive Search Show - 01 (BD 1920x1080 HEVC-10bit FLAC) [ABCD1234].mkv',
+    indexer_display: 'Generic Newznab',
+    group: 'LongGroupName',
+    quality_label: 'BD-Remux-1080p',
+    size: '16.1 GiB',
+    seeders: '1200',
+    leechers: '345',
+    score: '185',
+    episode_label: 'E01-E02',
+  };
+  return fs
+    .readFileSync(new URL('../../templates/partials/series/interactive_search_table.html', import.meta.url), 'utf8')
+    .replace(/\{#[\s\S]*?#\}/g, '')
+    .replace(/\{%[\s\S]*?%\}/g, '')
+    .replace(/\{\{([\s\S]*?)\}\}/g, (_, expr) => values[expr.trim().split('.').pop()] || '');
+}
+
+test('the_interactive_search_fits_a_phone', async ({ page, app }) => {
+  const series = await app.seed('episode_series', { anilist_id: 7320, title: 'Interactive Search Show', episodes: 2 });
+  await page.route('**/api/series/*/interactive-search/*', (route) =>
+    route.fulfill({ contentType: 'text/html', body: interactiveSearchTable() }),
+  );
+  await phone(page);
+  await page.goto(`/series/${series}`);
+  await page.locator('.btn-episode-isearch').first().click();
+  // As a table it was wider than the screen, with Grab past its edge.
+  const grab = page.locator('#isearch-body .btn-grab').first();
+  await expect(grab).toBeInViewport({ ratio: 1 });
+  await expect(page.locator('#isearch-body .isearch-release-link')).toBeInViewport({ ratio: 1 });
+  await expectTapSized(page, 'the interactive search');
+
+  // With the room for it, it is the table it was.
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await expect(page.locator('#isearch-body thead')).toBeVisible();
 });
 
 test('a_mouse_keeps_the_recipes_own_sizes', async ({ page, app }) => {

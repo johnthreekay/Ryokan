@@ -79,17 +79,48 @@ function loadQueue() {
         });
 }
 
-function pauseTorrent(hash) {
-    fetch('/api/downloads/pause', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({hash})})
-        .then(() => setTimeout(loadQueue, 500));
+// One queue action. `client` is the row's `data-client`: the client
+// whose queue listed the item, which is where the action has to go (an
+// item Ryokan has no grab for used to be sent to the default client,
+// which does not hold it). The queue is drawn again either way, and a
+// refusal is said: these never looked at the answer.
+function queueAction(action, failed, body) {
+    fetch('/api/downloads/' + action, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body),
+    })
+        .then(async function (r) {
+            if (r.ok) return;
+            const text = (await r.text().catch(function () { return ''; })).trim();
+            throw new Error(text && text.charAt(0) !== '<' ? text.slice(0, 400) : 'The download client refused.');
+        })
+        .catch(function (err) {
+            window.ryokanToast({
+                kind: 'error',
+                category: 'download_client',
+                title: failed,
+                body: err instanceof TypeError ? 'The request did not complete.' : err.message,
+            });
+        })
+        .then(function () { setTimeout(loadQueue, 500); });
 }
 
-function resumeTorrent(hash) {
-    fetch('/api/downloads/resume', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({hash})})
-        .then(() => setTimeout(loadQueue, 500));
+// `{hash, client_id}` for a row; no client when the row names none.
+function queueTarget(hash, client) {
+    const id = parseInt(client, 10);
+    return id > 0 ? {hash: hash, client_id: id} : {hash: hash};
 }
 
-function deleteTorrent(hash) {
+function pauseTorrent(hash, client) {
+    queueAction('pause', 'Not paused', queueTarget(hash, client));
+}
+
+function resumeTorrent(hash, client) {
+    queueAction('resume', 'Not resumed', queueTarget(hash, client));
+}
+
+function deleteTorrent(hash, client) {
     window.ryokanConfirm({
         title: 'Remove torrent',
         body: 'Remove this torrent from the download client?',
@@ -98,11 +129,9 @@ function deleteTorrent(hash) {
         extras: [{id: 'deleteFiles', label: 'Also delete downloaded files', default: false}],
     }).then(function(res) {
         if (!res.ok) return;
-        fetch('/api/downloads/delete', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({hash: hash, delete_files: !!res.extras.deleteFiles}),
-        }).then(function() { setTimeout(loadQueue, 500); });
+        const body = queueTarget(hash, client);
+        body.delete_files = !!res.extras.deleteFiles;
+        queueAction('delete', 'Not removed', body);
     });
 }
 
@@ -119,11 +148,12 @@ if (!window.__ryokanDownloadsQueueActions) {
         const row = btn && btn.closest('tr[data-hash]');
         if (!row) return;
         const hash = row.dataset.hash;
+        const client = row.dataset.client;
         switch (btn.dataset.dlAction) {
-            case 'resume': resumeTorrent(hash); break;
-            case 'pause': pauseTorrent(hash); break;
+            case 'resume': resumeTorrent(hash, client); break;
+            case 'pause': pauseTorrent(hash, client); break;
             case 'copy': window.ryokanCopy(hash, btn); break;
-            case 'delete': deleteTorrent(hash); break;
+            case 'delete': deleteTorrent(hash, client); break;
         }
     });
 }

@@ -23,9 +23,10 @@ use crate::services::{auto_search, logger, media};
 
 use super::pages::build_episodes;
 use super::reconcile::{
-    resolve_series_context, resolve_series_context_with, resolve_tracked_series,
+    resolve_error_status, resolve_series_context, resolve_series_context_with,
+    resolve_tracked_series,
 };
-use super::search::run_auto_search_targets;
+use super::search::run_replacement_search;
 use super::{Episode, MarkEpisodeFailedForm};
 
 /// A file's identity: (device, inode). An inode number alone repeats
@@ -119,30 +120,147 @@ async fn remove_hardlinks_with_inode(
     Vec::new()
 }
 
-/// Check whether `path` is a regular file with the given inode.
-/// Used by the orphan-source-cleanup fallback in
-/// `delete_episode_file`: when a grab's stamped paths contain a file
-/// matching the just-deleted media file's inode, that's the SAB
-/// source we want to remove (regardless of which grab "officially"
-/// claims the episode).
-#[cfg(unix)]
-async fn path_has_inode(path: &str, inode: FileId) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let p = std::path::PathBuf::from(path);
+/// A file in the library, as far as a file in a download folder can be
+/// compared with it.
+#[derive(Clone, Copy)]
+pub(super) struct LibraryFile {
+    pub id: Option<FileId>,
+    /// `None` when only a shared inode may count as proof.
+    pub size: Option<u64>,
+}
+
+/// Every regular file under a series folder, for
+/// [`sources_to_unlink`]. Same depth as the scanner's walk.
+pub(super) async fn library_files(series_dir: std::path::PathBuf) -> Vec<LibraryFile> {
+    fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<LibraryFile>) {
+        if depth > 4 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&entry.path(), depth + 1, out);
+            } else if meta.is_file() {
+                out.push(LibraryFile {
+                    id: file_id(&meta),
+                    size: Some(meta.len()),
+                });
+            }
+        }
+    }
     tokio::task::spawn_blocking(move || {
-        std::fs::metadata(&p)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| (m.dev(), m.ino()) == inode)
-            .unwrap_or(false)
+        let mut out = Vec::new();
+        walk(&series_dir, 0, &mut out);
+        out
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]
-async fn path_has_inode(_path: &str, _inode: FileId) -> bool {
-    false
+fn file_id(_meta: &std::fs::Metadata) -> Option<FileId> {
+    None
+}
+
+/// Which of a grab's stamped source paths may be unlinked when the
+/// library files in `library` are deleted. A stamped path is only where
+/// a file was at import; what is there now can be another download's
+/// (a move import vacated the name and a later torrent took it). So a
+/// path is returned only when all of this holds:
+///
+/// * the grab is `imported`, its item has not left the client as far
+///   as Ryokan knows, and it was not imported by a move (which leaves
+///   nothing of its own behind);
+/// * its client is a usenet client. A torrent's files are deleted by
+///   the client when the torrent is, and a file taken out from under a
+///   torrent that stays breaks it;
+/// * the file there is the one that was imported: it shares an inode
+///   with a library file (a hardlink import), or it has a library
+///   file's size and has not been written since the import (a copy).
+///
+/// Anything else is left where it is.
+pub(super) async fn sources_to_unlink(
+    state: &AppState,
+    grab: &grabbed_torrents::ImportSources,
+    library: &[LibraryFile],
+) -> Vec<String> {
+    if grab.state != "imported" || grab.client_removed || grab.import_mode == "move" {
+        return Vec::new();
+    }
+    let usenet = match state
+        .resolve_grab_client(grab.download_client_id, &grab.hash)
+        .await
+    {
+        Some(client) => client.protocol() == "usenet",
+        None => grab.hash.starts_with("SABnzbd_nzo_"),
+    };
+    if !usenet {
+        return Vec::new();
+    }
+    let paths = grab.paths.clone();
+    let library = library.to_vec();
+    let imported_at = grab.imported_at;
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .filter(|path| is_imported_file(std::path::Path::new(path), &library, imported_at))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn is_imported_file(
+    path: &std::path::Path,
+    library: &[LibraryFile],
+    imported_at: Option<i64>,
+) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let id = file_id(&meta);
+    if id.is_some() && library.iter().any(|f| f.id == id) {
+        return true;
+    }
+    let untouched = imported_at.is_some_and(|at| {
+        meta.modified()
+            .ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|m| m.as_secs() as i64 <= at)
+    });
+    untouched && library.iter().any(|f| f.size == Some(meta.len()))
+}
+
+/// The episode's tag row as (state, release title).
+async fn tag_row(
+    db: &sqlx::SqlitePool,
+    series_id: i64,
+    episode_number: i32,
+) -> Option<(String, String)> {
+    sqlx::query_as(
+        "SELECT state, release_title FROM episode_quality_tags \
+         WHERE series_id = ? AND episode_number = ?",
+    )
+    .bind(series_id)
+    .bind(episode_number)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Shared with the post-import removal (issue #228); lives in
@@ -189,7 +307,7 @@ pub async fn delete_episode_file(
 
     let (tracked_row, _, _detail) = match resolve_series_context(&state.db, request_id).await {
         Ok(v) => v,
-        Err(e) => return json_err(axum::http::StatusCode::BAD_GATEWAY, &e),
+        Err(e) => return json_err(resolve_error_status(&e), &e),
     };
 
     let tracked = match tracked_row {
@@ -202,15 +320,19 @@ pub async fn delete_episode_file(
         None => return json_err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "No config"),
     };
 
-    let files = media::scan_series_folder(&cfg.media_root, &tracked.folder_name).await;
     // `holds`: a multi-episode file (issue #246) is the file for every
     // episode in its span, and deleting it clears all of them.
-    // The own-season file first, so a merged folder's `S02E05` is not
-    // taken for episode 5 while `S01E05` is on disk.
-    let target = files
-        .iter()
-        .find(|f| f.holds(episode_number) && f.is_own_season())
-        .or_else(|| files.iter().find(|f| f.holds(episode_number)));
+    // The series' own file first, then one whose season is unclear, never
+    // another season's: `S02E05` in a merged folder is not episode 5.
+    let files = crate::services::own_season::read_files(
+        &state.db,
+        tracked.id,
+        i64::from(tracked.episodes.unwrap_or(0)),
+        media::scan_series_folder(&cfg.media_root, &tracked.folder_name).await,
+    )
+    .await
+    .present();
+    let target = files.iter().find(|f| f.holds(episode_number));
 
     match target {
         None => json_err(
@@ -280,6 +402,10 @@ pub async fn delete_episode_file(
             };
             #[cfg(not(unix))]
             let media_inode: Option<FileId> = None;
+            let media_size = tokio::fs::metadata(&full_path_canon)
+                .await
+                .ok()
+                .map(|m| m.len());
 
             // Recycle bin (#123): the video plus its companions (`.nfo`,
             // subtitles, thumbnail) move into the bin together; with no
@@ -311,22 +437,40 @@ pub async fn delete_episode_file(
                     );
                 }
             };
+            // Plex's file lists the folder's episode files.
+            crate::services::plexmatch::sync(&state.db, &cfg, &tracked).await;
 
             // Every episode the file held (issue #246): the file is gone
             // for all of them.
             let held: Vec<i32> = file.episodes().collect();
             let mut imported_grabs: Vec<grabbed_torrents::GrabbedTorrent> = Vec::new();
             for ep in &held {
-                let _ = episode_tags::clear_episode_tag(&state.db, tracked.id, *ep).await;
-                // `clear_episode_tag` only touches `episode_quality_tags`;
-                // it leaves the `episode_grab_history` row untouched. After
-                // a delete the latest history entry for this episode should
-                // flip from `completed` (or `grabbed` if post-processing
-                // hadn't landed yet) to `removed` so the Grab History modal
-                // reflects the deletion. Without this call the modal kept
-                // showing the stale `completed` state indefinitely while
-                // the file was already gone from disk.
-                let _ = episode_tags::mark_grab_history_removed(&state.db, tracked.id, *ep).await;
+                // With another grab of the episode still under way (an
+                // upgrade), the tag row and the newest live history row
+                // are that download's, not the deleted file's. Clearing
+                // them made the episode read as missing while it
+                // downloaded and left the file's own row `completed`.
+                let downloading =
+                    !grabbed_torrents::find_pending_for_episode(&state.db, tracked.id, *ep)
+                        .await
+                        .unwrap_or_default()
+                        .is_empty()
+                        && tag_row(&state.db, tracked.id, *ep)
+                            .await
+                            .is_some_and(|(tag_state, _)| tag_state == "grabbed");
+                if downloading {
+                    let _ = episode_tags::forget_displaced_tag(&state.db, tracked.id, *ep).await;
+                    let _ =
+                        episode_tags::mark_file_history_removed(&state.db, tracked.id, *ep).await;
+                } else {
+                    let _ = episode_tags::clear_episode_tag(&state.db, tracked.id, *ep).await;
+                    // `clear_episode_tag` only touches `episode_quality_tags`.
+                    // The latest history entry flips from `completed` (or
+                    // `grabbed` if post-processing hadn't landed yet) to
+                    // `removed`, so the episode dialog shows the deletion.
+                    let _ =
+                        episode_tags::mark_grab_history_removed(&state.db, tracked.id, *ep).await;
+                }
 
                 for grab in grabbed_torrents::find_imported_for_episode(&state.db, tracked.id, *ep)
                     .await
@@ -338,49 +482,31 @@ pub async fn delete_episode_file(
                 }
             }
 
-            // Inode fallback when no grab claims this episode. Pre-fix
-            // wide-walk SAB grabs swept in stranger episodes from
-            // sibling SAB jobs and stamped them onto whichever grab's
-            // import was running; the grab's `episode_numbers` only
-            // covers its OWN release, so `find_imported_for_episode`
-            // returns empty for the over-imported episode even though
-            // a real stamped path for it exists. Walk every imported
-            // grab in this series, decode stamped JSON, find a path
-            // whose inode matches the just-deleted media file, remove
-            // it. Defense-in-depth — most grabs after the
-            // `canonical_job_path` fix won't need this.
-            if imported_grabs.is_empty()
-                && let Some(ino) = media_inode
-            {
-                let bundles =
-                    grabbed_torrents::imported_source_paths_for_series(&state.db, tracked.id)
-                        .await
-                        .unwrap_or_default();
-                // Flatten every grab's stamps into one path list; for
-                // a series with N imported grabs and ~M stamps each,
-                // this is N×M paths to stat. Run the inode probes in
-                // parallel via `buffer_unordered(8)` so a series with
-                // a deep history doesn't serialize ~hundreds of
-                // `spawn_blocking` round-trips through the blocking
-                // pool while the user waits on the delete handler.
-                let mut all_paths: Vec<String> = Vec::new();
-                for (_grab_id, json) in &bundles {
-                    let paths: Vec<String> = serde_json::from_str(json).unwrap_or_default();
-                    all_paths.extend(paths);
+            // What each grab of the series imported from, read once.
+            // Nothing under a download folder is unlinked below unless
+            // `sources_to_unlink` can show it is the file that was
+            // imported.
+            let sources = grabbed_torrents::import_sources_for_series(&state.db, tracked.id)
+                .await
+                .unwrap_or_default();
+
+            // No grab claims this episode. Wide-walk SAB imports from
+            // before the `canonical_job_path` fix swept in files of
+            // sibling jobs and stamped them onto whichever grab was
+            // importing, whose `episode_numbers` cover only its own
+            // release. Look through every grab's stamped paths for the
+            // deleted file's other hard link. Only the inode counts
+            // here: a file of the same size proves nothing about a grab
+            // that never claimed the episode.
+            if imported_grabs.is_empty() && media_inode.is_some() {
+                let library = [LibraryFile {
+                    id: media_inode,
+                    size: None,
+                }];
+                let mut targets: Vec<String> = Vec::new();
+                for grab in &sources {
+                    targets.extend(sources_to_unlink(&state, grab, &library).await);
                 }
-                use futures_util::StreamExt;
-                let targets: Vec<String> = futures_util::stream::iter(all_paths)
-                    .map(|p| async move {
-                        if path_has_inode(&p, ino).await {
-                            Some(p)
-                        } else {
-                            None
-                        }
-                    })
-                    .buffer_unordered(8)
-                    .filter_map(|opt| async move { opt })
-                    .collect()
-                    .await;
                 if !targets.is_empty() {
                     let removed = remove_stamped_source_paths(&targets).await;
                     if !removed.is_empty() {
@@ -446,36 +572,56 @@ pub async fn delete_episode_file(
                     else {
                         continue;
                     };
-                    let delete_result = client.delete(&grab.hash, true).await;
+                    // A download Ryokan saw leave its client is not
+                    // asked for again: what sits there under its hash
+                    // by now was added by someone else, and a delete by
+                    // hash would take it with its data.
+                    let left_client = grabbed_torrents::client_removed_at(&state.db, grab.id)
+                        .await
+                        .is_some();
+                    let delete_result = if left_client {
+                        Ok(())
+                    } else {
+                        client.delete(&grab.hash, true).await
+                    };
 
-                    // Belt-and-suspenders source-side cleanup. The
-                    // client's own `delete(hash, true)` is unreliable
-                    // for SAB (its `del_files=1` no-ops when its
-                    // history `storage` field is the parent complete
-                    // dir). Two complementary local-fs cleanup paths
-                    // run alongside the client delete:
+                    // Source-side cleanup for a usenet job. The client's
+                    // own `delete(hash, true)` is unreliable for SAB (its
+                    // `del_files=1` no-ops when its history `storage`
+                    // field is the parent complete dir), so the file the
+                    // import read from can be left behind:
                     //
-                    //   1. **Stamped source paths** —
-                    //      `import_torrent` records the exact paths
-                    //      it imported FROM. Direct, mode-agnostic
-                    //      (works for hardlink, copy, and move —
-                    //      though move's source is already gone).
-                    //      Primary cleanup channel for fresh grabs.
-                    //   2. **Inode-based fallback** — for legacy
-                    //      grabs imported before stamping was wired
-                    //      (NULL `imported_source_paths`). Hardlink
-                    //      mode shares inodes between media-side and
-                    //      SAB-side files; we use the media inode
-                    //      (captured pre-deletion) to find the
-                    //      surviving SAB-side hardlink under the
-                    //      grab's `client_content_path`. Doesn't fire
-                    //      for legacy copy-mode grabs — those have
-                    //      no recovery path short of the user
-                    //      cleaning SAB by hand.
-                    let stamped_sources =
-                        grabbed_torrents::get_imported_source_paths(&state.db, grab.id).await;
-                    if !stamped_sources.is_empty() {
-                        let removed = remove_stamped_source_paths(&stamped_sources).await;
+                    //   1. **Stamped source paths**: `import_torrent`
+                    //      records the exact paths it imported from. One
+                    //      is unlinked only when `sources_to_unlink` can
+                    //      show it still holds the file that was
+                    //      imported.
+                    //   2. **Inode walk**: for grabs imported before
+                    //      stamping (NULL `imported_source_paths`), the
+                    //      deleted file's other hard link under the
+                    //      job's folder.
+                    //
+                    // A torrent's files are its client's to delete, and
+                    // nothing is looked for once the item has left the
+                    // client or was imported by a move: the path can
+                    // belong to another download by then. Every stamped
+                    // path used to be unlinked for torrents too, in any
+                    // of those states.
+                    let stamped = sources.iter().find(|s| s.grab_id == grab.id);
+                    let library = [LibraryFile {
+                        id: media_inode,
+                        size: media_size,
+                    }];
+                    let gone_from_client = grabbed_torrents::client_removed_at(&state.db, grab.id)
+                        .await
+                        .is_some()
+                        || grabbed_torrents::import_mode(&state.db, grab.id)
+                            .await
+                            .as_deref()
+                            == Some("move");
+                    if let Some(stamped) = stamped {
+                        let safe = sources_to_unlink(&state, stamped, &library).await;
+                        let removed = remove_stamped_source_paths(&safe).await;
                         if !removed.is_empty() {
                             logger::info(
                                 &state.db,
@@ -493,7 +639,10 @@ pub async fn delete_episode_file(
                             )
                             .await;
                         }
-                    } else if let Some(ino) = media_inode {
+                    } else if let Some(ino) = media_inode
+                        && client.protocol() == "usenet"
+                        && !gone_from_client
+                    {
                         // Live-query the client for this hash's
                         // canonical content_path. The stamped
                         // `client_content_path` on legacy grabs
@@ -575,6 +724,7 @@ pub async fn delete_episode_file(
                     // showed the episode as still imported even
                     // though it was actually deleted on disk.
                     match delete_result {
+                        Ok(()) if left_client => {}
                         Ok(()) => {
                             qbit_removed.push(grab.torrent_name.clone());
                         }
@@ -706,29 +856,63 @@ fn episode_delete_trigger(
     resp
 }
 
-/// Cancel an in-flight grab for an episode: remove the torrent from
-/// qBittorrent (with its partial/complete data), mark the grab row as
-/// 'removed', and clear the episode's quality tag so it returns to the
-/// missing state.
+/// What `cancel-pending` is asked to do beyond cancelling.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct CancelPendingQuery {
+    /// Answer with what a cancel would remove, and remove nothing.
+    #[serde(default)]
+    pub preview: bool,
+    /// The caller has been told the download holds more than this
+    /// episode and wants all of it removed.
+    #[serde(default)]
+    pub whole_download: bool,
+}
+
+/// Cancel the downloads under way for an episode: each is removed from
+/// its client with its data and marked `removed`, and the rows it wrote
+/// are undone (`episode_tags::clear_grab_rows_for_removal`), so an
+/// episode with a file goes back to that file's tag and one without
+/// goes back to missing.
+///
+/// **Only `pending` grabs.** An imported download of the episode (the
+/// file in the library, still seeding; a pack with files yet to
+/// import) is never touched: the handler used to fold those in
+/// whenever the tag read `grabbed`, which every upgrade in flight
+/// makes it read.
+///
+/// **A pack is removed whole or not at all.** A download holds several
+/// episodes, maybe of several series, and the client is asked to delete
+/// all of it. Named by one episode it used to go without a word, the
+/// other episodes left `grabbed` for good. Now such a cancel is refused
+/// with 409 and the list of what the download holds, until
+/// `whole_download` says the caller has seen it; every episode's rows
+/// are then cleared. Deselecting the one file was the alternative:
+/// SABnzbd cannot, the other clients need a file list that is not there
+/// before the metadata is, and it has to map an episode to a file the
+/// way the import will.
 #[utoipa::path(
     post,
     path = "/api/series/{anilist_id}/cancel-pending/{episode_number}",
     tag = "Library",
     summary = "Cancel pending episode grab",
-    description = "Remove the in-flight torrent from qBittorrent, mark the grab as removed, and clear the episode's quality tag. Does not trigger a re-search.",
+    description = "Remove the episode's downloads in flight from their client, mark the grabs removed, and undo the rows they wrote. Does not search again. A download that holds more than this episode is refused with 409 unless `whole_download` is set. With `preview`, answers what would be removed and changes nothing.",
     params(
         ("anilist_id" = i64, Path, description = "AniList ID or internal series ID"),
         ("episode_number" = i32, Path, description = "Episode number"),
+        ("preview" = Option<bool>, Query, description = "Only report what a cancel would remove"),
+        ("whole_download" = Option<bool>, Query, description = "Remove a download that holds other episodes too"),
     ),
     responses(
-        (status = 200, description = "Pending grab cancelled", body = serde_json::Value),
+        (status = 200, description = "Pending grab canceled", body = serde_json::Value),
         (status = 400, description = "Series not in library"),
         (status = 404, description = "No pending grab found for this episode"),
+        (status = 409, description = "The download holds more than this episode"),
     ),
 )]
 pub async fn cancel_pending_episode(
     State(state): State<AppState>,
     Path((request_id, episode_number)): Path<(i64, i32)>,
+    axum::extract::Query(query): axum::extract::Query<CancelPendingQuery>,
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
     let json_err = |status: axum::http::StatusCode, msg: &str| {
         (
@@ -748,7 +932,7 @@ pub async fn cancel_pending_episode(
         }
     };
 
-    let mut pending =
+    let pending =
         match grabbed_torrents::find_pending_for_episode(&state.db, tracked.id, episode_number)
             .await
         {
@@ -761,131 +945,201 @@ pub async fn cancel_pending_episode(
             }
         };
 
-    // Drift case: `grabbed_torrents.state = 'imported'` but the
-    // `episode_quality_tags` row for this episode is still 'grabbed'.
-    // We fold these in via `find_imported_for_episode` only when the
-    // episode's tag actually says 'grabbed'.
-    let tag_state: Option<String> = sqlx::query_scalar(
-        "SELECT state FROM episode_quality_tags WHERE series_id = ? AND episode_number = ?",
-    )
-    .bind(tracked.id)
-    .bind(episode_number)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-    let tag_is_grabbed = matches!(tag_state.as_deref(), Some("grabbed"));
-    if tag_is_grabbed
-        && let Ok(stuck) =
-            grabbed_torrents::find_imported_for_episode(&state.db, tracked.id, episode_number).await
-    {
-        let tag_state_recheck: Option<String> = sqlx::query_scalar(
-            "SELECT state FROM episode_quality_tags WHERE series_id = ? AND episode_number = ?",
-        )
-        .bind(tracked.id)
-        .bind(episode_number)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
-        if matches!(tag_state_recheck.as_deref(), Some("grabbed")) {
-            let seen: std::collections::HashSet<i64> = pending.iter().map(|g| g.id).collect();
-            for g in stuck {
-                if !seen.contains(&g.id) {
-                    pending.push(g);
-                }
-            }
-        } else {
-            tracing::debug!(
-                target: "ryokan::library",
-                series_id = tracked.id,
-                episode = episode_number,
-                tag_state_now = ?tag_state_recheck,
-                "cancel_pending_episode: tag flipped away from 'grabbed' mid-handler — skipping drift-repair branch"
-            );
-        }
-    }
-
     if pending.is_empty() {
-        if tag_is_grabbed {
-            let _ = episode_tags::clear_tags_for_removal(&state.db, tracked.id, &[episode_number])
-                .await;
+        // Nothing is downloading. A tag still saying `grabbed` is
+        // drift, and only the tag is put right: `completed` when the
+        // release it names was imported (an import that did not get to
+        // its tag), otherwise that release's rows for this episode are
+        // undone. No download is removed.
+        let stuck = tag_row(&state.db, tracked.id, episode_number)
+            .await
+            .filter(|(tag_state, _)| tag_state == "grabbed");
+        let Some((_, release_title)) = stuck else {
+            return json_err(
+                axum::http::StatusCode::NOT_FOUND,
+                "No pending grab found for this episode",
+            );
+        };
+        if query.preview {
             return (
                 axum::http::StatusCode::OK,
                 Json(serde_json::json!({
                     "ok": true,
-                    "cancelled": 0,
-                    "torrent_failures": Vec::<String>::new(),
-                    "note": "Tag cleared; no associated torrent was found.",
+                    "preview": true,
+                    "downloads": 0,
+                    "whole_download_needed": false,
+                    "episodes": Vec::<String>::new(),
+                    "other_series": Vec::<serde_json::Value>::new(),
                 })),
             );
         }
-        return json_err(
-            axum::http::StatusCode::NOT_FOUND,
-            "No pending grab found for this episode",
+        let landed =
+            grabbed_torrents::find_imported_for_episode(&state.db, tracked.id, episode_number)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|g| g.torrent_name == release_title);
+        if landed {
+            let _ = episode_tags::mark_completed(&state.db, tracked.id, &[episode_number]).await;
+        } else {
+            let _ = episode_tags::clear_grab_rows_for_removal(
+                &state.db,
+                tracked.id,
+                &release_title,
+                Some(&[episode_number]),
+            )
+            .await;
+        }
+        return (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "cancelled": 0,
+                "torrent_failures": Vec::<String>::new(),
+                "note": "Nothing was downloading. The episode's state was corrected.",
+            })),
         );
+    }
+
+    // Everything these downloads hold, by series: the grab's own
+    // episodes and, for a pack that feeds sibling series, its routes.
+    let grab_ids: Vec<i64> = pending.iter().map(|g| g.id).collect();
+    let routes = grabbed_torrents::get_series_routes_for_grabs(&state.db, &grab_ids)
+        .await
+        .unwrap_or_default();
+    let series_of = |grab: &grabbed_torrents::GrabbedTorrent| -> Vec<(i64, Vec<i32>)> {
+        let mut held = vec![(grab.series_id, grab.episode_numbers.clone())];
+        for route in routes.get(&grab.id).into_iter().flatten() {
+            held.push((route.series_id, route.episode_numbers.clone()));
+        }
+        held
+    };
+    let mut holds: std::collections::BTreeMap<i64, std::collections::BTreeSet<i32>> =
+        std::collections::BTreeMap::new();
+    for grab in &pending {
+        for (series_id, episodes) in series_of(grab) {
+            holds.entry(series_id).or_default().extend(episodes);
+        }
+    }
+    let here: Vec<i32> = holds
+        .remove(&tracked.id)
+        .map(|eps| eps.into_iter().collect())
+        .unwrap_or_default();
+    let mut other_series: Vec<serde_json::Value> = Vec::new();
+    for (series_id, episodes) in &holds {
+        if episodes.is_empty() {
+            continue;
+        }
+        let title = crate::models::series::get_by_id(&state.db, *series_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.title)
+            .unwrap_or_default();
+        let episodes: Vec<i32> = episodes.iter().copied().collect();
+        other_series.push(serde_json::json!({
+            "title": title,
+            "episodes": grabbed_torrents::episode_run_labels(&episodes),
+        }));
+    }
+    let whole_download_needed =
+        here.iter().any(|ep| *ep != episode_number) || !other_series.is_empty();
+    let holds_json = serde_json::json!({
+        "downloads": pending.len(),
+        "whole_download_needed": whole_download_needed,
+        "episodes": grabbed_torrents::episode_run_labels(&here),
+        "other_series": other_series,
+    });
+    if query.preview || (whole_download_needed && !query.whole_download) {
+        let mut body = holds_json;
+        body["ok"] = serde_json::json!(query.preview);
+        if query.preview {
+            body["preview"] = serde_json::json!(true);
+            return (axum::http::StatusCode::OK, Json(body));
+        }
+        body["message"] = serde_json::json!(
+            "This download holds more than this episode. Cancel the whole download to remove it."
+        );
+        return (axum::http::StatusCode::CONFLICT, Json(body));
     }
 
     tracing::debug!(
         target: "ryokan::library",
         series_id = tracked.id,
         episode = episode_number,
-        grab_count = pending.len(),
-        grab_ids = ?pending.iter().map(|g| g.id).collect::<Vec<_>>(),
+        grab_ids = ?grab_ids,
         grab_names = ?pending.iter().map(|g| g.torrent_name.clone()).collect::<Vec<_>>(),
-        batch_grabs = ?pending.iter().filter(|g| g.episode_numbers.len() > 1).map(|g| g.id).collect::<Vec<_>>(),
-        tag_was_stuck_grabbed = tag_is_grabbed,
         "cancel_pending_episode: matching grabs"
     );
 
     let mut removed_count = 0;
+    let mut being_imported = false;
     let mut torrent_failures: Vec<String> = Vec::new();
     for grab in &pending {
-        if !grab.hash.is_empty() {
-            // Per-grab client routing — see `resolve_grab_client` for
-            // the SAB-nzo_id heuristic that rescues legacy NULL stamps.
-            let client_for_grab = state
-                .resolve_grab_client(grab.download_client_id, &grab.hash)
-                .await;
-            if let Some(client) = client_for_grab
-                && let Err(e) = client.delete(&grab.hash, true).await
-            {
-                torrent_failures.push(format!("{}: {}", grab.torrent_name, e));
+        // The row first, and only while it is still `pending`: an
+        // import that finished since the lookup has made it `imported`,
+        // and that download is no longer this handler's to delete. Nor
+        // is one the import is putting in place at this moment
+        // (`end_unless_filing`): marked removed under it, the release
+        // went on to replace the file on disk all the same.
+        use grabbed_torrents::{Ended, Ending};
+        match grabbed_torrents::end_unless_filing(&state.db, grab.id, Ending::Removed).await {
+            Ok(Ended::Yes) => removed_count += 1,
+            Ok(Ended::NotPending) => continue,
+            Ok(Ended::BeingImported) => {
+                being_imported = true;
+                continue;
+            }
+            Err(e) => {
                 logger::warn(
                     &state.db,
-                    LogCategory::DownloadClient,
+                    LogCategory::Library,
                     &format!(
-                        "Failed to remove pending torrent for S?E{:02} cancel: '{}'",
-                        episode_number, grab.torrent_name
+                        "Failed to mark grab {} as removed during cancel for S?E{:02}",
+                        grab.id, episode_number
                     ),
-                    &e,
+                    &e.to_string(),
                 )
                 .await;
+                continue;
             }
         }
-
-        if let Err(e) = grabbed_torrents::mark_removed(&state.db, grab.id).await {
+        // The answer says the download was removed only when a client
+        // was asked for this very download and took the delete. A grab
+        // with no hash, or one whose client is switched off, used to be
+        // marked removed with no client asked and reported as removed,
+        // while it went on downloading with nothing following it.
+        let removed = match download_to_remove(&state, grab).await {
+            Ok((client, hash)) => client.delete(&hash, true).await,
+            Err(why) => Err(why.to_string()),
+        };
+        if let Err(e) = removed {
+            torrent_failures.push(format!("{}: {}", grab.torrent_name, e));
             logger::warn(
                 &state.db,
-                LogCategory::Library,
+                LogCategory::DownloadClient,
                 &format!(
-                    "Failed to mark grab {} as removed during cancel for S?E{:02}",
-                    grab.id, episode_number
+                    "Failed to remove pending torrent for S?E{:02} cancel: '{}'",
+                    episode_number, grab.torrent_name
                 ),
-                &e.to_string(),
+                &e,
             )
             .await;
-        } else {
-            removed_count += 1;
         }
+        let _ = episode_tags::end_rows_of_grab(
+            &state.db,
+            grab.id,
+            grab.series_id,
+            &grab.torrent_name,
+            episode_tags::GrabEnd::Removed,
+        )
+        .await;
     }
-
-    let _ = episode_tags::clear_tags_for_removal(&state.db, tracked.id, &[episode_number]).await;
 
     logger::info(
         &state.db,
         LogCategory::Library,
-        &format!("Cancelled pending grab for episode {}", episode_number),
+        &format!("Canceled pending grab for episode {}", episode_number),
         &format!(
             "series_id={}, cancelled={}, qbit_failures={}",
             tracked.id,
@@ -895,14 +1149,92 @@ pub async fn cancel_pending_episode(
     )
     .await;
 
+    let mut body = serde_json::json!({
+        "ok": true,
+        "cancelled": removed_count,
+        "torrent_failures": torrent_failures,
+    });
+    if being_imported && removed_count == 0 {
+        body["note"] = serde_json::json!("The download has finished and is being imported.");
+    }
+    (axum::http::StatusCode::OK, Json(body))
+}
+
+/// The download a cancelled grab is, and the client that holds it, or
+/// why Ryokan cannot say. `Err` means nothing was asked of any client,
+/// and the download, if there is one, is still there.
+///
+/// * The client is the one the grab was sent to. One that is switched
+///   off still holds the download, so no other client is asked in its
+///   place (the torrent default answers a delete of a hash it does not
+///   hold with success). Only a grab with no client on record, or whose
+///   client's row is gone, is looked for as `resolve_grab_client` does.
+/// * A grab with no hash is found as post-processing finds it
+///   (`post_processing::hashless_download`): the one download with its
+///   name that is no other grab's, or the one its magnet names. Two that
+///   could be it, or none, leave it open.
+async fn download_to_remove(
+    state: &AppState,
+    grab: &grabbed_torrents::GrabbedTorrent,
+) -> Result<
     (
-        axum::http::StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
-            "cancelled": removed_count,
-            "torrent_failures": torrent_failures,
-        })),
-    )
+        std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
+        String,
+    ),
+    &'static str,
+> {
+    const NO_CLIENT: &str = "no download client is set up to ask";
+    let pool = state.download_clients.read().await.clone();
+    let its_client = match grab.download_client_id {
+        Some(id) => match pool.clients.get(&id) {
+            Some(client) => Some(client.clone()),
+            None => match crate::models::download_clients::get_by_id(&state.db, id).await {
+                Ok(None) => None,
+                _ => return Err("its download client is turned off"),
+            },
+        },
+        None => None,
+    };
+    if !grab.hash.is_empty() {
+        let client = match its_client {
+            Some(client) => client,
+            None => state
+                .resolve_grab_client(None, &grab.hash)
+                .await
+                .ok_or(NO_CLIENT)?,
+        };
+        return Ok((client, grab.hash.clone()));
+    }
+    let candidates: Vec<std::sync::Arc<dyn crate::services::download_client::DownloadClient>> =
+        match its_client {
+            Some(client) => vec![client],
+            None => pool.clients.values().cloned().collect(),
+        };
+    if candidates.is_empty() {
+        return Err(NO_CLIENT);
+    }
+    let mut listed: Vec<(usize, crate::services::download_client::DownloadItem)> = Vec::new();
+    for (at, client) in candidates.iter().enumerate() {
+        let items = tokio::time::timeout(
+            crate::handlers::downloads::QUEUE_LIST_TIMEOUT,
+            client.list_scoped(),
+        )
+        .await
+        .map_err(|_| "its download client did not answer")?
+        .map_err(|_| "its download client did not answer")?;
+        listed.extend(items.into_iter().map(|item| (at, item)));
+    }
+    let items: Vec<&crate::services::download_client::DownloadItem> =
+        listed.iter().map(|(_, item)| item).collect();
+    let found = crate::services::post_processing::hashless_download(&state.db, grab, &items)
+        .await
+        .ok_or("Ryokan cannot tell which download in the client it is")?;
+    let at = listed
+        .iter()
+        .find(|(_, item)| std::ptr::eq(item, found))
+        .map(|(at, _)| *at)
+        .ok_or(NO_CLIENT)?;
+    Ok((candidates[at].clone(), found.hash.clone()))
 }
 
 /// Get grab history for a specific episode.
@@ -947,7 +1279,7 @@ pub async fn get_episode_grab_history(
     path = "/api/series/{anilist_id}/mark-failed/{episode_number}",
     tag = "Library",
     summary = "Mark episode grab as failed",
-    description = "Mark a grabbed episode as failed and optionally blocklist it, then re-search for a replacement.",
+    description = "Give up on a grab that is still under way and search for another release. The grab is not imported when it finishes. Its download stays in the client, and no other download is touched. With `blocklist`, the release stays on the blocklist afterwards.",
     params(
         ("anilist_id" = i64, Path, description = "AniList ID or internal series ID"),
         ("episode_number" = i32, Path, description = "Episode number"),
@@ -955,7 +1287,8 @@ pub async fn get_episode_grab_history(
     request_body = MarkEpisodeFailedForm,
     responses(
         (status = 200, description = "Re-search report", body = auto_search::AutoSearchReport),
-        (status = 400, description = "Series not in library"),
+        (status = 400, description = "Series not in library, or the grab is another episode's"),
+        (status = 409, description = "The grab is no longer under way"),
     ),
 )]
 pub async fn mark_episode_failed(
@@ -965,7 +1298,7 @@ pub async fn mark_episode_failed(
 ) -> Result<Json<auto_search::AutoSearchReport>, (axum::http::StatusCode, String)> {
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let series_id = tracked_row
         .ok_or((
@@ -974,77 +1307,18 @@ pub async fn mark_episode_failed(
         ))?
         .id;
 
-    let (_sid, _ep, release_title) = episode_tags::mark_grab_failed(&state.db, form.history_id)
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    if form.blocklist && !release_title.is_empty() {
-        let _ = grabbed_torrents::mark_failed_by_name(&state.db, series_id, &release_title).await;
-    }
-
-    if let Ok(old_grabs) =
-        grabbed_torrents::find_imported_for_episode(&state.db, series_id, episode_number).await
-        && !old_grabs.is_empty()
-    {
-        for old in &old_grabs {
-            if old.hash.is_empty() {
-                continue;
-            }
-            // Issue #28 — preserve PT seed rules across
-            // episode-replace. The old torrent has already
-            // imported successfully and is seeding to its
-            // per-tracker ratio/time policy; deleting it
-            // mid-seed could ding the user's tracker ratio.
-            if grabbed_torrents::respects_seed_rules(&state.db, &old.hash).await {
-                crate::services::logger::info(
-                    &state.db,
-                    crate::models::log::LogCategory::DownloadClient,
-                    &format!(
-                        "Skipping client delete for replaced torrent {} (respect_seed_rules)",
-                        old.torrent_name
-                    ),
-                    &old.hash,
-                )
-                .await;
-                continue;
-            }
-            // Per-grab client routing — see `resolve_grab_client`.
-            // Cross-protocol upgrade (SAB→qBit etc) lands here.
-            let Some(client) = state
-                .resolve_grab_client(old.download_client_id, &old.hash)
-                .await
-            else {
-                continue;
-            };
-            if let Err(e) = client.delete(&old.hash, true).await {
-                crate::services::logger::warn(
-                    &state.db,
-                    crate::models::log::LogCategory::DownloadClient,
-                    &format!(
-                        "Failed to remove old torrent for S?E{:02} replacement: '{}'",
-                        episode_number, old.torrent_name
-                    ),
-                    &e,
-                )
-                .await;
-            }
-        }
-    }
+    let failed = fail_chosen_grab(&state, series_id, episode_number, form.history_id).await?;
 
     let target = auto_search::SearchTarget::for_episode(&detail, episode_number);
     let state_clone = state.clone();
+    let blocklist = form.blocklist;
+    // The search and what follows it run in a task of their own: a
+    // request dropped mid-search (the tab closed) must still take an
+    // unticked release off the blocklist.
     let handle = tokio::spawn(async move {
-        run_auto_search_targets(
-            &state_clone,
-            request_id,
-            vec![target],
-            false,
-            Some(series_id),
-            // One episode, and the person waits on the answer: it goes
-            // out during a Nyaa cooldown, like the episode's Auto search.
-            crate::services::nyaa::Asked::by_person(),
-        )
-        .await
+        let report = run_replacement_search(&state_clone, request_id, target, series_id).await;
+        settle_failed_grab(&state_clone.db, &failed, blocklist).await;
+        report
     });
     let report = handle.await.map_err(|e| {
         (
@@ -1054,6 +1328,120 @@ pub async fn mark_episode_failed(
     })??;
 
     Ok(Json(report))
+}
+
+/// The grab Mark failed gave up on.
+pub(super) struct FailedGrab {
+    /// Its `pending` rows, now `failed`: the release is on the
+    /// blocklist while the search for another one runs.
+    pub grab_ids: Vec<i64>,
+}
+
+/// Mark failed, the part before the search: give up on the grab whose
+/// history row was chosen, and on nothing else.
+///
+/// * The row has to be this episode's and still `grabbed` (409
+///   otherwise): a dialog left open kept the button after the import.
+/// * The release's `pending` grab becomes `failed`, with the box ticked
+///   or not. Left `pending` it was imported when it finished after all,
+///   over whatever had replaced it, and the search that follows found
+///   the same release again and "re-grabbed" the dead download. After
+///   the search an unticked box lets it go again
+///   ([`settle_failed_grab`]).
+/// * Every row the release wrote is failed, for each series it feeds
+///   (`episode_tags::end_rows_of_grab`): a pack is given up on whole, and
+///   its other episodes used to stay `grabbed` with nothing behind
+///   them. An episode with a file gets that file's tag back.
+/// * No download is removed, the chosen one included (the dialog says
+///   so). It used to delete every imported grab of the episode from the
+///   client with its data.
+async fn fail_chosen_grab(
+    state: &AppState,
+    series_id: i64,
+    episode_number: i32,
+    history_id: i64,
+) -> Result<FailedGrab, (axum::http::StatusCode, String)> {
+    let internal = |e: sqlx::Error| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let (row_series, row_episode, release_title, row_state) =
+        episode_tags::history_row(&state.db, history_id)
+            .await
+            .map_err(internal)?
+            .ok_or((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("No grab history entry {history_id}"),
+            ))?;
+    if row_series != series_id || row_episode != episode_number {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            "That grab is not this episode's.".to_string(),
+        ));
+    }
+    if row_state != "grabbed" {
+        return Err((
+            axum::http::StatusCode::CONFLICT,
+            "That grab is no longer under way.".to_string(),
+        ));
+    }
+
+    let chosen: Vec<grabbed_torrents::GrabbedTorrent> =
+        grabbed_torrents::find_pending_for_episode(&state.db, series_id, episode_number)
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .filter(|g| g.torrent_name == release_title)
+            .collect();
+
+    let mut grab_ids = Vec::new();
+    for grab in &chosen {
+        // Not a grab the import is putting in place at this moment:
+        // failed under it, its file landed all the same.
+        use grabbed_torrents::{Ended, Ending};
+        match grabbed_torrents::end_unless_filing(&state.db, grab.id, Ending::Failed)
+            .await
+            .map_err(internal)?
+        {
+            Ended::Yes => grab_ids.push(grab.id),
+            Ended::NotPending => {}
+            Ended::BeingImported => {
+                return Err((
+                    axum::http::StatusCode::CONFLICT,
+                    "That download has finished and is being imported.".to_string(),
+                ));
+            }
+        }
+    }
+    episode_tags::mark_grab_failed(&state.db, history_id)
+        .await
+        .map_err(internal)?;
+    // This series' rows, whether or not a grab is still behind them,
+    // then those of every series each grab fed.
+    episode_tags::mark_grab_failed_for_release(&state.db, series_id, &release_title)
+        .await
+        .map_err(internal)?;
+    for grab in &chosen {
+        episode_tags::end_rows_of_grab(
+            &state.db,
+            grab.id,
+            grab.series_id,
+            &release_title,
+            episode_tags::GrabEnd::Failed,
+        )
+        .await
+        .map_err(internal)?;
+    }
+    Ok(FailedGrab { grab_ids })
+}
+
+/// Mark failed, the part after the search: with the blocklist box left
+/// unticked the grab comes off the blocklist again, as `removed`, so it
+/// is still not imported.
+async fn settle_failed_grab(db: &sqlx::SqlitePool, failed: &FailedGrab, blocklist: bool) {
+    if blocklist {
+        return;
+    }
+    for id in &failed.grab_ids {
+        let _ = grabbed_torrents::release_failed_to_removed(db, *id).await;
+    }
 }
 
 /// Returns the download client's view of every episode of a series that
@@ -1246,13 +1634,25 @@ async fn download_progress_within(
             continue;
         }
 
+        // A grab recorded with no hash (a `.torrent` link from an
+        // indexer that gives none, a usenet job whose id never came
+        // back) is looked for by name, as post-processing does.
         let torrent = if !grab.hash.is_empty() {
             by_hash.get(&grab.hash.to_lowercase()).copied()
         } else {
-            None
+            all_torrents
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&grab.torrent_name))
         };
 
         let Some(t) = torrent else {
+            // And not found by name, it is not this poll's to judge:
+            // the client names a torrent after its own metadata, not the
+            // indexer's title. It was marked removed here after 30
+            // seconds while it downloaded, and never imported.
+            if grab.hash.is_empty() {
+                continue;
+            }
             // Missing only means removed when the listing it would be in
             // came back. A failed `list_scoped` (client restarting, auth
             // hiccup) used to read as "every grab on it is gone", and a
@@ -1261,12 +1661,33 @@ async fn download_progress_within(
             // imported. Post-processing keeps a failed client's grabs
             // pending the same way. A grab whose client row is gone (or
             // a legacy grab with no stamp) waits for a fully clean poll.
+            //
+            // A grab stamped for a client that is only switched off is
+            // not judged at all: its download is still in that client,
+            // which nobody listed. Post-processing keeps such a grab
+            // (and its stamp) for when the client is back, and this poll
+            // used to mark it removed in the meantime.
             let listing_came_back = match grab.download_client_id {
                 Some(id) if pool.clients.contains_key(&id) => !failed_clients.contains(&id),
-                _ => failed_clients.is_empty(),
+                Some(id) => {
+                    failed_clients.is_empty()
+                        && matches!(
+                            crate::models::download_clients::get_by_id(&state.db, id).await,
+                            Ok(None)
+                        )
+                }
+                None => failed_clients.is_empty(),
             };
+            // The write lands only on a grab that is still pending:
+            // post-processing may have imported it (and, in move mode
+            // or for a usenet job, removed it from the client) since
+            // this poll read it, and `removed` over `imported` took the
+            // imported episode's tags with it.
             if listing_came_back
                 && crate::services::post_processing::grab_is_stale(&grab.grabbed_at, 30)
+                && crate::models::grabbed_torrents::mark_removed_if_pending(&state.db, grab.id)
+                    .await
+                    .unwrap_or(false)
             {
                 logger::info(
                     &state.db,
@@ -1281,11 +1702,13 @@ async fn download_progress_within(
                     ),
                 )
                 .await;
-                let _ = crate::models::grabbed_torrents::mark_removed(&state.db, grab.id).await;
-                let _ = crate::models::episode_tags::clear_tags_for_removal(
+                // Only the rows this grab wrote, for each series it feeds.
+                let _ = episode_tags::end_rows_of_grab(
                     &state.db,
+                    grab.id,
                     grab.series_id,
-                    &grab.episode_numbers,
+                    &grab.torrent_name,
+                    episode_tags::GrabEnd::Removed,
                 )
                 .await;
             }
@@ -1372,7 +1795,7 @@ pub async fn series_episodes_json(
     let (db_series, _, detail, _) =
         resolve_series_context_with(&state.db, request_id, false, force_mal_fallback)
             .await
-            .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+            .map_err(|e| (resolve_error_status(&e), e))?;
 
     let db_id = db_series.as_ref().map(|s| s.id);
     let folder_name = db_series
@@ -1402,5 +1825,7 @@ pub async fn series_episodes_json(
     Ok(Json(episodes))
 }
 
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod tests;

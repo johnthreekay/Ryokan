@@ -34,11 +34,20 @@ static RSS_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 
 const NYAA_RSS_BASE: &str = "https://nyaa.si/?page=rss&f=0";
 
-static RE_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<item>(.*?)</item>").unwrap());
+/// An item's open tag may carry attributes (RSS 1.0's `rdf:about`).
+static RE_ITEM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<item(?:\s[^>]*)?>(.*?)</item>").unwrap());
 pub(super) fn build_item_key(item: &RssItem) -> String {
     if !item.info_hash.is_empty() {
         return format!("hash:{}", item.info_hash.to_lowercase());
     }
+    hashless_item_key(item)
+}
+
+/// The key of an item with no info hash. An item whose only hash is in
+/// its magnet was keyed by this too, so the sync still looks for a
+/// grabbed row under it.
+pub(super) fn hashless_item_key(item: &RssItem) -> String {
     if !item.guid.is_empty() {
         return format!("guid:{}", item.guid);
     }
@@ -48,8 +57,8 @@ pub(super) fn build_item_key(item: &RssItem) -> String {
     format!("title:{}", item.title.to_lowercase())
 }
 
-async fn fetch_feed(category: &str) -> Result<Vec<RssItem>, String> {
-    let url = format!("{}&c={}", NYAA_RSS_BASE, category);
+async fn fetch_feed(base: &str, category: &str) -> Result<Vec<RssItem>, String> {
+    let url = format!("{}&c={}", base, category);
     let resp = RSS_HTTP_CLIENT
         .get(&url)
         .send()
@@ -59,7 +68,12 @@ async fn fetch_feed(category: &str) -> Result<Vec<RssItem>, String> {
     // ceiling as `fetch_user_feed`. Nyaa is "trusted" but a
     // reverse-proxy redirect / CF challenge / hijacked domain
     // can still serve gigabytes; the asymmetry was a smell.
+    let status = resp.status();
     let xml = read_capped_body(resp).await?;
+    // An error page parses to no items, which read as a quiet feed.
+    if !status.is_success() {
+        return Err(format!("Nyaa returned {status}"));
+    }
     Ok(parse_feed(&xml, RssSource::Nyaa))
 }
 
@@ -167,10 +181,12 @@ pub fn validate_feed_url(url: &str) -> Result<reqwest::Url, String> {
 /// Fetch RSS items from all relevant Nyaa categories.
 /// Uses English-translated (1_2) by default; adds music categories (1_1, 2_0)
 /// if any tracked series has MUSIC format; uses All (1_0) when allow_non_english.
+/// Returns what the categories that answered hold, and an error for each
+/// that did not.
 pub(super) async fn fetch_feeds(
     allow_non_english: bool,
     has_music_series: bool,
-) -> Result<Vec<RssItem>, String> {
+) -> (Vec<RssItem>, Vec<String>) {
     let mut categories = if allow_non_english {
         vec!["1_0"]
     } else {
@@ -185,10 +201,21 @@ pub(super) async fn fetch_feeds(
         }
     }
 
+    fetch_categories(NYAA_RSS_BASE, &categories).await
+}
+
+async fn fetch_categories(base: &str, categories: &[&str]) -> (Vec<RssItem>, Vec<String>) {
     let mut all_items = Vec::new();
+    let mut failed = Vec::new();
     let mut seen_keys = std::collections::HashSet::new();
     for cat in categories {
-        let items = fetch_feed(cat).await?;
+        let items = match fetch_feed(base, cat).await {
+            Ok(items) => items,
+            Err(e) => {
+                failed.push(format!("category {cat}: {e}"));
+                continue;
+            }
+        };
         for item in items {
             let key = if !item.info_hash.is_empty() {
                 item.info_hash.to_lowercase()
@@ -200,7 +227,7 @@ pub(super) async fn fetch_feeds(
             }
         }
     }
-    Ok(all_items)
+    (all_items, failed)
 }
 
 /// Parse an RSS XML body into `RssItem`s. The Nyaa-direct path
@@ -226,16 +253,37 @@ pub(super) fn parse_feed(xml: &str, source: RssSource) -> Vec<RssItem> {
 
         let link = decode_xml(&extract_tag(block, "link")).trim().to_string();
         let guid = decode_xml(&extract_tag(block, "guid")).trim().to_string();
-        let torrent = decode_xml(&extract_tag(block, "nyaa:downloadurl"))
+        let mut torrent = decode_xml(&extract_tag(block, "nyaa:downloadurl"))
             .trim()
             .to_string();
-        let magnet = decode_xml(&extract_tag(block, "nyaa:magneturi"))
+        let mut magnet = decode_xml(&extract_tag(block, "nyaa:magneturi"))
             .trim()
             .to_string();
+        // A standard RSS 2.0 release feed has a details page in `<link>`
+        // and the file in `<enclosure>`. Without this the page itself
+        // was handed to the client, which took it and added nothing.
+        if torrent.is_empty()
+            && magnet.is_empty()
+            && let Some(url) = enclosure_download(block)
+        {
+            if url.to_ascii_lowercase().starts_with("magnet:") {
+                magnet = url;
+            } else {
+                torrent = url;
+            }
+        }
+        // SubsPlease's default feed has the magnet in `<link>`.
+        if torrent.is_empty()
+            && magnet.is_empty()
+            && link.to_ascii_lowercase().starts_with("magnet:")
+        {
+            magnet = link.clone();
+        }
+        // The feed's own tag, else the hash the magnet names.
         let info_hash = crate::services::download_client::normalize_info_hash(&decode_xml(
             &extract_tag(block, "nyaa:infohash"),
         ))
-        .unwrap_or_default();
+        .unwrap_or_else(|| crate::services::nyaa::extract_hash(&magnet));
         let crate::services::release_title::ReleaseFields {
             group,
             resolution,
@@ -283,6 +331,51 @@ static RE_EXTRACT_TAGS: LazyLock<HashMap<&'static str, Regex>> = LazyLock::new(|
     }
     m
 });
+
+static RE_ENCLOSURE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<enclosure\b([^>]*)>").unwrap());
+static RE_ATTR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)\b(url|type)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+
+/// The URL of an item's `<enclosure>`, when the enclosure is the
+/// release: its type says torrent or NZB, or gives nothing to go on
+/// (none, or `application/octet-stream`), or the URL is a magnet or ends
+/// in `.torrent` / `.nzb`. A picture or a media file is not.
+fn enclosure_download(block: &str) -> Option<String> {
+    for caps in RE_ENCLOSURE.captures_iter(block) {
+        let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let mut url = String::new();
+        let mut kind = String::new();
+        for attr in RE_ATTR.captures_iter(attrs) {
+            let value = attr
+                .get(2)
+                .or_else(|| attr.get(3))
+                .map(|m| decode_xml(m.as_str()).trim().to_string())
+                .unwrap_or_default();
+            match attr.get(1).map(|m| m.as_str().to_ascii_lowercase()) {
+                Some(name) if name == "url" => url = value,
+                Some(_) => kind = value.to_ascii_lowercase(),
+                None => {}
+            }
+        }
+        if url.is_empty() {
+            continue;
+        }
+        let lower = url.to_ascii_lowercase();
+        let path = lower.split(['?', '#']).next().unwrap_or("");
+        if kind.is_empty()
+            || kind.contains("bittorrent")
+            || kind.contains("nzb")
+            || kind == "application/octet-stream"
+            || lower.starts_with("magnet:")
+            || path.ends_with(".torrent")
+            || path.ends_with(".nzb")
+        {
+            return Some(url);
+        }
+    }
+    None
+}
 
 fn extract_tag(block: &str, tag: &str) -> String {
     let Some(re) = RE_EXTRACT_TAGS.get(tag) else {
@@ -695,6 +788,115 @@ mod parser_tests {
     }
 
     #[test]
+    fn parse_feed_takes_the_download_from_the_enclosure() {
+        // Standard RSS 2.0 torrent feeds: a details page in `<link>` and
+        // the file in `<enclosure>`. Only `<link>` was read, so the page
+        // was handed to the client.
+        let xml = make_feed(
+            r#"<item>
+                <title>[BHT] Yoru no Kurage wa Oyogenai - 06 (1080p)</title>
+                <link>https://x.example/view06.html</link>
+                <enclosure url="https://x.example/jelly06.torrent?a=1&amp;b=2" length="20000" type="application/x-bittorrent"/>
+            </item>
+            <item>
+                <title>[BHU] Yoru no Kurage wa Oyogenai - 08 (1080p)</title>
+                <link>https://x.example/details/8</link>
+                <enclosure type='application/x-nzb' url='https://x.example/get/8'></enclosure>
+            </item>
+            <item>
+                <title>[BHV] Yoru no Kurage wa Oyogenai - 09 (1080p)</title>
+                <link>https://x.example/details/9</link>
+                <enclosure url="magnet:?xt=urn:btih:abc" type="application/x-bittorrent"/>
+            </item>"#,
+        );
+        let items = parse_feed(&xml, RssSource::Nyaa);
+        assert_eq!(
+            items[0].torrent,
+            "https://x.example/jelly06.torrent?a=1&b=2"
+        );
+        assert_eq!(items[0].link, "https://x.example/view06.html");
+        assert_eq!(items[1].torrent, "https://x.example/get/8");
+        assert_eq!(items[2].magnet, "magnet:?xt=urn:btih:abc");
+        assert_eq!(items[2].torrent, "");
+    }
+
+    #[test]
+    fn parse_feed_leaves_an_enclosure_that_is_no_download() {
+        let xml = make_feed(
+            r#"<item>
+                <title>[G] Show - 01 (1080p)</title>
+                <link>https://x.example/1.torrent</link>
+                <enclosure url="https://x.example/cover.jpg" type="image/jpeg"/>
+            </item>
+            <item>
+                <title>[G] Show - 02 (1080p)</title>
+                <link>https://x.example/view/2</link>
+                <nyaa:downloadurl>https://x.example/2.torrent</nyaa:downloadurl>
+                <enclosure url="https://x.example/other.torrent" type="application/x-bittorrent"/>
+            </item>"#,
+        );
+        let items = parse_feed(&xml, RssSource::Nyaa);
+        assert_eq!(items[0].torrent, "", "a picture is not the release");
+        assert_eq!(
+            items[1].torrent, "https://x.example/2.torrent",
+            "the feed's own download tag comes first"
+        );
+    }
+
+    #[test]
+    fn parse_feed_reads_the_hash_out_of_a_magnet() {
+        // SubsPlease's feed: the magnet in `<link>`, no hash tag, and
+        // the hash in base32. The item had none, so SeaDex never knew
+        // it and it was keyed by its guid.
+        let hex = "c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
+        let xml = make_feed(&format!(
+            r#"<item>
+                <title>[SubsPlease] Show - 01 (1080p) [ABCD1234].mkv</title>
+                <link>magnet:?xt=urn:btih:YEX6DQDLXISUVHOJ6UM3GNNKPQJWPKEK&amp;dn=x</link>
+                <guid isPermaLink="false">YEX6DQDLXISUVHOJ6UM3GNNKPQJWPKEK</guid>
+            </item>
+            <item>
+                <title>[G] Show - 02 (1080p)</title>
+                <link>https://x.example/view/2</link>
+                <nyaa:magneturi>magnet:?xt=urn:btih:{upper}</nyaa:magneturi>
+            </item>
+            <item>
+                <title>[G] Show - 03 (1080p)</title>
+                <link>https://x.example/view/3</link>
+                <enclosure url="magnet:?xt=urn:btih:{hex}" type="application/x-bittorrent"/>
+            </item>"#,
+            upper = hex.to_uppercase()
+        ));
+        let items = parse_feed(&xml, RssSource::Nyaa);
+        assert_eq!(items.len(), 3);
+        for item in &items {
+            assert_eq!(item.info_hash, hex, "{}", item.title);
+            assert!(item.magnet.starts_with("magnet:"), "{}", item.title);
+            assert_eq!(build_item_key(item), format!("hash:{hex}"));
+        }
+        assert!(items[0].link.starts_with("magnet:"), "the link is kept");
+    }
+
+    #[test]
+    fn parse_feed_reads_items_that_carry_attributes() {
+        // RSS 1.0 names each item in an attribute. `<items>` before
+        // them is the table of contents, not an item.
+        let xml = r#"<rdf:RDF><channel rdf:about="https://x.example/">
+            <items><rdf:Seq><rdf:li resource="https://x.example/1"/></rdf:Seq></items>
+            </channel>
+            <item rdf:about="https://x.example/1">
+                <title>[G] Show - 01 (1080p)</title><link>https://x.example/1.torrent</link>
+            </item>
+            <item
+              rdf:about="https://x.example/2">
+                <title>[G] Show - 02 (1080p)</title><link>https://x.example/2.torrent</link>
+            </item></rdf:RDF>"#;
+        let items = parse_feed(xml, RssSource::Nyaa);
+        let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, ["[G] Show - 01 (1080p)", "[G] Show - 02 (1080p)"]);
+    }
+
+    #[test]
     fn validate_feed_url_allows_only_http_and_https_with_a_host() {
         for ok in [
             "http://subsplease.org/rss/?r=1080",
@@ -721,6 +923,38 @@ mod parser_tests {
                 .unwrap_err()
                 .contains("http://"),
             "the error names the allowed schemes"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_failed_category_leaves_the_others() {
+        // With a music series or non-English on there are several, and
+        // one that failed dropped what the others had answered.
+        use wiremock::matchers::query_param;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let mock = MockServer::start().await;
+        let body = make_feed("<item><title>[G] Show - 01</title><guid>1</guid></item>");
+        Mock::given(query_param("c", "1_2"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body.clone()))
+            .mount(&mock)
+            .await;
+        Mock::given(query_param("c", "1_1"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("<html></html>"))
+            .mount(&mock)
+            .await;
+        let other = body.replace("Show", "Other");
+        Mock::given(query_param("c", "2_0"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(other))
+            .mount(&mock)
+            .await;
+        let base = format!("{}/?page=rss&f=0", mock.uri());
+        let (items, failed) = fetch_categories(&base, &["1_2", "1_1", "2_0"]).await;
+        let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, ["[G] Show - 01", "[G] Other - 01"]);
+        assert_eq!(failed.len(), 1);
+        assert!(
+            failed[0].contains("1_1") && failed[0].contains("503"),
+            "{failed:?}"
         );
     }
 

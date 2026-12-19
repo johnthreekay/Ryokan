@@ -29,10 +29,13 @@ use crate::AppState;
 use crate::models::{
     config, episode_tags, local_metadata, log::LogCategory, metadata_cache, series,
 };
+use crate::services::jellyfin::MetadataFiles;
 use crate::services::monitoring as monitoring_service;
 use crate::services::naming;
 use crate::services::recycle::{self, RecycleKind};
-use crate::services::{library_link, logger, media, metadata_sync, nfo, post_processing, progress};
+use crate::services::{
+    library_link, logger, media, metadata_sync, nfo, plexmatch, post_processing, progress,
+};
 
 /// One import at a time. `try_lock`, same shape as the RSS / upgrade
 /// locks: a second confirm while one runs gets "already running".
@@ -169,22 +172,34 @@ pub async fn start_import(
 /// found by any of its episodes), each with the span it holds. Uses the
 /// library scanner rather than a `SxxExx` stem match so an externally
 /// named file (`Show - 07.mkv`) is found too.
+/// Another season's file numbered the same is not the episode's
+/// (`services::own_season`); one whose season is unclear is only when the
+/// series has none of its own for it.
 async fn existing_files_for_episode(
+    db: &sqlx::SqlitePool,
     media_root: &str,
-    folder: &str,
+    row: &series::Series,
     episode: i32,
     count: i32,
 ) -> Vec<(PathBuf, media::EpisodeSpan)> {
+    let folder = row.folder_name.as_str();
     let last = episode + count.max(1) - 1;
-    let mut matching: Vec<media::EpisodeFile> = media::scan_series_folder(media_root, folder)
-        .await
-        .into_iter()
-        .filter(|f| f.episode_number <= last && f.episode_last >= episode)
-        .collect();
-    // Another season's file numbered the same is not this episode's
-    // old file when this season has one (see `is_own_season`).
-    if matching.iter().any(|f| f.is_own_season()) {
-        matching.retain(|f| f.is_own_season());
+    let files = crate::services::own_season::read_files(
+        db,
+        row.id,
+        i64::from(row.episodes.unwrap_or(0)),
+        media::scan_series_folder(media_root, folder).await,
+    )
+    .await;
+    let holding = |files: Vec<media::EpisodeFile>| -> Vec<media::EpisodeFile> {
+        files
+            .into_iter()
+            .filter(|f| f.episode_number <= last && f.episode_last >= episode)
+            .collect()
+    };
+    let mut matching = holding(files.own);
+    if matching.is_empty() {
+        matching = holding(files.unclear);
     }
     matching
         .into_iter()
@@ -193,6 +208,49 @@ async fn existing_files_for_episode(
             (Path::new(media_root).join(folder).join(f.filename), span)
         })
         .collect()
+}
+
+/// A file the import renamed keeps the name it came with as its
+/// release. The episode template's name has no source or group in it,
+/// and the classify step reads names: a renumbered BD file came out
+/// Unknown, below every cutoff. The name is written down the way an
+/// import from a download writes the release's (a history row naming
+/// the library file, and an unclassified tag row for the classify step
+/// to fill), so `ReleaseNames::release_of` finds it. A file that keeps
+/// its name needs none of this.
+async fn remember_own_name(
+    db: &sqlx::SqlitePool,
+    series_id: i64,
+    episode: i32,
+    file: &super::CandidateFile,
+    dest: &Path,
+) {
+    let Some(dest_name) = dest.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    if dest_name == file.file_name {
+        return;
+    }
+    let size = file.size_bytes as i64;
+    for held in episode..episode + file.episode_count.max(1) {
+        let written = episode_tags::record_grab(
+            db,
+            series_id,
+            held,
+            &crate::services::source::ClassificationResult::unknown(),
+            &file.file_name,
+            "",
+            size,
+            false,
+        )
+        .await;
+        if written.is_err() {
+            continue;
+        }
+        let _ = episode_tags::mark_completed(db, series_id, &[held]).await;
+        let _ =
+            episode_tags::mark_grab_history_completed(db, series_id, held, dest_name, size).await;
+    }
 }
 
 /// Series row for a group: the existing one for a merge, or an upsert
@@ -286,6 +344,17 @@ pub async fn run_import(
     let media_root = cfg.media_root.trim().to_string();
     if media_root.is_empty() {
         return Err("media root is not set".to_string());
+    }
+    // A root that is not there is a share that is not mounted. Only the
+    // folders below it are an import's to create (post-processing holds
+    // the same line, `media_root_is_there`).
+    if !tokio::fs::metadata(&media_root)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
+        return Err(format!(
+            "the media root {media_root} is not there, check that the library is mounted"
+        ));
     }
     let mode = sess.mode.as_str();
     let cancel = sess.cancel.clone();
@@ -529,7 +598,18 @@ pub async fn run_import(
                     let specials_dir = Path::new(&media_root)
                         .join(&row.folder_name)
                         .join(post_processing::SPECIALS_FOLDER);
-                    if let Err(e) = tokio::fs::create_dir_all(&specials_dir).await {
+                    // Below the media root only, like every folder this
+                    // import makes: a root that went away since the
+                    // import began is not made again (`create_dirs_below`).
+                    let made = {
+                        let (root, dir) = (PathBuf::from(&media_root), specials_dir.clone());
+                        tokio::task::spawn_blocking(move || {
+                            post_processing::create_dirs_below(&root, &dir)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+                    };
+                    if let Err(e) = made {
                         gr.errors.push(format!("{}: {e}", file.rel_path));
                         report.files_failed += 1;
                         done_files += 1;
@@ -545,8 +625,15 @@ pub async fn run_import(
                         done_files += 1;
                         continue;
                     }
-                    match post_processing::do_file_op(mode, &file.path, &dest).await {
-                        Ok(()) => {
+                    match post_processing::do_file_op_below(
+                        Path::new(&media_root),
+                        mode,
+                        &file.path,
+                        &dest,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
                             gr.written += 1;
                             report.files_written += 1;
                             report.bytes_written += file.size_bytes;
@@ -584,8 +671,9 @@ pub async fn run_import(
                 // when one is configured. A refused recycle must not
                 // become an overwrite: skip the file, keep the reason.
                 let old = existing_files_for_episode(
+                    &state.db,
                     &media_root,
-                    &row.folder_name,
+                    &row,
                     ep,
                     file.episode_count,
                 )
@@ -594,6 +682,20 @@ pub async fn run_import(
                 // file that covers fewer episodes than one it would
                 // replace is left alone, or the other episodes would go
                 // with the old file.
+                // The file to retire is the one being imported (a rescan
+                // of a folder imported by hardlink, with a tag that reads
+                // lower than the name): it is in the library already.
+                // Retiring it sent the library's own file to the bin and
+                // linked it back.
+                if old
+                    .iter()
+                    .any(|(path, _)| post_processing::files_share_inode(&file.path, path))
+                {
+                    gr.skipped += 1;
+                    report.files_skipped += 1;
+                    done_files += 1;
+                    continue;
+                }
                 let last = ep + file.episode_count.max(1) - 1;
                 if let Some((_, wider)) = old.iter().find(|(_, s)| s.first < ep || s.last > last) {
                     gr.errors.push(format!(
@@ -644,6 +746,26 @@ pub async fn run_import(
                 }
             }
 
+            // Backstop for a preview that knew of no file for the
+            // episode: another group of this run may have landed one a
+            // moment ago (two folders resolving to one series), or a
+            // file may have arrived since the scan. Never a second file
+            // for an episode.
+            if !replacing
+                && existing_files_for_episode(&state.db, &media_root, &row, ep, file.episode_count)
+                    .await
+                    .iter()
+                    .any(|(path, _)| !post_processing::files_share_inode(&file.path, path))
+            {
+                gr.errors.push(format!(
+                    "{}: the library already has a file for this episode, left alone",
+                    file.rel_path
+                ));
+                report.files_failed += 1;
+                done_files += 1;
+                continue;
+            }
+
             // The preview's name for it (`import_file_name`): a renumbered
             // file is renamed so later disk checks read the right episode.
             let dest = season_dir.join(preview::import_file_name(
@@ -667,8 +789,14 @@ pub async fn run_import(
                 done_files += 1;
                 continue;
             }
-            match post_processing::do_file_op(mode, &file.path, &dest).await {
-                Ok(()) => {
+            // The folders the file is missing are made below the media
+            // root only: the root was there when the import began, and
+            // one that drops during a long import is not made again on
+            // the local disk for the rest of the files to land in.
+            match post_processing::do_file_op_below(Path::new(&media_root), mode, &file.path, &dest)
+                .await
+            {
+                Ok(_) => {
                     if replacing {
                         gr.replaced += 1;
                         report.files_replaced += 1;
@@ -677,6 +805,7 @@ pub async fn run_import(
                         report.files_written += 1;
                     }
                     report.bytes_written += file.size_bytes;
+                    remember_own_name(&state.db, row.id, ep, file, &dest).await;
                     landed.push((ep, file.episode_count.max(1), dest));
                 }
                 Err(e) => {
@@ -749,7 +878,10 @@ pub async fn run_import(
             .ok()
             .flatten()
             .and_then(|c| c.detail.duration);
-        for (ep, count, dest) in &t.landed {
+        // The episode NFOs, when NFOs are the files the media server is
+        // given (`MetadataFiles`).
+        let episode_nfos = MetadataFiles::of(&cfg) == MetadataFiles::Nfo;
+        for (ep, count, dest) in t.landed.iter().filter(|_| episode_nfos) {
             // One `<episodedetails>` per episode the file holds (issue
             // #246); the usual file has one.
             let entries: Vec<nfo::EpisodeNfoEntry> = (*ep..*ep + *count)
@@ -797,6 +929,10 @@ pub async fn run_import(
         // even after a cancel so what landed is never left untagged.
         let _ = post_processing::scan_series_for_unclassified(state, t.row.id).await;
         if cancelled {
+            // The files that landed before the cancel are in the
+            // folder: Plex's file lists them, or they would be read by
+            // their own names.
+            plexmatch::sync(&state.db, &cfg, &t.row).await;
             continue;
         }
         if let Err(e) = post_processing::write_series_sidecars(state, t.row.id).await {
@@ -834,7 +970,7 @@ pub async fn run_import(
         &state.db,
         LogCategory::Library,
         if report.cancelled {
-            "Manual import cancelled"
+            "Manual import canceled"
         } else {
             "Manual import complete"
         },
@@ -858,7 +994,7 @@ pub async fn run_import(
     }
 
     let (kind, title) = if report.cancelled {
-        ("warn", "Import cancelled")
+        ("warn", "Import canceled")
     } else if report.files_failed > 0 {
         ("warn", "Import finished with errors")
     } else {
@@ -908,18 +1044,34 @@ mod tests {
         std::fs::write(s1.join("Show - S01E05.mkv"), b"x").unwrap();
         std::fs::write(s2.join("Show - S02E05.mkv"), b"x").unwrap();
         let root_s = root.to_str().unwrap();
-        let found = existing_files_for_episode(root_s, "Show", 5, 1).await;
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 7_200_001, "Show").await;
+        sqlx::query("UPDATE series SET folder_name = 'Show', episodes = 12 WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let found = existing_files_for_episode(&db, root_s, &row, 5, 1).await;
         let names: Vec<_> = found
             .iter()
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         assert_eq!(names, vec!["Show - S01E05.mkv"]);
 
-        // With no season-1 file, the other season's still counts, as it
-        // does on the series page.
+        // With no season-1 file, the other one may be the series': nothing
+        // says which season this is.
         std::fs::remove_file(s1.join("Show - S01E05.mkv")).unwrap();
-        let found = existing_files_for_episode(root_s, "Show", 5, 1).await;
+        let found = existing_files_for_episode(&db, root_s, &row, 5, 1).await;
         assert_eq!(found.len(), 1);
+        // Once it is known to be a first season, it is not.
+        sqlx::query("UPDATE series SET cumulative_offset_known = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let found = existing_files_for_episode(&db, root_s, &row, 5, 1).await;
+        assert!(found.is_empty(), "{found:?}");
     }
 
     fn entry(id: i64, english: &str) -> AnimeEntry {
@@ -1080,6 +1232,68 @@ mod tests {
         ma.dev() == mb.dev() && ma.ino() == mb.ino()
     }
 
+    /// The Media Server card decides which files an import leaves for
+    /// the server: with the switch off none, and for Plex its
+    /// `.plexmatch` in place of the NFOs, listing the files under the
+    /// names they were imported with.
+    #[tokio::test]
+    async fn the_files_for_the_media_server_follow_its_card() {
+        use crate::services::anibridge;
+        let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+        // AniList 100 is season 2 of TMDB show 500.
+        anibridge::seed_tmdb_episode_spans_for_tests(&[(500, 2, 1, 12, 100, 1)]).await;
+        let nfos = |media: &Path| -> Vec<PathBuf> {
+            walkdir::WalkDir::new(media)
+                .into_iter()
+                .flatten()
+                .map(|e| e.into_path())
+                .filter(|p| p.extension().is_some_and(|x| x == "nfo"))
+                .collect()
+        };
+        let import = |f: &Fixture| {
+            let files = vec![
+                candidate(&f.src, "Show/[G] Show - 01 [WEB 1080p].mkv", Some(1)),
+                candidate(&f.src, "Show/[G] Show - 02 [WEB 1080p].mkv", Some(2)),
+            ];
+            let id = ready_session(
+                &f.state,
+                &f.src,
+                ImportMode::Hardlink,
+                vec![group(files, entry(100, "Show"))],
+            );
+            run_import(f.state.clone(), id, OPTS)
+        };
+        let with = |f: &Fixture, change: fn(&mut Config)| {
+            let db = f.state.db.clone();
+            async move {
+                let mut cfg = config::get_config(&db).await.unwrap().unwrap();
+                change(&mut cfg);
+                save_config(&db, &cfg).await.unwrap();
+            }
+        };
+
+        let off = fixture("hardlink", false).await;
+        with(&off, |cfg| cfg.write_nfo_files = false).await;
+        let report = import(&off).await.unwrap();
+        assert_eq!(report.files_written, 2, "{report:?}");
+        assert_eq!(nfos(&off.media), Vec::<PathBuf>::new());
+        assert!(!off.media.join("Show/.plexmatch").exists());
+
+        let plex = fixture("hardlink", false).await;
+        with(&plex, |cfg| cfg.media_server_kind = "plex".to_string()).await;
+        let report = import(&plex).await.unwrap();
+        assert_eq!(report.files_written, 2, "{report:?}");
+        assert_eq!(nfos(&plex.media), Vec::<PathBuf>::new());
+        assert_eq!(
+            fs::read_to_string(plex.media.join("Show/.plexmatch")).unwrap(),
+            "# Written by Ryokan. Changes to this file are overwritten.\n\
+             tmdbid: 500\n\
+             ep: S02E01: Season 01/[G] Show - 01 [WEB 1080p].mkv\n\
+             ep: S02E02: Season 01/[G] Show - 02 [WEB 1080p].mkv\n"
+        );
+        anibridge::clear_cache_for_tests().await;
+    }
+
     #[tokio::test]
     async fn a_renumbered_file_lands_under_a_name_for_its_new_episode() {
         // Part 2's `- 13` is its episode 1. Kept as `- 13`, every later
@@ -1107,6 +1321,120 @@ mod tests {
             "{}",
             on_disk[0].filename
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_the_import_renames_keeps_the_quality_its_name_gave() {
+        // A renumbered file gets the episode template's name, which has
+        // no source in it, and the classify step then read that name:
+        // a BD file came out Unknown, below every cutoff, and a rescan
+        // of the same folder offered to replace it with itself.
+        let f = fixture("hardlink", false).await;
+        let mut abs = candidate(&f.src, "Show/[G] Show - 13 [BD 1080p].mkv", Some(1));
+        abs.source_episode = Some(13);
+        let id = ready_session(
+            &f.state,
+            &f.src,
+            ImportMode::Hardlink,
+            vec![group(vec![abs], entry(100, "Show"))],
+        );
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        assert_eq!(report.files_written, 1, "{report:?}");
+        let row = series::get_by_anilist_id(&f.state.db, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        let tags = episode_tags::get_for_series(&f.state.db, row.id)
+            .await
+            .unwrap();
+        assert_eq!(tags[&1].quality_tag, "BD-1080p");
+        assert_eq!(tags[&1].state, "completed");
+        assert_eq!(tags[&1].release_title, "[G] Show - 13 [BD 1080p].mkv");
+    }
+
+    #[tokio::test]
+    async fn a_file_already_in_the_library_is_not_replaced_with_itself() {
+        // A rescan of a folder imported by hardlink, with the library's
+        // tag reading lower than the file's name: the "old" file to
+        // retire was the very file being imported, and the bin got it.
+        let f = fixture("hardlink", true).await;
+        let sid = seed_series(&f.state.db, 100, "Show").await;
+        let src = candidate(&f.src, "Show/[G] Show - 01 [BD 1080p].mkv", Some(1));
+        let in_library = f.media.join("Show/Season 01/Show - S01E01.mkv");
+        fs::create_dir_all(in_library.parent().unwrap()).unwrap();
+        fs::hard_link(&src.path, &in_library).unwrap();
+        let low = source::classify_release_sync("Show - 01 [WEB 720p].mkv", None);
+        episode_tags::record_grab(&f.state.db, sid, 1, &low, "Show - S01E01.mkv", "", 1, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&f.state.db, sid, &[1])
+            .await
+            .unwrap();
+        let mut g = group(vec![src], entry(100, "Show"));
+        crate::services::manual_import::resolve_existing(&f.state.db, &mut g).await;
+        let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, vec![g]);
+
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+
+        assert_eq!(report.files_replaced, 0, "{report:?}");
+        assert!(in_library.exists());
+        assert!(!f.bin.exists() || walkdir::WalkDir::new(&f.bin).into_iter().count() <= 1);
+    }
+
+    #[tokio::test]
+    async fn an_episode_another_group_just_imported_is_not_imported_twice() {
+        // Two folders that resolve to one new series, each with a copy
+        // of episode 1 under another name. The preview knows of no file
+        // for the series yet, so both read Import, and both landed.
+        let f = fixture("hardlink", false).await;
+        let first = group(
+            vec![candidate(&f.src, "A/[G] Show - 01 [BD 1080p].mkv", Some(1))],
+            entry(100, "Show"),
+        );
+        let second = group(
+            vec![
+                candidate(&f.src, "B/[H] Show - 01 [WEB 720p].mkv", Some(1)),
+                candidate(&f.src, "B/[H] Show - 02 [WEB 720p].mkv", Some(2)),
+            ],
+            entry(100, "Show"),
+        );
+        let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, vec![first, second]);
+
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+
+        let row = series::get_by_anilist_id(&f.state.db, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        let on_disk = media::scan_series_folder(&f.media.to_string_lossy(), &row.folder_name).await;
+        let mut episodes: Vec<i32> = on_disk.iter().map(|e| e.episode_number).collect();
+        episodes.sort_unstable();
+        assert_eq!(episodes, vec![1, 2], "{on_disk:?}");
+        assert_eq!(report.files_written, 2, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_media_root_is_not_created_by_an_import() {
+        // The library share is not mounted: the import made the path on
+        // the local disk and copied the folder into it.
+        let f = fixture("hardlink", false).await;
+        fs::remove_dir_all(&f.media).unwrap();
+        let id = ready_session(
+            &f.state,
+            &f.src,
+            ImportMode::Hardlink,
+            vec![group(
+                vec![candidate(
+                    &f.src,
+                    "Show/[G] Show - 01 [BD 1080p].mkv",
+                    Some(1),
+                )],
+                entry(100, "Show"),
+            )],
+        );
+        let outcome = run_import(f.state.clone(), id, OPTS).await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(!f.media.exists(), "the import created the media root");
     }
 
     #[tokio::test]
@@ -1466,6 +1794,60 @@ mod tests {
             states,
             vec!["replaced".to_string(), "completed".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_grabs_release_does_not_tag_the_file_that_replaced_it() {
+        // Episode 1 came from a DVD grab; the import replaces it with a
+        // BD file. The grab's row still lists the episode, and the
+        // classify step looked the release up by episode: the BD file
+        // was tagged DVD-480p, and the next rescan offered the same
+        // Replace again.
+        let f = fixture("hardlink", true).await;
+        let sid = seed_series(&f.state.db, 100, "Show").await;
+        let dvd = "[BH25] Show - 01 (DVD 480p) [HHHH0001].mkv";
+        let old = f.media.join("Show/Season 01/Show - S01E01.mkv");
+        touch(&old);
+        let grab = crate::models::grabbed_torrents::record_grab(
+            &f.state.db,
+            "dvdhash",
+            dvd,
+            sid,
+            &[1],
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        crate::models::grabbed_torrents::mark_imported(&f.state.db, grab)
+            .await
+            .unwrap();
+        let dvd_class = source::classify_release_sync(dvd, None);
+        episode_tags::record_grab(&f.state.db, sid, 1, &dvd_class, dvd, "", 1, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&f.state.db, sid, &[1])
+            .await
+            .unwrap();
+        episode_tags::mark_grab_history_completed(&f.state.db, sid, 1, "Show - S01E01.mkv", 1)
+            .await
+            .unwrap();
+
+        let bd = "[Kagura] Show - 01 (BD 1080p FLAC) [ABCDEF01].mkv";
+        let mut g = group(
+            vec![candidate(&f.src, &format!("Show/{bd}"), Some(1))],
+            entry(100, "Show"),
+        );
+        crate::services::manual_import::resolve_existing(&f.state.db, &mut g).await;
+        let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, vec![g]);
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        assert_eq!(report.files_replaced, 1, "{report:?}");
+
+        let tags = episode_tags::get_for_series(&f.state.db, sid)
+            .await
+            .unwrap();
+        assert_eq!(tags[&1].quality_tag, "BD-1080p");
+        assert_eq!(tags[&1].release_title, bd);
     }
 
     #[tokio::test]

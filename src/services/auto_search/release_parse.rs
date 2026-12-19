@@ -412,8 +412,43 @@ pub(crate) fn is_media_filename(name: &str) -> bool {
     )
 }
 
+/// Whether a release title names a file that is no video: a subtitle
+/// file or an archive (`... 01-02.ass`, `.srt`, `.zip`). The title
+/// parser cuts a subtitle extension off before it reads anything, so
+/// such a torrent reads like the release it is the subtitles of (the
+/// `.ass` above as the pack of episodes 1-2), and an automatic path
+/// grabbed it as that. Only extensions no release name ends in are
+/// listed: a dotted scene name can end in `.Sub`.
+pub(crate) fn names_a_non_video_file(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    matches!(
+        lower.rsplit_once('.').map(|(_, ext)| ext),
+        Some("ass" | "ssa" | "srt" | "vtt" | "zip" | "7z" | "rar")
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_subtitle_file_or_an_archive_is_no_video() {
+        for title in [
+            "[S&Y-Autism] Nekomonogatari (Black) 01-02.ass",
+            "[Group] Show - 05 [1080p].SRT",
+            "[Group] Show (01-12) fonts.zip",
+            "Show.S01.Subtitles.7z",
+        ] {
+            assert!(names_a_non_video_file(title), "{title}");
+        }
+        for title in [
+            "[Group] Show - 05 [1080p].mkv",
+            "[Group] Show (01-12) [BD 1080p]",
+            "Show.S01.1080p.WEB.H264.Multi.Sub",
+            "[Group] Show Vol.2",
+        ] {
+            assert!(!names_a_non_video_file(title), "{title}");
+        }
+    }
+
     use super::*;
     use crate::services::anilist::AnimeDetail;
 

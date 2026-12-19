@@ -85,6 +85,10 @@ function openCfEditorModal() {
     const deleteForm = document.getElementById('cf-delete-form');
     if (deleteForm) deleteForm.style.display = 'none';
 
+    // Opened through the controller, so `adoptOpenCfEditor` has
+    // nothing to hand over. On a page loaded without `edit_id` nothing
+    // else marks it, and a later settle would re-open it under itself.
+    modal.__ryokanCfAdopted = true;
     window.ryokanModal.open(modal);
     const jsonEl = document.getElementById('cf_json');
     if (jsonEl) jsonEl.focus();
@@ -95,6 +99,42 @@ function openCfEditorModal() {
 // under hx-boost saw the previous page's (htmx pushes the URL after
 // the swapped body's scripts run).
 //
+// An editor that arrives open has not been through the controller's
+// `open()`, so the focus was still on the page behind it and closing
+// it had nowhere to send the focus back to: Tab after Escape started
+// from the top of the page. Hand it over as the download client and
+// indexer dialogs are opened: the focus goes into the dialog, and back
+// to the format's card when it closes. `open()` records the opener
+// only for a dialog that is closed, hence the hide first; nothing is
+// painted in between.
+//
+// Once for each rendered editor, and not while the focus is already in
+// it (the Add tile opened it). `settled` says the page is as the
+// server sent it: only then does a closed editor count as looked at.
+function adoptOpenCfEditor(settled) {
+    const modal = document.getElementById('cf-editor-modal');
+    if (!modal || modal.__ryokanCfAdopted || !window.ryokanModal) return;
+    const open = window.ryokanModal.isOpen(modal);
+    if (open && !modal.contains(document.activeElement)) {
+        const card = document.querySelector('.cf-card-selected .cf-card-body');
+        modal.style.display = 'none';
+        window.ryokanModal.open(modal, card);
+    }
+    if (open || settled) modal.__ryokanCfAdopted = true;
+}
+// A full page load: this file runs with the page complete.
+adoptOpenCfEditor(false);
+// A card's click is a boosted navigation, and there this file runs too
+// early. Until the swap settles, htmx gives an element whose id the
+// last page also had that page's attributes, so the editor still reads
+// as closed.
+if (!window.__ryokanCfEditorAdoptBound) {
+    window.__ryokanCfEditorAdoptBound = true;
+    document.addEventListener('htmx:after:settle', function () {
+        adoptOpenCfEditor(true);
+    });
+}
+
 // What is left here is the tidying when it closes, however it was
 // closed. Bound once on `document`, since the editor's element is new
 // on every render of the section.
@@ -280,6 +320,9 @@ function applyDcKindCopy(form, option) {
         }
         form.dataset.dcPrevKind = kind;
     }
+
+    const removeFailed = form.querySelector('[data-dc-remove-failed]');
+    if (removeFailed) removeFailed.style.display = copy.protocol === 'usenet' ? '' : 'none';
 
     const urlInput = form.querySelector('[data-dc-url-input]');
     if (urlInput) urlInput.placeholder = copy.urlPlaceholder;
@@ -632,6 +675,7 @@ async function runCfTest() {
     const title = (input.value || '').trim();
     if (!title) {
         out.style.display = 'none';
+        input.focus();
         return;
     }
     // All user-controlled strings flowing into the rendered HTML below
@@ -1030,22 +1074,36 @@ if (!window.__ryokanNamingPreviewSwapListener) {
 // `event.origin` against this value before reading any data.
 var EXT_BROKER_ORIGIN = 'https://johnthreekay.github.io';
 
-// Single in-flight link attempt at module scope. Holds the
-// {handler, timer, provider} for the active OAuth flow so a second
-// click on Link AL / Link MAL aborts the prior listener and the
-// prior 10-minute cleanup timer. Without this, a user clicking
-// Link AL then Link MAL before the AL flow completes would leave
-// both listeners alive — and since both modals share fixed input
-// IDs, the AL postMessage would auto-fill the MAL modal and
-// trigger an AL submit while the user was looking at MAL.
-var _extLinkAttempt = null;
-
+// Single in-flight link attempt. Holds the {handler, timer, hello,
+// popup, provider} for the active OAuth flow so a second click on
+// Link AL / Link MAL aborts the prior listener and the prior
+// 10-minute cleanup timer. Without this, a user clicking Link AL then
+// Link MAL before the AL flow completes would leave both listeners
+// alive — and since both modals share fixed input IDs, the AL
+// postMessage would auto-fill the MAL modal and trigger an AL submit
+// while the user was looking at MAL.
+//
+// On `window` (`__ryokanExtLinkAttempt`), not in a variable of this
+// file: the file runs again on a boosted navigation, which reset the
+// variable while the listener, the timer and the 500 ms hello it
+// named went on with nothing left to clear them.
 function clearExtLinkAttempt() {
-    if (!_extLinkAttempt) return;
-    window.removeEventListener('message', _extLinkAttempt.handler);
-    if (_extLinkAttempt.timer) clearTimeout(_extLinkAttempt.timer);
-    if (_extLinkAttempt.hello) clearInterval(_extLinkAttempt.hello);
-    _extLinkAttempt = null;
+    const attempt = window.__ryokanExtLinkAttempt;
+    if (!attempt) return;
+    window.removeEventListener('message', attempt.handler);
+    if (attempt.timer) clearTimeout(attempt.timer);
+    if (attempt.hello) clearInterval(attempt.hello);
+    window.__ryokanExtLinkAttempt = null;
+}
+
+// Leaving the page gives the attempt up, as closing the dialog does:
+// the dialog that would take the values is gone, and the hello would
+// go on offering this tab to the broker.
+if (typeof window.ryokanRegisterPageInit === 'function') {
+    window.ryokanRegisterPageInit('settings-ext-link', {
+        check: function () { return !!document.querySelector('[data-ext-paste-value]'); },
+        unmount: clearExtLinkAttempt,
+    });
 }
 
 function startExternalAccountLink(provider) {
@@ -1061,23 +1119,37 @@ function startExternalAccountLink(provider) {
     // parses token/state from the URL fragment/query and posts back
     // here as soon as it loads, skipping the copy-paste step.
     const expectedType = `ryokan-oauth-${provider}`;
-    const handler = (event) => {
+    const attempt = { provider, popup: null };
+    attempt.handler = (event) => {
         if (event.origin !== EXT_BROKER_ORIGIN) return;
+        // Only from the window this attempt opened. The broker's origin
+        // also hosts the docs site, and any page there can post here.
+        if (!attempt.popup || event.source !== attempt.popup) return;
         const data = event.data || {};
         if (data.type !== expectedType) return;
         // Belt-and-suspenders: the attempt may already have been
         // cleared (timeout fired, second click came in) by the time
         // a duplicate emit lands. Only act on the still-active one.
-        if (!_extLinkAttempt || _extLinkAttempt.handler !== handler) return;
+        if (window.__ryokanExtLinkAttempt !== attempt) return;
+        // The dialog takes the values first. The receipt below tells
+        // the broker page "this tab has them", on which it says Sent
+        // and closes, so it must not go out for values nothing took:
+        // it went out before the dialog was looked for, and a page
+        // that had been left answered for a dialog that was gone.
+        if (!autoSubmitExternalAccount(provider, data)) return;
         clearExtLinkAttempt();
-        autoSubmitExternalAccount(provider, data);
+        // Not "the link worked": the dialog reports that. A broker
+        // window that is already gone must not stop the submit.
+        try {
+            event.source.postMessage({ type: 'ryokan-oauth-received', provider }, event.origin);
+        } catch (_) { /* nobody left to tell */ }
     };
     // Auto-clean after the OAuth-state TTL (10 min) so a forgotten
     // flow doesn't leave a stale listener / timer attached for the
     // rest of the session.
-    const timer = setTimeout(clearExtLinkAttempt, 10 * 60 * 1000);
-    _extLinkAttempt = { handler, timer, provider };
-    window.addEventListener('message', handler);
+    attempt.timer = setTimeout(clearExtLinkAttempt, 10 * 60 * 1000);
+    window.__ryokanExtLinkAttempt = attempt;
+    window.addEventListener('message', attempt.handler);
 
     // Open the OAuth authorize flow in a new tab so the Settings
     // page stays loaded behind it. NOT passing 'noopener' is
@@ -1087,6 +1159,7 @@ function startExternalAccountLink(provider) {
     // authorize → our gh-pages broker), so the standard tabnabbing
     // protections noopener provides aren't load-bearing here.
     const popup = window.open(`/settings/oauth/${provider}/start`, '_blank');
+    attempt.popup = popup;
 
     // The broker hands the token only to an origin that introduced
     // itself and that the user then confirms on the broker page (any
@@ -1094,14 +1167,17 @@ function startExternalAccountLink(provider) {
     // alone proves nothing). Say hello until the hand-off lands or the
     // attempt ends; addressed to the broker's origin, the message is
     // dropped while the popup is still on Ryokan's /start or the
-    // provider's consent screen.
+    // provider's consent screen. `receipt: true` says this Ryokan
+    // answers a hand-off it took: the broker waits for that answer
+    // only from a Ryokan that promises one, since a build from before
+    // it never answers.
     if (popup) {
-        _extLinkAttempt.hello = setInterval(() => {
+        attempt.hello = setInterval(() => {
             if (popup.closed) {
-                clearInterval(_extLinkAttempt && _extLinkAttempt.hello);
+                clearInterval(attempt.hello);
                 return;
             }
-            popup.postMessage({ type: 'ryokan-oauth-hello', provider }, EXT_BROKER_ORIGIN);
+            popup.postMessage({ type: 'ryokan-oauth-hello', provider, receipt: true }, EXT_BROKER_ORIGIN);
         }, 500);
     }
     openExternalAccountPasteModal(provider);
@@ -1110,15 +1186,17 @@ function startExternalAccountLink(provider) {
 // Auto-fill the paste modal from a postMessage payload, then
 // submit. Falls through to the manual paste UI if something looks
 // off — value or state empty, network error on submit, etc.
+// Returns whether the dialog took the values: only an open dialog on
+// this page does, and only both of them.
 function autoSubmitExternalAccount(provider, data) {
     const value = provider === 'anilist' ? data.access_token : data.code;
     const stateValue = data.state || '';
     if (!value || !stateValue) {
         console.warn('[ext-accounts] postMessage missing fields, falling back to manual paste');
-        return;
+        return false;
     }
     const dialog = extPasteDialog(provider);
-    if (!dialog) return;
+    if (!dialog || !window.ryokanModal.isOpen(dialog)) return false;
     dialog.querySelector('[data-ext-paste-value]').value = value;
     dialog.querySelector('[data-ext-paste-state]').value = stateValue;
     // Tiny delay so the user catches the auto-fill visually before
@@ -1131,6 +1209,7 @@ function autoSubmitExternalAccount(provider, data) {
         window.__ryokanExtAutoSubmit = null;
         submitExternalAccountPaste(provider);
     }, 200);
+    return true;
 }
 
 // The dialog a Link button opens is in the template, one per provider
@@ -1191,6 +1270,15 @@ function submitExternalAccountPaste(provider) {
     err.hidden = true;
     btn.disabled = true;
     btn.textContent = 'Linking…';
+    // The dialog as it is open now. The provider is asked before the
+    // answer comes, and by then the dialog may have been closed, opened
+    // for a new attempt, or left with its page. A failure is written
+    // into the dialog only while it is still this opening, and a
+    // success loads the page again only when that is still this page
+    // with no newer attempt open on it. Otherwise a toast says it.
+    const opening = window.ryokanModal.opening(dialog);
+    const shown = () => !!opening && window.ryokanModal.opening(dialog) === opening;
+    const account = provider === 'anilist' ? 'AniList' : 'MyAnimeList';
     const body = provider === 'anilist'
         ? { access_token: value, state: stateValue }
         : { code: value, state: stateValue };
@@ -1208,12 +1296,21 @@ function submitExternalAccountPaste(provider) {
         }
     })
     .then(() => {
+        if (!dialog.isConnected || (window.ryokanModal.isOpen(dialog) && !shown())) {
+            window.ryokanToast({ kind: 'success', category: 'external_sync', title: account + ' account linked' });
+            return;
+        }
         // Reload so the server-rendered card reflects the new link.
         window.ryokanModal.close(dialog);
         window.location.reload();
     })
     .catch((e) => {
-        fail(e && e.message ? e.message : 'Link failed');
+        const why = e && e.message ? e.message : 'Link failed';
+        if (!shown()) {
+            window.ryokanToast({ kind: 'error', category: 'external_sync', title: account + ' account not linked', body: why });
+            return;
+        }
+        fail(why);
         btn.disabled = false;
         btn.textContent = 'Link';
     });

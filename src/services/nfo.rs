@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::models::series::Series;
 use crate::services::anilist::AnimeDetail;
+use crate::services::{anibridge, media, monitoring, own_season};
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -115,8 +116,73 @@ pub fn title_for_preference(series: &Series, preference: &str) -> String {
     }
 }
 
+/// A media server can still match the folder by name beside an NFO.
+/// In particular, a sequel's S01E01 then gets the first season's plot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeriesLookup {
+    /// The show's TMDB id, and its TVDB id where TVDB counts the same
+    /// way. Emby asks TVDB first, and by name alone it took The
+    /// Apothecary Diaries for a live-action series of that title.
+    Matched {
+        tmdb: i64,
+        tvdb: Option<i64>,
+    },
+    Locked,
+    /// Lock a new show, but don't discard a previous match during startup.
+    MappingsUnavailable,
+}
+
+/// Decide again after the files have landed. A running series may have
+/// outgrown its original count, or have no final count at all. Use the
+/// actual folder: an import can have just assigned the series its name.
+pub async fn series_lookup(
+    db: &sqlx::SqlitePool,
+    series: &Series,
+    detail: Option<&AnimeDetail>,
+    media_root: &str,
+    folder_name: &str,
+) -> SeriesLookup {
+    // Startup loads the mappings. An import never waits for a download.
+    let place = match anibridge::tmdb_place(series.anilist_id, mal_id(series)).await {
+        Some(Some(place)) => place,
+        Some(None) => return SeriesLookup::Locked,
+        None => return SeriesLookup::MappingsUnavailable,
+    };
+    let known = monitoring::known_episode_count(db, series, detail).await;
+    // The names-only scan skips Specials and S00. A multi-episode file
+    // counts through its last episode, even if earlier files are missing.
+    let Some(files) =
+        media::scan_series_folders_batch(media_root, vec![(series.id, folder_name.into())])
+            .await
+            .remove(&series.id)
+    else {
+        return SeriesLookup::Locked;
+    };
+    let files = own_season::read_files(db, series.id, known.into(), files).await;
+    let last = files.shown().map(|f| f.episode_last).fold(known, i32::max);
+    if place.numbers_agree(last) {
+        let on_tvdb = anibridge::tvdb_placements(series.anilist_id).await;
+        SeriesLookup::Matched {
+            tmdb: place.show,
+            tvdb: on_tvdb
+                .iter()
+                .find(|at| at.season == 1 && at.episode_offset == Some(0))
+                .map(|at| at.tvdb_id),
+        }
+    } else {
+        SeriesLookup::Locked
+    }
+}
+
+/// Images that actually landed beside the show.
+#[derive(Default)]
+pub struct SeriesArt {
+    pub poster: bool,
+    pub banner: bool,
+    pub backdrop: bool,
+}
+
 /// Write a `tvshow.nfo` file to `path` using data already stored in the DB.
-/// Jellyfin reads this instead of querying any external metadata provider.
 ///
 /// When `detail` is provided (the cached `AnimeDetail` from the metadata
 /// cache), the NFO is enriched with plot, year, premiered, rating, genres,
@@ -127,9 +193,8 @@ pub async fn write_series_nfo(
     series: &Series,
     detail: Option<&AnimeDetail>,
     title_language: &str,
-    has_poster: bool,
-    has_banner: bool,
-    has_backdrop: bool,
+    lookup: SeriesLookup,
+    art: SeriesArt,
 ) -> std::io::Result<()> {
     let title = xml_escape(&title_for_preference(series, title_language));
     let orig = xml_escape(&series.title_native);
@@ -221,12 +286,12 @@ pub async fn write_series_nfo(
     // Jellyfin scan and still not prevent the external fallback.
     // Skip the whole `<art>` block when both are missing so the NFO
     // doesn't carry an empty container.
-    if has_poster || has_banner {
+    if art.poster || art.banner {
         xml.push_str("  <art>\n");
-        if has_poster {
+        if art.poster {
             xml.push_str("    <poster>poster.jpg</poster>\n");
         }
-        if has_banner {
+        if art.banner {
             xml.push_str("    <banner>banner.jpg</banner>\n");
         }
         xml.push_str("  </art>\n");
@@ -241,15 +306,136 @@ pub async fn write_series_nfo(
     // copying the same blob into `backdrop.jpg` and pointing the NFO
     // there is what gets it actually displayed — the `banner.jpg`
     // reference above only surfaces in the "Banner" library layout.
-    if has_backdrop {
+    if art.backdrop {
         xml.push_str("  <fanart>\n");
         xml.push_str("    <thumb>backdrop.jpg</thumb>\n");
         xml.push_str("  </fanart>\n");
     }
 
-    xml.push_str("</tvshow>\n");
+    let path = path.to_owned();
+    let series = series.clone();
+    tokio::task::spawn_blocking(move || {
+        write_show(&path, xml, lookup, |old| is_ryokans(old, "tvshow", &series))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
 
-    tokio::fs::write(path, xml).await
+/// Whether a `tvshow.nfo` or `season.nfo` (`root`: `tvshow`, `season`)
+/// is one Ryokan wrote for this series. Every version of the writer
+/// began the file the same way, down to the spacing, and named the
+/// series' AniList or MAL id as a `<uniqueid>`; an NFO another tool
+/// saved (Jellyfin's own NFO saver, Kodi, tinyMediaManager, Sonarr)
+/// begins differently or names other ids.
+pub(crate) fn is_ryokans(text: &[u8], root: &str, series: &Series) -> bool {
+    let Ok(text) = std::str::from_utf8(text) else {
+        return false;
+    };
+    let opening = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<{root}>\n  <title>"
+    );
+    if !text.starts_with(&opening) {
+        return false;
+    }
+    // A MAL-sourced series' older files name its sentinel
+    // (`-mal_id`) as the AniList id.
+    let ids = [
+        ("anilist", Some(series.anilist_id)),
+        ("myanimelist", series.mal_id),
+        (
+            "myanimelist",
+            (series.anilist_id < 0).then_some(-series.anilist_id),
+        ),
+    ];
+    text.lines().any(|line| {
+        let line = line.trim();
+        ids.iter().any(|(kind, id)| {
+            id.is_some_and(|id| {
+                line.starts_with(&format!("<uniqueid type=\"{kind}\""))
+                    && line.ends_with(&format!(">{id}</uniqueid>"))
+            })
+        })
+    })
+}
+
+/// Files since the comment carry it, and one whose text no longer fits
+/// it was edited by hand and stays. A file without it is an older
+/// version's when `older_is_ours` says so ([`is_ryokans`]).
+fn write_show(
+    path: &Path,
+    mut xml: String,
+    lookup: SeriesLookup,
+    older_is_ours: impl FnOnce(&[u8]) -> bool,
+) -> std::io::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::fs::{self, File};
+    use std::io::{ErrorKind, Read, Seek, Write};
+
+    let signature = |body: &str| format!("<!-- Ryokan {} -->\n", hex::encode(Sha256::digest(body)));
+    // Both servers read the Kodi uniqueid. The default id stays AniList
+    // (MAL for a series held under MAL alone).
+    match lookup {
+        SeriesLookup::Matched { tmdb, tvdb } => {
+            xml.push_str(&format!("  <uniqueid type=\"tmdb\">{tmdb}</uniqueid>\n"));
+            if let Some(tvdb) = tvdb {
+                xml.push_str(&format!("  <uniqueid type=\"tvdb\">{tvdb}</uniqueid>\n"));
+            }
+        }
+        SeriesLookup::Locked | SeriesLookup::MappingsUnavailable => {
+            xml.push_str("  <lockdata>true</lockdata>\n");
+        }
+    }
+    xml.push_str("</tvshow>\n");
+    xml.push_str(&signature(&xml));
+
+    let mut file = match File::create_new(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_file() || meta.len() > 1024 * 1024 {
+                return Ok(());
+            }
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+                return Ok(());
+            }
+            // Check and update the same open file. Never truncate a
+            // stranger's NFO or a file someone edited after we wrote it.
+            let mut file = File::options().read(true).write(true).open(path)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let Ok(old) = std::str::from_utf8(&bytes) else {
+                return Ok(());
+            };
+            if old == xml {
+                return Ok(());
+            }
+            let ours = match old.rsplit_once("<!-- Ryokan ") {
+                Some((body, _)) => old[body.len()..] == signature(body),
+                None => older_is_ours(&bytes),
+            };
+            if !ours {
+                return Ok(());
+            }
+            // Jellyfin keeps a lock even when a later file drops it, so
+            // a file that has none gets none on a guess.
+            if lookup == SeriesLookup::MappingsUnavailable && !old.contains("<lockdata>true") {
+                return Ok(());
+            }
+            file.rewind()?;
+            file
+        }
+        Err(e) => return Err(e),
+    };
+    file.write_all(xml.as_bytes())?;
+    file.set_len(xml.len() as u64)
+}
+
+fn mal_id(series: &Series) -> Option<i64> {
+    series
+        .mal_id
+        .filter(|id| *id > 0)
+        .or_else(|| series.anilist_id.checked_neg().filter(|id| *id > 0))
 }
 
 /// The series' provider ids as `<uniqueid>` lines.
@@ -263,10 +449,7 @@ pub async fn write_series_nfo(
 /// (`<uniqueid type="anilist" default="true">-31886</uniqueid>`), which
 /// a media server's AniList plugin reads as an entry to look up.
 fn unique_ids(series: &Series, mal_beside_anilist: bool) -> String {
-    let mal_id = series
-        .mal_id
-        .filter(|id| *id > 0)
-        .or_else(|| (series.anilist_id < 0).then_some(-series.anilist_id));
+    let mal_id = mal_id(series);
     let mut xml = String::new();
     if series.anilist_id > 0 {
         xml.push_str(&format!(
@@ -421,14 +604,22 @@ pub async fn write_multi_episode_nfo(
              \x20\x20<title>{title}</title>\n\
              \x20\x20<showtitle>{show}</showtitle>\n\
              \x20\x20<season>{season}</season>\n\
-             \x20\x20<episode>{episode}</episode>\n\
-             \x20\x20<aired>{aired}</aired>\n",
+             \x20\x20<episode>{episode}</episode>\n",
             title = xml_escape(&display_title),
             show = xml_escape(showtitle),
             season = season,
             episode = entry.episode,
-            aired = entry.aired,
         ));
+        // Only a real date, written as the date: the cached value can
+        // be a provider's date-time, or Kitsu's `-` for an episode with
+        // no date, which went into the file as it was.
+        if let Some(date) = entry
+            .aired
+            .get(..10)
+            .filter(|d| crate::services::datetime::parse_date(d).is_some())
+        {
+            xml.push_str(&format!("  <aired>{}</aired>\n", xml_escape(date)));
+        }
         if let Some(runtime) = runtime_minutes
             && runtime > 0
         {
@@ -575,9 +766,12 @@ mod tests {
             &series_stub(),
             detail,
             lang,
-            has_poster,
-            has_banner,
-            has_backdrop,
+            SeriesLookup::Locked,
+            SeriesArt {
+                poster: has_poster,
+                banner: has_banner,
+                backdrop: has_backdrop,
+            },
         )
         .await
         .expect("write nfo");
@@ -691,6 +885,41 @@ mod tests {
         assert!(xml.contains("<title>Five</title>"));
         assert!(xml.contains("<title>Episode 6</title>"));
         assert_eq!(xml.matches("<runtime>24</runtime>").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn episode_nfo_writes_an_air_date_only_when_it_is_one() {
+        // Kitsu's placeholder for an undated episode is `-`, and it
+        // went into the file as the air date. A provider's date-time
+        // is written as its date.
+        let path = unique_temp_path("ep_aired.nfo");
+        let entry = |episode: i32, aired: &str| EpisodeNfoEntry {
+            episode,
+            title: String::new(),
+            aired: aired.to_string(),
+        };
+        write_multi_episode_nfo(
+            &path,
+            "Show",
+            1,
+            &[
+                entry(1, "2024-03-01T00:00:00+00:00"),
+                entry(2, "-"),
+                entry(3, ""),
+                entry(4, "Not <b>yet</b> & aired"),
+            ],
+            None,
+        )
+        .await
+        .expect("write nfo");
+        let xml = std::fs::read_to_string(&path).expect("read nfo");
+        std::fs::remove_file(&path).ok();
+        if let Some(parent) = path.parent() {
+            std::fs::remove_dir(parent).ok();
+        }
+        assert_eq!(xml.matches("<aired>").count(), 1, "{xml}");
+        assert!(xml.contains("<aired>2024-03-01</aired>"), "{xml}");
+        assert!(!xml.contains("<b>"), "{xml}");
     }
 
     #[tokio::test]
@@ -809,9 +1038,16 @@ mod tests {
     /// `tvshow.nfo` and `season.nfo` as written for `series`.
     async fn render_both_nfos(series: &Series) -> (String, String) {
         let show = unique_temp_path("tvshow.nfo");
-        write_series_nfo(&show, series, None, "english", false, false, false)
-            .await
-            .expect("write nfo");
+        write_series_nfo(
+            &show,
+            series,
+            None,
+            "english",
+            SeriesLookup::Locked,
+            SeriesArt::default(),
+        )
+        .await
+        .expect("write nfo");
         let season = unique_temp_path("season.nfo");
         write_season_nfo(&season, 1, series, None, "english", false)
             .await
@@ -859,11 +1095,183 @@ mod tests {
         let (show, season) = render_both_nfos(&series_stub()).await;
         assert!(show.contains("<uniqueid type=\"anilist\" default=\"true\">12345</uniqueid>"));
         assert!(show.contains("<uniqueid type=\"myanimelist\">67890</uniqueid>"));
+        assert!(show.contains("<lockdata>true</lockdata>"));
+        assert!(!show.contains("tmdb"));
         assert!(season.contains("<uniqueid type=\"anilist\" default=\"true\">12345</uniqueid>"));
+        assert!(!season.contains("lockdata"));
         assert!(
             !season.contains("myanimelist"),
             "season.nfo names the default id alone: {season}"
         );
+    }
+
+    fn matched(tmdb: i64) -> SeriesLookup {
+        SeriesLookup::Matched { tmdb, tvdb: None }
+    }
+
+    #[tokio::test]
+    async fn series_lookup_checks_the_whole_run_even_when_only_one_episode_has_landed() {
+        use SeriesLookup::{Locked, MappingsUnavailable};
+        let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_str().unwrap();
+        let dir = tmp.path().join("Show");
+        std::fs::create_dir(&dir).unwrap();
+        let mut s = series_stub();
+        s.status = "RELEASING".into();
+        s.episodes = None;
+        anibridge::clear_cache_for_tests().await;
+        assert_eq!(
+            series_lookup(&db, &s, None, root, "Show").await,
+            MappingsUnavailable
+        );
+        anibridge::seed_tmdb_episode_spans_for_tests(&[
+            (500, 1, 1, 12, 12345, 1),
+            (500, 2, 1, 12, 12346, 1),
+            (500, 0, 1, 1, 12347, 1),
+            // Jellyfish Can't Swim in the Night has both placements.
+            (501, 1, 1, 12, 163078, 1),
+            (501, 0, 1, 12, 163078, 1),
+        ])
+        .await;
+        assert_eq!(series_lookup(&db, &s, None, root, "Show").await, Locked);
+        std::fs::write(dir.join("Show - S01E01.mkv"), []).unwrap();
+        assert_eq!(
+            series_lookup(&db, &s, None, root, "Show").await,
+            matched(500)
+        );
+        let mut d = detail_with_everything();
+        d.episodes = None;
+        d.next_airing_episode = Some(14);
+        assert_eq!(series_lookup(&db, &s, Some(&d), root, "Show").await, Locked);
+        s.episodes = Some(12);
+        assert_eq!(
+            series_lookup(&db, &s, None, root, "Show").await,
+            matched(500)
+        );
+        s.episodes = Some(13);
+        assert_eq!(series_lookup(&db, &s, None, root, "Show").await, Locked);
+        s.episodes = Some(1);
+        for id in [12346, 12347, 12348] {
+            s.anilist_id = id;
+            assert_eq!(series_lookup(&db, &s, None, root, "Show").await, Locked);
+        }
+        // Listed among the specials as well: the regular season counts.
+        s.anilist_id = 163078;
+        assert_eq!(
+            series_lookup(&db, &s, None, root, "Show").await,
+            matched(501)
+        );
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_show_locks_while_the_mappings_load_and_a_previous_match_survives() {
+        use SeriesLookup::{Locked, MappingsUnavailable};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("tvshow.nfo");
+        let s = Series {
+            anilist_id: -31886,
+            mal_id: None,
+            ..series_stub()
+        };
+        let write =
+            |lookup| write_series_nfo(&path, &s, None, "english", lookup, SeriesArt::default());
+        let read = || std::fs::read_to_string(&path).unwrap();
+        write(MappingsUnavailable).await.unwrap();
+        assert!(read().contains("<lockdata>true</lockdata>"));
+        write(matched(500)).await.unwrap();
+        let matched = read();
+        assert!(
+            matched.contains("<uniqueid type=\"myanimelist\" default=\"true\">31886</uniqueid>")
+        );
+        assert!(matched.contains("<uniqueid type=\"tmdb\">500</uniqueid>"));
+        assert!(!matched.contains("lockdata"));
+        write(MappingsUnavailable).await.unwrap();
+        assert_eq!(read(), matched);
+        write(Locked).await.unwrap();
+        assert!(!read().contains("tmdb"));
+        assert!(read().contains("<lockdata>true</lockdata>"));
+    }
+
+    #[tokio::test]
+    async fn only_a_show_ryokan_wrote_is_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("tvshow.nfo");
+        let series = series_stub();
+        let detail = detail_with_everything();
+        let lookup = SeriesLookup::Matched {
+            tmdb: 500,
+            tvdb: Some(600),
+        };
+        let write = |detail: Option<AnimeDetail>, lookup| {
+            let (path, series) = (path.clone(), series.clone());
+            async move {
+                write_series_nfo(
+                    &path,
+                    &series,
+                    detail.as_ref(),
+                    "english",
+                    lookup,
+                    SeriesArt::default(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let read = || std::fs::read_to_string(&path).unwrap();
+
+        let mine = "<tvshow><title>Mine</title></tvshow>";
+        std::fs::write(&path, mine).unwrap();
+        write(Some(detail.clone()), lookup).await;
+        assert_eq!(read(), mine);
+
+        // An older version's file, from before the score changed: no
+        // comment, no lock, no TMDB id.
+        std::fs::remove_file(&path).unwrap();
+        write(Some(detail.clone()), SeriesLookup::Locked).await;
+        let older: String = read()
+            .lines()
+            .filter(|l| !l.contains("lockdata") && !l.starts_with("<!-- Ryokan"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&path, &older).unwrap();
+        let newer = AnimeDetail {
+            average_score: Some(41),
+            ..detail
+        };
+        write(Some(newer.clone()), SeriesLookup::MappingsUnavailable).await;
+        assert_eq!(read(), older, "not locked on a guess");
+        write(Some(newer.clone()), lookup).await;
+        let written = read();
+        assert!(written.contains("<rating>4.1</rating>"));
+        assert!(written.contains("<uniqueid type=\"tmdb\">500</uniqueid>"));
+        assert!(written.contains("<uniqueid type=\"tvdb\">600</uniqueid>"));
+
+        // Edited since Ryokan wrote it.
+        let edited = written.replace("<rating>4.1</rating>", "<rating>9.9</rating>");
+        std::fs::write(&path, &edited).unwrap();
+        write(Some(newer), SeriesLookup::Locked).await;
+        assert_eq!(read(), edited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_ryokan_show_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("original.nfo");
+        let body = "<tvshow>\n  <title>Show</title>\n";
+        write_show(&original, body.into(), SeriesLookup::Locked, |_| true).unwrap();
+        let before = std::fs::read(&original).unwrap();
+        let link = tmp.path().join("tvshow.nfo");
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        write_show(&link, body.into(), matched(500), |_| true).unwrap();
+        assert_eq!(std::fs::read(&original).unwrap(), before);
+        let hard = tmp.path().join("hard.nfo");
+        std::fs::hard_link(&original, &hard).unwrap();
+        write_show(&hard, body.into(), matched(500), |_| true).unwrap();
+        assert_eq!(std::fs::read(&original).unwrap(), before);
     }
 
     #[tokio::test]

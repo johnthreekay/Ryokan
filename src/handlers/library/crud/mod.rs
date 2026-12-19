@@ -21,6 +21,7 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents, monitoring, series};
 use crate::services::{
     future_seasons, library_add, logger, media, metadata_sync, monitoring as monitoring_service,
+    own_season,
 };
 
 /// Per-episode monitor button — used as both an in-loop include in
@@ -66,9 +67,9 @@ use super::reconcile::reconcile_all_fallback_entries;
 use super::search::{AutoSearchQuery, auto_search_series};
 use super::{
     AddBody, AddSeriesForm, BulkManualOverrideForm, LibraryContains, LibraryContainsQuery,
-    ReclassifyEpisodeForm, RefreshSeriesForm, RemoveSeriesForm, SetAllowPtUpgradesForm,
-    SetAllowUpgradesForm, SetEpisodeMonitoringForm, SetFolderForm, SetManualOverrideForm,
-    SetMonitoringForm, SetSearchOverridesForm,
+    LibraryEntry, LibraryListQuery, ReclassifyEpisodeForm, RefreshSeriesForm, RemoveSeriesForm,
+    SetAllowPtUpgradesForm, SetAllowUpgradesForm, SetEpisodeMonitoringForm, SetFolderForm,
+    SetManualOverrideForm, SetMonitoringForm, SetSearchOverridesForm,
 };
 
 #[utoipa::path(
@@ -76,7 +77,7 @@ use super::{
     path = "/api/library/add",
     tag = "Library",
     summary = "Add series to library",
-    description = "Add an anime series to the tracked library. The body is either an id alone (`anilist_id`, `mal_id`, or both), which Ryokan looks up itself, or the series\' details as the Add New page sends them: `anilist_id` with `title`, `title_romaji`, `title_english`, `title_native`, `cover_url`, `format` and `status`, all seven or none. By id: with `anilist_id` the entry comes from AniList (`mal_id` beside it is used only while AniList cannot be reached); with `mal_id` alone it is the AniList entry of that MyAnimeList id, or a MyAnimeList series when AniList has none or cannot be reached. A series already in the library is answered with `created: false` and nothing is fetched. With details, an existing entry is updated. `monitor_mode` takes what a monitor picker sends (`all`, `future`, `missing`, `existing`, `sync`, `future_seasons`, `none`) and applies it in the same request; left out, a new series gets the default for its airing status. Besides the login session, this endpoint takes a key from Settings → API Keys with the `library:write` or `admin` scope, in the `X-Api-Key` header or as `?apikey=`.",
+    description = "Add an anime series to the tracked library. The body is either an id alone (`anilist_id`, `mal_id`, or both), which Ryokan looks up itself, or the series\' details as the Add New page sends them: `anilist_id` with `title`, `title_romaji`, `title_english`, `title_native`, `cover_url`, `format` and `status`, all seven or none. By id: with `anilist_id` the entry comes from AniList (`mal_id` beside it is used only while AniList cannot be reached); with `mal_id` alone it is the AniList entry of that MyAnimeList id, or a MyAnimeList series when AniList has none or cannot be reached. A series already in the library is answered with `created: false` and nothing is fetched. With details, an existing entry is updated. `monitor_mode` takes what a monitor picker sends (`all`, `future`, `missing`, `existing`, `sync`, `future_seasons`, `none`) and applies it to a series the request adds; left out, a new series gets the default for its airing status. A series already in the library keeps its mode either way. Besides the login session, this endpoint takes a key from Settings → API Keys with the `library:write` or `admin` scope, in the `X-Api-Key` header or as `?apikey=`.",
     request_body = AddSeriesForm,
     responses(
         (status = 200, description = "Series added/updated", body = serde_json::Value),
@@ -111,7 +112,7 @@ pub async fn add_series(
         {
             return Err((
                 axum::http::StatusCode::BAD_REQUEST,
-                "Unknown monitor mode.".to_string(),
+                UNKNOWN_MONITOR_MODE.to_string(),
             ));
         }
         if choice == MONITOR_MODE_SYNC_SENTINEL
@@ -176,14 +177,16 @@ pub async fn add_series(
         .as_deref()
         .map(str::trim)
         .filter(|c| !c.is_empty());
-    let chosen = match choice {
+    //
+    // Only for a series this request created. One that was already
+    // here keeps its mode: an add is not a mode change (that is
+    // `POST /api/library/monitoring`). Applied to an existing series,
+    // a script posting its whole list with a mode on every run reset
+    // each series' mode, pinned it, and with "auto-grab on add" started
+    // a search of the whole series each time.
+    let chosen = match choice.filter(|_| added.created) {
         Some(choice) => {
-            let origin = if added.created {
-                ChoiceOrigin::NewSeries
-            } else {
-                ChoiceOrigin::Change { auto_grab: true }
-            };
-            Some(apply_monitor_choice(&state, id, choice, origin).await)
+            Some(apply_monitor_choice(&state, id, choice, ChoiceOrigin::NewSeries).await)
         }
         None => None,
     };
@@ -208,17 +211,29 @@ pub async fn add_series(
     // warning on an add that happened, not a failed add: answered as
     // an error it read "Series not added" over a series that was.
     let mut warning: Option<String> = None;
+    // With no choice written, a new series gets its default mode's
+    // rows. A series that was already here keeps the rows it has: an
+    // add is not a mode change, and rebuilding them undid every
+    // episode the user had set by hand.
+    let rows_as_they_stand = async {
+        match tracked.as_ref() {
+            Some(tracked) if !added.created => {
+                monitoring_service::ensure_series_monitoring_rows(&state.db, tracked)
+                    .await
+                    .ok()
+            }
+            _ => monitoring_service::recompute_series_monitoring(&state.db, id)
+                .await
+                .ok(),
+        }
+    };
     let monitor = match chosen {
         Some(Ok(outcome)) => Some(outcome.summary),
         Some(Err((_, message))) => {
             warning = Some(format!("Its monitor mode could not be saved: {message}"));
-            monitoring_service::recompute_series_monitoring(&state.db, id)
-                .await
-                .ok()
+            rows_as_they_stand.await
         }
-        None => monitoring_service::recompute_series_monitoring(&state.db, id)
-            .await
-            .ok(),
+        None => rows_as_they_stand.await,
     };
 
     Ok(Json(serde_json::json!({
@@ -289,6 +304,69 @@ pub async fn library_contains(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/library",
+    tag = "Library",
+    summary = "List the library",
+    description = "Every series in the library, newest first, with its ids, what is monitored and how many of its episodes are downloaded. `search` keeps the series with that text in one of their titles. Besides the login session, this endpoint takes a key from Settings → API Keys with the `library:read` or `admin` scope, in the `X-Api-Key` header or as `?apikey=`.",
+    params(LibraryListQuery),
+    responses(
+        (status = 200, description = "The series; an empty list when none matches", body = Vec<LibraryEntry>),
+        (status = 401, description = "The API key is unknown or disabled"),
+        (status = 403, description = "The API key lacks the `library:read` scope"),
+        (status = 500, description = "Database error"),
+    ),
+)]
+pub async fn library_list(
+    State(state): State<AppState>,
+    Query(query): Query<LibraryListQuery>,
+) -> Result<Json<Vec<LibraryEntry>>, (StatusCode, String)> {
+    // A failed read is an error, never an empty library: a script that
+    // fills the library would take that at its word.
+    let failed = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let mut library = series::get_all(&state.db).await.map_err(failed)?;
+    let media_root = config::get_config(&state.db)
+        .await
+        .map_err(failed)?
+        .map(|c| c.media_root)
+        .unwrap_or_default();
+    let needle = query.search.unwrap_or_default().trim().to_lowercase();
+    if !needle.is_empty() {
+        library.retain(|s| super::shell::title_matches(s, &needle));
+    }
+    let counts = super::counts::LibraryCounts::load(&state.db, &media_root, &library).await;
+    Ok(Json(
+        library
+            .into_iter()
+            .map(|s| {
+                let has = counts.of(&s);
+                LibraryEntry {
+                    id: s.id,
+                    // Below zero is Ryokan's own number for a series
+                    // AniList doesn't have.
+                    anilist_id: Some(s.anilist_id).filter(|id| *id > 0),
+                    mal_id: s.mal_id.filter(|id| *id > 0),
+                    title: s.title,
+                    title_romaji: s.title_romaji,
+                    title_english: s.title_english,
+                    title_native: s.title_native,
+                    format: s.format,
+                    status: s.status,
+                    year: s.season_year,
+                    monitored: s.monitor_mode != "none",
+                    monitor_mode: s.monitor_mode,
+                    episodes: s.episodes.filter(|n| *n > 0),
+                    episodes_aired: has.aired,
+                    episodes_downloaded: has.downloaded,
+                    episodes_missing: has.missing,
+                    downloading: has.downloading,
+                }
+            })
+            .collect(),
+    ))
+}
+
 /// The status for an add by id that found nothing to add.
 fn lookup_refusal(e: library_add::LookupError) -> (StatusCode, String) {
     use library_add::LookupError;
@@ -343,6 +421,7 @@ pub async fn reconcile_fallbacks(
     request_body = RemoveSeriesForm,
     responses(
         (status = 200, description = "Series removed", body = serde_json::Value),
+        (status = 409, description = "A download of the series is being imported; nothing was removed"),
         (status = 500, description = "Database error"),
     ),
 )]
@@ -428,6 +507,12 @@ pub async fn remove_series(
         .await
         {
             Ok(r) => Some(r),
+            Err(e) if e == super::cleanup::IMPORT_RUNNING => {
+                return Err((
+                    axum::http::StatusCode::CONFLICT,
+                    Json(serde_json::json!({ "ok": false, "message": e })),
+                ));
+            }
             Err(e) => return Err(fail_with(&state.db, series_id, "list_grabbed_torrents", e).await),
         }
     } else {
@@ -460,7 +545,7 @@ pub async fn remove_series(
     // Remove the DB tracking rows. This is the irreversible step, so
     // do it last — if filesystem cleanup blew up the operator can
     // still inspect the half-cleaned state via the Library page.
-    if let Err(e) = series::remove(&state.db, series_id).await {
+    if let Err(e) = super::cleanup::remove_series_row(&state, series_id, delete_files).await {
         return Err(fail_with(&state.db, series_id, "delete_series", e.to_string()).await);
     }
     if let Some(snapshot) = exclusion {
@@ -538,6 +623,9 @@ pub async fn remove_series(
     request_body = SetFolderForm,
     responses(
         (status = 200, description = "Folder updated", body = serde_json::Value),
+        (status = 400, description = "Not a usable folder name"),
+        (status = 404, description = "No such series"),
+        (status = 409, description = "Another series uses that folder"),
         (status = 500, description = "Database error"),
     ),
 )]
@@ -554,10 +642,39 @@ pub async fn set_folder(
         ));
     }
 
+    let db_error = |e: sqlx::Error| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let Some(row) = series::get_by_id(&state.db, form.series_id)
+        .await
+        .map_err(db_error)?
+    else {
+        return Err((
+            axum::http::StatusCode::NOT_FOUND,
+            "Series not found".to_string(),
+        ));
+    };
+    // Two series naming one folder read each other's files, and a
+    // delete or an upgrade of one then recycles the other's episodes:
+    // what `series::upsert` picks a unique folder to prevent.
+    if let Some(other) = series::other_series_in_folder(&state.db, form.series_id, &sanitized)
+        .await
+        .map_err(db_error)?
+    {
+        return Err((
+            axum::http::StatusCode::CONFLICT,
+            format!("{other} already uses that folder."),
+        ));
+    }
+
+    // Another folder is not another mode: only the episodes that are in
+    // one folder and not in the other are decided again
+    // (`monitoring::folder_changed`).
+    let before = monitoring_service::episodes_on_disk(&state.db, &row).await;
     series::update_folder(&state.db, form.series_id, &sanitized)
         .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = monitoring_service::recompute_series_monitoring(&state.db, form.series_id).await;
+        .map_err(db_error)?;
+    let _ = monitoring_service::folder_changed(&state.db, form.series_id, &before).await;
+    // Plex's file lists the folder's episode files: the new folder's now.
+    crate::services::plexmatch::sync_series(&state.db, form.series_id).await;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
@@ -608,12 +725,17 @@ pub async fn refresh_series(
 
 /// One series refreshed, for [`refresh_series`] and for the library's
 /// Refresh selected (`bulk::bulk_refresh`): the classify scan started,
-/// the metadata and air dates fetched and waited for. The error is the
-/// status and message `refresh_series` answers with.
+/// the metadata and air dates fetched and waited for, then the files the
+/// media server reads written again where they changed
+/// (`post_processing::refresh_series_sidecars`; the 12-hour sweep and
+/// the library's Refresh all do not). The error is the status and
+/// message `refresh_series` answers with.
 pub(super) async fn refresh_one_series(
     state: &AppState,
     tracked: series::Series,
 ) -> Result<(), (StatusCode, String)> {
+    let series_id = tracked.id;
+    let title = tracked.title.clone();
     // The scan, on its own: see the doc comment.
     let scan_state = state.clone();
     let scan_series_id = tracked.id;
@@ -711,6 +833,22 @@ pub(super) async fn refresh_one_series(
         )
     })?;
 
+    // The files the media server reads the series by, written again
+    // from what is known now, whether or not the providers answered:
+    // a show already in the library otherwise keeps what an older
+    // version wrote until its next import. Never the refresh's failure.
+    if let Err(e) =
+        crate::services::post_processing::refresh_series_sidecars(state, series_id).await
+    {
+        logger::warn(
+            &state.db,
+            LogCategory::Library,
+            &format!("Could not write the media server files for {title}"),
+            &e,
+        )
+        .await;
+    }
+
     if let Err(err) = metadata {
         return Err((
             StatusCode::BAD_GATEWAY,
@@ -728,6 +866,10 @@ pub(super) async fn refresh_one_series(
 /// flipped here because the status is only known once the list has
 /// been fetched.
 pub(crate) const MONITOR_MODE_SYNC_SENTINEL: &str = monitoring::SYNC_CHOICE;
+
+/// The answer to a monitor choice that is none of the pickers'. It used
+/// to be saved as Future Episodes, pinned.
+const UNKNOWN_MONITOR_MODE: &str = "Unknown monitor mode.";
 
 /// Where a monitor choice came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -792,24 +934,27 @@ pub(crate) async fn apply_monitor_choice(
     let db_error = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let new_series = origin == ChoiceOrigin::NewSeries;
 
+    let service_error = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
     if choice == MONITOR_MODE_SYNC_SENTINEL {
-        if new_series {
-            series::update_monitor_mode_with_override(
+        let summary = if new_series {
+            monitoring_service::set_mode(
                 &state.db,
                 series_id,
-                monitoring::MonitorMode::None.as_str(),
-                false,
+                monitoring::MonitorMode::None,
+                Some(false),
             )
             .await
-            .map_err(db_error)?;
+            .map_err(service_error)?
         } else {
+            // The mode stays what it was until the list answers, so
+            // the rows stay too: only the pin goes.
             series::update_monitor_mode_manual_override(&state.db, series_id, false)
                 .await
                 .map_err(db_error)?;
-        }
-        let summary = monitoring_service::recompute_series_monitoring(&state.db, series_id)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            monitoring_service::summary(&state.db, series_id)
+                .await
+                .map_err(service_error)?
+        };
         logger::info(
             &state.db,
             LogCategory::Library,
@@ -831,15 +976,14 @@ pub(crate) async fn apply_monitor_choice(
         });
     }
 
-    let mode = monitoring::MonitorMode::from_str(choice);
-    series::update_monitor_mode_with_override(&state.db, series_id, mode.as_str(), true)
+    let Some(mode) = monitoring::MonitorMode::known(choice) else {
+        return Err((StatusCode::BAD_REQUEST, UNKNOWN_MONITOR_MODE.to_string()));
+    };
+    // The mode, the pin and the rows in one step: two choices made at
+    // once used to leave one's mode over the other's rows.
+    let summary = monitoring_service::set_mode(&state.db, series_id, mode, Some(true))
         .await
-        .map_err(db_error)?;
-    // Idempotent on `episode_monitor_state`; running it twice is
-    // harmless.
-    let summary = monitoring_service::recompute_series_monitoring(&state.db, series_id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(service_error)?;
 
     logger::info(
         &state.db,
@@ -915,7 +1059,7 @@ pub(crate) async fn apply_monitor_choice(
 
 /// What follows the Add New dialog's choice on a series the request
 /// created, once its hydration has finished (`hydrated` is the
-/// metadata task, which ends on a monitoring recompute with the
+/// metadata task, which ends once the monitor rows are written with the
 /// episode count and air dates in hand): for the sync choice the
 /// watch-list pass that gives the series its mode, then the add's
 /// search of whatever is monitored. It used to be decided at request
@@ -978,22 +1122,18 @@ pub(crate) async fn apply_monitor_mode(
     }
 
     if mode_str == MONITOR_MODE_SYNC_SENTINEL {
+        // The pin goes and the mode stays until the list answers, so
+        // the rows are left as they are.
         series::update_monitor_mode_manual_override(db, series_id, false)
             .await
             .map_err(|e| format!("Failed to clear monitor override: {e}"))?;
     } else {
-        let mode = monitoring::MonitorMode::from_str(mode_str);
-        series::update_monitor_mode_with_override(db, series_id, mode.as_str(), true)
+        let mode = monitoring::MonitorMode::known(mode_str)
+            .ok_or_else(|| UNKNOWN_MONITOR_MODE.to_string())?;
+        monitoring_service::set_mode(db, series_id, mode, Some(true))
             .await
             .map_err(|e| format!("Failed to set monitor mode: {e}"))?;
     }
-    // Best-effort recompute. A failure here means the per-episode
-    // monitor flags are stale until the next sync tick, but the
-    // primary write succeeded; report success to the caller and
-    // let the supervised loop fix the per-episode rows on its
-    // next pass. Same posture as the existing `set_monitoring`
-    // handler, which logs the recompute error and returns 200.
-    let _ = monitoring_service::recompute_series_monitoring(db, series_id).await;
     Ok(())
 }
 
@@ -1006,6 +1146,7 @@ pub(crate) async fn apply_monitor_mode(
     request_body = SetMonitoringForm,
     responses(
         (status = 200, description = "Monitoring updated", body = serde_json::Value),
+        (status = 400, description = "Unknown monitoring mode"),
         (status = 500, description = "Database error"),
     ),
 )]
@@ -1128,11 +1269,13 @@ pub async fn set_episode_monitoring(
     // `recompute_series_monitoring` re-applies the mode and would undo
     // the very toggle that was just made. The page's "(N monitored)"
     // note and its Monitor-all button follow these without a reload.
-    let states = monitoring::get_series_states(&state.db, form.series_id)
+    // The total is the series' episodes, not its rows: under Missing
+    // Episodes an episode has no row until it has aired.
+    let summary = monitoring_service::summary(&state.db, form.series_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let total_count = states.len();
-    let monitored_count = states.iter().filter(|s| s.monitored).count();
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let total_count = summary.total_count;
+    let monitored_count = summary.monitored_count;
     let all_monitored = total_count > 0 && monitored_count >= total_count;
     // HTMX migration (issue #129) — the per-episode monitor button on
     // the series detail page is swapped out whole (`outerHTML`, by the
@@ -1456,6 +1599,7 @@ pub async fn set_search_overrides(
     request_body = SetManualOverrideForm,
     responses(
         (status = 200, description = "Override applied", body = serde_json::Value),
+        (status = 409, description = "The episode has no file and no download to tag"),
         (status = 500, description = "Database error"),
     ),
 )]
@@ -1491,6 +1635,10 @@ pub async fn set_manual_override(
             parsed_web_kind.as_str().to_string(),
         )
     };
+
+    if !source_str.is_empty() {
+        require_something_to_tag(&state, form.series_id, form.episode_number).await?;
+    }
 
     episode_tags::set_manual_override(
         &state.db,
@@ -1547,6 +1695,55 @@ pub async fn set_manual_override(
         "is_remux": form.is_remux,
     }))
     .into_response())
+}
+
+/// An override describes a file or a download: the episode needs a tag
+/// row (a grab under way, a file already classified, an earlier pin) or
+/// a file on disk with none yet. With neither the answer is 409.
+/// `episode_tags::set_manual_override` inserts a missing row as
+/// `completed`, which is right for a file the classifier never saw and
+/// made a Missing episode read as downloaded on the series page, the
+/// library card and Wanted. The file is looked for the way
+/// `reclassify_episode_inner` does.
+async fn require_something_to_tag(
+    state: &AppState,
+    series_id: i64,
+    episode_number: i32,
+) -> Result<(), (StatusCode, String)> {
+    let internal = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let has_row = episode_tags::get_for_series(&state.db, series_id)
+        .await
+        .map_err(internal)?
+        .contains_key(&episode_number);
+    if has_row {
+        return Ok(());
+    }
+    let series_row = series::get_by_id(&state.db, series_id)
+        .await
+        .map_err(internal)?;
+    let media_root = config::get_config(&state.db)
+        .await
+        .map_err(internal)?
+        .map(|cfg| cfg.media_root)
+        .unwrap_or_default();
+    let on_disk = match series_row {
+        Some(row) if !row.folder_name.is_empty() && !media_root.is_empty() => {
+            let files = media::scan_series_folder(&media_root, &row.folder_name).await;
+            let total = i64::from(row.episodes.unwrap_or(0));
+            own_season::read_files(&state.db, row.id, total, files)
+                .await
+                .shown()
+                .any(|f| f.holds(episode_number))
+        }
+        _ => false,
+    };
+    if on_disk {
+        return Ok(());
+    }
+    Err((
+        StatusCode::CONFLICT,
+        format!("Episode {episode_number} has no file or download to tag."),
+    ))
 }
 
 /// Batch apply manual overrides. The bulk-actions UI on `/library/review`
@@ -1608,6 +1805,18 @@ pub async fn bulk_manual_override(
                 parsed_web_kind.as_str().to_string(),
             )
         };
+
+        if !source_str.is_empty()
+            && let Err((_, reason)) =
+                require_something_to_tag(&state, item.series_id, item.episode_number).await
+        {
+            failed.push(serde_json::json!({
+                "series_id": item.series_id,
+                "episode_number": item.episode_number,
+                "error": reason,
+            }));
+            continue;
+        }
 
         let write_result = episode_tags::set_manual_override(
             &state.db,
@@ -1713,8 +1922,7 @@ pub(crate) async fn reclassify_on_disk_episode(
     {
         return Err((
             axum::http::StatusCode::CONFLICT,
-            "episode is pinned via manual override — clear the override first to re-classify"
-                .to_string(),
+            "This episode has a manual override. Clear it to classify the file again.".to_string(),
         ));
     }
 
@@ -1733,25 +1941,21 @@ pub(crate) async fn reclassify_on_disk_episode(
         ));
     }
 
-    let disk_files = media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await;
-    let file = disk_files
-        .iter()
-        .find(|f| {
-            // Same season filter as `build_episodes`'s main pass —
-            // season 1 or unseasoned only.
-            let season_ok = match f.season_number {
-                Some(s) => s == 1,
-                None => true,
-            };
-            season_ok && f.holds(episode_number)
-        })
-        .ok_or((
-            axum::http::StatusCode::NOT_FOUND,
-            format!(
-                "no file on disk for episode {} — import or download it first",
-                episode_number
-            ),
-        ))?;
+    // The file the series page shows for the episode.
+    let files = own_season::read_files(
+        &state.db,
+        series_row.id,
+        i64::from(series_row.episodes.unwrap_or(0)),
+        media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await,
+    )
+    .await;
+    let file = files.shown().find(|f| f.holds(episode_number)).ok_or((
+        axum::http::StatusCode::NOT_FOUND,
+        format!(
+            "No file on disk for episode {}. Import or download it first.",
+            episode_number
+        ),
+    ))?;
 
     let series_root = Path::new(&cfg.media_root).join(&series_row.folder_name);
     let file_path = series_root.join(&file.filename);
@@ -1762,18 +1966,14 @@ pub(crate) async fn reclassify_on_disk_episode(
         ));
     }
 
-    // Same L1-title precedence as `scan_library_for_unclassified`:
-    // prefer the original torrent name so release tags stripped from
-    // the post-import filename still feed the filename layer, fall
-    // back to the on-disk name for externally-imported files.
-    let imported_grabs = grabbed_torrents::imported_grabs_for_series(&state.db, series_id)
+    // Same title as `scan_library_for_unclassified`: the release the
+    // history says this file came from, so the tags stripped from the
+    // library name still feed the filename layer, else the file's own
+    // name. Never another episode's grab (`ReleaseNames::release_of`).
+    let classify_title = crate::services::post_processing::ReleaseNames::load(&state.db, series_id)
         .await
-        .unwrap_or_default();
-    let classify_title = imported_grabs
-        .iter()
-        .find(|(_, eps)| eps.contains(&episode_number))
-        .map(|(name, _)| name.clone())
-        .or_else(|| imported_grabs.first().map(|(n, _)| n.clone()))
+        .release_of(file)
+        .map(str::to_string)
         .unwrap_or_else(|| file.filename.clone());
 
     let is_batch = grabbed_torrents::get_is_batch_by_name(&state.db, series_id, &classify_title)

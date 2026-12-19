@@ -40,6 +40,7 @@ use services::{
         handlers::library::search::api_series_detail,
         handlers::library::crud::add_series,
         handlers::library::crud::library_contains,
+        handlers::library::crud::library_list,
         handlers::library::crud::remove_series,
         handlers::library::crud::reconcile_fallbacks,
         handlers::library::crud::set_folder,
@@ -195,6 +196,7 @@ use services::{
         handlers::system::ClientLogForm,
         handlers::library::AddSeriesForm,
         handlers::library::LibraryContains,
+        handlers::library::LibraryEntry,
         handlers::library::RemoveSeriesForm,
         handlers::library::SetFolderForm,
         handlers::library::RefreshSeriesForm,
@@ -399,6 +401,27 @@ fn main() {
 /// left eight concurrent clients' peaks in 16 arenas, and spent 107 ms of
 /// CPU per brotli One Piece view among them against 69 ms with four.
 const MAX_DEFAULT_WORKERS: usize = 4;
+
+/// What `RYOKAN_RESET_AUTH` asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum ResetAuthFlag {
+    On,
+    Off,
+    /// Set to something that is neither, which gets a warning: it took
+    /// only `1` and `true`, and `yes` was silently no reset at all.
+    Unreadable,
+}
+
+/// `RYOKAN_RESET_AUTH` read like the other boolean variables
+/// (`RYOKAN_TRUSTED_PROXY`, `RYOKAN_COOKIE_SECURE`): 1 / true / yes / on,
+/// in any case. Blank counts as unset.
+fn reset_auth_flag(value: Option<&str>) -> ResetAuthFlag {
+    match value.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => ResetAuthFlag::On,
+        "" | "0" | "false" | "no" | "off" => ResetAuthFlag::Off,
+        _ => ResetAuthFlag::Unreadable,
+    }
+}
 
 /// The worker count: `TOKIO_WORKER_THREADS` when it is a positive number,
 /// else one per CPU up to [`MAX_DEFAULT_WORKERS`] (that many when the CPU
@@ -680,10 +703,16 @@ async fn async_main() {
     // Before #259 the sentinel was CWD-relative `data/.reset-auth`,
     // which the Docker image (WORKDIR /app) resolved to
     // `/app/data/.reset-auth`, not the data volume the docs pointed at.
-    let reset_auth_requested = std::env::var("RYOKAN_RESET_AUTH")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-        || std::env::args().any(|a| a == "--reset-auth");
+    let reset_auth_env = std::env::var("RYOKAN_RESET_AUTH").ok();
+    let reset_auth_flag = reset_auth_flag(reset_auth_env.as_deref());
+    if reset_auth_flag == ResetAuthFlag::Unreadable {
+        tracing::warn!(
+            "RYOKAN_RESET_AUTH is set to a value Ryokan does not read as on or off; \
+             not resetting auth. Use 1 to reset."
+        );
+    }
+    let reset_auth_requested =
+        reset_auth_flag == ResetAuthFlag::On || std::env::args().any(|a| a == "--reset-auth");
     if reset_auth_requested {
         let sentinel = services::paths::reset_auth_sentinel();
         if sentinel.exists() {
@@ -818,14 +847,9 @@ async fn async_main() {
     // the listener bind by ~5s. Subsequent visits within
     // DC_STATUS_CACHE_TTL pick up the warmed entries.
     {
-        let pool_cache = state.download_clients.clone();
-        let status_cache = state.dc_status_cache.clone();
+        let prewarm_state = state.clone();
         tokio::spawn(async move {
-            handlers::settings::download_clients::prewarm_dc_status_cache(
-                &pool_cache,
-                &status_cache,
-            )
-            .await;
+            handlers::settings::download_clients::prewarm_dc_status_cache(&prewarm_state).await;
         });
     }
     if let Ok(Some(config)) = models::config::get_config(&db).await
@@ -942,9 +966,10 @@ async fn async_main() {
             "/api/anilist/search",
             get(handlers::library::search::anilist_search),
         )
-        // These two also answer a scoped API key
-        // (`scoped_auth::KEYED_ROUTES`), so a script can check for a
-        // series and add it without a login session.
+        // These three also answer a scoped API key
+        // (`scoped_auth::KEYED_ROUTES`), so a script can read the
+        // library and add to it without a login session.
+        .route("/api/library", get(handlers::library::crud::library_list))
         .route(
             "/api/library/add",
             post(handlers::library::crud::add_series),
@@ -1127,6 +1152,7 @@ async fn async_main() {
         )
         .route("/api/grab/confirm", post(handlers::grab::grab_confirm))
         .route("/api/grab/cancel", post(handlers::grab::grab_cancel))
+        // Answers a key with the `search` scope too.
         .route("/api/search/page", get(handlers::search::search_page_api))
         // The download queue as JSON, for other callers; the Activity
         // page draws its own rows (`/downloads/queue` below).
@@ -1821,6 +1847,9 @@ async fn async_main() {
     // Pre-load anibridge mappings so the first Seerr request doesn't block on download.
     // #303 — Once they are in, store the split offset of any library
     // series that continues its MAL entry (a cache-only pass).
+    // Until they are in, a library file's later-season tag is unclear
+    // (`services::own_season`), which is said before any task starts.
+    services::anibridge::expect_mappings();
     {
         let db = db.clone();
         tokio::spawn(async move {
@@ -1881,10 +1910,10 @@ async fn async_main() {
                             "rss_sync",
                             "RSS sync",
                             &format!("Every {} minutes", cfg.rss_interval_minutes.clamp(1, 60)),
-                            cfg.rss_enabled,
+                            services::rss::scheduled_sync_enabled(&cfg),
                         )
                         .await;
-                        if !cfg.rss_enabled {
+                        if !services::rss::scheduled_sync_enabled(&cfg) {
                             continue;
                         }
 
@@ -1896,6 +1925,11 @@ async fn async_main() {
                             every
                         };
                         if minutes_since_last < backoff {
+                            continue;
+                        }
+                        // A Sync now is going, and stands for this one.
+                        if services::rss::is_running() {
+                            minutes_since_last = 0;
                             continue;
                         }
 
@@ -1987,7 +2021,7 @@ async fn async_main() {
                                 {
                                     Ok((refreshed, failed)) => (
                                         if failed > 0 { "warn" } else { "ok" },
-                                        format!("refreshed={}, failed={}", refreshed, failed),
+                                        format!("{refreshed} series refreshed, {failed} failed"),
                                     ),
                                     Err(busy) => ("warn", busy),
                                 };
@@ -2124,7 +2158,14 @@ async fn async_main() {
                         {
                             let paths = services::backup::BackupPaths::from_env();
                             let dir = paths.backup_dir(&cfg.backup_directory);
-                            if services::backup::is_due(&dir, interval) {
+                            // Not while a backup is running ("Back up
+                            // now", a pre-restore backup): marking this
+                            // one started and then failing on the lock
+                            // wrote an error over that run's row. The
+                            // folder is still due at the next tick.
+                            if services::backup::is_due(&dir, interval)
+                                && !services::backup::is_running()
+                            {
                                 let _ = models::scheduled_tasks::mark_started(
                                     &db,
                                     "backup",
@@ -2155,6 +2196,9 @@ async fn async_main() {
                                         )
                                         .await;
                                     }
+                                    // Lost the lock to a backup that
+                                    // started in between: its row.
+                                    Err(services::backup::BackupError::Busy) => {}
                                     Err(e) => {
                                         let msg = e.to_string();
                                         services::logger::error(
@@ -2601,18 +2645,11 @@ async fn async_main() {
                         )
                         .await;
                         drop(_guard);
-                        let detail = format!(
-                            "series={}, files_scanned={}, classified={}, needs_review={}",
-                            report.series_scanned,
-                            report.files_scanned,
-                            report.files_classified,
-                            report.files_needing_review,
-                        );
                         let _ = models::scheduled_tasks::mark_finished(
                             &classify_state.db,
                             "library_classify",
                             "ok",
-                            &detail,
+                            &report.summary(),
                         )
                         .await;
                         tokio::time::sleep(period).await;
@@ -2657,60 +2694,7 @@ async fn async_main() {
                         )
                         .await;
                         if enabled {
-                            let _ = models::scheduled_tasks::mark_started(
-                                &upgrade_state.db,
-                                "upgrade_search",
-                                "Searching for quality upgrades",
-                            )
-                            .await;
-                            match tokio::time::timeout(
-                                std::time::Duration::from_secs(30 * 60),
-                                services::upgrade::run_once(&upgrade_state),
-                            )
-                            .await
-                            {
-                                Ok(Ok(summary)) => {
-                                    let _ = models::scheduled_tasks::mark_finished(
-                                        &upgrade_state.db,
-                                        "upgrade_search",
-                                        summary.status,
-                                        &summary.detail,
-                                    )
-                                    .await;
-                                }
-                                Ok(Err(err)) => {
-                                    let _ = models::scheduled_tasks::mark_finished(
-                                        &upgrade_state.db,
-                                        "upgrade_search",
-                                        "error",
-                                        &err,
-                                    )
-                                    .await;
-                                    services::logger::error(
-                                        &upgrade_state.db,
-                                        models::log::LogCategory::System,
-                                        "Upgrade search failed",
-                                        &err,
-                                    )
-                                    .await;
-                                }
-                                Err(_) => {
-                                    let _ = models::scheduled_tasks::mark_finished(
-                                        &upgrade_state.db,
-                                        "upgrade_search",
-                                        "error",
-                                        "Timed out after 30 minutes",
-                                    )
-                                    .await;
-                                    services::logger::error(
-                                        &upgrade_state.db,
-                                        models::log::LogCategory::System,
-                                        "Upgrade search timed out",
-                                        "Exceeded 30-minute limit",
-                                    )
-                                    .await;
-                                }
-                            }
+                            services::upgrade::run_scheduled(&upgrade_state).await;
                         }
                         // Always sleep the full period before re-checking,
                         // whether or not the task ran this iteration. When
@@ -3182,8 +3166,39 @@ async fn shutdown_gently(db: &sqlx::SqlitePool) -> ! {
     {
         tracing::warn!("The database was still in use after 5s; exiting anyway");
     }
+    // A backup or a backup download cut by the stop: its snapshot, or
+    // its archive with the encryption key, is not left for the next
+    // start to clear.
+    services::backup::clear_backup_work_dir(&services::backup::BackupPaths::from_env());
     tracing::info!("Ryokan stopped");
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod reset_auth_flag_tests {
+    use super::{ResetAuthFlag, reset_auth_flag};
+
+    /// o18: the other boolean variables take 1 / true / yes / on. This
+    /// one took 1 and true, and with `yes` a locked-out owner who had
+    /// made the sentinel got no reset and no log line saying why.
+    #[test]
+    fn the_flag_reads_like_the_other_boolean_variables() {
+        for on in ["1", "true", "TRUE", "yes", "On", " on "] {
+            assert_eq!(reset_auth_flag(Some(on)), ResetAuthFlag::On, "{on:?}");
+        }
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+        ] {
+            assert_eq!(reset_auth_flag(off), ResetAuthFlag::Off, "{off:?}");
+        }
+        assert_eq!(reset_auth_flag(Some("maybe")), ResetAuthFlag::Unreadable);
+    }
 }
 
 #[cfg(test)]

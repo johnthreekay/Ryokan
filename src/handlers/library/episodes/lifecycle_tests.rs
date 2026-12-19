@@ -1,0 +1,1288 @@
+//! What Cancel download, Mark failed, the progress poll's reconcile and
+//! an episode delete may touch: the grab the user chose and the rows it
+//! wrote, never another download of the same episode.
+
+use super::*;
+use crate::services::download_client::{
+    AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
+};
+use crate::services::source::{ClassificationResult, Resolution, Source};
+use crate::test_support::{
+    build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
+};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use sqlx::SqlitePool;
+use std::sync::{Arc, Mutex};
+
+const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const ON_DISK: &str = "[Web] Lifecycle Show - 720p";
+const UPGRADE: &str = "[BD] Lifecycle Show - 1080p";
+const PACK: &str = "[BD] Lifecycle Show (Batch)";
+
+/// A client that lists fixed items and writes down every delete.
+struct Recorder {
+    items: Vec<DownloadItem>,
+    deleted: Mutex<Vec<String>>,
+    usenet: bool,
+    /// A statement run when the listing is asked for, to stand in for
+    /// work that finishes between the poll's read and its listing.
+    on_list: Option<(SqlitePool, &'static str)>,
+}
+
+impl Recorder {
+    fn listing(items: Vec<DownloadItem>) -> Arc<Self> {
+        Arc::new(Self {
+            items,
+            deleted: Mutex::new(Vec::new()),
+            usenet: false,
+            on_list: None,
+        })
+    }
+
+    fn deleted(&self) -> Vec<String> {
+        self.deleted.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl DownloadClient for Recorder {
+    async fn test(&self) -> Result<String, String> {
+        Ok("stub".into())
+    }
+    async fn add_torrent(&self, _u: &str, _h: &str) -> Result<AddOutcome, String> {
+        Ok(AddOutcome::Added)
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        _u: &str,
+        _h: &str,
+        _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        Ok(SelectiveOutcome::FullDownload)
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        if let Some((db, sql)) = &self.on_list {
+            sqlx::query(*sql).execute(db).await.unwrap();
+        }
+        Ok(self.items.clone())
+    }
+    async fn get_files(&self, _h: &str) -> Result<Vec<DownloadFile>, String> {
+        Ok(vec![])
+    }
+    async fn pause(&self, _h: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn resume(&self, _h: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn delete(&self, hash: &str, _df: bool) -> Result<(), String> {
+        self.deleted.lock().unwrap().push(hash.to_string());
+        Ok(())
+    }
+    async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        "QBittorrent"
+    }
+    fn protocol(&self) -> &'static str {
+        if self.usenet { "usenet" } else { "torrent" }
+    }
+}
+
+fn item(hash: &str, name: &str) -> DownloadItem {
+    DownloadItem {
+        hash: hash.to_string(),
+        name: name.to_string(),
+        size: 1_000,
+        progress: 0.5,
+        dlspeed: 0,
+        state: "native".to_string(),
+        category: "ryokan".to_string(),
+        eta: 0,
+        save_path: String::new(),
+        content_path: String::new(),
+        state_kind: DownloadItemState::Downloading,
+        seeding_done: false,
+    }
+}
+
+fn class(source: Source, resolution: Resolution) -> ClassificationResult {
+    ClassificationResult {
+        source,
+        resolution,
+        is_remux: false,
+        is_bdmv: false,
+        web_kind: crate::services::source::WebKind::Unknown,
+        confidence: 1.0,
+        needs_review: false,
+        evidence: Vec::new(),
+        decision_rule: crate::services::source::DecisionRule::Empty,
+    }
+}
+
+/// An episode whose file is in the library from a WEB 720p grab that
+/// is still in the client: tag and history `completed`, grab `imported`.
+async fn on_disk(db: &SqlitePool, series_id: i64, ep: i32, title: &str, hash: &str) -> i64 {
+    episode_tags::record_grab(
+        db,
+        series_id,
+        ep,
+        &class(Source::Web, Resolution::R720p),
+        title,
+        "Web",
+        100,
+        false,
+    )
+    .await
+    .unwrap();
+    episode_tags::mark_completed(db, series_id, &[ep])
+        .await
+        .unwrap();
+    episode_tags::mark_grab_history_completed(db, series_id, ep, "file.mkv", 100)
+        .await
+        .unwrap();
+    let id = seed_grabbed_torrent(db, series_id, hash, title, &[ep]).await;
+    sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'imported', imported_at = CURRENT_TIMESTAMP, \
+         download_client_id = 1 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .unwrap();
+    id
+}
+
+/// A BD 1080p grab under way for `eps`, an hour old: the `grabbed` tag
+/// and history rows a grab writes, and its `pending` row.
+async fn in_flight(db: &SqlitePool, series_id: i64, eps: &[i32], title: &str, hash: &str) -> i64 {
+    for ep in eps {
+        grabbed_rows(db, series_id, *ep, title).await;
+    }
+    pending_grab(db, series_id, eps, title, hash).await
+}
+
+async fn grabbed_rows(db: &SqlitePool, series_id: i64, ep: i32, title: &str) -> i64 {
+    episode_tags::record_grab(
+        db,
+        series_id,
+        ep,
+        &class(Source::BluRay, Resolution::R1080p),
+        title,
+        "BD",
+        500,
+        false,
+    )
+    .await
+    .unwrap()
+}
+
+async fn pending_grab(
+    db: &SqlitePool,
+    series_id: i64,
+    eps: &[i32],
+    title: &str,
+    hash: &str,
+) -> i64 {
+    let id = seed_grabbed_torrent(db, series_id, hash, title, eps).await;
+    sqlx::query(
+        "UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-1 hour'), \
+         download_client_id = 1 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .unwrap();
+    id
+}
+
+async fn grab_state(db: &SqlitePool, id: i64) -> String {
+    sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// The episode's tag row as (state, source, resolution, release).
+async fn tag(db: &SqlitePool, series_id: i64, ep: i32) -> Option<(String, String, String, String)> {
+    sqlx::query_as(
+        "SELECT state, source, resolution, release_title FROM episode_quality_tags \
+         WHERE series_id = ? AND episode_number = ?",
+    )
+    .bind(series_id)
+    .bind(ep)
+    .fetch_optional(db)
+    .await
+    .unwrap()
+}
+
+fn file_tag() -> Option<(String, String, String, String)> {
+    Some((
+        "completed".to_string(),
+        "Web".to_string(),
+        "720p".to_string(),
+        ON_DISK.to_string(),
+    ))
+}
+
+/// The episode's history as (release, state), oldest first.
+async fn history(db: &SqlitePool, series_id: i64, ep: i32) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT release_title, state FROM episode_grab_history \
+         WHERE series_id = ? AND episode_number = ? ORDER BY id",
+    )
+    .bind(series_id)
+    .bind(ep)
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+fn row(title: &str, state: &str) -> (String, String) {
+    (title.to_string(), state.to_string())
+}
+
+async fn cancel(
+    state: &AppState,
+    anilist_id: i64,
+    ep: i32,
+    whole_download: bool,
+) -> (StatusCode, serde_json::Value) {
+    let (status, body) = cancel_pending_episode(
+        State(state.clone()),
+        Path((anilist_id, ep)),
+        Query(CancelPendingQuery {
+            preview: false,
+            whole_download,
+        }),
+    )
+    .await;
+    (status, body.0)
+}
+
+async fn mark_failed(
+    state: &AppState,
+    series_id: i64,
+    ep: i32,
+    history_id: i64,
+    blocklist: bool,
+) -> Result<(), StatusCode> {
+    let failed = fail_chosen_grab(state, series_id, ep, history_id)
+        .await
+        .map_err(|(status, _)| status)?;
+    settle_failed_grab(&state.db, &failed, blocklist).await;
+    Ok(())
+}
+
+async fn poll(state: &AppState, anilist_id: i64) -> Vec<EpisodeProgress> {
+    episode_download_progress(State(state.clone()), Path(anilist_id))
+        .await
+        .expect("progress must succeed")
+        .0
+}
+
+// ─── Cancel download ────────────────────────────────────────────────
+
+#[tokio::test]
+async fn cancel_leaves_the_episodes_imported_download_alone() {
+    // An upgrade in flight turns the tag `grabbed`, which the handler
+    // read as an import that forgot its tag, and so deleted every
+    // imported grab of the episode with its data: the seeding torrent
+    // of the file in the library, or a pack whose other files had not
+    // been imported yet.
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9001, "Lifecycle Show").await;
+    let kept = on_disk(&db, series_id, 2, ON_DISK, HASH_A).await;
+    sqlx::query("UPDATE grabbed_torrents SET import_mode = 'partial' WHERE id = ?")
+        .bind(kept)
+        .execute(&db)
+        .await
+        .unwrap();
+    let upgrade = in_flight(&db, series_id, &[2], UPGRADE, HASH_B).await;
+    let client = Recorder::listing(vec![]);
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+    let (status, body) = cancel(&state, 9001, 2, false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(client.deleted(), vec![HASH_B.to_string()]);
+    assert_eq!(grab_state(&db, kept).await, "imported");
+    assert_eq!(grab_state(&db, upgrade).await, "removed");
+    assert_eq!(tag(&db, series_id, 2).await, file_tag());
+    assert_eq!(
+        history(&db, series_id, 2).await,
+        vec![row(ON_DISK, "completed"), row(UPGRADE, "removed")]
+    );
+}
+
+#[tokio::test]
+async fn cancel_with_nothing_downloading_deletes_no_download() {
+    // The case the old branch was written for: the import landed and
+    // the tag still says `grabbed`. The tag is put right; the imported
+    // download stays.
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9002, "Lifecycle Show").await;
+    let imported = on_disk(&db, series_id, 4, ON_DISK, HASH_A).await;
+    sqlx::query("UPDATE episode_quality_tags SET state = 'grabbed' WHERE series_id = ?")
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let client = Recorder::listing(vec![]);
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+    let (status, body) = cancel(&state, 9002, 4, false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 0);
+    assert!(client.deleted().is_empty(), "{:?}", client.deleted());
+    assert_eq!(grab_state(&db, imported).await, "imported");
+    assert_eq!(tag(&db, series_id, 4).await, file_tag());
+    assert_eq!(
+        history(&db, series_id, 4).await,
+        vec![row(ON_DISK, "completed")]
+    );
+}
+
+#[tokio::test]
+async fn canceling_one_episode_of_a_pack_needs_the_whole_download_named() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9003, "Lifecycle Show").await;
+    let pack = in_flight(&db, series_id, &[13, 14], PACK, HASH_A).await;
+    let client = Recorder::listing(vec![]);
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+    // Named by one episode, the pack is left as it is.
+    let (status, body) = cancel(&state, 9003, 13, false).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["episodes"], serde_json::json!(["E13-E14"]));
+    assert!(client.deleted().is_empty());
+    assert_eq!(grab_state(&db, pack).await, "pending");
+    assert_eq!(tag(&db, series_id, 14).await.unwrap().0, "grabbed");
+
+    // Named whole, every episode of it goes back to missing.
+    let (status, body) = cancel(&state, 9003, 13, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(client.deleted(), vec![HASH_A.to_string()]);
+    assert_eq!(grab_state(&db, pack).await, "removed");
+    for ep in [13, 14] {
+        assert_eq!(tag(&db, series_id, ep).await, None, "episode {ep}");
+        assert_eq!(
+            history(&db, series_id, ep).await,
+            vec![row(PACK, "removed")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn canceling_a_pack_clears_what_it_wrote_for_a_sibling_series() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9004, "Lifecycle Show").await;
+    let sibling = seed_series(&db, 9005, "Lifecycle Show 2").await;
+    let pack = in_flight(&db, series_id, &[1], PACK, HASH_A).await;
+    grabbed_rows(&db, sibling, 1, PACK).await;
+    grabbed_torrents::record_grab_series_routes(
+        &db,
+        &[grabbed_torrents::GrabSeriesRoute {
+            grab_id: pack,
+            series_id: sibling,
+            file_indices: vec![1],
+            episode_numbers: vec![1],
+            matched_subtitle: String::new(),
+            episode_offset: 0,
+        }],
+    )
+    .await
+    .unwrap();
+    let state = build_test_app_state(db.clone(), Some(Recorder::listing(vec![])));
+
+    let (status, body) = cancel(&state, 9004, 1, false).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["other_series"][0]["title"], "Lifecycle Show 2");
+
+    let (status, body) = cancel(&state, 9004, 1, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(tag(&db, sibling, 1).await, None);
+    assert_eq!(history(&db, sibling, 1).await, vec![row(PACK, "removed")]);
+}
+
+#[tokio::test]
+async fn a_cancel_preview_says_what_would_go_and_removes_nothing() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9006, "Lifecycle Show").await;
+    let single = in_flight(&db, series_id, &[7], UPGRADE, HASH_B).await;
+    let client = Recorder::listing(vec![]);
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+    let (status, body) = cancel_pending_episode(
+        State(state),
+        Path((9006, 7)),
+        Query(CancelPendingQuery {
+            preview: true,
+            whole_download: true,
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.0["preview"], true);
+    assert_eq!(body.0["whole_download_needed"], false);
+    assert_eq!(body.0["episodes"], serde_json::json!(["E07"]));
+    assert!(client.deleted().is_empty());
+    assert_eq!(grab_state(&db, single).await, "pending");
+    assert_eq!(tag(&db, series_id, 7).await.unwrap().0, "grabbed");
+}
+
+#[tokio::test]
+async fn cancel_leaves_a_download_alone_while_it_is_being_imported() {
+    // The import had begun putting the upgrade's file in place. The
+    // cancel marked the grab removed under it and deleted the download,
+    // and the file replaced the one on disk all the same. Now the
+    // cancel says the import is under way and changes nothing.
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9006, "Lifecycle Show").await;
+    on_disk(&db, series_id, 2, ON_DISK, HASH_A).await;
+    let upgrade = in_flight(&db, series_id, &[2], UPGRADE, HASH_B).await;
+    let client = Recorder::listing(vec![]);
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+    let filing = grabbed_torrents::begin_filing(&db, upgrade)
+        .await
+        .expect("the import takes a pending grab");
+
+    let (status, body) = cancel(&state, 9006, 2, false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 0);
+    assert_eq!(
+        body["note"],
+        "The download has finished and is being imported."
+    );
+    assert!(client.deleted().is_empty(), "{:?}", client.deleted());
+    assert_eq!(grab_state(&db, upgrade).await, "pending");
+    assert_eq!(
+        history(&db, series_id, 2).await,
+        vec![row(ON_DISK, "completed"), row(UPGRADE, "grabbed")]
+    );
+
+    // Had the import not begun, the same cancel removes it.
+    drop(filing);
+    let (_, body) = cancel(&state, 9006, 2, false).await;
+    assert_eq!(body["cancelled"], 1);
+    assert_eq!(client.deleted(), vec![HASH_B.to_string()]);
+    assert_eq!(grab_state(&db, upgrade).await, "removed");
+}
+
+// ─── Mark failed ────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn mark_failed_touches_no_other_download() {
+    // It used to delete every imported grab of the episode from the
+    // client with its data, and leave the grab it was pressed on
+    // `pending`, so that one was imported when it finished after all.
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9010, "Lifecycle Show").await;
+    let kept = on_disk(&db, series_id, 3, ON_DISK, HASH_A).await;
+    let history_id = grabbed_rows(&db, series_id, 3, UPGRADE).await;
+    let chosen = pending_grab(&db, series_id, &[3], UPGRADE, HASH_B).await;
+    let client = Recorder::listing(vec![]);
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+    mark_failed(&state, series_id, 3, history_id, false)
+        .await
+        .unwrap();
+
+    assert!(client.deleted().is_empty(), "{:?}", client.deleted());
+    assert_eq!(grab_state(&db, kept).await, "imported");
+    assert_eq!(grab_state(&db, chosen).await, "removed");
+    assert_eq!(tag(&db, series_id, 3).await, file_tag());
+    assert_eq!(
+        history(&db, series_id, 3).await,
+        vec![row(ON_DISK, "completed"), row(UPGRADE, "failed")]
+    );
+}
+
+#[tokio::test]
+async fn mark_failed_keeps_the_release_out_of_its_own_search() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9011, "Lifecycle Show").await;
+    let history_id = grabbed_rows(&db, series_id, 5, UPGRADE).await;
+    let chosen = pending_grab(&db, series_id, &[5], UPGRADE, HASH_B).await;
+    let state = build_test_app_state(db.clone(), Some(Recorder::listing(vec![])));
+
+    // Box unticked: blocked for the search that follows, then let go.
+    let failed = fail_chosen_grab(&state, series_id, 5, history_id)
+        .await
+        .unwrap();
+    assert!(
+        grabbed_torrents::is_blocklisted_for(&db, HASH_B, Some(series_id))
+            .await
+            .unwrap()
+    );
+    settle_failed_grab(&db, &failed, false).await;
+    assert!(
+        !grabbed_torrents::is_blocklisted_for(&db, HASH_B, Some(series_id))
+            .await
+            .unwrap()
+    );
+    assert_eq!(grab_state(&db, chosen).await, "removed");
+    assert_eq!(tag(&db, series_id, 5).await.unwrap().0, "failed");
+}
+
+#[tokio::test]
+async fn mark_failed_on_a_pack_fails_every_episode_of_it() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9012, "Lifecycle Show").await;
+    let history_id = grabbed_rows(&db, series_id, 19, PACK).await;
+    grabbed_rows(&db, series_id, 20, PACK).await;
+    let pack = pending_grab(&db, series_id, &[19, 20], PACK, HASH_A).await;
+    let state = build_test_app_state(db.clone(), Some(Recorder::listing(vec![])));
+
+    mark_failed(&state, series_id, 19, history_id, true)
+        .await
+        .unwrap();
+
+    assert_eq!(grab_state(&db, pack).await, "failed");
+    for ep in [19, 20] {
+        assert_eq!(
+            tag(&db, series_id, ep).await.unwrap().0,
+            "failed",
+            "episode {ep}"
+        );
+        assert_eq!(history(&db, series_id, ep).await, vec![row(PACK, "failed")]);
+    }
+}
+
+#[tokio::test]
+async fn mark_failed_refuses_a_grab_that_is_not_under_way() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9013, "Lifecycle Show").await;
+    let imported = on_disk(&db, series_id, 6, ON_DISK, HASH_A).await;
+    let history_id: i64 = sqlx::query_scalar("SELECT id FROM episode_grab_history")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let state = build_test_app_state(db.clone(), Some(Recorder::listing(vec![])));
+
+    let refused = mark_failed(&state, series_id, 6, history_id, true).await;
+
+    assert_eq!(refused, Err(StatusCode::CONFLICT));
+    assert_eq!(grab_state(&db, imported).await, "imported");
+    assert_eq!(tag(&db, series_id, 6).await, file_tag());
+    assert_eq!(
+        history(&db, series_id, 6).await,
+        vec![row(ON_DISK, "completed")]
+    );
+}
+
+#[tokio::test]
+async fn mark_failed_refuses_a_grab_that_is_being_imported() {
+    // Failed under an import that had begun, the grab's file landed
+    // anyway, over a row that said it never would.
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9014, "Lifecycle Show").await;
+    on_disk(&db, series_id, 3, ON_DISK, HASH_A).await;
+    let history_id = grabbed_rows(&db, series_id, 3, UPGRADE).await;
+    let chosen = pending_grab(&db, series_id, &[3], UPGRADE, HASH_B).await;
+    let state = build_test_app_state(db.clone(), Some(Recorder::listing(vec![])));
+    let filing = grabbed_torrents::begin_filing(&db, chosen).await.unwrap();
+
+    let refused = mark_failed(&state, series_id, 3, history_id, true).await;
+
+    assert_eq!(refused, Err(StatusCode::CONFLICT));
+    assert_eq!(grab_state(&db, chosen).await, "pending");
+    assert_eq!(
+        history(&db, series_id, 3).await,
+        vec![row(ON_DISK, "completed"), row(UPGRADE, "grabbed")]
+    );
+
+    drop(filing);
+    mark_failed(&state, series_id, 3, history_id, true)
+        .await
+        .unwrap();
+    assert_eq!(grab_state(&db, chosen).await, "failed");
+}
+
+// ─── The progress poll's reconcile ──────────────────────────────────
+
+#[tokio::test]
+async fn the_poll_leaves_a_grab_with_no_hash_pending() {
+    // The poll looked a grab up by hash only, so one recorded without a
+    // hash was never found and was marked removed after 30 seconds
+    // while it downloaded.
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9020, "Lifecycle Show").await;
+    let hashless = in_flight(&db, series_id, &[12], UPGRADE, "").await;
+    let client = Recorder::listing(vec![item(HASH_C, &UPGRADE.to_uppercase())]);
+    let state = build_test_app_state(db.clone(), Some(client));
+
+    let progress = poll(&state, 9020).await;
+
+    assert_eq!(grab_state(&db, hashless).await, "pending");
+    assert_eq!(tag(&db, series_id, 12).await.unwrap().0, "grabbed");
+    // Found by name, as post-processing finds it.
+    assert_eq!(progress.len(), 1);
+    assert_eq!(progress[0].episode, 12);
+
+    // And not found at all, it is still post-processing's to judge.
+    let state = build_test_app_state(db.clone(), Some(Recorder::listing(vec![])));
+    assert!(poll(&state, 9020).await.is_empty());
+    assert_eq!(grab_state(&db, hashless).await, "pending");
+}
+
+#[tokio::test]
+async fn a_removed_pack_leaves_an_earlier_releases_rows_alone() {
+    // Episode 27 is in the library from a single. A pack for 27 and 28
+    // is picked; the picker keeps 27's rows and writes 28's. The pack
+    // is then removed in the client.
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9021, "Lifecycle Show").await;
+    let single = on_disk(&db, series_id, 27, ON_DISK, HASH_A).await;
+    grabbed_rows(&db, series_id, 28, PACK).await;
+    let pack = pending_grab(&db, series_id, &[27, 28], PACK, HASH_B).await;
+    let state = build_test_app_state(db.clone(), Some(Recorder::listing(vec![item(HASH_A, "a")])));
+
+    poll(&state, 9021).await;
+
+    assert_eq!(grab_state(&db, pack).await, "removed");
+    assert_eq!(grab_state(&db, single).await, "imported");
+    assert_eq!(tag(&db, series_id, 27).await, file_tag());
+    assert_eq!(
+        history(&db, series_id, 27).await,
+        vec![row(ON_DISK, "completed")]
+    );
+    assert_eq!(tag(&db, series_id, 28).await, None);
+    assert_eq!(
+        history(&db, series_id, 28).await,
+        vec![row(PACK, "removed")]
+    );
+}
+
+#[tokio::test]
+async fn a_removed_pack_leaves_another_download_of_its_episode_alone() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9022, "Lifecycle Show").await;
+    let pack = in_flight(&db, series_id, &[29, 30], PACK, HASH_A).await;
+    let single = in_flight(&db, series_id, &[29], UPGRADE, HASH_B).await;
+    let client = Recorder::listing(vec![item(HASH_B, "single")]);
+    let state = build_test_app_state(db.clone(), Some(client));
+
+    let progress = poll(&state, 9022).await;
+
+    assert_eq!(grab_state(&db, pack).await, "removed");
+    assert_eq!(grab_state(&db, single).await, "pending");
+    assert_eq!(progress.len(), 1);
+    let (tag_state, _, _, release) = tag(&db, series_id, 29).await.unwrap();
+    assert_eq!((tag_state.as_str(), release.as_str()), ("grabbed", UPGRADE));
+    assert_eq!(
+        history(&db, series_id, 29).await,
+        vec![row(PACK, "removed"), row(UPGRADE, "grabbed")]
+    );
+    assert_eq!(tag(&db, series_id, 30).await, None);
+}
+
+#[tokio::test]
+async fn a_removed_upgrade_gives_the_file_its_tag_back() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9023, "Lifecycle Show").await;
+    on_disk(&db, series_id, 11, ON_DISK, HASH_A).await;
+    let upgrade = in_flight(&db, series_id, &[11], UPGRADE, HASH_B).await;
+    let state = build_test_app_state(db.clone(), Some(Recorder::listing(vec![item(HASH_A, "a")])));
+
+    poll(&state, 9023).await;
+
+    assert_eq!(grab_state(&db, upgrade).await, "removed");
+    assert_eq!(tag(&db, series_id, 11).await, file_tag());
+    assert_eq!(
+        history(&db, series_id, 11).await,
+        vec![row(ON_DISK, "completed"), row(UPGRADE, "removed")]
+    );
+}
+
+#[tokio::test]
+async fn a_grab_imported_while_the_poll_listed_stays_imported() {
+    // The poll reads the pending grabs, then lists the clients. An
+    // import that finishes in between (and removes the item, as every
+    // usenet and move-mode import does) left the poll holding a stale
+    // `pending` it then marked removed, clearing the new file's tag.
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9024, "Lifecycle Show").await;
+    let grab = in_flight(&db, series_id, &[1], UPGRADE, HASH_B).await;
+    let client = Arc::new(Recorder {
+        items: vec![],
+        deleted: Mutex::new(Vec::new()),
+        usenet: false,
+        on_list: Some((
+            db.clone(),
+            "UPDATE grabbed_torrents SET state = 'imported'; \
+             UPDATE episode_quality_tags SET state = 'completed'; \
+             UPDATE episode_grab_history SET state = 'completed'",
+        )),
+    });
+    let state = build_test_app_state(db.clone(), Some(client));
+
+    poll(&state, 9024).await;
+
+    assert_eq!(grab_state(&db, grab).await, "imported");
+    assert_eq!(tag(&db, series_id, 1).await.unwrap().0, "completed");
+    assert_eq!(
+        history(&db, series_id, 1).await,
+        vec![row(UPGRADE, "completed")]
+    );
+}
+
+// ─── Deleting an episode's file ─────────────────────────────────────
+
+/// A library with one series and episode 5 on disk, and a folder that
+/// stands in for a download client's.
+struct Library {
+    db: SqlitePool,
+    series_id: i64,
+    anilist_id: i64,
+    file: std::path::PathBuf,
+    downloads: std::path::PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+async fn library(anilist_id: i64) -> Library {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let media_root = tmp.path().join("media");
+    let downloads = tmp.path().join("downloads");
+    let folder = media_root.join("Lifecycle Show");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(&downloads).unwrap();
+    let file = folder.join("Lifecycle Show - S01E05.mkv");
+    std::fs::write(&file, b"the library's episode five").unwrap();
+
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, anilist_id, "Lifecycle Show").await;
+    config::save_config(
+        &db,
+        &config::Config {
+            media_root: media_root.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let detail = crate::services::anilist::AnimeDetail {
+        is_adult: false,
+        id: anilist_id,
+        id_mal: None,
+        title_romaji: "Lifecycle Show".into(),
+        title_english: "Lifecycle Show".into(),
+        title_native: "Lifecycle Show".into(),
+        cover_url: String::new(),
+        banner_url: String::new(),
+        format: "TV".into(),
+        status: "FINISHED".into(),
+        status_display: "Finished".into(),
+        episodes: Some(12),
+        duration: Some(24),
+        season: String::new(),
+        season_year: Some(2024),
+        end_year: Some(2024),
+        description: String::new(),
+        genres: vec![],
+        average_score: None,
+        average_score_display: None,
+        score_is_ten_point: false,
+        score_class: String::new(),
+        next_airing_episode: None,
+        next_airing_at: None,
+        synonyms: vec![],
+        streaming_episodes: vec![],
+        relations: vec![],
+    };
+    crate::models::metadata_cache::upsert(&db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    Library {
+        db,
+        series_id,
+        anilist_id,
+        file,
+        downloads,
+        _tmp: tmp,
+    }
+}
+
+impl Library {
+    async fn stamp(&self, grab_id: i64, paths: &[&std::path::Path]) {
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        grabbed_torrents::stamp_imported_source_paths(&self.db, grab_id, &paths)
+            .await
+            .unwrap();
+    }
+
+    async fn delete_episode(&self, client: Arc<Recorder>) -> StatusCode {
+        let state = build_test_app_state(self.db.clone(), Some(client));
+        delete_episode_file(State(state), HxRequest(false), Path((self.anilist_id, 5)))
+            .await
+            .status()
+    }
+}
+
+fn usenet_client() -> Arc<Recorder> {
+    Arc::new(Recorder {
+        items: vec![],
+        deleted: Mutex::new(Vec::new()),
+        usenet: true,
+        on_list: None,
+    })
+}
+
+#[tokio::test]
+async fn deleting_a_file_leaves_the_upgrade_in_flight_its_rows() {
+    // The delete cleared the episode's tag and flipped its newest live
+    // history row, both of which were the upgrade's while it was still
+    // downloading; the deleted file's own row stayed `completed`.
+    let lib = library(9030).await;
+    on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
+    let upgrade = in_flight(&lib.db, lib.series_id, &[5], UPGRADE, HASH_B).await;
+
+    let status = lib.delete_episode(Recorder::listing(vec![])).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(!lib.file.exists());
+    assert_eq!(grab_state(&lib.db, upgrade).await, "pending");
+    let (tag_state, _, _, release) = tag(&lib.db, lib.series_id, 5).await.unwrap();
+    assert_eq!((tag_state.as_str(), release.as_str()), ("grabbed", UPGRADE));
+    assert_eq!(
+        history(&lib.db, lib.series_id, 5).await,
+        vec![row(ON_DISK, "removed"), row(UPGRADE, "grabbed")]
+    );
+    // The file the grab's tag had displaced is gone, so a failure of
+    // the upgrade now leaves the episode failed, not on disk.
+    episode_tags::mark_grab_failed_for_release(&lib.db, lib.series_id, UPGRADE)
+        .await
+        .unwrap();
+    assert_eq!(tag(&lib.db, lib.series_id, 5).await.unwrap().0, "failed");
+}
+
+#[tokio::test]
+async fn deleting_an_episode_leaves_a_torrents_source_path_alone() {
+    // A torrent's files are the client's to delete, the very file the
+    // import hardlinked from included: taken out from under a torrent
+    // that stays, it breaks the torrent. And the path a grab imported
+    // from can since have been taken by another download.
+    let lib = library(9031).await;
+    let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
+    let source = lib.downloads.join("Lifecycle Show - 05.mkv");
+    std::fs::hard_link(&lib.file, &source).unwrap();
+    let reused = lib.downloads.join("Lifecycle Show - 05 (again).mkv");
+    std::fs::write(&reused, b"another torrent's file under the old name").unwrap();
+    lib.stamp(grab, &[&source, &reused]).await;
+    let client = Recorder::listing(vec![]);
+
+    let status = lib.delete_episode(client.clone()).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(client.deleted(), vec![HASH_A.to_string()]);
+    assert!(source.exists(), "a torrent's own file was unlinked");
+    assert!(reused.exists(), "a torrent's source path was unlinked");
+}
+
+#[tokio::test]
+async fn deleting_an_episode_leaves_a_usenet_path_written_since_the_import() {
+    // A copy import shares no inode with the library file, so the
+    // source is known by its size and by not having been written since
+    // the import. A file of that size written afterwards is another
+    // job's under the old name.
+    let lib = library(9035).await;
+    let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, "SABnzbd_nzo_copy").await;
+    sqlx::query("UPDATE grabbed_torrents SET imported_at = datetime('now', '-1 hour')")
+        .execute(&lib.db)
+        .await
+        .unwrap();
+    let bytes = std::fs::read(&lib.file).unwrap();
+    let copied_from = lib.downloads.join("copied.mkv");
+    std::fs::write(&copied_from, &bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&copied_from)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+        .unwrap();
+    let written_since = lib.downloads.join("later.mkv");
+    std::fs::write(&written_since, vec![b'x'; bytes.len()]).unwrap();
+    lib.stamp(grab, &[&copied_from, &written_since]).await;
+
+    let status = lib.delete_episode(usenet_client()).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(!copied_from.exists(), "the imported source stayed");
+    assert!(
+        written_since.exists(),
+        "a file written after the import was unlinked"
+    );
+}
+
+#[tokio::test]
+async fn deleting_an_episode_unlinks_only_the_usenet_source_it_imported() {
+    let lib = library(9032).await;
+    let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, "SABnzbd_nzo_one").await;
+    // What the import hardlinked from, and a stamped path that now
+    // holds something else.
+    let source = lib.downloads.join("job").join("episode.mkv");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::hard_link(&lib.file, &source).unwrap();
+    let reused = lib.downloads.join("other.mkv");
+    std::fs::write(&reused, b"not what was imported").unwrap();
+    lib.stamp(grab, &[&source, &reused]).await;
+
+    let status = lib.delete_episode(usenet_client()).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(!source.exists(), "the imported source stayed");
+    assert!(reused.exists(), "a file that was not imported was unlinked");
+}
+
+#[tokio::test]
+async fn deleting_an_episode_leaves_the_path_of_a_job_already_removed() {
+    let lib = library(9033).await;
+    let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, "SABnzbd_nzo_two").await;
+    sqlx::query("UPDATE grabbed_torrents SET client_removed_at = CURRENT_TIMESTAMP")
+        .execute(&lib.db)
+        .await
+        .unwrap();
+    let source = lib.downloads.join("episode.mkv");
+    std::fs::hard_link(&lib.file, &source).unwrap();
+    lib.stamp(grab, &[&source]).await;
+
+    let status = lib.delete_episode(usenet_client()).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(source.exists());
+}
+
+#[tokio::test]
+async fn deleting_an_episode_asks_no_client_for_a_download_that_had_left_it() {
+    // Ryokan had seen the grab's download leave its client. What sits
+    // there under that hash by now was added again by someone else, and
+    // the delete took it with its data. A download still in the client
+    // goes with the file, as before.
+    for (anilist_id, left_client) in [(9036, true), (9037, false)] {
+        let lib = library(anilist_id).await;
+        let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
+        if left_client {
+            grabbed_torrents::stamp_client_removed(&lib.db, grab)
+                .await
+                .unwrap();
+        }
+        let client = Recorder::listing(vec![]);
+
+        let status = lib.delete_episode(client.clone()).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(!lib.file.exists());
+        assert_eq!(grab_state(&lib.db, grab).await, "removed");
+        let asked: Vec<String> = if left_client {
+            Vec::new()
+        } else {
+            vec![HASH_A.to_string()]
+        };
+        assert_eq!(client.deleted(), asked, "left_client={left_client}");
+    }
+}
+
+#[tokio::test]
+async fn removing_a_series_leaves_source_paths_it_cannot_show_are_its_own() {
+    let lib = library(9034).await;
+    // A torrent's path, a path of a grab that is no longer live, and a
+    // usenet path now holding another file.
+    let torrent = on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
+    let torrent_path = lib.downloads.join("torrent.mkv");
+    std::fs::write(&torrent_path, b"a torrent's").unwrap();
+    lib.stamp(torrent, &[&torrent_path]).await;
+
+    let ended = seed_grabbed_torrent(&lib.db, lib.series_id, "SABnzbd_nzo_old", "old", &[4]).await;
+    sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'removed', download_client_id = 2 WHERE id = ?",
+    )
+    .bind(ended)
+    .execute(&lib.db)
+    .await
+    .unwrap();
+    let ended_path = lib.downloads.join("ended.mkv");
+    std::fs::hard_link(&lib.file, &ended_path).unwrap();
+    lib.stamp(ended, &[&ended_path]).await;
+
+    let usenet = on_disk(
+        &lib.db,
+        lib.series_id,
+        6,
+        "[NZB] Lifecycle Show - 06",
+        "SABnzbd_nzo_six",
+    )
+    .await;
+    sqlx::query("UPDATE grabbed_torrents SET download_client_id = 2 WHERE id = ?")
+        .bind(usenet)
+        .execute(&lib.db)
+        .await
+        .unwrap();
+    let imported = lib.downloads.join("imported.mkv");
+    std::fs::hard_link(&lib.file, &imported).unwrap();
+    let reused = lib.downloads.join("reused.mkv");
+    std::fs::write(&reused, b"some other download").unwrap();
+    lib.stamp(usenet, &[&imported, &reused]).await;
+
+    let state = build_test_app_state(lib.db.clone(), Some(Recorder::listing(vec![])));
+    {
+        let mut pool = state.download_clients.write().await;
+        let mut clients = pool.clients.clone();
+        clients.insert(2, usenet_client() as Arc<dyn DownloadClient>);
+        *pool = Arc::new(crate::DownloadClientPool {
+            clients,
+            default_torrent_id: pool.default_torrent_id,
+            default_usenet_id: Some(2),
+        });
+    }
+    let media_root = lib
+        .file
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let report = super::super::cleanup::cleanup_series_files(
+        &state,
+        lib.series_id,
+        "Lifecycle Show",
+        "Lifecycle Show",
+        Some(&media_root),
+        "",
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.folder_status, "removed", "{}", report.folder_detail);
+    assert!(
+        torrent_path.exists(),
+        "a torrent's source path was unlinked"
+    );
+    assert!(
+        ended_path.exists(),
+        "an ended grab's source path was unlinked"
+    );
+    assert!(reused.exists(), "a file that was not imported was unlinked");
+    assert!(!imported.exists(), "the imported usenet source stayed");
+}
+
+// ─── A download Ryokan cannot reach or cannot tell ──────────────────
+
+/// A grab recorded with no hash is followed by name, and its row is
+/// drawn as downloading. Cancel marked it removed and answered that the
+/// download was removed, with no client asked: the row has no hash to
+/// ask by. The download went on, with nothing following it.
+#[tokio::test]
+async fn cancel_of_a_grab_with_no_hash_removes_the_download_it_is() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9050, "Lifecycle Show").await;
+    let hashless = in_flight(&db, series_id, &[12], UPGRADE, "").await;
+    let client = Recorder::listing(vec![item(HASH_C, UPGRADE), item(HASH_B, "another show")]);
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+    assert_eq!(poll(&state, 9050).await.len(), 1, "drawn as downloading");
+
+    let (status, body) = cancel(&state, 9050, 12, false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 1);
+    assert_eq!(body["torrent_failures"], serde_json::json!([]));
+    assert_eq!(grab_state(&db, hashless).await, "removed");
+    assert_eq!(client.deleted(), vec![HASH_C.to_string()]);
+}
+
+/// When the download cannot be told (two of its name, or the one of its
+/// name is another grab's), none is deleted, and the answer says the
+/// download is still in the client. The page words an answer with no
+/// failure as "removed from the download client".
+#[tokio::test]
+async fn cancel_of_a_grab_it_cannot_find_says_the_download_is_still_there() {
+    for another_grabs in [false, true] {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 9051, "Lifecycle Show").await;
+        let hashless = in_flight(&db, series_id, &[12], UPGRADE, "").await;
+        let listed = if another_grabs {
+            // The same release, downloading for another series.
+            let other = seed_series(&db, 9052, "Lifecycle Show 2").await;
+            pending_grab(&db, other, &[1], UPGRADE, HASH_C).await;
+            vec![item(HASH_C, UPGRADE)]
+        } else {
+            vec![item(HASH_C, UPGRADE), item(HASH_B, UPGRADE)]
+        };
+        let client = Recorder::listing(listed);
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+        let (status, body) = cancel(&state, 9051, 12, false).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(grab_state(&db, hashless).await, "removed");
+        assert_eq!(client.deleted(), Vec::<String>::new(), "{another_grabs}");
+        assert_eq!(
+            body["torrent_failures"].as_array().map(Vec::len),
+            Some(1),
+            "{body}"
+        );
+    }
+}
+
+/// A grab sent to a client that is switched off in Settings. Its
+/// download is still in that client, which nobody lists. The import
+/// keeps such a grab for when the client is back; the page's poll
+/// marked it removed in the meantime, and a cancel asked the default
+/// client, which answers a delete of a hash it does not hold with
+/// success, and said the download was removed.
+#[tokio::test]
+async fn a_grab_on_a_client_that_is_turned_off_is_not_judged_by_the_other_clients() {
+    use crate::models::download_clients::{DownloadClientForm, insert};
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9053, "Lifecycle Show").await;
+    let client_row = |name: &'static str, enabled: bool| DownloadClientForm {
+        name,
+        kind: "qbittorrent",
+        url: "http://q",
+        username: "",
+        password: "",
+        label: "",
+        download_path: "",
+        enabled,
+        is_default: false,
+    };
+    assert_eq!(insert(&db, client_row("on", true)).await.unwrap(), 1);
+    let off = insert(&db, client_row("off", false)).await.unwrap();
+    let grab = in_flight(&db, series_id, &[12], UPGRADE, HASH_A).await;
+    grabbed_torrents::set_download_client(&db, grab, Some(off))
+        .await
+        .unwrap();
+    // A second grab whose client's row is gone altogether: that one can
+    // be anywhere, and a clean listing of every client still settles it.
+    let orphan = in_flight(&db, series_id, &[13], "[BD] Lifecycle Show - 13", HASH_B).await;
+    grabbed_torrents::set_download_client(&db, orphan, Some(99))
+        .await
+        .unwrap();
+    let client = Recorder::listing(vec![]);
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+    poll(&state, 9053).await;
+
+    assert_eq!(grab_state(&db, grab).await, "pending");
+    assert_eq!(tag(&db, series_id, 12).await.unwrap().0, "grabbed");
+    assert_eq!(grab_state(&db, orphan).await, "removed");
+
+    let (status, body) = cancel(&state, 9053, 12, false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(grab_state(&db, grab).await, "removed");
+    assert_eq!(
+        client.deleted(),
+        Vec::<String>::new(),
+        "another client was asked to delete it"
+    );
+    assert_eq!(
+        body["torrent_failures"].as_array().map(Vec::len),
+        Some(1),
+        "{body}"
+    );
+}
+
+/// The cancel reads the episode's downloads, then ends them one by one.
+/// One that was imported in between is the library's by then: its row
+/// stays as it is and its download is not deleted.
+#[tokio::test]
+async fn cancel_leaves_a_download_that_was_imported_since_it_looked() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9054, "Lifecycle Show").await;
+    // The older of two downloads of the episode. Its import finishes
+    // while the cancel is listing the client for the newer one, which
+    // has no hash.
+    let older = in_flight(&db, series_id, &[12], ON_DISK, HASH_A).await;
+    sqlx::query(
+        "UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-2 hours') WHERE id = ?",
+    )
+    .bind(older)
+    .execute(&db)
+    .await
+    .unwrap();
+    let newer = in_flight(&db, series_id, &[12], UPGRADE, "").await;
+    let client = Arc::new(Recorder {
+        items: vec![item(HASH_C, UPGRADE)],
+        deleted: Mutex::new(Vec::new()),
+        usenet: false,
+        on_list: Some((
+            db.clone(),
+            "UPDATE grabbed_torrents SET state = 'imported' WHERE hash != ''",
+        )),
+    });
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+    let (status, body) = cancel(&state, 9054, 12, false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 1);
+    assert_eq!(grab_state(&db, newer).await, "removed");
+    assert_eq!(grab_state(&db, older).await, "imported");
+    assert_eq!(client.deleted(), vec![HASH_C.to_string()]);
+}
+
+// ─── Plex's match file ──────────────────────────────────────────────
+
+/// Plex's `.plexmatch` lists the series' episode files, so a delete
+/// takes the episode's line out and its undo puts it back. A file with
+/// no line would be read by its own name, as another season's episode.
+#[tokio::test]
+async fn a_delete_and_its_undo_keep_the_plex_file_in_step() {
+    use crate::services::{anibridge, plexmatch};
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    // The series is season 2 of TMDB show 500.
+    anibridge::seed_tmdb_episode_spans_for_tests(&[(500, 2, 1, 12, 9040, 1)]).await;
+    let lib = library(9040).await;
+    let folder = lib.file.parent().unwrap().to_path_buf();
+    std::fs::write(folder.join("Lifecycle Show - S01E06.mkv"), b"six").unwrap();
+    let mut cfg = config::get_config(&lib.db).await.unwrap().unwrap();
+    cfg.media_server_kind = "plex".to_string();
+    cfg.recycle_bin_path = lib._tmp.path().join("bin").to_string_lossy().into_owned();
+    config::save_config(&lib.db, &cfg).await.unwrap();
+    let read = || std::fs::read_to_string(folder.join(plexmatch::FILE_NAME)).unwrap();
+    let five = "ep: S02E05: Lifecycle Show - S01E05.mkv\n";
+    let six = "ep: S02E06: Lifecycle Show - S01E06.mkv\n";
+
+    assert_eq!(
+        plexmatch::sync_series(&lib.db, lib.series_id).await,
+        plexmatch::Synced::Written
+    );
+    assert!(read().ends_with(&format!("{five}{six}")), "{}", read());
+
+    let state = build_test_app_state(lib.db.clone(), None);
+    let resp = delete_episode_file(
+        State(state.clone()),
+        HxRequest(false),
+        Path((lib.anilist_id, 5)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(!read().contains(five), "{}", read());
+    assert!(read().ends_with(six), "{}", read());
+
+    let entry = body["recycle_entry_id"]
+        .as_str()
+        .expect("recycled")
+        .to_string();
+    let resp = crate::handlers::library::recycle::restore(State(state), Path(entry)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(read().ends_with(&format!("{five}{six}")), "{}", read());
+    anibridge::clear_cache_for_tests().await;
+}

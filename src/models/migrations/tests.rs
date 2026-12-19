@@ -1487,6 +1487,46 @@ async fn episode_grab_history_gains_match_provenance_columns() {
         .expect("second migrate is idempotent");
 }
 
+/// The Media Server card's files switch is on for an install that
+/// upgrades into it, whose settings row was written before the column
+/// was there, and running the migration again leaves a choice alone.
+#[tokio::test]
+async fn the_media_server_files_switch_is_on_for_an_existing_install() {
+    let db = fresh_migrated_pool().await;
+    crate::models::config::save_config(&db, &crate::models::config::Config::default())
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE config DROP COLUMN write_nfo_files")
+        .execute(&db)
+        .await
+        .expect("back to the table of an older version");
+    let stored = || async {
+        sqlx::query_scalar::<_, i64>("SELECT write_nfo_files FROM config WHERE id = 1")
+            .fetch_one(&db)
+            .await
+    };
+    assert!(stored().await.is_err(), "the column is gone");
+
+    crate::models::migrations::migrate(&db).await.unwrap();
+    assert_eq!(stored().await.unwrap(), 1);
+    let cfg = crate::models::config::get_config(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cfg.write_nfo_files);
+
+    sqlx::query("UPDATE config SET write_nfo_files = 0 WHERE id = 1")
+        .execute(&db)
+        .await
+        .unwrap();
+    crate::models::migrations::migrate(&db).await.unwrap();
+    assert_eq!(
+        stored().await.unwrap(),
+        0,
+        "a second run keeps what was chosen"
+    );
+}
+
 #[tokio::test]
 async fn import_robustness_columns_exist_with_defaults() {
     // #205: the stall timer's stamp on grabs and its window on config.
@@ -1621,4 +1661,81 @@ async fn strict_preferred_groups_stays_off_without_a_list() {
     .await
     .unwrap();
     assert_eq!(only_groups_default, "''");
+}
+
+// ─── The Download path from before clients had rows ──────
+
+async fn client_download_path(db: &SqlitePool, name: &str) -> String {
+    sqlx::query_scalar("SELECT download_path FROM download_clients WHERE name = ?")
+        .bind(name)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// A client row with a blank Download path used to take the path field
+/// of the single client slot there was before rows, which Settings no
+/// longer shows. Blank now means no mapping, so the start that brings
+/// that change puts the old value on the rows that were using it: every
+/// blank row of a torrent client, whatever its kind (a second torrent
+/// client added later with its path left blank imported through that
+/// value too). Their imports go on working and the path is on the form
+/// where it can be cleared. A usenet client is no longer mapped through
+/// it: that reading of a job's folder was never right.
+#[tokio::test]
+async fn migrate_moves_the_legacy_download_path_onto_the_rows_that_used_it() {
+    let db = fresh_migrated_pool().await;
+    sqlx::query(
+        "INSERT INTO config (id, active_client, qbit_download_path) \
+         VALUES (1, 'qbittorrent', '/mnt/seedbox') \
+         ON CONFLICT(id) DO UPDATE SET active_client = excluded.active_client, \
+             qbit_download_path = excluded.qbit_download_path",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    for (name, kind, path) in [
+        ("first", "qbittorrent", ""),
+        ("another kind", "transmission", ""),
+        ("own path", "qbittorrent", "/its/own"),
+        ("usenet", "sabnzbd", ""),
+    ] {
+        sqlx::query(
+            "INSERT INTO download_clients (name, kind, url, download_path) VALUES (?, ?, 'http://c', ?)",
+        )
+        .bind(name)
+        .bind(kind)
+        .bind(path)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    // As on the first start of a version that has the step.
+    sqlx::query("DELETE FROM schema_migrations WHERE id = 'legacy_download_path_on_rows_v1'")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    migrate(&db).await.unwrap();
+
+    assert_eq!(client_download_path(&db, "first").await, "/mnt/seedbox");
+    assert_eq!(
+        client_download_path(&db, "another kind").await,
+        "/mnt/seedbox",
+        "a torrent client of another kind imported through this path before the upgrade"
+    );
+    assert_eq!(client_download_path(&db, "own path").await, "/its/own");
+    assert_eq!(
+        client_download_path(&db, "usenet").await,
+        "",
+        "a usenet job's folder was never mapped rightly through that path"
+    );
+
+    // Cleared on the form afterwards, it stays cleared.
+    sqlx::query("UPDATE download_clients SET download_path = '' WHERE name = 'first'")
+        .execute(&db)
+        .await
+        .unwrap();
+    migrate(&db).await.unwrap();
+    assert_eq!(client_download_path(&db, "first").await, "");
 }

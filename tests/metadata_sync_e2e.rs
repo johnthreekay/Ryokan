@@ -850,6 +850,64 @@ async fn refresh_series_metadata_movie_falls_back_to_native_when_english_and_rom
     anilist::reset_state_for_tests();
 }
 
+/// A request that adds several series (a Seerr request for a show of
+/// several seasons) asks AniList for their air dates once, and for the
+/// kept year only when one of them can have a slot in it
+/// (`airing_refresh::past_to_ask`). Each series used to be asked for by
+/// itself, five stretches of the year each.
+#[tokio::test]
+async fn the_air_dates_of_one_request_s_series_are_asked_for_together() {
+    use ryokan::services::airing_refresh;
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("airingSchedules"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "Page": { "pageInfo": { "hasNextPage": false }, "airingSchedules": [] } }
+        })))
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    let mut ids = Vec::new();
+    for (anilist_id, status, end_year) in [
+        (71001, "FINISHED", Some(2015)),
+        (71002, "FINISHED", Some(2016)),
+        (71003, "NOT_YET_RELEASED", None),
+        // Held under MyAnimeList alone: AniList has no schedule for it.
+        (-71004, "CURRENTLY_AIRING", None),
+    ] {
+        let id =
+            ryokan::test_support::seed_series(&db, anilist_id, &format!("S{anilist_id}")).await;
+        sqlx::query("UPDATE series SET status = ?, end_year = ? WHERE id = ?")
+            .bind(status)
+            .bind(end_year)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    // Two seasons that ended years ago and one that has not started:
+    // nothing of theirs is in the kept year, so the usual stretch is all
+    // there is to ask, once for the three of them.
+    airing_refresh::refresh_for_added(&db, &ids).await.unwrap();
+    let asked = mock.received_requests().await.unwrap();
+    assert_eq!(asked.len(), 1);
+    let body = String::from_utf8_lossy(&asked[0].body).to_string();
+    assert!(body.contains("71001") && body.contains("71002") && body.contains("71003"));
+    assert!(!body.contains("71004"), "{body}");
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+}
+
 #[tokio::test]
 async fn refresh_all_series_metadata_skips_when_anilist_is_unreachable() {
     // Drives `run_metadata_sweep` end-to-end with one tracked series
@@ -2477,4 +2535,357 @@ async fn a_relative_whose_copy_misses_a_new_neighbor_is_asked_again() {
         "the prequel's rows keep the series as its sequel"
     );
     anilist::reset_state_for_tests();
+}
+
+// ── A fallback answer that is not the series' own ──
+
+/// An AniList series with no MAL id, twelve episodes, each titled and
+/// dated: what a refresh must leave alone when all it gets back is
+/// Kitsu's title search.
+async fn seed_anilist_tv_with_list(db: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
+    sqlx::query(
+        "INSERT INTO series \
+         (anilist_id, title, title_romaji, folder_name, status, format, episodes) \
+         VALUES (?, ?, ?, '', 'RELEASING', 'TV', 12)",
+    )
+    .bind(anilist_id)
+    .bind(title)
+    .bind(title)
+    .execute(db)
+    .await
+    .unwrap();
+    let id: i64 = sqlx::query_scalar("SELECT id FROM series WHERE anilist_id = ?")
+        .bind(anilist_id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let list: Vec<local_metadata::CachedEpisodeMetadata> = (1..=12)
+        .map(|n| {
+            let title = format!("Own Episode {n}");
+            local_metadata::CachedEpisodeMetadata {
+                episode_number: n,
+                title: title.clone(),
+                title_romaji: title.clone(),
+                title_english: title.clone(),
+                title_native: title,
+                aired: format!("2026-01-{:02}", n + 1),
+                source: "jikan".to_string(),
+            }
+        })
+        .collect();
+    local_metadata::replace_episode_metadata(db, id, &list)
+        .await
+        .unwrap();
+    id
+}
+
+/// AniList answers every request with `status`, and Kitsu's title
+/// search finds a 24-episode show under its own id.
+async fn anilist_fails_and_kitsu_guesses(status: u16) -> MockServer {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(status).set_body_string("no"))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/anime"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{
+                "id": "4242",
+                "type": "anime",
+                "attributes": {
+                    "canonicalTitle": "Guessed Show 2nd Season",
+                    "titles": { "en_jp": "Guessed Show 2nd Season" },
+                    "subtype": "TV",
+                    "status": "finished",
+                    "episodeCount": 24,
+                    "startDate": "2024-01-01"
+                }
+            }]
+        })))
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+    mock
+}
+
+async fn assert_own_list_and_row_untouched(db: &SqlitePool, series_id: i64) {
+    let row = series::get_by_id(db, series_id).await.unwrap().unwrap();
+    assert_eq!(
+        (row.title.as_str(), row.format.as_str(), row.episodes),
+        ("Guessed Show", "TV", Some(12)),
+        "a title match is never the series' own data"
+    );
+    let list = local_metadata::get_episode_map_for_series(db, series_id)
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 12, "the episode list keeps its length");
+    for n in 1..=12 {
+        let ep = &list[&n];
+        assert_eq!(ep.title, format!("Own Episode {n}"));
+        assert_eq!(ep.aired, format!("2026-01-{:02}", n + 1));
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_answered_by_a_title_match_keeps_the_series_episode_list() {
+    // AniList is down, the series has no MAL id, and Kitsu's title
+    // search answers with a sequel. The row and the relations were
+    // kept, but the episode list was rebuilt from the match all the
+    // same: 24 rows with no title and no air date, which is what
+    // Missing and Future Episodes are decided from.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+    let _mock = anilist_fails_and_kitsu_guesses(403).await;
+
+    let db = in_memory_pool().await;
+    let series_id = seed_anilist_tv_with_list(&db, 5601, "Guessed Show").await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let detail = metadata_sync::refresh_series_metadata(&db, &tracked, false)
+        .await
+        .expect("a fallback answer that is not written is still an answer");
+    assert_eq!(detail.id, 4242);
+    assert_own_list_and_row_untouched(&db, series_id).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_rebuild_answered_by_a_title_match_writes_nothing_of_it() {
+    // "Rebuild metadata cache" asks every provider afresh. It is no
+    // reason to trust a title match: the rebuild used to write it over
+    // the row, its relations and the AniList entry's cached copy.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+    let _mock = anilist_fails_and_kitsu_guesses(403).await;
+
+    let db = in_memory_pool().await;
+    let series_id = seed_anilist_tv_with_list(&db, 5602, "Guessed Show").await;
+    metadata_sync::rebuild_cached_metadata_for_all(&db)
+        .await
+        .expect("no other sweep holds the lock");
+    assert_own_list_and_row_untouched(&db, series_id).await;
+    assert!(
+        metadata_cache::get_by_provider_id(&db, 5602)
+            .await
+            .unwrap()
+            .is_none(),
+        "the match is not stored as the AniList entry's copy"
+    );
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_failed_refresh_says_which_provider_failed_first() {
+    // Every provider is unreachable. The answer used to be the last
+    // fallback's, "Kitsu returned no matching anime": the show cannot
+    // be found, said of an outage.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(403).set_body_string("no"))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(502))
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let series_id = seed_anilist_tv_with_list(&db, 5603, "Outage Show").await;
+    let tracked = series::get_by_id(&db, series_id).await.unwrap().unwrap();
+    let err = metadata_sync::refresh_series_metadata(&db, &tracked, false)
+        .await
+        .expect_err("nothing answered");
+    assert!(err.starts_with("AniList unavailable"), "{err}");
+    assert!(err.contains("Kitsu"), "{err}");
+    assert!(!err.contains("no matching anime"), "{err}");
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
+
+/// A TV `Media` node with one PREQUEL.
+fn tv_node_with_prequel(
+    id: i64,
+    episodes: i32,
+    prequel: Option<(i64, i64, i32)>,
+) -> serde_json::Value {
+    let edges: Vec<serde_json::Value> = prequel
+        .into_iter()
+        .map(|(rid, rmal, reps)| {
+            json!({
+                "relationType": "PREQUEL",
+                "node": {
+                    "id": rid,
+                    "idMal": rmal,
+                    "title": { "romaji": format!("Season {rid}"), "english": null, "native": null },
+                    "format": "TV",
+                    "status": "FINISHED",
+                    "episodes": reps,
+                    "coverImage": { "large": null },
+                    "type": "ANIME",
+                    "seasonYear": 2019
+                }
+            })
+        })
+        .collect();
+    json!({
+        "id": id,
+        "idMal": null,
+        "title": { "romaji": format!("Season {id}"), "english": null, "native": null },
+        "synonyms": [],
+        "coverImage": { "large": null, "extraLarge": null },
+        "bannerImage": null,
+        "format": "TV",
+        "status": "FINISHED",
+        "episodes": episodes,
+        "seasonYear": 2022,
+        "endDate": { "year": 2022 },
+        "genres": [],
+        "streamingEpisodes": [],
+        "relations": { "edges": edges }
+    })
+}
+
+#[tokio::test]
+async fn a_relative_anilist_fails_for_keeps_its_anilist_relations_and_the_offset() {
+    // The third season's offset is the second's 13 episodes plus the
+    // first's 12. On this refresh AniList answers for the third and
+    // refuses the second, which MAL then answers for. MAL's answer was
+    // cached under the second season's AniList id, relations and all,
+    // so the walk stopped there and the offset became 13.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            if body["variables"]["id"].as_i64() == Some(9003) {
+                let node = tv_node_with_prequel(9003, 12, Some((9002, 7002, 13)));
+                return ResponseTemplate::new(200).set_body_json(json!({"data": {"Media": node}}));
+            }
+            ResponseTemplate::new(403).set_body_string("no")
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/anime/7002/full"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "mal_id": 7002,
+                "title": "Season Two",
+                "title_english": "Season Two",
+                "title_japanese": null,
+                "type": "TV",
+                "status": "Finished Airing",
+                "episodes": 13,
+                "year": 2019,
+                "relations": []
+            }
+        })))
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    sqlx::query(
+        "INSERT INTO series \
+         (anilist_id, title, title_romaji, folder_name, status, format, episodes, \
+          cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_known) \
+         VALUES (9003, 'Season 9003', 'Season 9003', '', 'FINISHED', 'TV', 12, 25, 'walk', 1)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    // The second season as an earlier walk cached it from AniList, too
+    // long ago to stand in for asking again.
+    let second: anilist::AnimeDetail = serde_json::from_value(json!({
+        "id": 9002, "id_mal": 7002, "title_romaji": "Season 9002",
+        "title_english": "", "title_native": "", "cover_url": "", "banner_url": "",
+        "format": "TV", "status": "FINISHED", "status_display": "",
+        "episodes": 13, "duration": null, "season": "", "season_year": 2019,
+        "end_year": 2019, "description": "", "genres": [], "average_score": null,
+        "average_score_display": null, "score_is_ten_point": false, "score_class": "",
+        "next_airing_episode": null, "next_airing_at": null, "synonyms": [],
+        "streaming_episodes": [], "relations": [{
+            "id": 9001, "id_mal": null, "title_romaji": "Season 9001",
+            "title_english": "", "title_native": "", "cover_url": "",
+            "format": "TV", "status": "FINISHED", "status_display": "",
+            "episodes": 12, "relation_type": "PREQUEL",
+            "season_year": 2016, "media_type": "ANIME"
+        }]
+    }))
+    .unwrap();
+    metadata_cache::upsert_provider(&db, 9002, Some(7002), &second)
+        .await
+        .unwrap();
+    local_metadata::replace_relations_for_provider(&db, 9002, &second)
+        .await
+        .unwrap();
+    backdate_provider_row(&db, 9002, "-30 days").await;
+
+    let tracked = series::get_by_anilist_id(&db, 9003).await.unwrap().unwrap();
+    metadata_sync::refresh_series_metadata(&db, &tracked, false)
+        .await
+        .expect("the series' own entry answered");
+
+    let prequels: Vec<i64> = sqlx::query_scalar(
+        "SELECT related_provider_id FROM provider_relations_cache \
+         WHERE provider_id = 9002 AND relation_type = 'PREQUEL'",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(prequels, [9001], "the AniList relations stand");
+    let row = series::get_by_anilist_id(&db, 9003).await.unwrap().unwrap();
+    assert_eq!(row.cumulative_prior_episodes, 25);
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
 }

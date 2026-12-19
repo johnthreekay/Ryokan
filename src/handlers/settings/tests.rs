@@ -367,6 +367,46 @@ fn validate_resolution_falls_back_to_default_on_garbage() {
     assert_eq!(validate_resolution("540p", "1080"), "1080");
 }
 
+// ── an address naming a section that does not exist ──────────────
+
+/// `/settings?tab=api` showed General under that address. It goes on
+/// to the address of the section shown: a 303 for a plain request, an
+/// `HX-Redirect` for a boosted one. A real section, and no `tab` at
+/// all, answer with the page.
+#[tokio::test]
+async fn an_unknown_section_goes_on_to_the_one_shown() {
+    use crate::test_support::{build_test_app_state, in_memory_pool};
+    let state = build_test_app_state(in_memory_pool().await, None);
+    let ask = |uri: &'static str, is_htmx: bool| {
+        let state = state.clone();
+        async move {
+            let uri: axum::http::Uri = uri.parse().unwrap();
+            let query = Query::<SettingsQuery>::try_from_uri(&uri).unwrap();
+            settings_page(
+                State(state),
+                HxRequest(is_htmx),
+                axum::http::HeaderMap::new(),
+                query,
+            )
+            .await
+        }
+    };
+
+    let plain = ask("/settings?tab=api", false).await;
+    assert_eq!(plain.status(), StatusCode::SEE_OTHER);
+    assert_eq!(plain.headers()["location"], "/settings?tab=general");
+
+    let boosted = ask("/settings?tab=custom", true).await;
+    assert_eq!(boosted.status(), StatusCode::OK);
+    assert_eq!(boosted.headers()["hx-redirect"], "/settings?tab=general");
+
+    for shown in ["/settings?tab=api_keys", "/settings"] {
+        let page = ask(shown, false).await;
+        assert_eq!(page.status(), StatusCode::OK, "{shown}");
+        assert!(page.headers().get("location").is_none(), "{shown}");
+    }
+}
+
 // ── normalize_settings_tab ───────────────────────────────────────
 
 #[test]
@@ -657,6 +697,7 @@ mod non_htmx_path {
             jellyfin_url: "http://jelly.seed:8096".to_string(),
             jellyfin_api_key: "jelly-seed-key".to_string(),
             media_server_kind: "plex".to_string(),
+            write_nfo_files: false,
             sonarr_enabled: false,
             sonarr_api_key: "sonarr-seed-key".to_string(),
             radarr_enabled: true,
@@ -783,6 +824,7 @@ mod non_htmx_path {
             saved.media_server_kind, "plex",
             "#315: another tab keeps the type"
         );
+        assert!(!saved.write_nfo_files, "another tab keeps the files switch");
     }
 
     #[tokio::test]
@@ -857,6 +899,7 @@ mod non_htmx_path {
             saved.media_server_kind, "plex",
             "#315: another tab keeps the type"
         );
+        assert!(!saved.write_nfo_files, "another tab keeps the files switch");
         assert_eq!(saved.qbit_url, "http://qbit.seed:8080");
     }
 
@@ -895,6 +938,8 @@ mod non_htmx_path {
                 jellyfin_url: String::new(), // empty — skips connection-test
                 jellyfin_api_key: String::new(),
                 media_server_kind: None,
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: Some(String::new()), // seed=false → submit→true
                 sonarr_api_key: Some("sonarr-submit-key-0123".to_string()),
                 radarr_enabled: None, // seed=true → submit→false
@@ -946,6 +991,10 @@ mod non_htmx_path {
         // #315: a form with no Type field (a page rendered before the
         // upgrade) keeps the stored type rather than turning it Jellyfin.
         assert_eq!(saved.media_server_kind, "plex");
+        // Nor does a form from before the files switch change it: an
+        // unticked box posts nothing, and so does a box that was not
+        // on the page.
+        assert!(!saved.write_nfo_files);
         assert!(saved.sonarr_enabled);
         assert_eq!(saved.sonarr_api_key, "sonarr-submit-key-0123");
         assert!(!saved.radarr_enabled);
@@ -1414,6 +1463,8 @@ mod non_htmx_path {
                 jellyfin_url: String::new(),
                 jellyfin_api_key: String::new(),
                 media_server_kind: None,
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
                 radarr_enabled: None,
@@ -1459,6 +1510,8 @@ mod non_htmx_path {
             jellyfin_url: String::new(),
             jellyfin_api_key: String::new(),
             media_server_kind: None,
+            write_nfo_files: None,
+            write_nfo_files_shown: None,
             sonarr_enabled: None,
             sonarr_api_key: None,
             radarr_enabled: None,
@@ -1988,6 +2041,8 @@ mod non_htmx_path {
                 jellyfin_url: String::new(),
                 jellyfin_api_key: String::new(),
                 media_server_kind: Some("Emby".to_string()),
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
                 radarr_enabled: None,
@@ -2013,6 +2068,39 @@ mod non_htmx_path {
             saved.media_server_kind, "emby",
             "#315: the posted type is stored"
         );
+    }
+
+    /// The Media Server card's files switch is saved as the box says,
+    /// once the page that posted the form had the box on it.
+    #[tokio::test]
+    async fn integrations_save_writes_the_files_switch() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let stored = || async {
+            config::get_config(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .write_nfo_files
+        };
+        assert!(stored().await, "on until somebody turns it off");
+
+        for (ticked, expected) in [(None, false), (Some("1".to_string()), true)] {
+            let form = IntegrationsForm {
+                write_nfo_files: ticked,
+                write_nfo_files_shown: Some("1".to_string()),
+                ..integrations_form()
+            };
+            let _ = settings_integrations_submit(
+                State(state.clone()),
+                HxRequest(true),
+                axum::Form(form),
+            )
+            .await
+            .into_response();
+            assert_eq!(stored().await, expected);
+        }
     }
 
     #[tokio::test]
@@ -2043,6 +2131,8 @@ mod non_htmx_path {
                 jellyfin_url: String::new(),
                 jellyfin_api_key: String::new(),
                 media_server_kind: Some("kodi".to_string()),
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
                 radarr_enabled: None,
@@ -2084,6 +2174,59 @@ mod non_htmx_path {
     // would still attempt a connection and surface a "connection
     // failed:" notice.
 
+    /// o17: a Connections save while the media server was down for a
+    /// moment (any save: a Sonarr key, a sync option) tested the
+    /// unchanged connection, failed, and left Ryokan with no media
+    /// server until the next save or restart: no refresh after an
+    /// import, "Not configured" on the health check. The connection is
+    /// the saved one whether it answers right now or not, as at boot.
+    #[tokio::test]
+    async fn a_save_while_the_media_server_is_down_keeps_the_connection() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        // Nothing listens on port 1.
+        let mut form = integrations_form();
+        form.active_client = "qbittorrent".to_string();
+        form.jellyfin_url = "http://127.0.0.1:1".to_string();
+        form.jellyfin_api_key = "media-key".to_string();
+        let resp =
+            settings_integrations_submit(State(state.clone()), HxRequest(false), axum::Form(form))
+                .await
+                .into_response();
+        let body = body_string(resp).await;
+        assert!(
+            body.contains("Jellyfin connection failed"),
+            "the warning is still given: {body}"
+        );
+        let live = state.jellyfin.read().await;
+        assert!(
+            live.as_ref().is_some_and(|c| c.is_configured()),
+            "a server that did not answer is still the configured one"
+        );
+    }
+
+    /// Clearing the address is what disconnects.
+    #[tokio::test]
+    async fn a_save_with_the_media_server_cleared_disconnects() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        *state.jellyfin.write().await = Some(crate::services::jellyfin::JellyfinClient::new(
+            crate::services::jellyfin::MediaServerKind::Jellyfin,
+            "http://127.0.0.1:1",
+            "media-key",
+        ));
+        let mut form = integrations_form();
+        form.active_client = "qbittorrent".to_string();
+        form.jellyfin_api_key = crate::handlers::secret_field::CLEAR.to_string();
+        let _ =
+            settings_integrations_submit(State(state.clone()), HxRequest(false), axum::Form(form))
+                .await
+                .into_response();
+        assert!(state.jellyfin.read().await.is_none());
+    }
+
     #[tokio::test]
     async fn integrations_save_with_only_jellyfin_url_skips_connection_test() {
         let db = in_memory_pool().await;
@@ -2112,6 +2255,8 @@ mod non_htmx_path {
                 jellyfin_url: "http://127.0.0.1:1".to_string(), // would-fail address
                 jellyfin_api_key: String::new(),                // empty — gate must skip
                 media_server_kind: None,
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
                 radarr_enabled: None,
@@ -2169,6 +2314,8 @@ mod non_htmx_path {
                 jellyfin_url: String::new(), // empty — gate must skip
                 jellyfin_api_key: "some-key".to_string(), // present
                 media_server_kind: None,
+                write_nfo_files: None,
+                write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
                 radarr_enabled: None,

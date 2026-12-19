@@ -673,3 +673,80 @@ fn a_full_class_drops_expired_buckets_before_evicting_a_live_one() {
     assert_eq!(buckets.api_keys.len(), MAX_API_KEY_BUCKETS - 1);
     assert!((2..MAX_API_KEY_BUCKETS).all(|i| holds(&mut buckets, &wrong_key(i))));
 }
+
+/// o18: setup stores the name trimmed, and the login looked it up as
+/// typed and by exact case. A phone's keyboard adds a space after a
+/// completed word and capitalizes the first letter, so the right
+/// password was refused, and each try counted against the throttle.
+#[tokio::test]
+async fn login_takes_the_name_with_a_trailing_space_or_other_capitals() {
+    let db = crate::test_support::in_memory_pool().await;
+    crate::models::user::create_user(&db, "phone-admin", "correct-horse-2")
+        .await
+        .unwrap();
+    let state = crate::test_support::build_test_app_state(db, None);
+    for (typed, peer) in [
+        ("phone-admin ", "198.51.100.21:5000"),
+        ("Phone-Admin", "198.51.100.22:5000"),
+        (" PHONE-ADMIN ", "198.51.100.23:5000"),
+    ] {
+        let res = login(state.clone(), typed, peer, None, "correct-horse-2").await;
+        assert_eq!(res.status(), axum::http::StatusCode::SEE_OTHER, "{typed:?}");
+    }
+    // The password is still exact.
+    let res = login(
+        state,
+        "phone-admin",
+        "198.51.100.24:5000",
+        None,
+        "Correct-Horse-2",
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+}
+
+/// o18: the device cookie was set once, for 400 days. Later logins
+/// restarted the 400 days in the table and sent no cookie, so the
+/// browser dropped it 400 days after the first login however often it
+/// signed in, and was a stranger to the throttle again.
+#[tokio::test]
+async fn a_known_device_gets_its_cookie_again_on_login() {
+    let user = "returning-admin";
+    let db = crate::test_support::in_memory_pool().await;
+    let user_id = crate::models::user::create_user(&db, user, "correct-horse-3")
+        .await
+        .unwrap();
+    let device = crate::models::login_device::create(&db, user_id)
+        .await
+        .unwrap();
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+    let res = login(
+        state,
+        user,
+        "198.51.100.31:5000",
+        Some(&device),
+        "correct-horse-3",
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::SEE_OTHER);
+    let again: Vec<String> = res
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter(|v| v.starts_with("ryokan_device="))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert!(
+        again[0].starts_with(&format!("ryokan_device={device};")),
+        "the same token, not a new device: {}",
+        again[0]
+    );
+    assert!(again[0].contains("Max-Age="), "{}", again[0]);
+    let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM login_devices")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(devices, 1, "no second device row");
+}

@@ -363,6 +363,14 @@ fn format_size_uses_mib_under_1_gib() {
 }
 
 #[test]
+fn format_size_uses_kib_under_1_mib() {
+    // A library of `.strm` stubs, a few bytes each, read "0 MiB".
+    assert_eq!(format_size(40), "1 KiB");
+    assert_eq!(format_size(300 * 1024), "300 KiB");
+    assert_eq!(format_size(1024 * 1024), "1 MiB");
+}
+
+#[test]
 fn format_size_uses_gib_at_or_above_1_gib() {
     // Boundary: exactly 1 GiB → "1.0 GiB". One decimal precision.
     assert_eq!(format_size(1024 * 1024 * 1024), "1.0 GiB");
@@ -840,6 +848,87 @@ async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() 
     std::fs::remove_dir_all(&media_root).ok();
 }
 
+/// A late-night episode airs on the UTC day before its date in Japan.
+/// The schedule has its exact time, so once that has passed the episode
+/// is missing, not unaired; and an evening episode dated today is still
+/// unaired until its slot comes.
+#[tokio::test]
+async fn an_airing_slot_decides_before_the_provider_date() {
+    let db = sqlx::SqlitePool::connect("sqlite::memory:")
+        .await
+        .expect("in-memory sqlite");
+    crate::models::migrate(&db).await.expect("migrate");
+    let (series_id, _) = series::upsert(
+        &db,
+        series::SeriesCore {
+            anilist_id: 152678,
+            mal_id: None,
+            title: "Late Show",
+            title_romaji: "Late Show",
+            title_english: "Late Show",
+            title_native: "",
+            cover_url: "",
+            format: "TV",
+            status: "RELEASING",
+            episodes: Some(4),
+            season_year: Some(2026),
+            end_year: None,
+        },
+    )
+    .await
+    .expect("series upsert");
+    // Episode 2 aired an hour ago and is dated tomorrow. Episode 3 is
+    // dated today and airs in two hours.
+    for (ep, days, offset) in [
+        (1, -7, -608_400_i64),
+        (2, 1, -3_600),
+        (3, 0, 7_200),
+        (4, 7, 612_000),
+    ] {
+        sqlx::query(
+            "INSERT INTO series_episode_metadata (series_id, episode_number, title, aired, source)
+             VALUES (?, ?, 'e', date('now', ? || ' days'), 'jikan')",
+        )
+        .bind(series_id)
+        .bind(ep)
+        .bind(days)
+        .execute(&db)
+        .await
+        .expect("episode row");
+        sqlx::query(
+            "INSERT INTO episode_airings (series_id, episode, airing_at)
+             VALUES (?, ?, unixepoch() + ?)",
+        )
+        .bind(series_id)
+        .bind(ep)
+        .bind(offset)
+        .execute(&db)
+        .await
+        .expect("airing row");
+    }
+    let media_root = unique_media_root("slot_before_date");
+    std::fs::create_dir_all(&media_root).expect("media root");
+    let mut detail = empty_anime_detail(152678, "Late Show", Some(4));
+    detail.status = "RELEASING".to_string();
+    let (episodes, ..) = build_episodes(
+        &db,
+        &detail,
+        Some(series_id),
+        "Late Show",
+        media_root.to_str().expect("media root str"),
+        false,
+    )
+    .await;
+    let mut unaired: Vec<i32> = episodes
+        .iter()
+        .filter(|e| e.unaired)
+        .map(|e| e.number)
+        .collect();
+    unaired.sort_unstable();
+    assert_eq!(unaired, [3, 4]);
+    std::fs::remove_dir_all(&media_root).ok();
+}
+
 // ── The library grid ──
 
 async fn library_page(state: &crate::AppState, sort: Option<&str>) -> String {
@@ -1082,6 +1171,93 @@ async fn an_ended_series_card_counts_every_episode_dated_or_not() {
     );
 }
 
+/// f25: a file numbered past the series' count (a bundled `S01E13` OVA)
+/// counted as one of its twelve, so eleven episodes and the extra read
+/// as complete.
+#[tokio::test]
+async fn a_card_counts_the_series_own_episodes_only() {
+    let db = crate::test_support::in_memory_pool().await;
+    let root = tempfile::tempdir().unwrap();
+    crate::models::config::save_config(
+        &db,
+        &crate::models::config::Config {
+            media_root: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let id = seed_counted(&db, 1, "Extra Show", Some(12), "FINISHED", &[]).await;
+    let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id = ?")
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let folder = root.path().join(folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    for ep in (1..=11).chain([13]) {
+        std::fs::write(folder.join(format!("Extra Show - S01E{ep:02}.mkv")), b"x").unwrap();
+    }
+    let state = crate::test_support::build_test_app_state(db, None);
+    let page = library_filtered(&state, "").await;
+    assert!(page.contains("11 of 12 aired episodes"), "{page}");
+}
+
+/// A sequel kept under its own season, by the page and by its card: its
+/// `S02Exx` files are its episodes. One whose season nothing gives keeps
+/// reading as missing on the page, and its card does not say that
+/// anything wanted is: Wanted lists nothing for it.
+#[tokio::test]
+async fn a_sequel_s_own_season_files_are_its_episodes_on_the_page_and_the_card() {
+    let db = crate::test_support::in_memory_pool().await;
+    let root = tempfile::tempdir().unwrap();
+    crate::models::config::save_config(
+        &db,
+        &crate::models::config::Config {
+            media_root: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut on_disk = Vec::new();
+    for (anilist_id, title) in [(71, "Kept Show Season 2"), (72, "Kept Show: Farmland")] {
+        let id = seed_counted(&db, anilist_id, title, Some(3), "FINISHED", &[1, 2, 3]).await;
+        let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id = ?")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let season = root.path().join(&folder).join("Season 02");
+        std::fs::create_dir_all(&season).unwrap();
+        for ep in 1..=3 {
+            std::fs::write(season.join(format!("Kept Show - S02E{ep:02}.mkv")), b"x").unwrap();
+        }
+        let detail = empty_anime_detail(anilist_id, title, Some(3));
+        let (episodes, count, _, _, _) = build_episodes(
+            &db,
+            &detail,
+            Some(id),
+            &folder,
+            root.path().to_str().unwrap(),
+            false,
+        )
+        .await;
+        assert_eq!(episodes.len(), 3, "{title}: no second row for a file");
+        on_disk.push(count);
+    }
+    assert_eq!(on_disk, [3, 0]);
+
+    let state = crate::test_support::build_test_app_state(db, None);
+    let page = library_filtered(&state, "").await;
+    assert!(page.contains("Ended: all 3 episodes downloaded"), "{page}");
+    assert!(
+        page.contains("Missing episodes, not monitored: 0 of 3 aired episodes"),
+        "{page}"
+    );
+    assert!(!page.contains("Missing episodes, monitored"), "{page}");
+}
+
 /// A finished series no provider has given an episode count for has
 /// nothing to count against. The bar said "Ended: all 0 episodes
 /// downloaded", in green, with nothing on disk.
@@ -1181,12 +1357,18 @@ async fn episode_rows_and_cards_carry_one_title_in_the_saved_language() {
         assert_eq!(rows, vec!["Stored 2", want_ep], "{lang}: episode rows");
 
         let library = library_page(&state, None).await;
+        // The tooltip is the title the card shows, in that language
+        // too. It was the stored title whatever the setting said.
         let cards = texts_after(
             &library,
-            "<p class=\"series-title\" title=\"Stored Title\">",
+            &format!("<p class=\"series-title\" title=\"{want}\">"),
             "</p>",
         );
         assert_eq!(cards, vec![want], "{lang}: library card");
+        assert!(
+            !library.contains("title=\"Stored Title\""),
+            "{lang}: tooltip"
+        );
         assert!(!library.contains("title-option"), "{lang}: library page");
     }
 }
@@ -1481,6 +1663,11 @@ fn disk_lookup_keeps_the_first_holder_in_scan_order() {
         disk_file("E13.mkv", 13, 13, None),
     ];
     let ep_count = 12;
+    let files: Vec<_> = crate::services::own_season::OwnSeason::first()
+        .read(files, i64::from(ep_count))
+        .shown()
+        .cloned()
+        .collect();
     let lookup = disk_files_by_episode(&files, ep_count);
     let name = |ep: i32| lookup.get(&ep).map(|f| f.filename.as_str());
     assert_eq!(name(1), Some("E01 first.mkv"));
@@ -1871,4 +2058,159 @@ async fn a_view_fetches_an_outside_entry_s_art_again_once_its_url_changed() {
         artwork::provider_banner_key(ID, None),
         banner.last_write
     )));
+}
+
+/// f24: the cards show the title in the chosen language, and Sort >
+/// Title ordered them by the English title whatever that was, so with
+/// romaji titles the grid read as shuffled.
+#[tokio::test]
+async fn title_sort_orders_by_the_title_the_cards_show() {
+    let db = crate::test_support::in_memory_pool().await;
+    // Romaji order: Aaa Second, Zzz First. English order: the reverse.
+    let mut ids = Vec::new();
+    for (anilist_id, romaji, english) in [(41, "Zzz First", "Alpha"), (42, "Aaa Second", "Omega")] {
+        let (id, _) = series::upsert(
+            &db,
+            series::SeriesCore {
+                anilist_id,
+                mal_id: None,
+                title: romaji,
+                title_romaji: romaji,
+                title_english: english,
+                title_native: "",
+                cover_url: "",
+                format: "TV",
+                status: "FINISHED",
+                episodes: Some(12),
+                season_year: Some(2020),
+                end_year: Some(2020),
+            },
+        )
+        .await
+        .expect("series upsert");
+        ids.push(id);
+    }
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+    // 41 is "Zzz First" / "Alpha", 42 is "Aaa Second" / "Omega".
+    let order = |page: &str| {
+        let first = page
+            .find(&format!("id=\"series-{}\"", ids[0]))
+            .expect("first card");
+        let second = page
+            .find(&format!("id=\"series-{}\"", ids[1]))
+            .expect("second card");
+        if first < second { [41, 42] } else { [42, 41] }
+    };
+
+    for (language, expected) in [("romaji", [42, 41]), ("english", [41, 42])] {
+        let cfg = config::Config {
+            title_language: language.to_string(),
+            ..Default::default()
+        };
+        config::save_config(&db, &cfg).await.expect("save config");
+        let page = library_page(&state, Some("title_asc")).await;
+        assert_eq!(order(&page), expected, "{language}, A to Z");
+        let page = library_page(&state, Some("title_desc")).await;
+        let mut reversed = expected;
+        reversed.reverse();
+        assert_eq!(order(&page), reversed, "{language}, Z to A");
+    }
+}
+
+/// f24: a pinned tag is what the user says the file is. The row went
+/// on showing the quality read from the file's name, beside an override
+/// button that was red and a dialog that said otherwise.
+#[tokio::test]
+async fn a_pinned_tag_is_the_label_of_a_file_whose_name_says_otherwise() {
+    let db = crate::test_support::in_memory_pool().await;
+    let series_id = crate::test_support::seed_series(&db, 43, "Pinned Show").await;
+    let media_root = unique_media_root("pinned_label");
+    let folder = media_root.join("Pinned Show").join("Season 01");
+    std::fs::create_dir_all(&folder).expect("create series dir");
+    for ep in 1..=2 {
+        let name = format!("Pinned Show - S01E{ep:02} [WEB 1080p].mkv");
+        std::fs::write(folder.join(name), b"x").expect("write ep file");
+    }
+    crate::models::episode_tags::set_manual_override(
+        &db, series_id, 1, "Web", "720p", false, false, "",
+    )
+    .await
+    .expect("pin episode 1");
+    // Episode 2 has a classifier's tag that is not a pin: the name's
+    // reading stays, since nothing says the tag is still this file's.
+    sqlx::query(
+        "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state)
+         VALUES (?, 2, 'WEB-480p', 'completed')",
+    )
+    .bind(series_id)
+    .execute(&db)
+    .await
+    .expect("seed tag");
+
+    let detail = empty_anime_detail(43, "Pinned Show", Some(2));
+    let (episodes, ..) = build_episodes(
+        &db,
+        &detail,
+        Some(series_id),
+        "Pinned Show",
+        media_root.to_str().expect("media root str"),
+        false,
+    )
+    .await;
+    let quality = |n: i32| {
+        episodes
+            .iter()
+            .find(|e| e.number == n)
+            .map(|e| (e.quality.clone(), e.on_disk))
+            .expect("episode row")
+    };
+    assert_eq!(quality(1), ("WEB-720p".to_string(), true));
+    assert_eq!(quality(2), ("WEB-1080p".to_string(), true));
+}
+
+/// f24: a link to a series that was removed (another tab's grid, a
+/// bookmark) carries its old library id. Read as an AniList id it
+/// opened whatever anime has that number, or the library series whose
+/// AniList id it is. Every link the app writes carries a library id, or
+/// an AniList id with `?by=anilist`.
+#[tokio::test]
+async fn a_bare_id_that_is_no_library_series_is_not_found() {
+    let db = crate::test_support::in_memory_pool().await;
+    // A library series whose AniList id is 54, and the cached entry of
+    // AniList 55, which is not in the library.
+    let kept = crate::test_support::seed_series(&db, 54, "Kept Show").await;
+    assert_ne!(kept, 54);
+    crate::models::metadata_cache::upsert_provider(
+        &db,
+        55,
+        None,
+        &empty_anime_detail(55, "Outside Show", Some(12)),
+    )
+    .await
+    .expect("provider cache");
+    let state = crate::test_support::build_test_app_state(db, None);
+    let open = |id: i64, by: Option<&str>| {
+        let state = state.clone();
+        let by = by.map(str::to_string);
+        async move {
+            series_detail(
+                State(state),
+                Path(id),
+                Query(super::super::SeriesIdKind { by }),
+            )
+            .await
+            .0
+        }
+    };
+
+    for stale in [54, 55] {
+        let page = open(stale, None).await;
+        assert!(page.contains("Series Not Found"), "/series/{stale}: {page}");
+        assert!(!page.contains("Kept Show"), "/series/{stale}");
+        assert!(!page.contains("Outside Show"), "/series/{stale}");
+    }
+    // The library id, and an AniList id that says it is one, still open.
+    assert!(open(kept, None).await.contains("Kept Show"));
+    assert!(open(55, Some("anilist")).await.contains("Outside Show"));
+    assert!(open(54, Some("anilist")).await.contains("Kept Show"));
 }

@@ -575,7 +575,7 @@ fn assess_names(input: &VerdictInput<'_>) -> Verdict {
     let mut shares_a_word = false;
     for file in &media {
         let normalized = normalize_path(file);
-        let path_tokens = token_set(&normalized);
+        let mut path_tokens = token_set(&normalized);
         if let Some(alias) = file_matches_any(&normalized, &path_tokens, &prepared) {
             return Verdict::Verified {
                 matched_file: (*file).clone(),
@@ -583,11 +583,32 @@ fn assess_names(input: &VerdictInput<'_>) -> Verdict {
                 notes,
             };
         }
-        if !any_signal && has_title_signal(&claimed_title_tokens(file, &mut claimed_memo)) {
+        // The words the name claims as its title are words of the path
+        // too. The normalized path has no bracketed text in it, and
+        // some groups write every field in brackets
+        // (`[Group][Show Title][05][1080p].mkv`): the claim below read
+        // the title there, the match above could not, so a file that
+        // named the series exactly had "a title, and not ours".
+        let claimed = claimed_title_tokens(file, &mut claimed_memo);
+        if !claimed.is_subset(&path_tokens) {
+            path_tokens.extend(claimed.iter().cloned());
+            if let Some(alias) = file_matches_any(&normalized, &path_tokens, &prepared) {
+                return Verdict::Verified {
+                    matched_file: (*file).clone(),
+                    matched_alias: alias,
+                    notes,
+                };
+            }
+        }
+        if has_title_signal(&claimed) {
             any_signal = true;
         }
         let content = content_tokens(&normalized);
-        if content.iter().any(|t| known.contains(t)) {
+        if content
+            .iter()
+            .chain(claimed.iter())
+            .any(|t| known.contains(t))
+        {
             shares_a_word = true;
         }
     }
@@ -684,6 +705,41 @@ mod tests {
             "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC].mkv",
         ];
         assert_eq!(judge(&own_files, &heads).as_str(), "verified");
+    }
+
+    #[test]
+    fn a_title_written_only_in_brackets_names_the_series() {
+        // Some groups put every field in brackets. Matching read the
+        // name with its brackets dropped (nothing left to match), while
+        // the "does it claim a title" check read the bracketed title:
+        // the file named something and could never name the series,
+        // which is the misgrab condition.
+        let v = run(
+            &["Tengen Toppa Gurren Lagann", "Gurren Lagann"],
+            &[],
+            &["[Nekomoe kissaten][Tengen Toppa Gurren Lagann][05][1080p][JPSC].mp4"],
+            0,
+        );
+        assert_eq!(v.as_str(), "verified", "{v:?}");
+        // One word of the title is enough to make it no misgrab.
+        let v = run(
+            &["JoJo's Bizarre Adventure: Stardust Crusaders"],
+            &[],
+            &["[Group][JoJo Stardust][05][1080p].mkv"],
+            0,
+        );
+        assert_eq!(v.as_str(), "unverifiable", "{v:?}");
+    }
+
+    #[test]
+    fn a_bracketed_title_of_another_show_is_still_a_misgrab() {
+        let v = run(
+            KOWAREMONO,
+            &[],
+            &["[Xonline][Grisaia Phantom Trigger The Animation][01][1080p].mkv"],
+            0,
+        );
+        assert_eq!(v.as_str(), "misgrab", "{v:?}");
     }
 
     #[test]

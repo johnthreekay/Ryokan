@@ -361,12 +361,18 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
 
     // Re-fetch the current tab's rows: a grabbed episode is
     // downloading now and leaves the list.
+    // The list is the request's source and a newer one replaces it:
+    // with no source it waited in `document.body`'s queue, and Back
+    // and Forward behind it (static/js/AGENTS.md).
     function refreshWantedList() {
-        var tab = activeTab();
-        window.htmx.ajax('GET', '/wanted?tab=' + encodeURIComponent(tab), {
-            target: '#wanted-list',
+        var list = document.getElementById('wanted-list');
+        if (!list) return;
+        list.setAttribute('hx-sync', 'this:replace');
+        window.htmx.ajax('GET', '/wanted?tab=' + encodeURIComponent(activeTab()), {
+            source: list,
+            target: list,
             swap: 'innerHTML',
-        }).catch(function () {});
+        });
     }
 
     // epNum null = the batch flow. Mirrors grabInteractiveResult /
@@ -397,13 +403,16 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
                 seeders: Number(result.seeders) || 0,
                 group: result.group || '',
                 infoHash: result.info_hash || '',
+                indexerId: result.indexer_id != null ? result.indexer_id : null,
                 seriesId: isearch.seriesId,
                 isBatch: true,
                 // Only the files for the current pick start checked:
                 // one episode when one was picked, else the wanted set.
                 wantedEpisodes: isearch.pickEpisodes.length ? isearch.pickEpisodes : isearch.episodes,
                 onConfirm: function () {
-                    closeWantedInteractive();
+                    // The picker's answer can come after it was closed,
+                    // and the dialog may show another series by then.
+                    if (btn.isConnected) closeWantedInteractive();
                     refreshWantedList();
                 },
             });
@@ -411,7 +420,7 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
         }
         btn.disabled = true;
         btn.textContent = 'Grabbing…';
-        var endpoint = epNum === null
+        var endpoint = epNum === null || unnumbered
             ? '/api/series/' + isearch.seriesId + '/grab-batch'
             : '/api/series/' + isearch.seriesId + '/grab/' + epNum;
         fetch(endpoint, {
@@ -443,7 +452,9 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
                 body: result.title + (result.group ? ' (' + result.group + ')' : ''),
             });
             setTimeout(function () {
-                closeWantedInteractive();
+                // The dialog may show another series' search by now,
+                // which replaced the rows and this button with them.
+                if (btn.isConnected) closeWantedInteractive();
                 refreshWantedList();
             }, 600);
         })
@@ -523,12 +534,28 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
         }
     });
 
-    // The rows are fetched again after a grab (`refreshWantedList`).
-    // They arrive unticked, so both toolbar buttons go back to
-    // "Select all" and "Search all".
+    // The rows are fetched again after a grab (`refreshWantedList`) and
+    // when a search ends, which can be while someone is ticking rows
+    // for the next one: the series still listed keep their ticks.
+    var tickedBefore = [];
+    document.body.addEventListener('htmx:before:swap', function (ev) {
+        if (window.ryokanSwapTargetId(ev) !== 'wanted-list') return;
+        tickedBefore = idsFrom('.wanted-select:checked');
+    });
     document.body.addEventListener('htmx:after:swap', function (ev) {
         if (window.ryokanSwapTargetId(ev) !== 'wanted-list') return;
+        document.querySelectorAll('.wanted-select').forEach(function (cb) {
+            cb.checked = tickedBefore.indexOf(parseInt(cb.value, 10)) !== -1;
+        });
         syncSearchButton();
+    });
+
+    // A search has ended (Search all, a row's own, or one started on a
+    // series page): what it grabbed is downloading now. The list went on
+    // calling it missing until the page was loaded again.
+    document.addEventListener('ryokan:progress-ended', function (ev) {
+        if (!ev.detail || ev.detail.category !== 'auto_search') return;
+        refreshWantedList();
     });
 
     syncSearchButton();

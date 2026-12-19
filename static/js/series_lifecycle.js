@@ -8,6 +8,12 @@
 function addSeries() {
     const btn = document.getElementById('btn-track');
     setBusyButton(btn, true, 'Adding…');
+    // Only the page that asked is loaded again: by then another may be
+    // showing, and a reload there would drop what is typed in it.
+    const page = seriesPage();
+    const showAsAdded = () => {
+        if (seriesPage() === page) location.reload();
+    };
 
     fetch('/api/library/add', {
         method: 'POST',
@@ -27,12 +33,7 @@ function addSeries() {
             season_year: SD.seasonYear ? parseInt(SD.seasonYear) : null,
         })
     })
-    .then(async r => {
-        let data = {};
-        try { data = await r.json(); } catch (_) {}
-        if (!r.ok) throw new Error(data.message || 'Add failed');
-        return data;
-    })
+    .then(r => readAnswer(r, 'Add failed'))
     .then(data => {
         // Stays disabled: the page reloads into the tracked view.
         btn.classList.remove('is-loading');
@@ -45,9 +46,9 @@ function addSeries() {
                 title: 'Added to library',
                 body: 'Fetching metadata…',
             });
-            setTimeout(() => location.reload(), 4000);
+            setTimeout(showAsAdded, 4000);
         } else {
-            setTimeout(() => location.reload(), 400);
+            setTimeout(showAsAdded, 400);
         }
     })
     .catch(err => {

@@ -333,6 +333,7 @@ async fn best_candidate(
     }
 
     let mut best: Option<(Candidate, i64)> = None;
+    let mut failed: Option<String> = None;
     for query in &queries {
         let response = match fetch_collection::<AnimeAttributes>(
             &format!("{}/anime", kitsu_api_base()),
@@ -341,7 +342,10 @@ async fn best_candidate(
         .await
         {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                failed = Some(e);
+                continue;
+            }
         };
 
         for item in response.data.into_iter().filter_map(to_candidate) {
@@ -352,7 +356,13 @@ async fn best_candidate(
         }
     }
 
-    Ok(best.map(|(c, _)| c))
+    // A search that could not be made is not a search that found
+    // nothing: during an outage "no matching anime" told the user the
+    // show does not exist.
+    match (best, failed) {
+        (None, Some(e)) => Err(e),
+        (best, _) => Ok(best.map(|(c, _)| c)),
+    }
 }
 
 fn to_anime_detail(item: Candidate) -> AnimeDetail {

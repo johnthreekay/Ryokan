@@ -88,6 +88,38 @@ fn full_response(mal_id: i64, title: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn a_search_result_with_no_season_year_takes_the_year_it_first_aired() {
+    // MAL gives `year` to TV premieres only. A film or an OVA has its
+    // start date, which is where its detail's year comes from too.
+    let _gate = ENV_LOCK.lock().await;
+    jikan::reset_state_for_tests().await;
+
+    let mock = MockServer::start().await;
+    let mut body = search_response(59369, "Friends Are Thieves of Time", 7.5);
+    body["data"][0]["year"] = serde_json::Value::Null;
+    body["data"][0]["aired"] = json!({ "from": "2025-02-28T00:00:00+00:00", "to": null });
+    Mock::given(method("GET"))
+        .and(path("/anime"))
+        .and(query_param("q", "thieves of time"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+    }
+
+    let results = jikan::search_anime("thieves of time")
+        .await
+        .expect("search should succeed");
+    assert_eq!(results[0].season_year, Some(2025));
+
+    unsafe {
+        std::env::remove_var("JIKAN_API_BASE");
+    }
+    jikan::reset_state_for_tests().await;
+}
+
+#[tokio::test]
 async fn search_anime_returns_mapped_entries_on_200() {
     let _gate = ENV_LOCK.lock().await;
     jikan::reset_state_for_tests().await;
@@ -122,6 +154,10 @@ async fn search_anime_returns_mapped_entries_on_200() {
     assert_eq!(entry.average_score, Some(80));
     // Source label distinguishes Jikan-sourced rows in callers.
     assert_eq!(entry.source, "mal");
+    // The year a search result carries reaches the entry: the Add New
+    // page names the series folder from it (`{series.year}`, and the
+    // year that tells two same-titled series apart).
+    assert_eq!(entry.season_year, Some(2020));
 
     unsafe {
         std::env::remove_var("JIKAN_API_BASE");

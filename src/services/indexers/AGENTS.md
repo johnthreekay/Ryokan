@@ -32,7 +32,9 @@ When adding new release sources: add an `Indexer` impl. Don't refactor Nyaa.
 
 `indexer_priority` and `indexer_name` are **snapshotted at search time** rather than read live, so a later DB edit (rename, priority change) can't retroactively rewrite past `Release` records that callers kept around. The dedup pass attributes each `(infohash, indexer)` pair to the lowest-priority-number indexer based on the snapshot.
 
-`info_hash` may be empty (some private trackers omit it) — dedup falls back to `guid` (the `<guid>` element). `link` is a Prowlarr-proxied URL with the apikey appended; **stale on Prowlarr restart, so don't cache across days**.
+`info_hash` may be empty (some private trackers omit it) — dedup falls back to `guid` (the `<guid>` element). With no `infohash` attribute it is read from the item's magnet (`magneturl`, the enclosure or the link): a magnet-only result used to be grabbed with an empty hash and then looked for in the client by title. `link` is a Prowlarr-proxied URL with the apikey appended; **stale on Prowlarr restart, so don't cache across days**.
+
+A converted result (`into_search_result`) has no score. Both collectors give it the base score a Nyaa row gets (`auto_search::scored_indexer_result`, `scoring::score_indexer_result`: seeders, preferred group and resolution, revision, audio), without the seeder line for a newznab result, which has no peers.
 
 `extra: HashMap<String, String>` is inspector-friendly only — the scoring path **must not** key off these fields. New first-class fields go on the struct.
 

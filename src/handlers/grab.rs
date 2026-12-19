@@ -153,7 +153,12 @@ pub(crate) fn file_extra_tags(
     name: &str,
     anchors: &crate::services::release_title::SeriesAnchors,
 ) -> Vec<&'static str> {
-    const NOT_MEDIA: [&str; 7] = ["txt", "nfo", "md", "url", "jpg", "jpeg", "png"];
+    const NOT_MEDIA: [&str; 21] = [
+        "txt", "nfo", "md", "url", "jpg", "jpeg", "png", "gif", "webp", "pdf", "htm", "html",
+        // Programs: never part of a release, and not to be ticked for a
+        // person who goes by the picker's own choice.
+        "exe", "bat", "cmd", "com", "scr", "msi", "lnk", "ps1", "vbs",
+    ];
     /// The parser's extras words that mean an opening or an ending.
     const CREDITS: [&str; 12] = [
         "ncop",
@@ -200,10 +205,23 @@ pub(crate) fn file_extra_tags(
                     .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
             }) || versioned_credit(word)
         });
-        if glued || crate::services::release_title::parse(&lower).extra {
+        // And two shapes of file name the parser, which reads release
+        // titles, has no show's name to go by or no number to split off:
+        // the label alone (`PV2.mkv`, `[Group] OP1 [1080p].mkv`), and a
+        // numbered label it knows only without the number (`Trailer2`,
+        // `PV2v2`). Not where the name carries an episode of its own.
+        let label = lone_label(stem).or_else(|| {
+            words
+                .iter()
+                .filter_map(|word| extra_label(word))
+                .find(|label| label.numbered && label.tag == "promo")
+                .filter(|_| crate::services::media::parse_file_path_for(name, anchors).is_none())
+        });
+        if glued || label.is_some() || crate::services::release_title::parse(&lower).extra {
             // Which kind: the parser flags the name, not the word. An
             // opening or ending word, bare or numbered (`ED01`), wins.
             let credits = glued
+                || label.is_some_and(|label| label.tag == "credits")
                 || words.iter().any(|word| {
                     CREDITS.contains(&word.trim_end_matches(|c: char| c.is_ascii_digit()))
                 });
@@ -220,6 +238,64 @@ pub(crate) fn file_extra_tags(
         }
     }
     tags
+}
+
+/// A word that labels a file as an extra, as [`file_extra_tags`] tags it.
+#[derive(Clone, Copy)]
+struct ExtraLabel {
+    tag: &'static str,
+    /// It carries its number (`pv2`), with a version or without (`pv2v2`).
+    numbered: bool,
+}
+
+fn extra_label(word: &str) -> Option<ExtraLabel> {
+    const LABELS: [(&str, &str); 12] = [
+        ("ncop", "credits"),
+        ("nced", "credits"),
+        ("op", "credits"),
+        ("ed", "credits"),
+        ("opening", "credits"),
+        ("ending", "credits"),
+        ("pv", "promo"),
+        ("cm", "promo"),
+        ("trailer", "promo"),
+        ("teaser", "promo"),
+        ("preview", "promo"),
+        ("menu", "promo"),
+    ];
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    LABELS.iter().find_map(|&(label, tag)| {
+        let rest = word.strip_prefix(label)?;
+        let numbered = digits(rest)
+            || rest
+                .split_once('v')
+                .is_some_and(|(number, version)| digits(number) && digits(version));
+        (rest.is_empty() || numbered).then_some(ExtraLabel { tag, numbered })
+    })
+}
+
+/// The label of a file called nothing but that, its tags in brackets
+/// aside. `stem` is lower case.
+fn lone_label(stem: &str) -> Option<ExtraLabel> {
+    let mut depth = 0_i32;
+    let bare: String = stem
+        .chars()
+        .map(|c| match c {
+            '[' | '(' => {
+                depth += 1;
+                ' '
+            }
+            ']' | ')' => {
+                depth -= 1;
+                ' '
+            }
+            c if depth > 0 || !c.is_alphanumeric() => ' ',
+            c => c,
+        })
+        .collect();
+    let mut words = bare.split_whitespace();
+    let only = words.next()?;
+    words.next().is_none().then(|| extra_label(only))?
 }
 
 /// `sample` as a word after the one that reads as the episode (a bare
@@ -320,6 +396,50 @@ pub struct GrabConfirmResult {
     /// fails the confirm with 502 and nothing commits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_priority_errors: Vec<String>,
+    /// For a grab made with no series (the Search page's picker): how
+    /// it was linked to the library, in the direct Search-page grab's
+    /// words (`LibraryLinkOutcome::tag`: `linked`, `added`, or why it
+    /// was not). Absent for a grab made from a series.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_status: Option<String>,
+    /// The linked or added series' title, or the title of the match
+    /// that was not linked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_title: Option<String>,
+}
+
+/// `link_status` and `series_title` for a link outcome, as the direct
+/// Search-page grab reports them: a library series by its title in the
+/// user's title language, a match that was not linked by the
+/// provider's.
+async fn link_report(
+    db: &sqlx::SqlitePool,
+    outcome: &crate::services::library_link::LibraryLinkOutcome,
+) -> (String, Option<String>) {
+    use crate::services::library_link::{self, LibraryLinkOutcome};
+    let title = match outcome {
+        LibraryLinkOutcome::LinkedExisting { series, .. }
+        | LibraryLinkOutcome::LinkedByAnilist { series, .. }
+        | LibraryLinkOutcome::AutoAdded { series, .. } => {
+            let language = library_link::title_language(db).await;
+            let picked = library_link::pick_title(
+                &language,
+                &series.title_english,
+                &series.title_romaji,
+                &series.title_native,
+            );
+            Some(if picked.is_empty() {
+                series.title.clone()
+            } else {
+                picked.to_string()
+            })
+        }
+        LibraryLinkOutcome::AmbiguousMatch { al_title, .. }
+        | LibraryLinkOutcome::AutoAddDisabled { al_title, .. }
+        | LibraryLinkOutcome::DetailFetchFailed { al_title, .. } => Some(al_title.clone()),
+        LibraryLinkOutcome::SearchFailed { .. } | LibraryLinkOutcome::NoMatch { .. } => None,
+    };
+    (outcome.tag().to_string(), title)
 }
 
 /// POST body for `/api/grab/cancel`: the preview by its id, or, for a
@@ -419,6 +539,7 @@ fn in_flight_preview(existing: pending_grabs::PendingGrab) -> GrabPreviewCreated
     responses(
         (status = 200, description = "Preview created; poll the GET endpoint for the file list", body = GrabPreviewCreated),
         (status = 400, description = "Missing url/info_hash or download client not configured"),
+        (status = 409, description = "The release is already downloading for another series"),
         (status = 500, description = "Torrent add failed"),
     ),
 )]
@@ -447,6 +568,26 @@ pub async fn grab_preview(
         return Err((
             StatusCode::BAD_REQUEST,
             "info_hash must be a 40-char lowercase-hex v1 BitTorrent infohash".to_string(),
+        ));
+    }
+
+    // Whose download the release already is, before the client is asked
+    // for anything (`pending_series_for_hash`). Another series' download
+    // is not opened in a picker: Confirm writes a file selection into
+    // it. One the picker can name no series for (the Search page) is
+    // somebody's too.
+    if let Some(holder) =
+        crate::models::grabbed_torrents::pending_series_for_hash(&state.db, &info_hash).await
+        && form.series_id != Some(holder)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            if form.series_id.is_some() {
+                "This release is already downloading for another series."
+            } else {
+                "This release is already downloading."
+            }
+            .to_string(),
         ));
     }
 
@@ -870,12 +1011,17 @@ pub async fn grab_selection(
         priorities + allow re-apply\" same-hash flow). Prior \
         partial-downloaded files remain on disk; qBit/rTorrent don't \
         delete previously-downloaded data when a file flips to skip, \
-        so the data-risk on overwrite is low.",
+        so the data-risk on overwrite is low. The exception is a \
+        release that is a grab's download already: for the same \
+        series the selection is only added to it and the grab takes \
+        the picked episodes on, and for another series the answer is \
+        409 with nothing changed.",
     request_body = GrabConfirmForm,
     responses(
         (status = 200, description = "Grab committed", body = GrabConfirmResult),
         (status = 400, description = "preview_id missing, file list not yet populated, or no file selected"),
         (status = 404, description = "Preview not found"),
+        (status = 409, description = "The release is downloading for another series; nothing was changed"),
         (status = 502, description = "The download client rejected the selection or the resume; nothing was committed"),
         (status = 503, description = "The preview's download client is no longer available"),
     ),
@@ -956,8 +1102,57 @@ pub async fn grab_confirm(
     let wanted_set: std::collections::HashSet<usize> = wanted.iter().copied().collect();
     let unwanted: Vec<usize> = (0..total).filter(|i| !wanted_set.contains(i)).collect();
 
+    let release_title =
+        extract_release_title(&row.release_metadata_json).unwrap_or_else(|| row.info_hash.clone());
+    // Prefer the search-hit's batch flag; fall back to file count for
+    // payloads from older modals that didn't forward it. The fallback
+    // is imperfect (`.mkv + subs` produces false positives) but only
+    // fires when a modal predating the fix reaches an updated server.
+    let is_batch = extract_release_is_batch(&row.release_metadata_json).unwrap_or(total > 1);
+    // A grab from the Search page names no series. Its series is
+    // looked up here, as the commit would, so the answer can say what
+    // it was linked to, or that it was not.
+    let mut row = row;
+    let mut link = None;
+
+    // Whose download the release is by now, before the client is asked
+    // (`pending_series_for_hash`). The preview refuses one that is
+    // another series' already, so this is a grab recorded since it
+    // opened, or this series' own.
+    //
+    // * This series' own: the selection only adds to it. The wanted
+    //   files are made wanted, nothing is deselected (the files the
+    //   first grab chose, or a pack routes to a sibling series, are not
+    //   this picker's to skip), and the commit joins the grab.
+    // * Another series': refused, with nothing asked of the client.
+    //   Confirm used to write the selection into that series' download
+    //   and answer OK with nothing recorded.
+    //
+    // A picker with no series (the Search page) has to be linked to one
+    // before that can be told, so for a release that is a download
+    // already the link is made first.
+    let held_by =
+        crate::models::grabbed_torrents::pending_series_for_hash(&state.db, &row.info_hash).await;
+    if held_by.is_some() && row.series_id.is_none() && release_title != row.info_hash {
+        let (series_id, outcome) = grab_commit::link_series(&state, &release_title, is_batch).await;
+        row.series_id = series_id;
+        link = outcome;
+    }
+    let joins = match held_by {
+        None => false,
+        Some(holder) if row.series_id == Some(holder) => true,
+        Some(_) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "This release is already downloading for another series. Nothing was grabbed."
+                    .to_string(),
+            ));
+        }
+    };
+
     let mut file_priority_errors: Vec<String> = Vec::new();
-    if !unwanted.is_empty()
+    if !joins
+        && !unwanted.is_empty()
         && let Err(e) = client
             .set_file_wanted(&row.info_hash, &unwanted, false)
             .await
@@ -1002,25 +1197,27 @@ pub async fn grab_confirm(
     // commit leaves the pending row for the sweep to retry; if we
     // deleted first, a failure mid-commit would strand the grab with
     // no library attribution and no retry path.
-    let release_title =
-        extract_release_title(&row.release_metadata_json).unwrap_or_else(|| row.info_hash.clone());
-    // Prefer the search-hit's batch flag; fall back to file count for
-    // payloads from older modals that didn't forward it. The fallback
-    // is imperfect (`.mkv + subs` produces false positives) but only
-    // fires when a modal predating the fix reaches an updated server.
-    let is_batch = extract_release_is_batch(&row.release_metadata_json).unwrap_or(total > 1);
-    let selected_filenames: Vec<String> = wanted
-        .iter()
-        .filter_map(|&i| files.get(i).map(|f| f.name.clone()))
-        .collect();
-    let new_grab_id = grab_commit::commit_grab_and_expand(
-        &state,
-        &row,
-        selected_filenames,
-        &release_title,
-        is_batch,
-    )
-    .await;
+    let selected_filenames =
+        grab_commit::selected_file_names(files.iter().map(|f| f.name.as_str()), &wanted);
+    if row.series_id.is_none() && link.is_none() && release_title != row.info_hash {
+        let (series_id, outcome) = grab_commit::link_series(&state, &release_title, is_batch).await;
+        row.series_id = series_id;
+        link = outcome;
+    }
+    let new_grab_id = match (row.series_id, &link) {
+        // Looked up just now, and there is no series to record it for.
+        (None, Some(_)) => None,
+        _ => {
+            grab_commit::commit_grab_and_expand(
+                &state,
+                &row,
+                selected_filenames,
+                &release_title,
+                is_batch,
+            )
+            .await
+        }
+    };
 
     // Inline unblock (plan decision #12). When the user clicked
     // "Unblock and continue" on the blocklisted-release warning,
@@ -1057,10 +1254,83 @@ pub async fn grab_confirm(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
+    let (link_status, series_title) = match &link {
+        Some(outcome) => {
+            let (status, title) = link_report(&state.db, outcome).await;
+            (Some(status), title)
+        }
+        None => (None, None),
+    };
     Ok(Json(GrabConfirmResult {
         ok: file_priority_errors.is_empty(),
         file_priority_errors,
+        link_status,
+        series_title,
     }))
+}
+
+/// Take the torrent a preview added out of its client, for a preview
+/// that ends without a grab. Only a torrent the preview itself added,
+/// and not one that is a recorded grab by now: a confirm that committed
+/// and then failed to drop the preview's row (or the sweep committing
+/// it at the same moment) leaves that row behind a grab that is real,
+/// and the cancel the picker sends on close deleted its download,
+/// leaving the episodes marked grabbed with nothing coming.
+///
+/// A grab recorded before the preview opened is not that. Its torrent
+/// had left the client, or the preview would have found it there, and
+/// one added again and left behind was nobody's: never resumed, never
+/// imported, never removed. It goes, and only its files stay, since what
+/// lies in the download folder can be what that earlier grab left there.
+pub(crate) async fn take_back_preview(
+    db: &sqlx::SqlitePool,
+    client: &dyn crate::services::download_client::DownloadClient,
+    row: &pending_grabs::PendingGrab,
+) -> Result<(), String> {
+    use crate::models::grabbed_torrents::HashGrabbed;
+    if !row.we_added_torrent || row.info_hash.is_empty() {
+        return Ok(());
+    }
+    let delete_files =
+        match crate::models::grabbed_torrents::grabbed_since(db, &row.info_hash, row.created_at)
+            .await
+        {
+            HashGrabbed::Since => return hand_to_its_grab(db, client, &row.info_hash).await,
+            HashGrabbed::Before => false,
+            HashGrabbed::Never => true,
+        };
+    client.delete(&row.info_hash, delete_files).await
+}
+
+/// The torrent a preview added is a grab's download by now (recorded
+/// while the picker was open), and the preview ends without having
+/// started it. It is still as the paused add left it: stopped, and on
+/// qBittorrent with every file skipped. The grab's own add found it
+/// there and changed nothing, so nothing would download and the grab
+/// would wait out the stall timer. It is started, and when no file is
+/// wanted at all (nobody has chosen since) every file is, as after a
+/// plain add. Files somebody chose stay as chosen.
+///
+/// Only for a grab that is known to be under way: a table that cannot be
+/// read also reads as "grabbed since", and then the torrent is left as
+/// it is.
+async fn hand_to_its_grab(
+    db: &sqlx::SqlitePool,
+    client: &dyn crate::services::download_client::DownloadClient,
+    info_hash: &str,
+) -> Result<(), String> {
+    if crate::models::grabbed_torrents::pending_series_for_hash(db, info_hash)
+        .await
+        .is_none()
+    {
+        return Ok(());
+    }
+    let files = client.get_files(info_hash).await?;
+    if !files.is_empty() && files.iter().all(|f| !f.wanted) {
+        let all: Vec<usize> = (0..files.len()).collect();
+        client.set_file_wanted(info_hash, &all, true).await?;
+    }
+    client.resume(info_hash).await
 }
 
 #[utoipa::path(
@@ -1074,7 +1344,7 @@ pub async fn grab_confirm(
         goes away: only Confirm grabs.",
     request_body = GrabCancelForm,
     responses(
-        (status = 200, description = "Cancelled", body = serde_json::Value),
+        (status = 200, description = "Canceled", body = serde_json::Value),
         (status = 404, description = "Preview not found"),
         (status = 500, description = "Download client error"),
     ),
@@ -1131,17 +1401,9 @@ pub async fn grab_cancel(
     // The pending_grabs row is still dropped either way so the modal-
     // state doesn't linger.
     //
-    // Nor when the release is already a recorded grab: a confirm that
-    // committed and then failed to drop this row (or the sweep
-    // committing it at the same moment) leaves the preview's row behind
-    // a grab that is real, and the cancel the picker sends on close
-    // deleted that grab's download, leaving its episodes marked grabbed
-    // with nothing coming.
-    let recorded = crate::models::grabbed_torrents::is_known_hash(&state.db, &row.info_hash).await;
-    if row.we_added_torrent
-        && !recorded
-        && let Some(client) = client_opt
-        && let Err(e) = client.delete(&row.info_hash, true).await
+    // Nor when the download is a recorded grab (`take_back_preview`).
+    if let Some(client) = client_opt
+        && let Err(e) = take_back_preview(&state.db, &*client, &row).await
     {
         tracing::warn!(
             target: "ryokan::handlers::grab",
@@ -1787,7 +2049,7 @@ mod tests {
         .await;
         assert!(res.is_ok(), "confirm with unblock should succeed: {res:?}");
         assert!(
-            crate::models::grabbed_torrents::is_whitelisted_hash(&db, hash).await,
+            crate::models::grabbed_torrents::is_whitelisted_hash(&db, hash, series_id).await,
             "unblocking whitelists the hash"
         );
         let old_state: String =
@@ -1881,6 +2143,8 @@ mod tests {
         fail_unwanted: std::sync::atomic::AtomicBool,
         fail_resume: std::sync::atomic::AtomicBool,
         calls: std::sync::Mutex<Vec<String>>,
+        /// What `get_files` answers.
+        files: std::sync::Mutex<Vec<DownloadFile>>,
     }
 
     #[async_trait]
@@ -1903,7 +2167,7 @@ mod tests {
             Ok(vec![])
         }
         async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
+            Ok(self.files.lock().unwrap().clone())
         }
         async fn pause(&self, _hash: &str) -> Result<(), String> {
             Ok(())
@@ -1991,6 +2255,215 @@ mod tests {
             .unwrap();
         let preview = pending_grabs::get(db, preview_id).await.unwrap().is_some();
         (grabs, tags, preview)
+    }
+
+    #[tokio::test]
+    async fn confirm_links_a_search_page_pack_to_its_library_series() {
+        // The Search page's picker posts no series. The commit then
+        // wrote no grab row, so the batch downloaded and was never
+        // imported, while the same grab without the picker (`/api/grab`)
+        // matched the library series and recorded it.
+        let db = in_memory_pool().await;
+        let series_id = seed_pack_preview(&db, "pid-search").await;
+        sqlx::query("UPDATE pending_grabs SET series_id = NULL WHERE preview_id = 'pid-search'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), Some(std::sync::Arc::new(NoopClient)));
+        let res = grab_confirm(
+            State(state),
+            Json(GrabConfirmForm {
+                preview_id: "pid-search".into(),
+                wanted_indices: vec![0, 1, 2],
+                unblock: false,
+            }),
+        )
+        .await;
+        let Json(result) = res.expect("confirm");
+        assert_eq!(result.link_status.as_deref(), Some("linked"));
+        assert_eq!(result.series_title.as_deref(), Some("Pack Series"));
+
+        let row: Option<(i64, String, String)> = sqlx::query_as(
+            "SELECT series_id, episode_numbers, state FROM grabbed_torrents WHERE hash = ?",
+        )
+        .bind(VALID_HASH)
+        .fetch_optional(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            Some((series_id, "[1,2,3]".to_string(), "pending".to_string())),
+            "the grab is recorded against the series its title names"
+        );
+        let grabbed_tags: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ? AND state = 'grabbed'",
+        )
+        .bind(series_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(grabbed_tags, 3);
+    }
+
+    /// The pack is downloading for this very series already: RSS took
+    /// it a moment ago, for episode 1. A person then picks episodes 1
+    /// and 2 of it in the file picker. The pick joins that grab, as a
+    /// pick from an interactive list does: the episodes go onto its
+    /// list and are tagged, and the release is the person's from here
+    /// on. Nothing in the download is deselected: what the first grab
+    /// wanted is not the picker's to skip. The commit used to return at
+    /// the pending row, with nothing recorded and an OK.
+    #[tokio::test]
+    async fn a_pack_confirmed_while_it_downloads_for_its_series_joins_that_grab() {
+        let db = in_memory_pool().await;
+        let series_id = seed_pack_preview(&db, "pid-join").await;
+        let auto = crate::models::grabbed_torrents::record_grab(
+            &db,
+            VALID_HASH,
+            PACK_TITLE,
+            series_id,
+            &[1],
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        sqlx::query("UPDATE grabbed_torrents SET automatic = 1 WHERE id = ?")
+            .bind(auto)
+            .execute(&db)
+            .await
+            .unwrap();
+        let client = std::sync::Arc::new(FlakyClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+        let Json(result) = grab_confirm(
+            State(state),
+            Json(GrabConfirmForm {
+                preview_id: "pid-join".into(),
+                wanted_indices: vec![0, 1],
+                unblock: false,
+            }),
+        )
+        .await
+        .expect("confirm");
+
+        assert!(result.ok);
+        assert_eq!(
+            *client.calls.lock().unwrap(),
+            ["wanted=true [0, 1]", "resume"],
+            "the unticked file is not deselected in a download that is under way"
+        );
+        let episodes: String =
+            sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE id = ?")
+                .bind(auto)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        let (grabs, tags, preview) = commit_footprint(&db, "pid-join").await;
+        let automatic = crate::models::grabbed_torrents::is_automatic(&db, auto).await;
+        assert_eq!(
+            (episodes.as_str(), grabs, tags, automatic, preview),
+            ("[1,2]", 1, 2, false, false),
+            "(episode list, grab rows, grabbed tag rows, still Ryokan's own pick, preview open)"
+        );
+    }
+
+    /// The same, with the pack downloading for another series. Confirm
+    /// wrote the selection into that series' download, deselecting
+    /// every unticked file, and answered OK with nothing recorded. It is
+    /// refused before the client is asked for anything.
+    #[tokio::test]
+    async fn a_pack_confirmed_while_another_series_downloads_it_is_refused_untouched() {
+        let db = in_memory_pool().await;
+        seed_pack_preview(&db, "pid-other").await;
+        let other = crate::test_support::seed_series(&db, 306, "Other Series").await;
+        crate::models::grabbed_torrents::record_grab(
+            &db,
+            VALID_HASH,
+            PACK_TITLE,
+            other,
+            &[1, 2, 3],
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let client = std::sync::Arc::new(FlakyClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+        let answer = grab_confirm(
+            State(state),
+            Json(GrabConfirmForm {
+                preview_id: "pid-other".into(),
+                wanted_indices: vec![0],
+                unblock: false,
+            }),
+        )
+        .await;
+
+        assert!(
+            matches!(answer, Err((StatusCode::CONFLICT, _))),
+            "{answer:?}"
+        );
+        assert!(
+            client.calls.lock().unwrap().is_empty(),
+            "the other series' download was changed: {:?}",
+            client.calls.lock().unwrap()
+        );
+        let (grabs, tags, _) = commit_footprint(&db, "pid-other").await;
+        assert_eq!((grabs, tags), (1, 0), "the one grab is the other series'");
+    }
+
+    /// A release that is another series' download is not opened in a
+    /// picker at all, and neither is one the picker can name no series
+    /// for (the Search page's). For its own series it opens.
+    #[tokio::test]
+    async fn a_preview_of_another_series_download_is_refused() {
+        let db = in_memory_pool().await;
+        let owner = crate::test_support::seed_series(&db, 307, "Owner").await;
+        let other = crate::test_support::seed_series(&db, 308, "Other").await;
+        crate::models::grabbed_torrents::record_grab(
+            &db,
+            VALID_HASH,
+            PACK_TITLE,
+            owner,
+            &[1],
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let state = build_test_app_state(db.clone(), Some(std::sync::Arc::new(NoopClient)));
+        let preview = |series_id: Option<i64>| {
+            grab_preview(
+                State(state.clone()),
+                Json(GrabPreviewForm {
+                    url: format!("magnet:?xt=urn:btih:{VALID_HASH}"),
+                    info_hash: VALID_HASH.into(),
+                    series_id,
+                    release_metadata: serde_json::json!({"title": PACK_TITLE}),
+                    indexer_id: None,
+                }),
+            )
+        };
+
+        for series_id in [Some(other), None] {
+            let answer = preview(series_id).await;
+            assert!(
+                matches!(answer, Err((StatusCode::CONFLICT, _))),
+                "{series_id:?}: {answer:?}"
+            );
+            assert!(
+                pending_grabs::get_by_hash(&db, VALID_HASH)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{series_id:?}: nothing is reserved, so nothing was added"
+            );
+        }
+        let _ = preview(Some(owner))
+            .await
+            .expect("its own series' download");
     }
 
     #[tokio::test]
@@ -2227,6 +2700,8 @@ mod tests {
     #[derive(Default)]
     struct DeleteRecordingClient {
         deletes: std::sync::Mutex<Vec<String>>,
+        /// Whether each of `deletes` took the files too.
+        with_files: std::sync::Mutex<Vec<bool>>,
     }
 
     #[async_trait]
@@ -2257,8 +2732,9 @@ mod tests {
         async fn resume(&self, _hash: &str) -> Result<(), String> {
             Ok(())
         }
-        async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
+        async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
             self.deletes.lock().unwrap().push(hash.to_string());
+            self.with_files.lock().unwrap().push(delete_files);
             Ok(())
         }
         async fn set_file_wanted(
@@ -2369,6 +2845,121 @@ mod tests {
         }
     }
 
+    /// A release imported before, whose torrent has left the client
+    /// since: the preview adds it again. Closing the picker found the
+    /// old grab and left the torrent there, paused, with nothing to
+    /// resume, import or remove it.
+    #[tokio::test]
+    async fn cancel_takes_back_a_release_that_was_imported_before() {
+        let db = in_memory_pool().await;
+        let client = std::sync::Arc::new(DeleteRecordingClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        let series = crate::test_support::seed_series(&db, 1, "Show").await;
+        let old = crate::models::grabbed_torrents::record_grab(
+            &db,
+            VALID_HASH,
+            "[G] Show - 01-12",
+            series,
+            &[1, 2],
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        crate::models::grabbed_torrents::mark_imported(&db, old)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-3 days')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let cancel = |preview_id: String| {
+            grab_cancel(
+                State(state.clone()),
+                Json(GrabCancelForm {
+                    preview_id,
+                    info_hash: None,
+                }),
+            )
+        };
+
+        // The torrent was in the client already: not the picker's.
+        let preview_id = open_preview(&state).await;
+        pending_grabs::finish_add(&db, &preview_id, false)
+            .await
+            .unwrap();
+        let _ = cancel(preview_id).await.expect("cancel");
+        assert!(client.deletes.lock().unwrap().is_empty());
+
+        let _ = cancel(open_preview(&state).await).await.expect("cancel");
+        assert_eq!(*client.deletes.lock().unwrap(), [VALID_HASH]);
+        assert_eq!(
+            *client.with_files.lock().unwrap(),
+            [false],
+            "what the earlier grab left in the download folder stays"
+        );
+        let state_of_old: String =
+            sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+                .bind(old)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(state_of_old, "imported", "the history is left alone");
+    }
+
+    /// The preview added the torrent, paused and with every file
+    /// skipped, and an automatic grab of the same release was recorded
+    /// while the picker was open: its own add found the torrent there
+    /// and changed nothing. Closing the picker left the torrent as the
+    /// preview had it, so that grab's download never started. It is
+    /// started, with every file wanted, as that grab's add meant it.
+    /// Files somebody has chosen since are left as chosen.
+    #[tokio::test]
+    async fn cancel_starts_a_torrent_that_became_a_grabs_download() {
+        for chosen in [false, true] {
+            let db = in_memory_pool().await;
+            let client = std::sync::Arc::new(FlakyClient::default());
+            *client.files.lock().unwrap() = (0..3)
+                .map(|i| DownloadFile {
+                    name: format!("file {i}.mkv"),
+                    size: 1,
+                    progress: 0.0,
+                    wanted: chosen && i == 0,
+                })
+                .collect();
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+            let preview_id = open_preview(&state).await;
+            let series = crate::test_support::seed_series(&db, 1, "Show").await;
+            crate::models::grabbed_torrents::record_grab(
+                &db,
+                VALID_HASH,
+                "[G] Show - 01-12",
+                series,
+                &[1, 2],
+                true,
+            )
+            .await
+            .unwrap();
+
+            let _ = grab_cancel(
+                State(state.clone()),
+                Json(GrabCancelForm {
+                    preview_id,
+                    info_hash: None,
+                }),
+            )
+            .await
+            .expect("cancel");
+
+            let expected: &[&str] = if chosen {
+                &["resume"]
+            } else {
+                &["wanted=true [0, 1, 2]", "resume"]
+            };
+            assert_eq!(*client.calls.lock().unwrap(), expected, "chosen: {chosen}");
+        }
+    }
+
     /// A preview's row can outlive its own commit (the confirm recorded
     /// the grab and then failed to drop the row, or the sweep committed
     /// it at the same moment). The picker's cancel on close then found
@@ -2457,6 +3048,8 @@ mod file_episode_tests {
         assert_eq!(tags("show.s01e01.sample.1080p-grp.mkv"), ["sample"]);
         assert_eq!(tags("Show - 01 (Sample) [1080p].mkv"), ["sample"]);
         assert_eq!(tags("Show/readme.txt"), ["file"]);
+        assert_eq!(tags("Show/Show - 01 (1080p).mkv.exe"), ["file"]);
+        assert_eq!(tags("Show/setup.bat"), ["file"]);
         // A file can have two reasons: what it is, and where it sits.
         assert_eq!(
             tags("Show/Extras/[Group] Show - NCOP1.mkv"),

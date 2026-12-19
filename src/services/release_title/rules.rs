@@ -382,7 +382,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         out.resolution = bare_resolution(&ctx, out.episodes.as_ref());
     }
     out.title = primary_title(&ctx);
-    out.series_title = series_title(&ctx);
+    out.series_title = series_title(&ctx, out.episodes.as_ref());
     out.name_notes = name_notes(&ctx, out.group.as_deref(), out.series_title.as_deref());
     out.anchor_words = title_words(ctx.toks, &ctx.skip, &ctx.class);
     out
@@ -432,6 +432,15 @@ fn revision(title: &str) -> super::ReleaseRevision {
 /// CRC: `[SubsPlease]`, `(Wonder-Subs)`, `[Naruto-Kun.Hu - UraharaShop]`.
 /// Metadata brackets before it (`[BD][1080p]`, `【BDMV】`) are skipped.
 fn leading_group(ctx: &mut Ctx) -> Option<String> {
+    // `[BDMV][Mob Psycho 100 II][...][1080p][Vol.1-Vol.6 Fin][U2娘@Share]`:
+    // a title that is all brackets and opens with a metadata one has no
+    // leading group. The first bracket that is not metadata is the
+    // show's name there, and it was taken for the group.
+    let bracket_only = ctx
+        .toks
+        .iter()
+        .all(|t| t.depth > 0 || matches!(t.kind, Kind::Open(_) | Kind::Close(_)));
+    let mut metadata_first = false;
     let mut i = 0;
     while i < ctx.toks.len() {
         let tok = &ctx.toks[i];
@@ -479,6 +488,8 @@ fn leading_group(ctx: &mut Ctx) -> Option<String> {
                                 | Class::Batch
                                 | Class::End
                                 | Class::Version(_)
+                                // `[Vol.1-8 Fin]`: the discs a set holds.
+                                | Class::VolWord
                         )
                 });
                 let crc = content.len() == 1 && is_crc(&tok.text);
@@ -486,11 +497,15 @@ fn leading_group(ctx: &mut Ctx) -> Option<String> {
             }
         };
         if is_group {
+            if bracket_only && metadata_first {
+                return None;
+            }
             for j in g.open..=g.close.min(ctx.toks.len() - 1) {
                 ctx.skip[j] = true;
             }
             return Some(ctx.inner_text(&g));
         }
+        metadata_first = true;
         i = g.close + 1;
     }
     None
@@ -1124,6 +1139,15 @@ fn bracket_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
         if let Some((b, _)) = ctx.range_after(first, true) {
             return Some(ctx.range_claim(first, a, b, season, ClaimRule::Bracket));
         }
+        // `[12 完]`: a note in Chinese or Japanese beside the episode.
+        // Before any title word the same shape is the show's own name
+        // (`[BDMV][2021][86 不存在的战区]...`, `[Group][86 不存在的战区][07]`).
+        let named = (0..g.open).any(|i| {
+            !ctx.skip[i]
+                && ctx.toks[i].is_word()
+                && ctx.class[i] == Class::Plain
+                && !is_crc(&ctx.toks[i].text)
+        });
         let rest_ok = content
             .iter()
             .skip_while(|&&c| c != first)
@@ -1133,7 +1157,8 @@ fn bracket_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
                 matches!(
                     ctx.class[c],
                     Class::End | Class::Version(_) | Class::CjkEpisode | Class::Batch
-                ) || (tok.is_word()
+                ) || (named
+                    && tok.is_word()
                     && tok.text.chars().all(|ch| !ch.is_ascii())
                     && tok.sep != Sep::None)
             });
@@ -2084,9 +2109,10 @@ fn bare_resolution(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<u32> {
 /// number ending the zone left out (`Mob Psycho 100 (BD)` is `Mob
 /// Psycho`, as anitomy read it). A title written only in brackets
 /// (`[Airota][Yuru Camp Season 3][01]`) is read from the first bracket
-/// holding a title word. The readers that took anitomy's `AnimeTitle`
-/// read this.
-fn series_title(ctx: &Ctx) -> Option<String> {
+/// holding a title word, and the number it ends in stays when the episode
+/// has a bracket of its own (`[Mob Psycho 100][07]`). The readers that
+/// took anitomy's `AnimeTitle` read this.
+fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<String> {
     let top: Vec<usize> = (0..ctx.toks.len())
         .filter(|&i| !ctx.skip[i] && ctx.toks[i].depth == 0)
         .collect();
@@ -2094,8 +2120,10 @@ fn series_title(ctx: &Ctx) -> Option<String> {
         .iter()
         .any(|&i| ctx.toks[i].is_word() || ctx.num(i).is_some())
     {
-        return title_zone(ctx, &top);
+        return title_zone(ctx, &top, false);
     }
+    let episode_apart =
+        claim.is_some_and(|c| matches!(c.rule, ClaimRule::Bracket | ClaimRule::Tag));
     // Bracket-only: the title brackets before the first bracket that is
     // not one (`[2019]`, `[01]`, `[1080P]`); the first with Latin letters
     // when several (`[GM-Team][国漫][Anime Title]`, `[SweetSub][冰之城墙][Koori
@@ -2119,7 +2147,10 @@ fn series_title(ctx: &Ctx) -> Option<String> {
             && content.iter().any(|&i| {
                 ctx.toks[i].is_word() && ctx.class[i] == Class::Plain && !is_crc(&ctx.toks[i].text)
             });
-        match titled.then(|| title_zone(ctx, &content)).flatten() {
+        match titled
+            .then(|| title_zone(ctx, &content, episode_apart))
+            .flatten()
+        {
             Some(title) => titles.push(title),
             None if !titles.is_empty() => break,
             None => {}
@@ -2214,8 +2245,9 @@ fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&str>) -> Vec<String>
 
 /// The title words of one run of tokens (top level, or one bracket's
 /// content), up to the first token that opens the episode or the
-/// metadata.
-fn title_zone(ctx: &Ctx, run: &[usize]) -> Option<String> {
+/// metadata. `last_number_is_name`: the episode is somewhere else, so a
+/// number ending the run is not its place.
+fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<String> {
     // A word that can follow a title number and keep the title going
     // (`Mob Psycho 100 III`, `100 Season 1`, `Kaiju No. 8 Specials`), unlike
     // metadata, a version, `Final` / `END`, or an episode mark.
@@ -2434,8 +2466,9 @@ fn title_zone(ctx: &Ctx, run: &[usize]) -> Option<String> {
                         && ctx
                             .num(run[at - 2])
                             .is_some_and(|(before, _, _)| value <= before);
-                    let episode_like =
-                        !continues || padded && next.is_some_and(|n| ctx.toks[n].is_word());
+                    let ends_name = last_number_is_name && next.is_none();
+                    let episode_like = !continues && !ends_name
+                        || padded && next.is_some_and(|n| ctx.toks[n].is_word());
                     if (episode_like && !marked && !thousands || opens_range)
                         && !out.is_empty()
                         && !matches!(sep, Some("-" | "/"))

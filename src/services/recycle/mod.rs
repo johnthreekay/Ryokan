@@ -582,7 +582,19 @@ fn path_under_root(path: &Path, root: &str) -> bool {
 
 fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOutcome, String> {
     let original = PathBuf::from(&entry.manifest.original_path);
-    if !path_under_root(&original, media_root) {
+    // Under the media root as configured, or as it resolves. The delete
+    // handlers recycle the resolved path, so with a media root reached
+    // through a link (`/data/anime` -> a pool path) the manifest names
+    // the real folder, and compared as text against the link every
+    // entry was "outside the media root": no Undo, no Restore. The root
+    // exists, so it can be resolved; the original path still cannot.
+    let resolved_root = fs::canonicalize(media_root).ok();
+    let under_root = path_under_root(&original, media_root)
+        || resolved_root
+            .as_deref()
+            .and_then(Path::to_str)
+            .is_some_and(|root| path_under_root(&original, root));
+    if !under_root {
         return Ok(RestoreOutcome::OutsideMediaRoot);
     }
     // Every listed name is a plain file name inside the entry. The
@@ -615,9 +627,15 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
             if !parent.is_dir() {
                 // The season dir may have been pruned when it emptied; the
                 // series root going away means there's nothing to put the
-                // file back into.
-                let series_root_exists = parent.parent().map(|p| p.is_dir()).unwrap_or(false);
-                if !series_root_exists {
+                // file back into. A file that sat in the series folder
+                // itself has the media root one level up, which is always
+                // there: that folder is the series root, and gone.
+                let above = parent.parent();
+                let series_root_exists = above.is_some_and(|p| p.is_dir());
+                let above_is_media_root = above.is_some_and(|p| {
+                    p == Path::new(media_root) || Some(p) == resolved_root.as_deref()
+                });
+                if !series_root_exists || above_is_media_root {
                     return Ok(RestoreOutcome::OriginalLocationMissing);
                 }
                 fs::create_dir_all(parent)

@@ -40,12 +40,56 @@ impl MediaServerKind {
         }
     }
 
+    /// The name of the Media Server card's switch for the files this
+    /// server reads ([`MetadataFiles`]). The page writes it for the
+    /// saved Type and on each option of the Type list, where
+    /// `settings_form.js` takes it from when another Type is picked.
+    pub fn files_switch_label(self) -> &'static str {
+        match self {
+            Self::Jellyfin | Self::Emby => "Write NFO files",
+            Self::Plex => "Write Plex match files",
+        }
+    }
+
     /// The server's name as the user reads it.
     pub fn label(self) -> &'static str {
         match self {
             Self::Jellyfin => "Jellyfin",
             Self::Emby => "Emby",
             Self::Plex => "Plex",
+        }
+    }
+}
+
+/// The files Ryokan leaves in the library for the media server to read
+/// a series by. Ryokan files every AniList entry as a show of its own,
+/// from `S01E01`; the servers ask TMDB or TVDB, where a sequel is a
+/// later season of another show, and without these files they put its
+/// episodes over the first season's or match nothing.
+///
+/// Decided by the Media Server card's switch and Type
+/// (`config.write_nfo_files`, `config.media_server_kind`). Artwork is
+/// not part of it and is written either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataFiles {
+    /// `tvshow.nfo`, `season.nfo` and an NFO beside each episode, which
+    /// Jellyfin, Emby and Kodi read.
+    Nfo,
+    /// A `.plexmatch` in the series folder (`services::plexmatch`): Plex
+    /// reads no NFO.
+    PlexMatch,
+    /// The switch is off. Nothing is written, and what is there stays.
+    Off,
+}
+
+impl MetadataFiles {
+    pub fn of(cfg: &crate::models::config::Config) -> Self {
+        if !cfg.write_nfo_files {
+            Self::Off
+        } else if MediaServerKind::parse(&cfg.media_server_kind) == MediaServerKind::Plex {
+            Self::PlexMatch
+        } else {
+            Self::Nfo
         }
     }
 }

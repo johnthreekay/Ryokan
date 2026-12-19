@@ -319,15 +319,37 @@ pub async fn recent_decisions_paginated(
         .collect())
 }
 
-pub async fn grabbed_titles(db: &SqlitePool, limit: i64) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        r#"SELECT title FROM rss_seen WHERE decision = 'grabbed' ORDER BY id DESC LIMIT ?"#,
-    )
-    .bind(limit)
-    .fetch_all(db)
-    .await?;
+/// What every grab on record is known by in a download client: its
+/// hash, or its title when it has none (a grab with no hash is looked
+/// for by name). The sync reads it to tell a torrent in the client that
+/// some grab accounts for, in whatever state, from one nobody knows.
+#[derive(Debug, Default)]
+pub struct GrabIdentities {
+    hashes: std::collections::HashSet<String>,
+    hashless_titles: std::collections::HashSet<String>,
+}
 
-    Ok(rows.into_iter().map(|(title,)| title).collect())
+impl GrabIdentities {
+    pub fn accounts_for(&self, hash: &str, name: &str) -> bool {
+        (!hash.is_empty() && self.hashes.contains(&hash.to_lowercase()))
+            || self.hashless_titles.contains(name)
+    }
+}
+
+pub async fn grab_identities(db: &SqlitePool) -> Result<GrabIdentities, sqlx::Error> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT hash, torrent_name FROM grabbed_torrents")
+            .fetch_all(db)
+            .await?;
+    let mut grabs = GrabIdentities::default();
+    for (hash, title) in rows {
+        if hash.is_empty() {
+            grabs.hashless_titles.insert(title);
+        } else {
+            grabs.hashes.insert(hash.to_lowercase());
+        }
+    }
+    Ok(grabs)
 }
 
 /// Delete all RSS decisions older than `days` days (grabbed included).
@@ -564,20 +586,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grabbed_titles_returns_only_grabbed_in_recent_first_order() {
+    async fn grab_identities_know_a_grab_by_hash_or_by_title_when_it_has_none() {
         let db = in_memory_pool().await;
-        record_decision(&db, record("k:1", "First", "grabbed"))
+        let series = crate::test_support::seed_series(&db, 1, "Show").await;
+        let failed = crate::test_support::seed_grabbed_torrent(
+            &db,
+            series,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "[G] Show - 01",
+            &[1],
+        )
+        .await;
+        sqlx::query("UPDATE grabbed_torrents SET state = 'failed' WHERE id = ?")
+            .bind(failed)
+            .execute(&db)
             .await
             .unwrap();
-        record_decision(&db, record("k:2", "Skipped", "skipped"))
-            .await
-            .unwrap();
-        record_decision(&db, record("k:3", "Second", "grabbed"))
-            .await
-            .unwrap();
+        crate::test_support::seed_grabbed_torrent(&db, series, "", "[G] Show - 02", &[2]).await;
 
-        let titles = grabbed_titles(&db, 10).await.unwrap();
-        assert_eq!(titles, vec!["Second".to_string(), "First".to_string()]);
+        let grabs = grab_identities(&db).await.unwrap();
+        assert!(
+            grabs.accounts_for("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "another name"),
+            "by hash, case aside, whatever the grab's state"
+        );
+        assert!(grabs.accounts_for("", "[G] Show - 02"), "by title");
+        assert!(
+            !grabs.accounts_for("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "[G] Show - 01"),
+            "a title stands for a grab only when the grab has no hash"
+        );
+        assert!(!grabs.accounts_for("", "[G] Show - 03"));
     }
 
     #[tokio::test]

@@ -39,6 +39,22 @@ const RADARR_KEY: &str = "test-radarr-key-arr-e2e-1";
 
 static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+/// Send every provider request of this process to `mock`. The variables
+/// are never removed afterwards: an add starts the series' background
+/// metadata fetch, and one still running after its test would go to the
+/// real providers if the variables were gone. A late request from an
+/// earlier test finds a mock that has shut down, and nothing more.
+fn point_providers_at(mock: &MockServer) {
+    // SAFETY: ENV_LOCK serializes env-var access within this binary;
+    // each `tests/*.rs` file is its own process, so cross-binary
+    // races aren't possible.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+}
+
 /// AL Media-detail response. Self-contained shape (MOVIE format,
 /// `episodes: 1`, empty relations) so `metadata_sync::build_episode_cache`
 /// and `hydrate_relation_tree` don't fan out to Jikan or to extra AL
@@ -134,12 +150,7 @@ async fn sonarr_add_series_creates_db_row_and_returns_payload() {
         .mount(&mock)
         .await;
 
-    // SAFETY: ENV_LOCK serializes env-var access within this binary;
-    // each `tests/*.rs` file is its own process, so cross-binary
-    // races aren't possible.
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
@@ -175,9 +186,6 @@ async fn sonarr_add_series_creates_db_row_and_returns_payload() {
     // Monitor mode pinned to "all" because seasons[0].monitored=true.
     assert_eq!(row.monitor_mode, "all");
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -238,9 +246,7 @@ async fn sonarr_add_series_pins_monitor_mode_to_none_when_seerr_unmonitors() {
         )
         .mount(&mock)
         .await;
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
@@ -267,9 +273,6 @@ async fn sonarr_add_series_pins_monitor_mode_to_none_when_seerr_unmonitors() {
         .expect("series row");
     assert_eq!(row.monitor_mode, "none");
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -311,9 +314,7 @@ async fn sonarr_series_report_the_tvdb_id_seerr_resolves_them_by() {
         )
         .mount(&mock)
         .await;
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
@@ -349,9 +350,6 @@ async fn sonarr_series_report_the_tvdb_id_seerr_resolves_them_by() {
         "a TMDB id is not a TVDB id"
     );
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -464,9 +462,7 @@ async fn a_show_the_mappings_lack_keeps_the_tvdb_id_seerr_added_it_under() {
         )
         .mount(&mock)
         .await;
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
@@ -488,9 +484,6 @@ async fn a_show_the_mappings_lack_keeps_the_tvdb_id_seerr_added_it_under() {
     assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
     assert_eq!(found[0]["seasons"][0]["seasonNumber"], 3);
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -519,9 +512,7 @@ async fn a_specials_entry_is_season_zero_of_its_show() {
         )
         .mount(&mock)
         .await;
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
@@ -581,9 +572,6 @@ async fn a_specials_entry_is_season_zero_of_its_show() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -637,9 +625,7 @@ async fn a_specials_only_request_adds_the_specials_and_nothing_else() {
     anibridge::clear_cache_for_tests().await;
     seed_show_with_specials().await;
     let mock = mock_anilist_detail_by_id().await;
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
@@ -674,9 +660,6 @@ async fn a_specials_only_request_adds_the_specials_and_nothing_else() {
         "stored as the show's season 0"
     );
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -691,9 +674,7 @@ async fn a_request_naming_no_season_adds_the_seasons_without_the_specials() {
     anibridge::clear_cache_for_tests().await;
     seed_show_with_specials().await;
     let mock = mock_anilist_detail_by_id().await;
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
@@ -709,9 +690,196 @@ async fn a_request_naming_no_season_adds_the_seasons_without_the_specials() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(tracked_anilist_ids(&db).await, vec![63001, 63002]);
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
+/// What Seerr 3.5 posts for a request: every season of the show, the
+/// requested ones monitored.
+fn seerr_request(tvdb_id: i64, monitored_seasons: &[i32]) -> serde_json::Value {
+    let seasons: Vec<serde_json::Value> = (0..=2)
+        .map(|n| json!({"seasonNumber": n, "monitored": monitored_seasons.contains(&n)}))
+        .collect();
+    json!({
+        "tvdbId": tvdb_id,
+        "title": "Fan Show",
+        "monitored": true,
+        "seasons": seasons,
+        "addOptions": {"searchForMissingEpisodes": false},
+    })
+}
+
+#[tokio::test]
+async fn a_request_for_several_seasons_adds_and_monitors_each() {
+    // Seerr sends one POST for a request of several seasons, each of
+    // them monitored. Read as "the highest one", seasons 1 to N-1 were
+    // never added and stayed Processing in Seerr for good.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+    seed_show_with_specials().await;
+    let mock = mock_anilist_detail_by_id().await;
+    point_providers_at(&mock);
+
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let (status, body) = post_json(
+        app,
+        "/api/v3/series",
+        SONARR_KEY,
+        seerr_request(4300, &[1, 2]),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(tracked_anilist_ids(&db).await, vec![63001, 63002]);
+    for (anilist_id, season) in [(63001, 1), (63002, 2)] {
+        let row = series::get_by_anilist_id(&db, anilist_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.monitor_mode, "all", "{anilist_id}");
+        assert!(
+            row.monitor_mode_manual_override,
+            "a request is a choice the watch-list sync leaves alone"
+        );
+        assert_eq!(
+            series::tvdb_ids(&db, row.id).await.unwrap(),
+            Some((4300, season)),
+            "each entry under its own season"
+        );
     }
+    // Seerr is answered with the earliest entry.
+    assert_eq!(body["title"], "Fan Show 63001");
+
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_request_for_a_series_already_here_keeps_its_monitor_choices() {
+    // The series is in the library under Missing Episodes with an
+    // episode the user turned off by hand. A Seerr request for its
+    // season used to set it to All Episodes and rebuild every row.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+    seed_show_with_specials().await;
+    let mock = mock_anilist_detail_by_id().await;
+    point_providers_at(&mock);
+
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    let kept = ryokan::test_support::seed_series(&db, 63001, "Fan Show 63001").await;
+    let unmonitored = ryokan::test_support::seed_series(&db, 63002, "Fan Show 63002").await;
+    sqlx::query(
+        "UPDATE series SET episodes = 3, status = 'FINISHED', monitor_mode = ?, \
+         monitor_mode_manual_override = 1 WHERE id = ?",
+    )
+    .bind("missing")
+    .bind(kept)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE series SET episodes = 3, monitor_mode = 'none' WHERE id = ?")
+        .bind(unmonitored)
+        .execute(&db)
+        .await
+        .unwrap();
+    for id in [kept, unmonitored] {
+        ryokan::services::monitoring::recompute_series_monitoring(&db, id)
+            .await
+            .unwrap();
+    }
+    ryokan::models::monitoring::set_episode_monitored(&db, kept, 2, false)
+        .await
+        .unwrap();
+
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    for season in [1, 2] {
+        let (status, body) = post_json(
+            app.clone(),
+            "/api/v3/series",
+            SONARR_KEY,
+            seerr_request(4300, &[season]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let row = series::get_by_id(&db, kept).await.unwrap().unwrap();
+    assert_eq!(row.monitor_mode, "missing");
+    assert_eq!(
+        ryokan::models::monitoring::get_monitored_episode_numbers(&db, kept)
+            .await
+            .unwrap(),
+        [1, 3],
+        "the episode turned off by hand stays off"
+    );
+    // A series nothing was monitored on is what the request is for.
+    let row = series::get_by_id(&db, unmonitored).await.unwrap().unwrap();
+    assert_eq!(row.monitor_mode, "all");
+    assert_eq!(
+        ryokan::models::monitoring::get_monitored_episode_numbers(&db, unmonitored)
+            .await
+            .unwrap(),
+        [1, 2, 3]
+    );
+
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_series_added_by_request_gets_its_metadata_fetched() {
+    // An add from the Add New page starts the series' metadata fetch,
+    // air dates and classify scan. A Seerr add wrote the row and
+    // stopped: no cached detail, no episode list and nothing on the
+    // calendar until the 12-hour sweeps came round.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+    seed_show_with_specials().await;
+    anibridge::seed_tmdb_movies_for_tests(&[(5300, Some(63009), None)]).await;
+    let mock = mock_anilist_detail_by_id().await;
+    point_providers_at(&mock);
+
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    let state = build_test_app_state(db.clone(), None);
+    let (status, body) = post_json(
+        sonarr_router_with_series(state.clone()),
+        "/api/v3/series",
+        SONARR_KEY,
+        seerr_request(4300, &[1]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Each seed writes the whole settings row, so one shim at a time.
+    seed_radarr_state(&db).await;
+    let (status, body) = post_json(
+        radarr_router_with_movie(state),
+        "/radarr/api/v3/movie",
+        RADARR_KEY,
+        json!({ "tmdbId": 5300, "title": "Fan Film", "monitored": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut cached = 0_i64;
+    for _ in 0..100 {
+        cached = sqlx::query_scalar("SELECT COUNT(*) FROM series_metadata_cache")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        if cached == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(cached, 2, "both adds cached their series' metadata");
+
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -726,9 +894,7 @@ async fn a_show_mapped_only_under_specials_still_resolves_without_a_season() {
     anibridge::clear_cache_for_tests().await;
     anibridge::seed_external_mappings_for_tests(&[(4301, 0, Some(63010), None)], &[]).await;
     let mock = mock_anilist_detail_by_id().await;
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
@@ -744,9 +910,6 @@ async fn a_show_mapped_only_under_specials_still_resolves_without_a_season() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(tracked_anilist_ids(&db).await, vec![63010]);
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -788,9 +951,7 @@ async fn a_later_request_never_moves_a_series_to_another_season() {
         )
         .mount(&mock)
         .await;
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
@@ -815,9 +976,6 @@ async fn a_later_request_never_moves_a_series_to_another_season() {
     assert_eq!(listed[0]["tvdbId"], 4242);
     assert_eq!(listed[0]["seasons"][0]["seasonNumber"], 1, "{listed}");
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -844,8 +1002,8 @@ async fn an_id_is_not_resolved_by_guesswork_while_the_mappings_are_down() {
             format!("{}/mappings.json", upstream.uri()),
         );
         std::env::set_var("RYOKAN_ANIBRIDGE_CACHE_DIR", empty_cache.path());
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", anilist_mock.uri());
     }
+    point_providers_at(&anilist_mock);
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
@@ -895,7 +1053,6 @@ async fn an_id_is_not_resolved_by_guesswork_while_the_mappings_are_down() {
     unsafe {
         std::env::remove_var("RYOKAN_ANIBRIDGE_MAPPINGS_URL");
         std::env::remove_var("RYOKAN_ANIBRIDGE_CACHE_DIR");
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
     }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -919,9 +1076,7 @@ async fn radarr_add_movie_creates_db_row_and_returns_payload() {
         )
         .mount(&mock)
         .await;
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_radarr_state(&db).await;
@@ -954,9 +1109,6 @@ async fn radarr_add_movie_creates_db_row_and_returns_payload() {
     assert_eq!(row.format, "MOVIE");
     assert_eq!(row.monitor_mode, "all");
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -976,9 +1128,7 @@ async fn radarr_resolves_a_movie_id_among_the_movies_never_the_shows() {
     .await;
     anibridge::seed_tmdb_movies_for_tests(&[(8080, Some(71002), None)]).await;
     let mock = mock_anilist_detail_by_id().await;
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_radarr_state(&db).await;
@@ -1048,9 +1198,6 @@ async fn radarr_resolves_a_movie_id_among_the_movies_never_the_shows() {
     assert_eq!(tmdb_of("ryokan-71002"), 8080);
     assert_eq!(tmdb_of("ryokan-71003"), 0);
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -1098,9 +1245,7 @@ async fn radarr_add_movie_pins_monitor_mode_to_none_when_seerr_unmonitors() {
         )
         .mount(&mock)
         .await;
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
 
     let db = in_memory_pool().await;
     seed_radarr_state(&db).await;
@@ -1126,9 +1271,6 @@ async fn radarr_add_movie_pins_monitor_mode_to_none_when_seerr_unmonitors() {
         .expect("series row");
     assert_eq!(row.monitor_mode, "none");
 
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }
@@ -1180,10 +1322,7 @@ async fn anilist_down_with_first_stage_tracked(db: &SqlitePool) -> (MockServer, 
         .respond_with(ResponseTemplate::new(503).set_body_string("Service Unavailable"))
         .mount(&mock)
         .await;
-    // SAFETY: ENV_LOCK serializes env-var access within this binary.
-    unsafe {
-        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
-    }
+    point_providers_at(&mock);
     ryokan::services::jikan::seed_detail_cache_for_tests(61469, split_mal_detail()).await;
     let first = ryokan::test_support::seed_series(db, 190327, "1st STAGE").await;
     sqlx::query("UPDATE series SET mal_id = 61469, monitor_mode = 'none' WHERE id = ?")
@@ -1218,9 +1357,6 @@ async fn assert_first_stage_untouched(db: &SqlitePool, first: i64) {
 }
 
 async fn reset_split_fixture() {
-    unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-    }
     ryokan::services::jikan::clear_detail_cache_entry_for_tests(61469).await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;

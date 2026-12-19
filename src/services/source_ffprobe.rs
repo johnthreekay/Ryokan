@@ -155,6 +155,7 @@ fn is_stub(path: &Path) -> bool {
 }
 
 /// Raw ffprobe output for one file, from [`probe_uncached`].
+#[derive(Clone)]
 pub struct ProbeJson(String);
 
 /// Run ffprobe on `path` with no cache read or write: for a download's

@@ -146,6 +146,15 @@
     .wanted-row {
         flex-wrap: wrap;
     }
+    /* A phone's one line shows only the start of a long title, so it
+       takes a second line there (the library card's clamp). */
+    .wanted-row-title {
+        white-space: normal;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow-wrap: anywhere;
+    }
     .wanted-row-actions {
         width: 100%;
         justify-content: flex-end;

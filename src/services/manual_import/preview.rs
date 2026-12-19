@@ -75,6 +75,9 @@ pub enum FileStatus {
     Special,
     /// Another file in this group lands on the same destination name.
     DuplicateName,
+    /// Another file in this group holds the same episode and is the
+    /// one the import takes (the better copy, else the first).
+    DuplicateEpisode,
 }
 
 impl FileStatus {
@@ -90,7 +93,7 @@ impl FileStatus {
             Self::Unmatched => "unmatched",
             Self::Skipped => "skipped",
             Self::AlreadyOnDisk => "on-disk",
-            Self::DuplicateName => "duplicate",
+            Self::DuplicateName | Self::DuplicateEpisode => "duplicate",
             Self::Special => "special",
         }
     }
@@ -108,6 +111,7 @@ impl FileStatus {
             Self::Skipped => "Skipped",
             Self::AlreadyOnDisk => "Already on disk",
             Self::DuplicateName => "Duplicate name",
+            Self::DuplicateEpisode => "Duplicate episode",
             Self::Special => "Special",
         }
     }
@@ -355,6 +359,54 @@ fn dest_for(media_root: &str, folder: &str, season_folder: &str, file_name: &str
     format!("{folder}/{season_folder}/{file_name}")
 }
 
+/// The files of a group that hold an episode another of its files is
+/// taken for. Two copies of one episode (a 720p and a 1080p, a `05`
+/// and a `05v2`, a loose file beside a `Season 1/` one) both read
+/// Import while duplicates were told apart by destination name alone,
+/// and the series ended up with two files for the episode. The better
+/// copy is taken (quality, or the same quality in a newer revision),
+/// else the first; a file loses when any episode it holds is taken by
+/// one it does not beat.
+fn episode_losers(group: &SeriesGroup, tv: bool) -> HashSet<usize> {
+    let mut holder: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
+    let mut losers: HashSet<usize> = HashSet::new();
+    for (idx, f) in group.files.iter().enumerate() {
+        let Some(first) = f.episode else {
+            continue;
+        };
+        if !f.selected || (f.special && tv) {
+            continue;
+        }
+        let span = first..first + f.episode_count.max(1);
+        let rivals: HashSet<usize> = span
+            .clone()
+            .filter_map(|n| holder.get(&n).copied())
+            .collect();
+        let incoming = source::classify_release_sync(&f.file_name, None);
+        let beats_all = rivals.iter().all(|rival| {
+            let held = &group.files[*rival];
+            let held_class = source::classify_release_sync(&held.file_name, None);
+            source::is_valid_upgrade(&held_class, &incoming)
+                || source::upgrade_policy::is_revision_upgrade(
+                    &held_class,
+                    &held.file_name,
+                    &incoming,
+                    &f.file_name,
+                )
+        });
+        if !beats_all {
+            losers.insert(idx);
+            continue;
+        }
+        holder.retain(|_, held| !rivals.contains(held));
+        losers.extend(rivals);
+        for n in span {
+            holder.insert(n, idx);
+        }
+    }
+    losers
+}
+
 pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupView {
     let picked = group.picked();
     let kind = if group.skipped {
@@ -380,6 +432,10 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
     // Destination-keyed: a special goes to the Specials folder and an
     // episode to the season folder, and one name is free in each.
     let mut names_taken: HashSet<(&str, String)> = HashSet::new();
+    let losers = episode_losers(
+        group,
+        picked.is_some_and(|e| media::is_tv_format(&e.format)),
+    );
     let series_names = group_names(group);
     let mut counts = GroupCounts::default();
     let files = group
@@ -471,6 +527,8 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
             }
             if status.writes() && !names_taken.insert((dest_sub, dest_name.clone())) {
                 status = FileStatus::DuplicateName;
+            } else if status.writes() && status != FileStatus::Special && losers.contains(&idx) {
+                status = FileStatus::DuplicateEpisode;
             }
             match status {
                 FileStatus::Import => counts.import += 1,
@@ -481,7 +539,7 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
                 FileStatus::NoEpisodeNumber => counts.no_episode += 1,
                 FileStatus::Deselected => counts.deselected += 1,
                 FileStatus::AlreadyOnDisk => counts.on_disk += 1,
-                FileStatus::DuplicateName => counts.duplicate += 1,
+                FileStatus::DuplicateName | FileStatus::DuplicateEpisode => counts.duplicate += 1,
                 FileStatus::Special => counts.special += 1,
                 FileStatus::Unmatched | FileStatus::Skipped => {}
             }
@@ -936,6 +994,54 @@ mod tests {
         assert_eq!(v.counts.duplicate, 1);
         assert_eq!(v.counts.writes(), 2);
         assert!(v.files[0].dest.is_empty(), "nothing written for a stranger");
+    }
+
+    #[test]
+    fn two_files_for_one_episode_import_once() {
+        // Duplicates were told apart by destination name only: a 720p
+        // and a 1080p copy of one episode both read Import, and the
+        // series ended up with two files for it.
+        let tmp = tempfile::tempdir().unwrap();
+        let media_s = tmp.path().to_string_lossy().into_owned();
+        let none: HashSet<String> = HashSet::new();
+        let ctx = ProjectionContext {
+            media_root: &media_s,
+            owned_folders: &none,
+            disk_folders: &none,
+            title_pref: "english",
+            series_folder_format: naming::DEFAULT_SERIES_FOLDER_FORMAT,
+            season_folder_format: naming::DEFAULT_SEASON_FOLDER_FORMAT,
+            episode_file_format: naming::DEFAULT_EPISODE_FILE_FORMAT,
+        };
+        let mut both = file("[G] Show - 05-06 [WEB 720p].mkv", Some(5));
+        both.episode_count = 2;
+        let g = group(
+            vec![
+                file("[G] Show - 04 [WEB 720p].mkv", Some(4)),
+                file("[G] Show - 05 [WEB 720p].mkv", Some(5)),
+                // The better copy wins the episode, whichever comes first.
+                file("[H] Show - 05 [BD 1080p].mkv", Some(5)),
+                file("[H] Show - 05v2 [BD 1080p].mkv", Some(5)),
+                // A file holding an episode that is taken, and another.
+                both,
+            ],
+            vec![entry(1, "Show", "Show")],
+            Some(0),
+        );
+        let v = project_group(&g, &ctx);
+        let statuses: Vec<FileStatus> = v.files.iter().map(|f| f.status).collect();
+        assert_eq!(
+            statuses,
+            vec![
+                FileStatus::Import,
+                FileStatus::DuplicateEpisode,
+                FileStatus::DuplicateEpisode,
+                FileStatus::Import,
+                FileStatus::DuplicateEpisode,
+            ]
+        );
+        assert_eq!(v.counts.duplicate, 3);
+        assert_eq!(v.counts.writes(), 2);
     }
 
     #[test]

@@ -24,12 +24,33 @@ pub fn is_valid_entry_id(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A file the library scan counts as an episode by its extension
+/// (`media::is_library_file`'s list): a video, or a `.strm` stub.
+fn is_episode_file(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            [
+                "mkv", "mp4", "avi", "wmv", "flv", "webm", "m4v", "ts", "strm",
+            ]
+            .iter()
+            .any(|v| ext.eq_ignore_ascii_case(v))
+        })
+}
+
 /// Files that travel with an episode: everything in the same directory
 /// whose name is `<stem>` followed by `.` or `-`. The separator
 /// requirement is what keeps `Show - S01E07` from sweeping up
 /// `Show - S01E070.mkv`, while still matching Jellyfin's language-tagged
 /// subtitle convention (`Show - S01E07.en.srt`) and `-thumb.jpg`. The
 /// main file itself is excluded; only regular files qualify.
+///
+/// A companion is a sidecar (an NFO, a subtitle, a picture), never
+/// another episode file: in a library kept under plain names
+/// `Show - 06.5.mkv` and `Show - 06-E07.mkv` both start with
+/// `Show - 06` and a separator, and went to the bin (or, with no bin,
+/// were unlinked) with episode 6. Videos and `.strm` stubs are left.
 pub fn companions(main: &Path) -> Vec<PathBuf> {
     let Some(parent) = main.parent() else {
         return Vec::new();
@@ -53,7 +74,9 @@ pub fn companions(main: &Path) -> Vec<PathBuf> {
                 return false;
             };
             match name.strip_prefix(stem) {
-                Some(rest) => rest.starts_with('.') || rest.starts_with('-'),
+                Some(rest) => {
+                    (rest.starts_with('.') || rest.starts_with('-')) && !is_episode_file(name)
+                }
                 None => false,
             }
         })

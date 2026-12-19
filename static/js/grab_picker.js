@@ -937,7 +937,8 @@
 
     // Open the picker for a given release. `ctx` is optional metadata
     // that feeds the header — `title`, `size` (human string),
-    // `seeders`, `group`, `infoHash`. When `infoHash` is omitted we
+    // `seeders`, `group`, `infoHash`, and `indexerId` for a result that
+    // came from an indexer. When `infoHash` is omitted we
     // derive it from the magnet URL; a `.torrent` HTTP URL without a
     // hash in the ctx is rejected — the caller must pre-compute it
     // (search results carry `info_hash` in their row data).
@@ -983,6 +984,11 @@
             },
         };
         if (ctx.seriesId) body.series_id = Number(ctx.seriesId);
+        // The indexer the result came from, so the preview goes to that
+        // indexer's download client and the grab gets its seed rules.
+        // Left out, every picker grab was routed and recorded as a
+        // Nyaa one.
+        if (ctx.indexerId != null && ctx.indexerId !== '') body.indexer_id = Number(ctx.indexerId);
 
         fetch('/api/grab/preview', {
             method: 'POST',
@@ -990,10 +996,20 @@
             body: JSON.stringify(body),
         })
         .then(async r => {
-            const data = await r.json().catch(() => ({}));
+            // A refusal is plain text (the release is another series'
+            // download, no client is set up). Read as JSON it came out
+            // as "preview failed (409)" with the reason dropped. A page
+            // of markup (a proxy's error page) is not a sentence.
+            const text = await r.text().catch(() => '');
+            let data = {};
+            try { data = JSON.parse(text); } catch (_) {}
             if (!r.ok) {
-                const msg = (data && data.message) || (typeof data === 'string' ? data : '') || `preview failed (${r.status})`;
-                throw new Error(msg);
+                const plain = text.trim();
+                const said = plain && plain.charAt(0) !== '<' ? plain.slice(0, 400) : '';
+                const msg = (data && data.message) || (typeof data === 'string' ? data : '') || said || `preview failed (${r.status})`;
+                const err = new Error(msg);
+                err.status = r.status;
+                throw err;
             }
             return data;
         })
@@ -1042,9 +1058,11 @@
         .catch(err => {
             if (opening !== attempt) return;
             opening = null;
+            // A release that is somebody's download already is no
+            // fault of the client's.
             renderStatus((err && err.message) || 'Failed to open grab preview', {
                 error: true,
-                hint: 'Check that the download client is configured and reachable in Settings.',
+                hint: err && err.status === 409 ? '' : 'Check that the download client is configured and reachable in Settings.',
             });
         });
     };

@@ -5,18 +5,87 @@
 // request, the page goes to the login form, the way a click on a link
 // would have. The response is still handed back, so the caller's own
 // error path runs first and nothing reads as done.
+//
+// The same wrapper keeps a request the browser cut off on the way out
+// of the page from reading as one that failed. A reload or any other
+// full load ends every open request: Firefox the moment the navigation
+// starts, Chromium as the next page arrives, and both reject the
+// `fetch` (or the read of an answer still arriving) like a dead
+// connection. Each caller's `.catch`, and htmx's `htmx:error`, then
+// said "failed" for something that had only been left, in a sticky
+// toast the next page restored. So a request with no answer is not
+// handed to its caller while the page may be going: it is kept, dropped
+// with the page when the page does go, and handed over once the page is
+// known to have stayed. A navigation can start and not happen (a link
+// that turns out to be a download, the browser's Stop, "Stay" on its
+// leave question), and in Firefox the open requests are gone all the
+// same, which the page then has to hear of. No event says that a
+// navigation was given up, so the page counts as staying when it is
+// still here `STAYED_MS` after one began.
+//
+// Only what arrives right after the navigation starts is kept back
+// (`SUSPECT_MS`; Firefox cuts within a few milliseconds), or after
+// `pagehide`: a request that fails while the next page is slow to
+// answer, or after "Stay", is reported at once. The caller's own abort
+// (its `signal`) is never kept back.
 if (!window.__ryokanFetchSessionWrapped && typeof window.fetch === 'function') {
     window.__ryokanFetchSessionWrapped = true;
+    const SUSPECT_MS = 1000;
+    const STAYED_MS = 30000;
+    // `until`: up to when a failure counts as the navigation's doing.
+    const leaving = { until: 0, gone: false, held: [], timer: null };
+    const stayed = function () {
+        clearTimeout(leaving.timer);
+        leaving.timer = null;
+        leaving.until = 0;
+        leaving.gone = false;
+        leaving.held.splice(0).forEach(function (deliver) { deliver(); });
+    };
+    window.addEventListener('beforeunload', function () {
+        leaving.until = Infinity;
+        clearTimeout(leaving.timer);
+        // A timer does not run while the browser's own question is up,
+        // so this one marks the moment the navigation goes ahead or is
+        // refused. Firefox cuts the open requests right after it.
+        leaving.timer = setTimeout(function () {
+            leaving.until = Date.now() + SUSPECT_MS;
+            leaving.timer = setTimeout(stayed, STAYED_MS);
+        }, 0);
+    });
+    window.addEventListener('pagehide', function () {
+        leaving.gone = true;
+        clearTimeout(leaving.timer);
+        leaving.timer = null;
+    });
+    // Brought back from the browser's page cache: its requests are gone.
+    window.addEventListener('pageshow', function (ev) {
+        if (ev.persisted) stayed();
+    });
     const nativeFetch = window.fetch.bind(window);
-    window.fetch = function () {
+    window.fetch = function (input, init) {
+        const signal = (init && init.signal) || (input && input.signal) || null;
+        const unanswered = function (err) {
+            // Not a cut connection: the caller's own abort, or an
+            // answer that is not the JSON it was read as.
+            if ((signal && signal.aborted) || err instanceof SyntaxError) throw err;
+            return new Promise(function (_, reject) {
+                const deliver = function () { reject(err); };
+                if (leaving.gone || Date.now() <= leaving.until) leaving.held.push(deliver);
+                else deliver();
+            });
+        };
         return nativeFetch.apply(null, arguments).then(function (resp) {
             if (resp.status === 401 && resp.headers.get('X-Ryokan-Session') === 'ended'
                 && !window.__ryokanSessionEnded) {
                 window.__ryokanSessionEnded = true;
                 setTimeout(function () { window.location.assign('/login'); }, 0);
             }
+            ['text', 'json', 'blob', 'arrayBuffer', 'formData'].forEach(function (read) {
+                const native = resp[read];
+                resp[read] = function () { return native.apply(resp, arguments).catch(unanswered); };
+            });
             return resp;
-        });
+        }, unanswered);
     };
 }
 
@@ -1371,6 +1440,12 @@ window.ryokanProgressToast = function (opts) {
             try { opts.onTerminal(lastTerminal || {}); }
             catch (e) { console.warn('[ryokanProgressToast] onTerminal threw:', e); }
         }
+        // For a page that did not start the job, or was loaded again
+        // while it ran (`onTerminal` does not survive a full load): the
+        // series page draws its rows again when a search ends.
+        document.dispatchEvent(new CustomEvent('ryokan:progress-ended', {
+            detail: { progressId: opts.progressId, category: opts.category || '', event: lastTerminal },
+        }));
     }
 
     // SSE-first path. EventSource is universal in modern browsers and
@@ -1484,6 +1559,45 @@ window.ryokanProgressToast = function (opts) {
     followers[opts.progressId] = handle;
     return handle;
 };
+
+// A request htmx sent that failed says so. A handler answers an error
+// as plain text on a 4xx or 5xx, which is not swapped (`noSwap`,
+// base.html), so unless the element had a handler of its own
+// (templates/AGENTS.md) a refused action looked like a dead button: the
+// override dialog's Re-classify and Apply, an episode's bookmark with
+// the server down, the Edit dialog's Save on a 500. This is the report
+// for every element that has none. It stands down for an element that
+// carries `hx-on::response:error` / `hx-on::error`, for a failure a
+// page's own listener claimed with `preventDefault()` (read a tick
+// later, so the order the listeners were added in does not matter), and
+// for an answer with an `HX-Trigger`, which is the handler's own report.
+if (!window.__ryokanHtmxFailuresBound) {
+    window.__ryokanHtmxFailuresBound = true;
+    var ryokanReportHtmxFailure = function (ev, attr, describe) {
+        var ctx = (ev.detail && ev.detail.ctx) || {};
+        var src = ctx.sourceElement;
+        if (src && src.hasAttribute && src.hasAttribute(attr)) return;
+        setTimeout(function () {
+            if (ev.defaultPrevented) return;
+            window.ryokanToast({ kind: 'error', title: 'Request failed', body: describe(ctx) });
+        }, 0);
+    };
+    document.addEventListener('htmx:response:error', function (ev) {
+        var response = (ev.detail && ev.detail.ctx && ev.detail.ctx.response) || {};
+        if (response.headers && response.headers.get && response.headers.get('HX-Trigger')) return;
+        ryokanReportHtmxFailure(ev, 'hx-on::response:error', function (ctx) {
+            // The handler's own sentence. A page of markup is not one.
+            var text = String(ctx.text || '').trim();
+            if (text && text.charAt(0) !== '<') return text.slice(0, 400);
+            return 'The server answered with an error (' + response.status + ').';
+        });
+    });
+    document.addEventListener('htmx:error', function (ev) {
+        ryokanReportHtmxFailure(ev, 'hx-on::error', function () {
+            return 'The request did not complete.';
+        });
+    });
+}
 
 // A full page load rebuilds the toasts the previous page still had
 // (see the toast runtime above). This has to run after
@@ -1825,6 +1939,24 @@ if (!window.__ryokanConfirmBridgeBound) {
     }, true);
 }
 
+// A swapped page's scripts run in the order they are written, as they do
+// on a full load. htmx makes every `<script>` of an answer anew before it
+// swaps it in, and a script a script made runs as soon as it arrives,
+// whatever its `defer` says. In Firefox `series.js` now and then ran
+// before `series_helpers.js`, stopped at the first name it lacked, and
+// the page never asked how its downloads were doing.
+if (!window.__ryokanScriptsInOrder) {
+    window.__ryokanScriptsInOrder = true;
+    document.addEventListener('htmx:before:swap', function (ev) {
+        ((ev.detail && ev.detail.tasks) || []).forEach(function (task) {
+            if (!task.fragment || !task.fragment.querySelectorAll) return;
+            task.fragment.querySelectorAll('script[src]').forEach(function (script) {
+                script.async = false;
+            });
+        });
+    });
+}
+
 // The element an `htmx:after:swap` event swapped. htmx 4 dispatches
 // that event on the request's *source* element (re-pointed at the
 // target when the source was detached by an outerHTML swap of its own
@@ -2057,7 +2189,13 @@ window.ryokanCopy = function (text, btn) {
 //     backdrop (the handler above);
 //   - a script calls `ryokanModal.open(id)` / `ryokanModal.close(id)`,
 //     or `ryokanModal.load(id, url, title)` to fetch its content first;
-//     `isOpen(id)` and `anyOpen()` say what is showing.
+//     `isOpen(id)` and `anyOpen()` say what is showing;
+//   - `ryokanModal.opening(id)` is the opening on screen: a value that
+//     is new each time the dialog opens and null while it is closed. A
+//     request sent from a dialog keeps it, and its answer closes the
+//     dialog or writes into it only when `opening(id)` is still that
+//     value. By then the dialog may have been closed and opened for
+//     something else, on this page or the next one.
 //
 // A page that has something to do when its dialog opens or closes
 // listens on the backdrop for `ryokan:modal-open` / `ryokan:modal-close`
@@ -2084,7 +2222,10 @@ window.ryokanCopy = function (text, btn) {
         // this file running again on a boosted navigation. A dialog
         // that is already open keeps the one it has: by now the focus
         // is inside it, and that is not where it should return to.
-        if (!isOpen(m)) m.__ryokanOpener = opener || document.activeElement;
+        if (!isOpen(m)) {
+            m.__ryokanOpener = opener || document.activeElement;
+            m.__ryokanOpening = {};
+        }
         m.style.display = 'flex';
         var box = m.querySelector('.modal');
         var first = m.querySelector('[autofocus]');
@@ -2114,6 +2255,10 @@ window.ryokanCopy = function (text, btn) {
             try { opener.focus({ preventScroll: true }); } catch (_) {}
         }
         return true;
+    }
+    function opening(target) {
+        var m = resolve(target);
+        return m && isOpen(m) ? (m.__ryokanOpening || null) : null;
     }
     // Whether any dialog is showing: for a page-wide shortcut that has
     // no business under one.
@@ -2148,7 +2293,7 @@ window.ryokanCopy = function (text, btn) {
         }
         return m;
     }
-    window.ryokanModal = { open: open, close: close, isOpen: isOpen, anyOpen: anyOpen, load: load };
+    window.ryokanModal = { open: open, close: close, isOpen: isOpen, opening: opening, anyOpen: anyOpen, load: load };
 
     if (window.__ryokanModalBound) return;
     window.__ryokanModalBound = true;

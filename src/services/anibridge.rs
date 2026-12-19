@@ -148,6 +148,20 @@ fn read_disk_cache_unconditional() -> Option<Vec<u8>> {
 ///
 /// Uses RwLock for concurrent reads + Mutex to serialize downloads (no TOCTOU race).
 static CACHE: LazyLock<RwLock<Option<CacheState>>> = LazyLock::new(|| RwLock::new(None));
+
+/// Set by a process that loads the mappings ([`expect_mappings`]). In
+/// one, tables that are not in yet are on their way or could not be
+/// fetched, and what they would say is not known
+/// ([`tvdb_placements_if_loaded`]). A process that never loads them (a
+/// test, a one-shot command) has none to wait for.
+static EXPECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say that this process loads the mappings. `main.rs` calls it before
+/// it starts the load and the background tasks, which tick at once
+/// beside it.
+pub fn expect_mappings() {
+    EXPECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 static DOWNLOAD_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// When the last download failed. With no usable copy at all, every
@@ -584,6 +598,38 @@ pub async fn tvdb_placements(anilist_id: i64) -> Vec<TvdbPlacement> {
         .unwrap_or_default()
 }
 
+/// [`tvdb_placements`] for a caller that must tell "not in the mappings"
+/// from "the mappings are not loaded": `None` in a process that loads
+/// them, from its start until they are in, and for as long as the
+/// download fails with no copy on disk. `services::own_season` reads a
+/// file's season by it, and an empty list for both made a sequel's
+/// `S02E05` the series' own, or another season's, for those seconds.
+pub async fn tvdb_placements_if_loaded(anilist_id: i64) -> Option<Vec<TvdbPlacement>> {
+    let cache = CACHE.read().await;
+    placements_if_loaded(
+        cache.as_ref().map(|c| &c.data),
+        EXPECTED.load(std::sync::atomic::Ordering::Relaxed),
+        anilist_id,
+    )
+}
+
+fn placements_if_loaded(
+    loaded: Option<&MappingCache>,
+    expected: bool,
+    anilist_id: i64,
+) -> Option<Vec<TvdbPlacement>> {
+    match loaded {
+        Some(data) => Some(
+            data.anilist_tvdb_placements
+                .get(&anilist_id)
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        None if expected => None,
+        None => Some(Vec::new()),
+    }
+}
+
 /// The TVDB season the mappings place `anilist_id` `offset` episodes
 /// into (AniList episode 1 is that season's episode `offset + 1`):
 /// `Some(Some(season))` when there is one, `Some(None)` when not, `None`
@@ -622,6 +668,95 @@ pub fn map_tmdb_episode(spans: &[EpisodeSpan], ep: i32) -> Option<(i64, i32)> {
     spans
         .iter()
         .find_map(|s| s.anilist_episode(ep).map(|al_ep| (s.anilist_id, al_ep)))
+}
+
+/// Where TMDB files an AniList entry's episodes ([`tmdb_place`]). Ryokan
+/// files each entry as a show of its own from `S01E01`; a media server
+/// that asks TMDB goes by TMDB's numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmdbPlace {
+    /// The TMDB show's id.
+    pub show: i64,
+    /// The entry's runs of episodes in that show, with their season.
+    runs: Vec<(i32, EpisodeSpan)>,
+}
+
+impl TmdbPlace {
+    /// The entry's episode `ep` as TMDB's `(season, episode)`, season 0
+    /// being the show's specials. `None` when the mappings don't say, or
+    /// name two numbers for it in one season.
+    ///
+    /// The mappings name two places for many sequels, and one of them
+    /// is not TMDB's: a run among the specials beside the regular
+    /// season's (Frieren Season 2 is season 1 episodes 29 to 38, and
+    /// also "specials 1 to 10", which on TMDB are another entry's), or a
+    /// later season beside the earlier one TMDB counts on in (My
+    /// Dress-Up Darling Season 2 is season 1 episodes 13 to 24, and also
+    /// a season 2 TMDB does not have). Plex, which asks TMDB, had the
+    /// regular season in three shows of three and the earlier of two
+    /// regular seasons in three of three. So a regular season beats the
+    /// specials, and the earlier season a later one. Two numbers in one
+    /// season stay unplaced (Monogatari Series: Second Season, whose
+    /// recaps the mappings count both as episodes and as specials).
+    pub fn episode(&self, ep: i32) -> Option<(i32, i32)> {
+        let mut places: Vec<(i32, i32)> = self
+            .runs
+            .iter()
+            .filter_map(|(season, run)| {
+                let at = ep.checked_sub(run.anilist_start).filter(|at| *at >= 0)?;
+                let there = run.tmdb_start.checked_add(at)?;
+                (there <= run.tmdb_end).then_some((*season, there))
+            })
+            .collect();
+        places.sort_unstable();
+        places.dedup();
+        if places.iter().any(|(season, _)| *season > 0) {
+            places.retain(|(season, _)| *season > 0);
+        }
+        let first = *places.first()?;
+        let in_its_season = places
+            .iter()
+            .filter(|(season, _)| *season == first.0)
+            .count();
+        (in_its_season == 1).then_some(first)
+    }
+
+    /// Whether each of the entry's episodes up to `last` has the same
+    /// number in TMDB's season 1, so `S01E05` means one episode to both.
+    pub fn numbers_agree(&self, last: i32) -> bool {
+        last > 0 && (1..=last).all(|ep| self.episode(ep) == Some((1, ep)))
+    }
+}
+
+/// Where TMDB files the episodes of an AniList entry, or of a MAL-only
+/// one (`anilist_id` at or below 0). `Some(None)` when the mappings
+/// place it in no TMDB show, a film's movie id included. `None` when
+/// they are not loaded, so a caller can tell "no" from "can't say yet".
+pub async fn tmdb_place(
+    anilist_id: i64,
+    mal_id: impl Into<Option<i64>>,
+) -> Option<Option<TmdbPlace>> {
+    let mal_id = mal_id.into().filter(|m| *m > 0);
+    let show = resolve_tmdb_id(anilist_id, mal_id).await;
+    let cache = CACHE.read().await;
+    let data = &cache.as_ref()?.data;
+    let entry = if anilist_id > 0 {
+        anilist_id
+    } else {
+        match mal_id.and_then(|m| data.mal_to_anilist.get(&m)) {
+            Some(id) => *id,
+            None => return Some(None),
+        }
+    };
+    let mut runs: Vec<(i32, EpisodeSpan)> = data
+        .tmdb_episode_spans
+        .iter()
+        .filter(|((id, _), _)| *id == show)
+        .flat_map(|((_, season), spans)| spans.iter().map(|span| (*season, span.clone())))
+        .filter(|(_, span)| span.anilist_id == entry)
+        .collect();
+    runs.sort_by_key(|(season, span)| (*season, span.tmdb_start));
+    Some((show > 0 && !runs.is_empty()).then_some(TmdbPlace { show, runs }))
 }
 
 fn lookup_show_seasons(
@@ -1723,6 +1858,32 @@ fn parse_provider_id(key: &str, provider: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "Not in the mappings" and "the mappings are not loaded" are two
+    /// answers for a process that loads them. One that never does has
+    /// none to wait for.
+    #[test]
+    fn placements_tell_not_loaded_from_not_listed() {
+        let mut loaded = MappingCache::default();
+        loaded.anilist_tvdb_placements.insert(
+            7,
+            vec![TvdbPlacement {
+                tvdb_id: 70,
+                season: 2,
+                episode_offset: Some(0),
+            }],
+        );
+        for expected in [false, true] {
+            let listed = placements_if_loaded(Some(&loaded), expected, 7).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(
+                placements_if_loaded(Some(&loaded), expected, 8),
+                Some(Vec::new())
+            );
+        }
+        assert_eq!(placements_if_loaded(None, true, 7), None);
+        assert_eq!(placements_if_loaded(None, false, 7), Some(Vec::new()));
+    }
     use serde_json::json;
 
     // ─── parse_provider_id ────────────────────────────────────────
@@ -3059,6 +3220,77 @@ mod episode_span_tests {
             Some((821, 1))
         );
         assert!(spans(&cache, 40424, 9).is_empty());
+    }
+
+    /// Ryokan numbers an entry from 1; TMDB may have it in a later
+    /// season, further on in one, or split over two.
+    #[tokio::test]
+    async fn an_entry_episode_is_placed_where_tmdb_files_it() {
+        let _cache = TEST_CACHE_LOCK.lock().await;
+        seed_tmdb_episode_spans_for_tests(&[
+            // First season: the same numbers.
+            (500, 1, 1, 12, 11, 1),
+            // A sequel TMDB counts on in season 1.
+            (500, 1, 13, 24, 12, 1),
+            // An entry TMDB splits over seasons 2 and 3.
+            (500, 2, 1, 10, 13, 1),
+            (500, 3, 1, 5, 13, 11),
+            // Two seasons for the same episodes.
+            (500, 4, 1, 3, 14, 1),
+            (500, 5, 1, 3, 14, 1),
+            // The specials beside a regular season.
+            (500, 0, 1, 3, 15, 1),
+            (500, 6, 7, 9, 15, 1),
+            // Two numbers in one season, and in the specials alone.
+            (500, 7, 1, 5, 16, 1),
+            (500, 7, 1, 4, 16, 2),
+            (500, 0, 1, 2, 17, 1),
+            (500, 0, 5, 6, 17, 1),
+        ])
+        .await;
+        let place = |id: i64| async move { tmdb_place(id, None).await.unwrap().unwrap() };
+
+        let first = place(11).await;
+        assert_eq!((first.show, first.episode(12)), (500, Some((1, 12))));
+        assert!(first.numbers_agree(12));
+        assert!(!first.numbers_agree(13), "an episode TMDB has elsewhere");
+        assert!(!first.numbers_agree(0), "nothing to go by");
+
+        let sequel = place(12).await;
+        assert_eq!(sequel.episode(1), Some((1, 13)));
+        assert!(!sequel.numbers_agree(12));
+
+        let split = place(13).await;
+        assert_eq!(split.episode(10), Some((2, 10)));
+        assert_eq!(split.episode(11), Some((3, 1)));
+        assert_eq!(split.episode(16), None);
+
+        assert_eq!(
+            place(14).await.episode(2),
+            Some((4, 2)),
+            "the earlier of two seasons"
+        );
+        assert_eq!(
+            place(15).await.episode(1),
+            Some((6, 7)),
+            "a regular season, not the specials"
+        );
+        assert_eq!(place(16).await.episode(1), Some((7, 1)));
+        assert_eq!(
+            place(16).await.episode(2),
+            None,
+            "two numbers in a season is no place"
+        );
+        assert_eq!(place(17).await.episode(1), None, "nor two specials");
+        assert_eq!(tmdb_place(99, None).await, Some(None));
+        assert_eq!(
+            tmdb_place(-7, 7).await,
+            Some(None),
+            "a MAL id nothing names"
+        );
+
+        clear_cache_for_tests().await;
+        assert_eq!(tmdb_place(11, None).await, None, "not loaded");
     }
 
     #[tokio::test]

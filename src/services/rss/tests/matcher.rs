@@ -186,6 +186,9 @@ fn a_split_part_reads_feed_numbers_absolute_only() {
     let mut second = series(2, "Steel Ball Run", 11, 1);
     second.cumulative_offset_source = "split".to_string();
     second.cumulative_offset_season = Some(6);
+    // The MAL entry's title, which `series_metas` gives both parts: a
+    // release under it names no more than the series.
+    second.alternate_titles = "Steel Ball Run: JoJo no Kimyou na Bouken".to_string();
     let first = series(1, "Steel Ball Run", 1, 0);
     let title = |n: &str| format!("[Erai-raws] Steel Ball Run - {n} [1080p NF WEB-DL AVC AAC]");
 
@@ -694,6 +697,7 @@ fn alias_score(title: &str, meta: &SeriesMeta) -> f32 {
     let core_tokens = auto_search::token_set(&parsed.core_title);
     let view = ItemView {
         normalized: &parsed.normalized_title,
+        words: &parsed.normalized_words,
         tokens: &tokens,
         core: &parsed.core_title,
         core_tokens: &core_tokens,
@@ -875,7 +879,7 @@ fn a_season_the_series_names_lets_an_alias_hold_its_number() {
 #[test]
 fn a_part_is_no_season_the_series_names_and_a_split_season_tag_is() {
     assert_eq!(
-        named_season_marker("Made in Abyss: Mezameru Shinpi Part 2"),
+        release_title::named_season("Made in Abyss: Mezameru Shinpi Part 2"),
         None
     );
     assert_eq!(
@@ -883,11 +887,11 @@ fn a_part_is_no_season_the_series_names_and_a_split_season_tag_is() {
         Some(2)
     );
     assert_eq!(
-        named_season_marker("JUJUTSU KAISEN Season 3: The Culling Game Part 1"),
+        release_title::named_season("JUJUTSU KAISEN Season 3: The Culling Game Part 1"),
         Some(3)
     );
     assert_eq!(
-        named_season_marker(
+        release_title::named_season(
             "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka V: Houjou no Megami-hen"
         ),
         Some(5)
@@ -992,4 +996,744 @@ fn only_franchise_and_generic_words_stand_beside_an_entry_name() {
     assert!(!named(
         "[Group] Franchise Name 2nd - Entry Words Here - 05 [1080p]"
     ));
+}
+
+// ── An alias inside a longer name (bug hunt 2026-12, a30) ──────────────────
+
+/// With NANA tracked, RSS grabbed `Banana Fish - 01` as NANA's episode 1:
+/// the alias sat inside another word and any substring counted.
+#[test]
+fn an_alias_inside_another_word_is_no_match() {
+    let metas = [SeriesMeta::from_series(&series(1, "NANA", 47, 0))];
+    let banana = "[SubsPlease] Banana Fish - 01 (1080p).mkv";
+    assert_eq!(sweep_takes(banana, &metas), None, "{banana}");
+    assert!(
+        best_series_match(&item(banana), &metas).is_none(),
+        "not even as an inexact match: autobrr takes those"
+    );
+    let nana = "[Group] NANA - 02 (720p).mkv";
+    assert_eq!(sweep_takes(nana, &metas), Some((1, vec![2])), "{nana}");
+
+    // Spacing and punctuation aside still counts: whole words of the
+    // title, joined, are the alias.
+    let rezero = [SeriesMeta::from_series(&series(
+        1,
+        "Re:Zero kara Hajimeru Isekai Seikatsu",
+        25,
+        0,
+    ))];
+    let glued = "[Group] ReZero kara Hajimeru Isekai Seikatsu - 05 [1080p]";
+    assert_eq!(sweep_takes(glued, &rezero), Some((1, vec![5])), "{glued}");
+    let inside = "[Group] PreZero kara Hajimeru Isekai Seikatsuki - 05 [1080p]";
+    assert_eq!(sweep_takes(inside, &rezero), None, "{inside}");
+}
+
+/// `Death Note The Musical - 30` was taken over the real episode 30, and
+/// `Toaru Majutsu no Index II - S01E05` for the first series: the alias
+/// is in the title on word boundaries, and the title names more. The
+/// search gate's rule (`names_more_than_the_series`), which RSS lacked.
+#[test]
+fn a_release_naming_more_than_the_series_is_no_match() {
+    let metas = [
+        SeriesMeta::from_series(&series(1, "DEATH NOTE", 37, 0)),
+        SeriesMeta::from_series(&series(2, "Toaru Majutsu no Index", 24, 0)),
+    ];
+    for title in [
+        "[Group] Death Note The Musical - 30 (1080p).mkv",
+        "[Group] DEATH NOTE Another Story - 05 (1080p).mkv",
+        "[Judas] Toaru Majutsu no Index II - S01E05 [1080p][HEVC x265 10bit]",
+    ] {
+        assert_eq!(sweep_takes(title, &metas), None, "{title}");
+    }
+    for (title, wanted) in [
+        ("[Group] DEATH NOTE - 30 (1080p).mkv", (1, vec![30])),
+        (
+            "[Judas] Toaru Majutsu no Index - S01E05 [1080p][HEVC x265 10bit]",
+            (2, vec![5]),
+        ),
+        // An episode title after the name is not another show's name.
+        (
+            "[Group] Death Note - Confrontation - 02 (1080p).mkv",
+            (1, vec![2]),
+        ),
+        // Nor is what a scene name writes after the tag.
+        (
+            "DEATH NOTE S01E07 Overcast 1080p NF WEB-DL AAC2.0 H 264-VARYG (Multi-Subs)",
+            (1, vec![7]),
+        ),
+    ] {
+        assert_eq!(sweep_takes(title, &metas), Some(wanted), "{title}");
+    }
+}
+
+// ── A sequel's usual names (bug hunt 2026-12, o04 / f22 / o20) ─────────────
+
+fn mob_psycho() -> [SeriesMeta; 3] {
+    [
+        SeriesMeta::from_series(&series(23, "Mob Psycho 100", 12, 0)),
+        SeriesMeta::from_series(&series(25, "Mob Psycho 100 II", 13, 12)),
+        SeriesMeta::from_series(&series(24, "Mob Psycho 100 III", 12, 25)),
+    ]
+}
+
+/// Jujutsu Kaisen's first season (library id 1) and its third (id 3,
+/// offset 47 from the anime-relations rule), under their real titles,
+/// with cached details and franchises unless `bare`.
+fn jjk_first_and_third(bare: bool) -> Vec<SeriesMeta> {
+    let graph = franchise_graph("jujutsu-kaisen");
+    let mut metas = fixture_metas(&graph, &[(1, 113415), (3, 172463)]);
+    if bare {
+        metas = metas
+            .iter()
+            .map(|m| SeriesMeta::from_series(&m.series))
+            .collect();
+    }
+    metas[1].series.cumulative_prior_episodes = 47;
+    metas[1].series.cumulative_offset_source = "rule".to_string();
+    metas
+}
+
+/// `Show S3 - 07`, `Show Season 3 - 07` and the scene's `Show S03E07 ...`
+/// for a sequel whose own titles carry a subtitle or a Roman numeral.
+/// Only `Show - S03E07 [brackets]` matched: the season forms were built
+/// on a name that still held the subtitle, and the title had to sit
+/// inside an alias whole, episode number and all.
+#[test]
+fn a_sequel_titled_with_a_subtitle_or_a_roman_numeral_matches_its_season_names() {
+    let mob = mob_psycho();
+    for (title, wanted) in [
+        (
+            "[SubsPlease] Mob Psycho 100 S3 - 07 (1080p) [0A1B2C3D].mkv",
+            (24, vec![7]),
+        ),
+        ("[Erai-raws] Mob Psycho 100 Season 3 - 09", (24, vec![9])),
+        (
+            "[ToonsHub] Mob Psycho 100 S03E07 1080p CR WEB-DL AAC2.0 H.264 (Multi-Subs)",
+            (24, vec![7]),
+        ),
+        (
+            "Mob Psycho 100 S03E07 Some Episode Name 1080p CR WEB-DL AAC2.0 H 264-VARYG (Mob Psycho 100 III, Multi-Subs)",
+            (24, vec![7]),
+        ),
+        // Each season its own.
+        ("[Judas] Mob Psycho 100 S2 - 08", (25, vec![8])),
+        (
+            "[ToonsHub] Mob Psycho 100 S02E07 1080p CR WEB-DL AAC2.0 H.264 (Multi-Subs)",
+            (25, vec![7]),
+        ),
+        ("[SubsPlease] Mob Psycho 100 - 07 (1080p)", (23, vec![7])),
+    ] {
+        assert_eq!(sweep_takes(title, &mob), Some(wanted), "{title}");
+    }
+    // A season no row is: nothing takes it.
+    let fourth = "[SubsPlease] Mob Psycho 100 S4 - 07 (1080p)";
+    assert_eq!(sweep_takes(fourth, &mob), None, "{fourth}");
+
+    // No cached detail is needed: the names alone give the season.
+    for bare in [true, false] {
+        let jjk = jjk_first_and_third(bare);
+        for (title, wanted) in [
+            (
+                "[SubsPlease] Jujutsu Kaisen S3 - 08 (1080p) [0A1B2C3D].mkv",
+                Some((3, vec![8])),
+            ),
+            (
+                "[Erai-raws] Jujutsu Kaisen Season 3 - 08 [1080p]",
+                Some((3, vec![8])),
+            ),
+            (
+                "JUJUTSU KAISEN S03E06 Cog 1080p CR WEB-DL MULTi AAC2.0 H 264-VARYG (Multi-Audio, Multi-Subs)",
+                Some((3, vec![6])),
+            ),
+            (
+                "[Earendur] Jujutsu Kaisen - S03E06 - Cog (2160p Upscaled HEVC Dual-Audio) [Multi-Subs].mkv",
+                Some((3, vec![6])),
+            ),
+            // The second season is not in the library.
+            ("[Judas] Jujutsu Kaisen S2 - 08 [1080p]", None),
+            ("[Group] Jujutsu Kaisen S02E08 [1080p]", None),
+        ] {
+            assert_eq!(sweep_takes(title, &jjk), wanted, "{title} (bare={bare})");
+        }
+    }
+}
+
+/// SubsPlease numbers the third season on from the first (`- 55`). The
+/// row holds the offset, and had no name the release could match by.
+#[test]
+fn a_franchise_name_with_an_absolute_number_maps_into_the_sequel() {
+    for bare in [true, false] {
+        let jjk = jjk_first_and_third(bare);
+        for (title, wanted) in [
+            (
+                "[SubsPlease] Jujutsu Kaisen - 55 (1080p) [95E735A7].mkv",
+                Some((3, vec![8])),
+            ),
+            (
+                "[SubsPlease] Jujutsu Kaisen - 50 (1080p) [F12C66EE].mkv",
+                Some((3, vec![3])),
+            ),
+            // The first season's own number.
+            (
+                "[SubsPlease] Jujutsu Kaisen - 05 (1080p)",
+                Some((1, vec![5])),
+            ),
+            // The second season's (25 to 47), which is not in the library,
+            // and a number past the third season's twelve episodes.
+            ("[SubsPlease] Jujutsu Kaisen - 30 (1080p)", None),
+            ("[SubsPlease] Jujutsu Kaisen - 60 (1080p)", None),
+        ] {
+            assert_eq!(sweep_takes(title, &jjk), wanted, "{title} (bare={bare})");
+        }
+    }
+
+    // Under AniList numbering a number is never mapped.
+    let mut jjk = jjk_first_and_third(false);
+    jjk[1].series.episode_numbering = "anilist".to_string();
+    let title = "[SubsPlease] Jujutsu Kaisen - 55 (1080p) [95E735A7].mkv";
+    assert_eq!(sweep_takes(title, &jjk), None, "{title}");
+
+    // The name cut at its season marker is the franchise's too.
+    let mut first = series(1, "Ore dake Level Up na Ken", 12, 0);
+    first.title_english = "Solo Leveling".to_string();
+    let mut second = series(
+        2,
+        "Ore dake Level Up na Ken: Season 2 - Arise from the Shadow",
+        13,
+        12,
+    );
+    second.title_english = "Solo Leveling Season 2 -Arise from the Shadow-".to_string();
+    let solo = [
+        SeriesMeta::from_series(&first),
+        SeriesMeta::from_series(&second),
+    ];
+    for (title, wanted) in [
+        (
+            "[ASW] Ore dake Level Up na Ken - 17 [1080p HEVC]",
+            Some((2, vec![5])),
+        ),
+        (
+            "[SubsPlease] Solo Leveling S2 - 10 (1080p)",
+            Some((2, vec![10])),
+        ),
+        (
+            "[Erai-raws] Solo Leveling Season 2 - 11",
+            Some((2, vec![11])),
+        ),
+        (
+            "[SubsPlease] Ore dake Level Up na Ken S2 - 09 (1080p)",
+            Some((2, vec![9])),
+        ),
+        (
+            "[ToonsHub] Solo Leveling S02E05 1080p CR WEB-DL AAC2.0 H.264 (Multi-Subs)",
+            Some((2, vec![5])),
+        ),
+        (
+            "[ASW] Ore dake Level Up na Ken - 07 [1080p HEVC]",
+            Some((1, vec![7])),
+        ),
+        ("[SubsPlease] Solo Leveling S3 - 02 (1080p)", None),
+    ] {
+        assert_eq!(sweep_takes(title, &solo), wanted, "{title}");
+    }
+}
+
+/// Erai-raws names the third season by its romaji title and numbers it
+/// from 1. The row has an offset and a season word in its English title,
+/// so `- 08` was read as "the first season's number" and nothing took
+/// the release ("Looks like <the tracked series itself>").
+#[test]
+fn a_sequel_named_by_its_own_title_keeps_a_number_under_its_offset() {
+    let jjk = jjk_first_and_third(false);
+    for (title, wanted) in [
+        (
+            "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 08 [1080p CR WEB-DL AVC AAC][MultiSub][96DFDC37]",
+            Some((3, vec![8])),
+        ),
+        // The franchise name is not the entry's own title.
+        (
+            "[Erai-raws] Jujutsu Kaisen - 08 [1080p]",
+            Some((1, vec![8])),
+        ),
+    ] {
+        assert_eq!(sweep_takes(title, &jjk), wanted, "{title}");
+    }
+
+    // In brackets the Roman numeral is no season, so the name alone has
+    // to say which entry the number is.
+    let title = "[Nekomoe kissaten][Mob Psycho 100 III][07][1080p][JPSC].mp4";
+    assert_eq!(
+        sweep_takes(title, &mob_psycho()),
+        Some((24, vec![7])),
+        "{title}"
+    );
+    // The franchise's name in brackets is the first season's.
+    let title = "[Nekomoe kissaten][Jujutsu Kaisen][08][1080p][JPSC].mp4";
+    assert_eq!(sweep_takes(title, &jjk), Some((1, vec![8])), "{title}");
+}
+
+/// The search gate's franchise aliases (the titles of the entries before
+/// this one) reach the sweep through `series_metas`: a sequel whose own
+/// names give no name to cut still takes the franchise's absolute number.
+#[tokio::test]
+async fn series_metas_gives_a_sequel_its_franchise_names_for_absolute_numbers() {
+    let db = crate::test_support::in_memory_pool().await;
+    sqlx::query(
+        "INSERT INTO series (anilist_id, title, title_romaji, title_english, folder_name, format, \
+         episodes, cumulative_prior_episodes, cumulative_offset_source) \
+         VALUES (163139, 'Boku no Hero Academia 7', 'Boku no Hero Academia 7', \
+                 'My Hero Academia Season 7', 'Boku no Hero Academia 7', 'TV', 21, 138, 'walk')",
+    )
+    .execute(&db)
+    .await
+    .expect("insert series");
+    sqlx::query(
+        "INSERT INTO provider_relations_cache \
+         (provider_id, related_provider_id, relation_type, format, episodes, title_romaji) \
+         VALUES (163139, 139630, 'PREQUEL', 'TV', 25, 'Boku no Hero Academia 6')",
+    )
+    .execute(&db)
+    .await
+    .expect("insert relation");
+    sqlx::query(
+        "INSERT INTO provider_relations_cache \
+         (provider_id, related_provider_id, relation_type, format, episodes, title_romaji) \
+         VALUES (139630, 21459, 'PREQUEL', 'TV', 13, 'Boku no Hero Academia')",
+    )
+    .execute(&db)
+    .await
+    .expect("insert relation");
+    for (id, romaji, english) in [
+        (
+            139630,
+            "Boku no Hero Academia 6",
+            "My Hero Academia Season 6",
+        ),
+        (21459, "Boku no Hero Academia", "My Hero Academia"),
+    ] {
+        sqlx::query(
+            "INSERT INTO provider_metadata_cache (provider_id, mal_id, detail_json) VALUES (?, NULL, ?)",
+        )
+        .bind(id)
+        .bind(
+            serde_json::json!({"title_romaji": romaji, "title_english": english, "title_native": ""})
+                .to_string(),
+        )
+        .execute(&db)
+        .await
+        .expect("insert provider detail");
+    }
+
+    let rows = series::get_all(&db).await.expect("rows");
+    let metas = series_metas(&db, &rows).await;
+    let id = rows[0].id;
+    for (title, wanted) in [
+        (
+            "[SubsPlease] Boku no Hero Academia - 150 (1080p) [ABCD1234].mkv",
+            Some((id, vec![12])),
+        ),
+        // At or under the offset it is an earlier season's.
+        ("[SubsPlease] Boku no Hero Academia - 100 (1080p)", None),
+        // Another show that starts the same.
+        (
+            "[SubsPlease] Boku no Hero Academia Vigilantes - 150 (1080p)",
+            None,
+        ),
+    ] {
+        assert_eq!(
+            identified_series_match(&item(title), &metas)
+                .found()
+                .filter(|m| m.alias_score >= 1.0)
+                .map(|m| (m.series.id, resolved(&m))),
+            wanted,
+            "{title}"
+        );
+    }
+}
+
+// ── One-episode entries (bug hunt 2026-12, f22) ────────────────────────────
+
+/// A film's or a one-episode ONA's release names no episode, so the
+/// matcher resolved none and the sync answered "Resolved episode is not
+/// monitored" for a monitored film. Only a tagged title was taken.
+#[test]
+fn a_one_episode_series_takes_a_release_that_names_no_episode() {
+    let entry = |id: i64, title: &str, format: &str, episodes: Option<i32>| {
+        let mut row = series(id, title, 1, 0);
+        row.format = format.to_string();
+        row.episodes = episodes;
+        row
+    };
+    let mut wind = entry(31, "Kaze Tachinu", "MOVIE", Some(1));
+    wind.title_english = "The Wind Rises".to_string();
+    let mut abyss = entry(
+        32,
+        "Made in Abyss: Fukaki Tamashii no Reimei",
+        "MOVIE",
+        Some(1),
+    );
+    abyss.title_english = "Made in Abyss: Dawn of the Deep Soul".to_string();
+    let metas = [
+        SeriesMeta::from_series(&entry(47, "Jujutsu Kaisen 0", "MOVIE", Some(1))),
+        SeriesMeta::from_series(&wind),
+        SeriesMeta::from_series(&abyss),
+        SeriesMeta::from_series(&entry(43, "Chou Kaguya-hime!", "ONA", Some(1))),
+        // A film whose count AniList has not given yet.
+        SeriesMeta::from_series(&entry(40, "Suzume no Tojimari", "MOVIE", None)),
+        // And the series beside the film.
+        SeriesMeta::from_series(&series(27, "Jujutsu Kaisen", 24, 0)),
+    ];
+    for (title, wanted) in [
+        (
+            "[SubsPlease] Jujutsu Kaisen 0 (1080p) [ABCD1234].mkv",
+            (47, vec![1]),
+        ),
+        (
+            "[Vodes] Made in Abyss - Dawn of the Deep Soul [BD 1080p HEVC Opus]",
+            (32, vec![1]),
+        ),
+        (
+            "[MTBB] Kaze Tachinu (BD 1080p) | The Wind Rises",
+            (31, vec![1]),
+        ),
+        (
+            "[SubsPlease] Chou Kaguya-hime! (1080p) [ABCD1234].mkv",
+            (43, vec![1]),
+        ),
+        ("[Group] Suzume no Tojimari (BD 1080p)", (40, vec![1])),
+        // The series keeps its own episodes, and a pack of it that names
+        // no range is still no episode.
+        ("[SubsPlease] Jujutsu Kaisen - 05 (1080p)", (27, vec![5])),
+        (
+            "[Judas] Jujutsu Kaisen [BD 1080p][HEVC x265 10bit]",
+            (27, vec![]),
+        ),
+    ] {
+        assert_eq!(sweep_takes(title, &metas), Some(wanted), "{title}");
+    }
+    // A trailer or a creditless ending names the film and is not it.
+    for title in [
+        "[9volt] Jujutsu Kaisen 0 - PV3.mkv",
+        "[Group] Jujutsu Kaisen 0 - NCED [BD 1080p].mkv",
+        "[Asenshi-MTBB] Made in Abyss - Dawn of the Deep Soul - PV",
+    ] {
+        assert_eq!(
+            sweep_takes(title, &metas).map(|(_, eps)| eps),
+            Some(vec![]),
+            "{title}"
+        );
+    }
+}
+
+// ── A title another entry of the franchise can claim ───────────────────────
+
+/// A hand-built franchise: `(AniList id, romaji, English, format,
+/// episodes, year)` nodes and `(from, to, relation)` edges.
+fn small_graph(
+    nodes: &[(i64, &str, &str, &str, i32, i32)],
+    edges: &[(i64, i64, &str)],
+) -> FranchiseGraph {
+    FranchiseGraph {
+        nodes: nodes
+            .iter()
+            .map(|&(id, romaji, english, format, episodes, year)| GraphNode {
+                id,
+                title_romaji: romaji.to_string(),
+                title_english: english.to_string(),
+                format: format.to_string(),
+                episodes: Some(episodes),
+                season_year: Some(year),
+                end_year: Some(year),
+                ..GraphNode::default()
+            })
+            .collect(),
+        edges: edges
+            .iter()
+            .map(
+                |&(from, to, relation)| crate::services::identify::GraphEdge {
+                    from,
+                    to,
+                    relation: relation.to_string(),
+                },
+            )
+            .collect(),
+        ..FranchiseGraph::default()
+    }
+}
+
+/// The 2013 film and the 2017 series, as AniList titles them.
+fn little_witch_academia() -> FranchiseGraph {
+    small_graph(
+        &[
+            (
+                14349,
+                "Little Witch Academia",
+                "Little Witch Academia",
+                "MOVIE",
+                1,
+                2013,
+            ),
+            (
+                21858,
+                "Little Witch Academia (TV)",
+                "Little Witch Academia (TV)",
+                "TV",
+                25,
+                2017,
+            ),
+        ],
+        &[(14349, 21858, "ALTERNATIVE"), (21858, 14349, "ALTERNATIVE")],
+    )
+}
+
+/// The episodes the sweep takes a title for, whichever row: none when no
+/// row takes it or the row that does resolves no episode ("Resolved
+/// episode is not monitored").
+fn episodes_taken(title: &str, metas: &[SeriesMeta]) -> Vec<i32> {
+    identified_series_match(&item(title), metas)
+        .found()
+        .filter(|m| m.alias_score >= 1.0)
+        .map(|m| resolved(&m))
+        .unwrap_or_default()
+}
+
+/// A series' disc release names no episode, like a film's one release.
+/// A one-episode entry read every such title as its episode 1, so the
+/// 25-episode series' BD was sent for the film of the same name, and for
+/// a one-episode OVA or special whose series was not in the library.
+#[test]
+fn a_series_disc_release_is_not_its_one_episode_namesake() {
+    // Both in the library, in either order.
+    let lwa = little_witch_academia();
+    for rows in [[(1, 14349), (2, 21858)], [(1, 21858), (2, 14349)]] {
+        let metas = fixture_metas(&lwa, &rows);
+        for title in [
+            "[Asenshi] Little Witch Academia [BD 810p AAC]",
+            "[Cleo] Little Witch Academia [Dual Audio 10bit BD1080p][HEVC-x265]",
+        ] {
+            assert_eq!(episodes_taken(title, &metas), Vec::<i32>::new(), "{title}");
+        }
+        // No cached detail: the library's own rows say as much.
+        let bare: Vec<SeriesMeta> = metas
+            .iter()
+            .map(|m| SeriesMeta::from_series(&m.series))
+            .collect();
+        let title = "[Asenshi] Little Witch Academia [BD 810p AAC]";
+        assert_eq!(episodes_taken(title, &bare), Vec::<i32>::new(), "{title}");
+    }
+
+    // Only the one-episode entry in the library.
+    let cases: [(FranchiseGraph, i64, &str); 4] = [
+        (
+            lwa.clone(),
+            14349,
+            "[Asenshi] Little Witch Academia [BD 810p AAC]",
+        ),
+        (
+            small_graph(
+                &[
+                    (102090, "Yuru Yuri,", "Yuru Yuri,", "OVA", 1, 2019),
+                    (10495, "Yuru Yuri", "YuruYuri", "TV", 12, 2011),
+                ],
+                &[(10495, 102090, "SIDE_STORY")],
+            ),
+            102090,
+            "[Yousei-raws] Yuru Yuri [BDrip 1920x1080 x264 FLAC]",
+        ),
+        (
+            small_graph(
+                &[
+                    (3234, "009-1 Special", "009-1 Special", "SPECIAL", 1, 2007),
+                    (1583, "009-1", "009-1", "TV", 12, 2006),
+                ],
+                &[(1583, 3234, "SIDE_STORY")],
+            ),
+            3234,
+            "[Exiled-Destiny] 009-1",
+        ),
+        (
+            small_graph(
+                &[
+                    (
+                        17269,
+                        "Uchuu Kaizoku Captain Harlock",
+                        "Harlock: Space Pirate",
+                        "MOVIE",
+                        1,
+                        2013,
+                    ),
+                    (
+                        1000,
+                        "Uchuu Kaizoku Captain Harlock",
+                        "Captain Harlock Space Pirate",
+                        "TV",
+                        42,
+                        1978,
+                    ),
+                ],
+                &[(1000, 17269, "ALTERNATIVE")],
+            ),
+            17269,
+            "Uchuu Kaizoku Captain Harlock (BD 1080p x265 HEVC FLAC 2.0)[sxales]",
+        ),
+    ];
+    for (graph, single, title) in &cases {
+        let metas = fixture_metas(graph, &[(1, *single)]);
+        assert_eq!(episodes_taken(title, &metas), Vec::<i32>::new(), "{title}");
+    }
+
+    // What says which of the two it is still goes to the film: its year,
+    // the word, or a name only the film has.
+    let film = fixture_metas(&lwa, &[(1, 14349)]);
+    for title in [
+        "[Group] Little Witch Academia (2013) [BD 1080p]",
+        "[Group] Little Witch Academia Movie [BD 1080p]",
+    ] {
+        assert_eq!(episodes_taken(title, &film), vec![1], "{title}");
+    }
+    let jjk = franchise_graph("jujutsu-kaisen");
+    for rows in [&[(1, 131573)][..], &[(1, 131573), (2, 113415)]] {
+        let metas = fixture_metas(&jjk, rows);
+        let title = "[SubsPlease] Jujutsu Kaisen 0 (1080p) [ABCD1234].mkv";
+        assert_eq!(sweep_takes(title, &metas), Some((1, vec![1])), "{title}");
+    }
+}
+
+/// "Golden Kamuy 2nd Season OVA" was cut to "Golden Kamuy" and season 2
+/// like the season's own name, so every `S2` weekly named the OVA, and
+/// the older row took it.
+#[test]
+fn a_seasons_ova_is_not_named_by_its_season() {
+    let mut ova = series(1, "Golden Kamuy 2nd Season OVA", 3, 0);
+    ova.format = "OVA".to_string();
+    let mut season = series(2, "Golden Kamuy 2nd Season", 12, 12);
+    season.title_english = "Golden Kamuy Season 2".to_string();
+    let both = [
+        SeriesMeta::from_series(&ova),
+        SeriesMeta::from_series(&season),
+    ];
+    for title in [
+        "[SubsPlease] Golden Kamuy S2 - 01 (1080p) [ABCD1234].mkv",
+        "[SubsPlease] Golden Kamuy S2 - 03 (1080p) [ABCD1234].mkv",
+        "Golden Kamuy S02E02 1080p CR WEB-DL AAC2.0 H 264-VARYG",
+    ] {
+        assert_eq!(
+            sweep_takes(title, &both).map(|(id, _)| id),
+            Some(2),
+            "{title}"
+        );
+    }
+    // With only the OVA in the library the weekly is nobody's.
+    let alone = [SeriesMeta::from_series(&ova)];
+    let title = "[SubsPlease] Golden Kamuy S2 - 01 (1080p) [ABCD1234].mkv";
+    assert_eq!(sweep_takes(title, &alone), None, "{title}");
+    // The OVA's own release is still its, and so is one that names the
+    // season and says it is a special.
+    for title in [
+        "[Group] Golden Kamuy 2nd Season OVA - 02 [BD 1080p]",
+        "[GJM] Golden Kamuy S2 - OVA2 (BD 1080p) [ABCD1234].mkv",
+    ] {
+        assert_eq!(sweep_takes(title, &both), Some((1, vec![2])), "{title}");
+    }
+
+    // A release that names a later part of the season than the row's
+    // names give is that part's.
+    let whole = series(1, "Diamond no Ace act II: Second Season", 12, 0);
+    let part = series(2, "Diamond no Ace act II: Second Season Part 2", 12, 0);
+    let title = "[Onalrie] Diamond no Ace Act II S02 Part 2 - E01 [1080p WEBRip AV1]";
+    assert_eq!(
+        sweep_takes(title, &[SeriesMeta::from_series(&whole)]),
+        None,
+        "{title}"
+    );
+    assert_eq!(
+        sweep_takes(title, &[SeriesMeta::from_series(&part)]),
+        Some((2, vec![1])),
+        "{title}"
+    );
+    let title = "[Onalrie] Diamond no Ace Act II S02 - E05 [1080p WEBRip AV1]";
+    assert_eq!(
+        sweep_takes(title, &[SeriesMeta::from_series(&whole)]),
+        Some((1, vec![5])),
+        "{title}"
+    );
+}
+
+/// The second season's second cour holds a rule offset of 12, which
+/// counts within its season. SubsPlease numbered the first season 01 to
+/// 23, so `Mushoku Tensei - 18` mapped into the later cour as its
+/// episode 6.
+#[test]
+fn a_franchise_name_with_a_number_an_earlier_entry_holds_is_not_the_sequels() {
+    let graph = franchise_graph("mushoku-tensei");
+    // The first cour and the second season's second cour.
+    let mut metas = fixture_metas(&graph, &[(1, 108465), (2, 166873)]);
+    metas[1].series.cumulative_prior_episodes = 12;
+    metas[1].series.cumulative_offset_source = "rule".to_string();
+    for n in [13, 18, 22, 23] {
+        let title = format!("[SubsPlease] Mushoku Tensei - {n} (1080p) [ABCD1234].mkv");
+        assert_eq!(episodes_taken(&title, &metas), Vec::<i32>::new(), "{title}");
+    }
+    // The first cour's own numbers stay its.
+    let title = "[SubsPlease] Mushoku Tensei - 05 (1080p) [ABCD1234].mkv";
+    assert_eq!(sweep_takes(title, &metas), Some((1, vec![5])), "{title}");
+}
+
+// ── A release titled in two languages ──────────────────────────────────────
+
+/// Chinese groups write the Chinese title before the romaji one. The
+/// Chinese words were "more than the series", so the alias in the title
+/// stopped counting and the release matched no row.
+#[test]
+fn a_title_in_two_languages_is_named_by_the_side_that_names_the_series() {
+    let cases = [
+        (
+            "Sousou no Frieren",
+            "[Lilith-Raws] 葬送的芙莉蓮 / Sousou no Frieren - 05 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4]",
+            5,
+        ),
+        (
+            "Koori no Jouheki",
+            "[SweetSub&LoliHouse] 冰之城墙 / Koori no Jouheki - 18 [WebRip 1080p HEVC-10bit AAC][简繁日内封字幕]",
+            18,
+        ),
+        (
+            "Chitose-kun wa Ramune Bin no Naka",
+            "[澄空学园&动漫国字幕组&LoliHouse] 弹珠汽水瓶里的千岁同学 / Chitose-kun wa Ramune Bin no Naka - 14 [WebRip 1080p HEVC-10bit AAC][简繁内封字幕]",
+            14,
+        ),
+        (
+            "DARK MACHINE THE ANIMATION",
+            "[LoliHouse] 暗机 DARK MACHINE / DARK MACHINE THE ANIMATION - 03 [WebRip 1080p HEVC-10bit AAC][简繁内封字幕]",
+            3,
+        ),
+    ];
+    for (name, title, episode) in cases {
+        let metas = [SeriesMeta::from_series(&series(1, name, 24, 0))];
+        assert_eq!(
+            sweep_takes(title, &metas),
+            Some((1, vec![episode])),
+            "{title}"
+        );
+    }
+
+    // A side that leaves a word in Latin letters over still names more:
+    // another show beside this one, another entry of it, a pack of two.
+    let metas = [SeriesMeta::from_series(&series(
+        1,
+        "Sousou no Frieren",
+        28,
+        0,
+    ))];
+    for title in [
+        "[Group] Dungeon Meshi / Sousou no Frieren - 05 [1080p]",
+        "[Group] 葬送的芙莉蓮 / Sousou no Frieren Mini Anime - 05 [1080p]",
+        "[Group] 葬送的芙莉蓮 Mini / Sousou no Frieren - 05 [1080p]",
+        "[Group] 葬送的芙莉蓮 / Sousou no Frieren + Dungeon Meshi [BD 1080p]",
+    ] {
+        assert_eq!(sweep_takes(title, &metas), None, "{title}");
+    }
+    // And a season the other side states is still read.
+    let title = "[Group] 葬送的芙莉蓮 第二季 / Sousou no Frieren 2nd Season - 05 [1080p]";
+    assert_eq!(sweep_takes(title, &metas), None, "{title}");
 }

@@ -14,8 +14,42 @@ use crate::models::log::LogCategory;
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::{auto_expand::AutoExpandGrabContext, auto_search, logger};
 
-use super::super::reconcile::resolve_series_context;
+use super::super::reconcile::{resolve_error_status, resolve_series_context};
 use super::auto_search::auto_expand_library_from_pack;
+
+/// Whether a release picked by hand is this series' own download
+/// already, asked before the client is. `Err` (409) when it is another
+/// series' download: the client is then asked for nothing.
+///
+/// The refusal used to come after the add. Both handlers below add
+/// selectively for a series that has a part or subtitle of its own, and
+/// a selective add of a torrent that is there with every file wanted
+/// sets every file its pick leaves out to skip. So a grab answered with
+/// "already downloading for another series" had by then narrowed that
+/// series' pack to this one's files. For the series' own download the
+/// add narrows nothing either: what the first grab chose, and what a
+/// pack routes to sibling series, stays wanted.
+///
+/// A row written ahead (`ahead.id()`) is this request's own: no other
+/// grab holds the release.
+async fn joins_own_download(
+    db: &sqlx::SqlitePool,
+    ahead: &crate::models::grabbed_torrents::AheadGrab,
+    info_hash: &str,
+    series_id: Option<i64>,
+) -> Result<bool, (axum::http::StatusCode, String)> {
+    if ahead.id().is_some() {
+        return Ok(false);
+    }
+    match crate::models::grabbed_torrents::pending_series_for_hash(db, info_hash).await {
+        None => Ok(false),
+        Some(holder) if Some(holder) == series_id => Ok(true),
+        Some(_) => Err((
+            axum::http::StatusCode::CONFLICT,
+            "This release is already downloading for another series.".to_string(),
+        )),
+    }
+}
 
 /// Grab a specific batch release chosen from interactive batch search.
 ///
@@ -48,7 +82,7 @@ pub async fn grab_batch_result(
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let series_id = tracked_row.as_ref().map(|s| s.id);
     let url = body["url"].as_str().unwrap_or("").to_string();
@@ -129,12 +163,22 @@ pub async fn grab_batch_result(
                     is_batch: true,
                     download_client_id: Some(dispatch_client_id),
                     source_url: &url,
+                    automatic: false,
                 },
             )
             .await
         }
         None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
     };
+    // Removed since the list was opened: nothing could record the grab.
+    if ahead.series_gone() {
+        return Err((
+            axum::http::StatusCode::NOT_FOUND,
+            "This series is no longer in the library.".to_string(),
+        ));
+    }
+    let wants_selective =
+        wants_selective && !joins_own_download(&state.db, &ahead, &info_hash, series_id).await?;
     type Added = (Option<Vec<usize>>, String);
     let added: Result<Added, (axum::http::StatusCode, String)> = async {
         Ok(if wants_selective {
@@ -253,6 +297,25 @@ pub async fn grab_batch_result(
             .await
             .ok()
             .flatten();
+        // No row of its own: the release is already downloading. For
+        // this series its grab takes these episodes on; for another
+        // series nothing stands behind an OK, and none is given.
+        if grab_id.is_none()
+            && crate::models::grabbed_torrents::join_pending_grab(
+                &state.db,
+                &effective_hash,
+                sid,
+                &ep_nums,
+                true,
+            )
+            .await
+            .is_none()
+        {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                "This release is already downloading for another series.".to_string(),
+            ));
+        }
         // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
         if let Some(gid) = grab_id {
             let _ = crate::models::grabbed_torrents::set_source_url(&state.db, gid, &url).await;
@@ -383,7 +446,7 @@ pub async fn grab_interactive_result(
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
-        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (resolve_error_status(&e), e))?;
 
     let series_id = tracked_row.as_ref().map(|s| s.id);
     let url = body["url"].as_str().unwrap_or("").to_string();
@@ -461,12 +524,22 @@ pub async fn grab_interactive_result(
                     is_batch: false,
                     download_client_id: Some(dispatch_client_id),
                     source_url: &url,
+                    automatic: false,
                 },
             )
             .await
         }
         None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
     };
+    // Removed since the list was opened: nothing could record the grab.
+    if ahead.series_gone() {
+        return Err((
+            axum::http::StatusCode::NOT_FOUND,
+            "This series is no longer in the library.".to_string(),
+        ));
+    }
+    let wants_selective =
+        wants_selective && !joins_own_download(&state.db, &ahead, &info_hash, series_id).await?;
     type Added = (Option<Vec<usize>>, String);
     let added: Result<Added, (axum::http::StatusCode, String)> = async {
         Ok(if wants_selective {
@@ -576,6 +649,23 @@ pub async fn grab_interactive_result(
             .await
             .ok()
             .flatten();
+        // As in `grab_batch_result`: an OK has a grab behind it.
+        if grab_id.is_none()
+            && crate::models::grabbed_torrents::join_pending_grab(
+                &state.db,
+                &effective_hash,
+                sid,
+                &held,
+                true,
+            )
+            .await
+            .is_none()
+        {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                "This release is already downloading for another series.".to_string(),
+            ));
+        }
         // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
         if let Some(gid) = grab_id {
             let _ = crate::models::grabbed_torrents::set_source_url(&state.db, gid, &url).await;

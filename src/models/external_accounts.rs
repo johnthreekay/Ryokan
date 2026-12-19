@@ -319,8 +319,12 @@ pub async fn unlink(db: &SqlitePool, id: i64) -> Result<(), String> {
     // leave the account row dangling against half-cleaned per-account
     // state (user_score NULL'd but custom_lists still referencing the
     // unlinked provider, etc.).
+    // `BEGIN IMMEDIATE`: the read below comes before the writes, and a
+    // deferred transaction that has read is refused the write lock at
+    // once when another connection wrote meanwhile ("database is
+    // locked"), instead of waiting its turn under the busy timeout.
     let mut tx = db
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| format!("external_accounts unlink begin: {e}"))?;
 

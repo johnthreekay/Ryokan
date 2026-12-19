@@ -16,6 +16,7 @@ use crate::services::identify::{self, Franchise};
 use crate::services::media;
 use crate::services::numbering::Numbering;
 use crate::services::release_title::{self, SeriesAnchors};
+use crate::services::rss;
 
 use super::pack_detection::is_pack_candidate_relation;
 use super::provenance::{AliasMatch, IdentityNote, MatchKind};
@@ -266,14 +267,14 @@ pub fn collect_aliases(detail: &AnimeDetail) -> Vec<String> {
 // the search short-circuited with no matches. `\b` is load-bearing
 // against `Seasonal` accidentally matching as `Season`+`al`.
 static RE_ORDINAL_SEASON: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(.+?)\s+(\d+)(?:st|nd|rd|th)\s+Season\b.*$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^(.+?)\s+(\d+)(?:st|nd|rd|th)\s+Season\b(.*)$").unwrap());
 static RE_WORD_SEASON: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(.+?)\s+(First|Second|Third|Fourth|Fifth|Sixth)\s+Season\b.*$").unwrap()
+    Regex::new(r"(?i)^(.+?)\s+(First|Second|Third|Fourth|Fifth|Sixth)\s+Season\b(.*)$").unwrap()
 });
 static RE_SEASON_N: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(.+?)\s+Season\s+(\d+)\b.*$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^(.+?)\s+Season\s+(\d+)\b(.*)$").unwrap());
 static RE_S_N: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(.+?)\s+S(\d{1,2})\b.*$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^(.+?)\s+S(\d{1,2})\b(.*)$").unwrap());
 static RE_PART_N: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(.+?)\s+Part\s+(\d+)(?::\s+.+)?\s*$").unwrap());
 static RE_PART_ROMAN: LazyLock<Regex> = LazyLock::new(|| {
@@ -316,54 +317,90 @@ fn n_to_roman(n: u32) -> Option<&'static str> {
     }
 }
 
+/// Words after a season marker that make an entry's name the name of
+/// something else than that season: its OVA, its specials, a recap or a
+/// film.
+const SEASON_SIDE_ENTRY_WORDS: &[&str] = &[
+    "ova",
+    "ovas",
+    "oad",
+    "oads",
+    "ona",
+    "special",
+    "specials",
+    "movie",
+    "film",
+    "recap",
+    "summary",
+    "soushuuhen",
+];
+
+/// Whether what follows a season marker in an entry's name says the
+/// entry is not the season itself: "Golden Kamuy 2nd Season OVA" and
+/// "My Hero Academia Season 5 (ONA)" are side entries of their seasons,
+/// and a release naming the season (`Golden Kamuy S2 - 01`) is the
+/// season's own episode. An arc name or a part after the marker ("4th
+/// Season 2-nensei-hen Ichi Gakki", "Season 3: The Culling Game Part 1")
+/// still names the season.
+fn names_a_side_entry(after_marker: &str) -> bool {
+    after_marker
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| SEASON_SIDE_ENTRY_WORDS.contains(&word))
+}
+
 /// Parse the alias's tail for a sequel/part marker and return the
 /// franchise base and position number. Only the marker at the very end
 /// of the alias is recognized (optionally followed by `: subtitle` for
 /// the part/roman conventions that carry a sub-title), so mid-string
 /// false positives like `Persona 5 the Animation` don't trip `RE_S_N`.
-fn extract_sequel_position(alias: &str) -> Option<(String, u32)> {
+/// The flag says the name goes on after its season marker with a side
+/// entry's word (`names_a_side_entry`): the season's OVA, not the season.
+fn extract_sequel_position(alias: &str) -> Option<(String, u32, bool)> {
     // Ordinal-season and word-season come first because they strictly
     // embed the position number — matching them is unambiguous.
+    let side_entry =
+        |cap: &regex_lite::Captures<'_>| cap.get(3).is_some_and(|m| names_a_side_entry(m.as_str()));
     if let Some(cap) = RE_ORDINAL_SEASON.captures(alias) {
         let base = cap.get(1)?.as_str().trim();
         let n: u32 = cap.get(2)?.as_str().parse().ok()?;
         if !base.is_empty() && (1..=20).contains(&n) {
-            return Some((base.to_string(), n));
+            return Some((base.to_string(), n, side_entry(&cap)));
         }
     }
     if let Some(cap) = RE_WORD_SEASON.captures(alias) {
         let base = cap.get(1)?.as_str().trim();
         let n = ordinal_word_to_n(cap.get(2)?.as_str())?;
         if !base.is_empty() {
-            return Some((base.to_string(), n));
+            return Some((base.to_string(), n, side_entry(&cap)));
         }
     }
     if let Some(cap) = RE_SEASON_N.captures(alias) {
         let base = cap.get(1)?.as_str().trim();
         let n: u32 = cap.get(2)?.as_str().parse().ok()?;
         if !base.is_empty() && (1..=20).contains(&n) {
-            return Some((base.to_string(), n));
+            return Some((base.to_string(), n, side_entry(&cap)));
         }
     }
     if let Some(cap) = RE_S_N.captures(alias) {
         let base = cap.get(1)?.as_str().trim();
         let n: u32 = cap.get(2)?.as_str().parse().ok()?;
         if !base.is_empty() && (1..=20).contains(&n) {
-            return Some((base.to_string(), n));
+            return Some((base.to_string(), n, side_entry(&cap)));
         }
     }
     if let Some(cap) = RE_PART_N.captures(alias) {
         let base = cap.get(1)?.as_str().trim();
         let n: u32 = cap.get(2)?.as_str().parse().ok()?;
         if !base.is_empty() && (1..=20).contains(&n) {
-            return Some((base.to_string(), n));
+            return Some((base.to_string(), n, false));
         }
     }
     if let Some(cap) = RE_PART_ROMAN.captures(alias) {
         let base = cap.get(1)?.as_str().trim();
         let n = release_title::roman_value(cap.get(2)?.as_str())?;
         if !base.is_empty() {
-            return Some((base.to_string(), n));
+            return Some((base.to_string(), n, false));
         }
     }
     if let Some(cap) = RE_ROMAN_TAIL.captures(alias) {
@@ -371,7 +408,7 @@ fn extract_sequel_position(alias: &str) -> Option<(String, u32)> {
         let n = release_title::roman_value(cap.get(2)?.as_str())?;
         // RE_ROMAN_TAIL only captures II..X, so n ≥ 2 here.
         if !base.is_empty() {
-            return Some((base.to_string(), n));
+            return Some((base.to_string(), n, false));
         }
     }
     None
@@ -395,6 +432,38 @@ fn is_distinctive_base(base: &str) -> bool {
     // `Bleach` (6) — the 6-char generic franchises where a bare
     // `{name} S2` would substring-match several unrelated entries.
     normalized.chars().count() >= 7
+}
+
+/// The name a sequel's alias is cut to at its season or part marker, and
+/// the position the marker gives: "JUJUTSU KAISEN" and 3 for "JUJUTSU
+/// KAISEN Season 3: The Culling Game Part 1", "Mob Psycho 100" and 3 for
+/// "Mob Psycho 100 III". What `sequel_variant_aliases` builds its `S3` /
+/// `S03` forms on, for a caller that matches the season itself (RSS).
+/// `None` for an alias with no marker, or a base too generic to stand
+/// for the series (`is_distinctive_base`).
+pub fn sequel_base(alias: &str) -> Option<SequelBase> {
+    extract_sequel_position(alias)
+        .filter(|(base, _, _)| is_distinctive_base(base))
+        .map(|(name, position, side_entry)| SequelBase {
+            name,
+            position,
+            side_entry,
+        })
+}
+
+/// A sequel's name cut at its season or part marker ([`sequel_base`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequelBase {
+    pub name: String,
+    /// The season or part the marker gives.
+    pub position: u32,
+    /// The name goes on after its season marker with a side entry's word
+    /// ("Golden Kamuy 2nd Season OVA"): the entry is that season's OVA,
+    /// specials, recap or film, not the season. A release naming the
+    /// season names it only when it says it is a special itself (`One
+    /// Punch Man S2 - OVA4`); `sequel_variant_aliases` builds nothing on
+    /// it.
+    pub side_entry: bool,
 }
 
 /// Generate synthetic alias variants for sequel / part markers. Given an
@@ -421,10 +490,12 @@ fn is_distinctive_base(base: &str) -> bool {
 pub fn sequel_variant_aliases(aliases: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for alias in aliases {
-        let Some((base, pos)) = extract_sequel_position(alias) else {
+        let Some((base, pos, side_entry)) = extract_sequel_position(alias) else {
             continue;
         };
-        if !is_distinctive_base(&base) {
+        // The season's OVA is not the season: `Show S2` names the
+        // season's own episodes.
+        if side_entry || !is_distinctive_base(&base) {
             continue;
         }
         out.push(format!("{} S{}", base, pos));
@@ -539,6 +610,10 @@ pub struct GatePrecompute {
     /// that ties with one, as Sonarr rejects a release two library series
     /// fit.
     tracked: Arc<HashSet<i64>>,
+    /// Set when the series is a film or one-episode entry searched as
+    /// one release (`with_whole_entry`): what else can claim a title
+    /// that names no episode.
+    whole_entry: Option<Arc<rss::WholeEntry>>,
 }
 
 impl GatePrecompute {
@@ -556,6 +631,7 @@ impl GatePrecompute {
             anchors: SeriesAnchors::new(&[own_aliases, anchor_names].concat()),
             franchise: None,
             tracked: Arc::default(),
+            whole_entry: None,
         }
     }
 
@@ -587,6 +663,41 @@ impl GatePrecompute {
 
     pub fn is_tracked(&self, entry: i64) -> bool {
         self.tracked.contains(&entry)
+    }
+
+    /// The series is a film or one-episode entry searched as one
+    /// release: judge a title that names no episode by RSS's rule for it
+    /// (`rss::WholeEntry`). `None` for every other search, the `Single`
+    /// target of a batch list over a series with several episodes
+    /// included.
+    pub fn with_whole_entry(mut self, whole_entry: Option<Arc<rss::WholeEntry>>) -> Self {
+        self.whole_entry = whole_entry;
+        self
+    }
+
+    /// What keeps `title` from being a film's or one-episode entry's one
+    /// release: it names no episode, and a series of the same name can
+    /// claim it as well, or it is a series with its OVA. A series' disc
+    /// release names no episode either, so `[Asenshi] Little Witch
+    /// Academia [BD 810p AAC]`, the 25-episode series, was grabbed for
+    /// the 2013 film. `None` when the gate holds no such entry, for an
+    /// episode target, and for a title that names an episode, which
+    /// `identify` judges by its number.
+    pub fn whole_entry_refusal(
+        &self,
+        title: &str,
+        target: &SearchTarget,
+    ) -> Option<rss::WholeEntryRefusal> {
+        let whole_entry = self.whole_entry.as_ref()?;
+        if !matches!(target, SearchTarget::Single)
+            || !release_title::parse(title)
+                .for_series(&self.anchors)
+                .episodes
+                .is_empty()
+        {
+            return None;
+        }
+        whole_entry.refusal(title)
     }
 
     pub fn anchors(&self) -> &SeriesAnchors {
@@ -1157,8 +1268,69 @@ pub fn names_more_than_the_series(title: &str, aliases: &[String]) -> bool {
     };
     let mut known: HashSet<String> = HashSet::new();
     for alias in aliases {
-        known.extend(token_set(&normalize_title(alias)));
+        known.extend(name_words(alias));
     }
+    series_title_names_more(&claimed, &known)
+}
+
+/// Every word of a series' name, for [`series_title_names_more`]'s
+/// `known`: one-letter words too, which `token_set` drops.
+pub fn name_words(name: &str) -> impl Iterator<Item = String> {
+    normalize_title(name)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// [`names_more_than_the_series`] for a caller that has the release's
+/// series title (`claimed`) and the series' words (`known`:
+/// [`name_words`] of each name) already: RSS, which asks for every
+/// library row.
+///
+/// A lone letter that ends the name, after one of the series' words,
+/// counts as a word left over: "Toaru Kagaku no Railgun T" is not
+/// "Toaru Kagaku no Railgun". Every other one-letter word is none (an
+/// article, a possessive's `s`, the `x` in "Spy x Family").
+///
+/// A release titled twice (`葬送的芙莉蓮 / Sousou no Frieren - 05`, the
+/// ` / ` `release_title` writes between a title's alternates) has each
+/// side judged by itself. One side being the series and nothing more is
+/// enough when the other sides leave over nothing in Latin letters: a
+/// name in another script is the same show in another language. A side
+/// that leaves a Latin word over still names more (`Show / Show II`,
+/// `Show + Other Show`).
+pub fn series_title_names_more(claimed: &str, known: &HashSet<String>) -> bool {
+    if !one_name_names_more(claimed, known) {
+        return false;
+    }
+    let sides: Vec<&str> = claimed
+        .split(" / ")
+        .map(str::trim)
+        .filter(|side| !side.is_empty())
+        .collect();
+    if sides.len() < 2 {
+        return true;
+    }
+    let more: Vec<bool> = sides
+        .iter()
+        .map(|side| one_name_names_more(side, known))
+        .collect();
+    if more.iter().all(|more| *more) {
+        return true;
+    }
+    sides.iter().zip(&more).any(|(side, more)| {
+        let latin: String = side
+            .chars()
+            .map(|c| if c.is_ascii() { c } else { ' ' })
+            .collect();
+        *more && one_name_names_more(&latin, known)
+    })
+}
+
+/// [`series_title_names_more`] for one name: the whole series title, or
+/// one side of a title written twice.
+fn one_name_names_more(claimed: &str, known: &HashSet<String>) -> bool {
     let leftover = |text: &str| -> Vec<String> {
         crate::services::misgrab::verdict::content_tokens(&normalize_title(text))
             .into_iter()
@@ -1170,7 +1342,19 @@ pub fn names_more_than_the_series(title: &str, aliases: &[String]) -> bool {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    // The name itself, before any ` - `, ends in a lone letter the
+    // series' names don't have.
+    let name_ends_in_a_letter = segments.first().is_some_and(|name| {
+        let normalized = normalize_title(name);
+        let words: Vec<&str> = normalized.split_whitespace().collect();
+        matches!(words[..], [.., before, last]
+            if last.len() == 1
+                && last.chars().all(|c| c.is_ascii_alphabetic())
+                && !known.contains(last)
+                && known.contains(before))
+    });
     if segments.len() >= 2
+        && !name_ends_in_a_letter
         && leftover(segments[0]).is_empty()
         && !crate::services::misgrab::verdict::content_tokens(&normalize_title(segments[0]))
             .is_empty()
@@ -1183,7 +1367,7 @@ pub fn names_more_than_the_series(title: &str, aliases: &[String]) -> bool {
                 .any(|t| !known.contains(t) && is_season_marker_token(t))
         });
     }
-    !leftover(&claimed).is_empty()
+    name_ends_in_a_letter || !leftover(claimed).is_empty()
 }
 
 /// Words that mark a season, part, or arc when they follow a series
@@ -1228,6 +1412,24 @@ pub(crate) fn is_season_marker_token(token: &str) -> bool {
         && matches!(&token[digits.len()..], "st" | "nd" | "rd" | "th")
 }
 
+/// A release title as the gates match aliases against it:
+/// `normalize_title`, or, for a title that is all bracket groups
+/// (`[Nekomoe kissaten][Sousou no Frieren][05][1080p][JPSC].mp4`, which
+/// normalizes to nothing), the show's name as `release_title` reads it.
+/// RSS has the same fallback (`rss::parse_release`); without it here the
+/// gate dropped every release titled that way.
+pub(super) fn gate_title(title: &str) -> String {
+    let normalized = normalize_title(title);
+    if !normalized.is_empty() {
+        return normalized;
+    }
+    release_title::parse(title)
+        .series_title
+        .as_deref()
+        .map(normalize_title)
+        .unwrap_or_default()
+}
+
 /// What the auto-search title gate made of one release.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MatchOutcome {
@@ -1255,7 +1457,7 @@ pub fn classify_match_detailed(
     allow_batch_episode: bool,
     numbering: impl Into<Numbering>,
 ) -> MatchOutcome {
-    let normalized_title = normalize_title(title);
+    let normalized_title = gate_title(title);
     let title_tokens = token_set(&normalized_title);
 
     let Some(alias_match) = best_alias_match(
@@ -1303,6 +1505,16 @@ pub fn classify_match_detailed(
             episode_match(&parsed, *target_ep, reading)
         };
         if !matched {
+            return MatchOutcome::NoMatch;
+        }
+    } else {
+        // A film or one-episode entry is searched as one release. Its
+        // PV, a trailer or its creditless ending names the entry and is
+        // not it. An episode target turns these away by reading no
+        // episode from them; nothing asked here, and each was grabbed
+        // as the film.
+        let parsed_title = release.insert(release_title::parse(title));
+        if parsed_title.extra || parsed_title.half_episode {
             return MatchOutcome::NoMatch;
         }
     }
@@ -1411,6 +1623,87 @@ mod tests {
         assert!(!names_more_than_the_series(
             "[New-raws]Dr. Stone New World - 02 [1080p] [CR].mkv",
             &with_alt
+        ));
+    }
+
+    #[test]
+    fn names_more_than_the_series_counts_a_lone_letter_that_ends_the_name() {
+        // `Railgun T` holds `Railgun` and one letter more, and a
+        // one-letter word was no word at all: the release tagged
+        // `S01E05` was grabbed for the first series.
+        let railgun = vec![
+            "Toaru Kagaku no Railgun".to_string(),
+            "A Certain Scientific Railgun".to_string(),
+        ];
+        for title in [
+            "[Judas] Toaru Kagaku no Railgun T - S01E05 [1080p]",
+            "[Judas] Toaru Kagaku no Railgun S - S01E05 [1080p]",
+            "A Certain Scientific Railgun T S01E05 1080p FUNI WEB-DL AAC2.0 H.264-KS",
+            "[Group] Toaru Kagaku no Railgun T - S01 [BD 1080p] (Batch)",
+            "[Nep_Blanc] A Certain Scientific Railgun S - Toaru Kagaku no Railgun S [1080p] [x265] [10Bit] [Dual Audio] [Subbed] (Batch)",
+        ] {
+            assert!(names_more_than_the_series(title, &railgun), "{title}");
+        }
+        for title in [
+            "[Judas] Toaru Kagaku no Railgun - S01E05 [1080p]",
+            "[HorribleSubs] Toaru Kagaku no Railgun - 05 [1080p].mkv",
+            // An episode title, whatever it starts or ends with.
+            "[Group] Toaru Kagaku no Railgun - Level 5 A - 05 [1080p]",
+        ] {
+            assert!(!names_more_than_the_series(title, &railgun), "{title}");
+        }
+        // The letter is the series' own.
+        let railgun_t = vec!["Toaru Kagaku no Railgun T".to_string()];
+        assert!(!names_more_than_the_series(
+            "[Judas] Toaru Kagaku no Railgun T - S01E05 [1080p]",
+            &railgun_t
+        ));
+        // A letter between two words of the name ends nothing.
+        let spy = vec!["SPY×FAMILY".to_string(), "Spy Family".to_string()];
+        assert!(!names_more_than_the_series(
+            "[SubsPlease] Spy x Family - 05 (1080p)",
+            &spy
+        ));
+    }
+
+    #[test]
+    fn names_more_than_the_series_judges_each_side_of_a_title_written_twice() {
+        // A Chinese group's title: the Chinese name, then the romaji one.
+        let frieren = vec!["Sousou no Frieren".to_string()];
+        for title in [
+            "[Lilith-Raws] 葬送的芙莉蓮 / Sousou no Frieren - 05 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4]",
+            "[Group] Sousou no Frieren | 葬送的芙莉蓮 - 05 [1080p]",
+        ] {
+            assert!(!names_more_than_the_series(title, &frieren), "{title}");
+        }
+        // The other side may repeat the series' words beside its own
+        // script.
+        let dark = vec!["DARK MACHINE THE ANIMATION".to_string()];
+        assert!(!names_more_than_the_series(
+            "[LoliHouse] 暗机 DARK MACHINE / DARK MACHINE THE ANIMATION - 03 [WebRip 1080p]",
+            &dark
+        ));
+        // A Latin word left over on either side is another show, another
+        // entry, or a second show in the pack.
+        for title in [
+            "[Group] Dungeon Meshi / Sousou no Frieren - 05 [1080p]",
+            "[Group] 葬送的芙莉蓮 / Sousou no Frieren Mini Anime - 05 [1080p]",
+            "[Group] 葬送的芙莉蓮 Mini / Sousou no Frieren - 05 [1080p]",
+            "[Group] 葬送的芙莉蓮 / Sousou no Frieren + Dungeon Meshi [BD 1080p]",
+            // No side is the series alone.
+            "[Group] 葬送的芙莉蓮 / 迷宫饭 - 05 [1080p]",
+        ] {
+            assert!(names_more_than_the_series(title, &frieren), "{title}");
+        }
+        // A name written with a slash is no pair of names.
+        let fate = vec!["Fate/Zero".to_string()];
+        assert!(!names_more_than_the_series(
+            "[Group] Fate/Zero - 05 [1080p]",
+            &fate
+        ));
+        assert!(names_more_than_the_series(
+            "[Group] Fate/Grand Order - 05 [1080p]",
+            &fate
         ));
     }
 
@@ -2099,6 +2392,52 @@ mod tests {
     }
 
     #[test]
+    fn a_seasons_ova_gives_no_sequel_variants() {
+        // "Golden Kamuy 2nd Season OVA" is the season's OVA. Cut to
+        // "Golden Kamuy" and season 2 it matched every `Golden Kamuy S2 -
+        // 01`, the season's own weekly.
+        for name in [
+            "Golden Kamuy 2nd Season OVA",
+            "My Hero Academia Season 5 (ONA)",
+            "Some Long Title Second Season Specials",
+            "Some Long Title S2 Recap",
+        ] {
+            assert!(
+                sequel_base(name).is_some_and(|cut| cut.side_entry),
+                "{name}"
+            );
+            assert!(
+                sequel_variant_aliases(&[name.to_string()]).is_empty(),
+                "{name}"
+            );
+        }
+        // An arc name or a part after the marker is still the season.
+        for (name, base, season) in [
+            (
+                "Youkoso Jitsuryoku Shijou Shugi no Kyoushitsu e 4th Season 2-nensei-hen Ichi Gakki",
+                "Youkoso Jitsuryoku Shijou Shugi no Kyoushitsu e",
+                4,
+            ),
+            (
+                "JUJUTSU KAISEN Season 3: The Culling Game Part 1",
+                "JUJUTSU KAISEN",
+                3,
+            ),
+            ("Golden Kamuy 2nd Season", "Golden Kamuy", 2),
+        ] {
+            assert_eq!(
+                sequel_base(name),
+                Some(SequelBase {
+                    name: base.to_string(),
+                    position: season,
+                    side_entry: false,
+                }),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn sequel_variants_cap_at_four_per_qualifying_alias() {
         // Each HTTP round-trip per sweep is a real cost. Pin the upper
         // bound at 4 variants per qualifying input alias (S{N}, S{NN},
@@ -2408,6 +2747,118 @@ mod tests {
             .expect("relaxed policy accepts 2 of 4 distinctive tokens");
         assert_eq!(relaxed.kind, MatchKind::Fuzzy);
         assert!((relaxed.ratio - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn a_single_target_refuses_an_extras_release() {
+        // A film is searched as one release, and every structural check
+        // sat on the episode path: its PV, a trailer and its creditless
+        // ending each named the film and were grabbed as it.
+        let aliases = vec![
+            "Made in Abyss: Fukaki Tamashii no Reimei".to_string(),
+            "Made in Abyss: Dawn of the Deep Soul".to_string(),
+        ];
+        let gate = GatePrecompute::build(&aliases).with_series_format("MOVIE");
+        for title in [
+            "[Asenshi-MTBB] Made in Abyss - Dawn of the Deep Soul - PV",
+            "[Group] Made in Abyss - Dawn of the Deep Soul - Trailer 2 [1080p].mkv",
+            "[Group] Made in Abyss - Dawn of the Deep Soul - NCED [BD 1080p].mkv",
+        ] {
+            assert!(
+                !matches_target(title, &aliases, &gate, &SearchTarget::Single, 1, false, 0),
+                "{title}"
+            );
+        }
+        assert!(matches_target(
+            "[Vodes] Made in Abyss - Dawn of the Deep Soul [BD 1080p HEVC Opus]",
+            &aliases,
+            &gate,
+            &SearchTarget::Single,
+            1,
+            false,
+            0
+        ));
+        // The number glued to the label (`PV3`), as on the release the
+        // finding was made with: it read as a plain word.
+        let aliases = vec!["Jujutsu Kaisen 0".to_string()];
+        let gate = GatePrecompute::build(&aliases).with_series_format("MOVIE");
+        assert!(!matches_target(
+            "[9volt] Jujutsu Kaisen 0 - PV3.mkv",
+            &aliases,
+            &gate,
+            &SearchTarget::Single,
+            1,
+            false,
+            0
+        ));
+        assert!(matches_target(
+            "[Kaizoku] Jujutsu Kaisen 0 (BD 1080p) [00000000].mkv",
+            &aliases,
+            &gate,
+            &SearchTarget::Single,
+            1,
+            false,
+            0
+        ));
+    }
+
+    #[test]
+    fn an_all_bracket_title_is_matched_by_its_series_title() {
+        // `[Group][Show][05][1080p]`: the usual shape of the Chinese
+        // subtitle groups. With every bracket dropped the title was
+        // empty, so the gate matched it to no alias and the release
+        // never showed, in the automatic searches or the interactive list.
+        let aliases = vec!["Sousou no Frieren".to_string()];
+        let gate = GatePrecompute::build(&aliases);
+        for title in [
+            "[Nekomoe kissaten][Sousou no Frieren][05][1080p][JPSC].mp4",
+            "[KitaujiSub][Sousou no Frieren][05][WebRip][HEVC_AAC][CHS_JP].mp4",
+            "[DMG][Sousou no Frieren][05][1080P][GB].mp4",
+            "[SubsPlease][Sousou no Frieren][05][1080p]",
+        ] {
+            assert!(
+                matches_target(
+                    title,
+                    &aliases,
+                    &gate,
+                    &SearchTarget::Episode(5),
+                    1,
+                    false,
+                    0
+                ),
+                "{title}"
+            );
+        }
+        for title in [
+            // Another show, another episode.
+            "[Nekomoe kissaten][Oshi no Ko][05][1080p][JPSC].mp4",
+            "[Nekomoe kissaten][Sousou no Frieren][06][1080p][JPSC].mp4",
+            // A name that only starts the same.
+            "[Nekomoe kissaten][Sousou no Frieren Mini Anime][05][1080p][JPSC].mp4",
+        ] {
+            let matched = matches_target(
+                title,
+                &aliases,
+                &gate,
+                &SearchTarget::Episode(5),
+                1,
+                false,
+                0,
+            );
+            assert!(
+                !matched || names_more_than_the_series(title, &aliases),
+                "{title}"
+            );
+        }
+        assert!(!matches_target(
+            "[Nekomoe kissaten][Oshi no Ko][05][1080p][JPSC].mp4",
+            &aliases,
+            &gate,
+            &SearchTarget::Episode(5),
+            1,
+            false,
+            0
+        ));
     }
 
     #[test]

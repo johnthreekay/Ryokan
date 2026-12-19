@@ -102,6 +102,11 @@ impl SeriesCleanupReport {
     }
 }
 
+/// What the cleanup answers, with nothing touched, while a download is
+/// being imported into the series.
+pub const IMPORT_RUNNING: &str =
+    "A download of this series is being imported right now. Try again when it has finished.";
+
 /// Per-series cleanup pass shared by [`crud::remove_series`] and
 /// [`bulk::delete_one_series`]. Runs whenever the user asked for
 /// `delete_files=true`; callers that don't want filesystem cleanup
@@ -113,9 +118,11 @@ impl SeriesCleanupReport {
 /// 1. List grabs for the series; for each non-empty hash that doesn't
 ///    respect a still-active PT seed rule, resolve its download client
 ///    and call `client.delete(hash, with_files=true)`. After the client
-///    delete, replay the import-time-stamped source paths so SAB jobs
-///    whose `storage` field is the parent complete-dir get cleaned up
-///    (the client's own delete is unreliable for those).
+///    delete, unlink the import-time-stamped source paths of a usenet
+///    job whose `storage` field is the parent complete-dir (the client's
+///    own delete is unreliable for those), each only when
+///    `episodes::sources_to_unlink` can show it still holds a file of
+///    the series folder.
 /// 2. Drop the `grabbed_torrents` rows for the series so the table
 ///    doesn't accumulate stale references to hashes the client just
 ///    forgot.
@@ -187,6 +194,91 @@ pub async fn cleanup_series_files_keeping_series(
     .await
 }
 
+/// The removal's last step, after [`cleanup_series_files`] when the
+/// files go too: the series' row, through
+/// `series::remove_listing_live_grabs`, and what the row's cascade
+/// would otherwise leave behind in a download client.
+///
+/// * A grab recorded after the cleanup listed the series' downloads (a
+///   search that was still running, a click in another tab) is live at
+///   this point. With `downloads_too` it is taken out of its client by
+///   the cleanup's own rules (seed rules honored, a hash another series
+///   downloads left alone). Without, the downloads were the user's to
+///   keep, and they stay.
+/// * An open file picker for the series (`pending_grabs`) is closed the
+///   way its own cancel closes it: the paused torrent goes when the
+///   preview added it and it is not a recorded grab, and the row is
+///   dropped. Left open, its Confirm resumed the torrent, could not
+///   record a grab for a series that was gone, and answered OK.
+///
+/// Callers use this in place of `series::remove`.
+pub async fn remove_series_row(
+    state: &AppState,
+    series_id: i64,
+    downloads_too: bool,
+) -> Result<(), sqlx::Error> {
+    let departed = series::remove_listing_live_grabs(&state.db, series_id).await?;
+    if downloads_too {
+        for grab in &departed {
+            if grab.hash.is_empty()
+                || grab.respect_seed_rules
+                || grabbed_torrents::hash_in_use_elsewhere(
+                    &state.db, &grab.hash, series_id, grab.id,
+                )
+                .await
+            {
+                continue;
+            }
+            let Some(client) = state
+                .resolve_grab_client(grab.download_client_id, &grab.hash)
+                .await
+            else {
+                continue;
+            };
+            if let Err(err) = client.delete(&grab.hash, true).await {
+                tracing::warn!(
+                    grab_id = grab.id,
+                    hash = %grab.hash,
+                    error = %err,
+                    "series delete: a download grabbed during the removal could not be removed"
+                );
+            }
+        }
+    }
+    close_open_pickers(state, series_id).await;
+    Ok(())
+}
+
+/// Cancel every file picker open for a series that is gone
+/// (`handlers::grab::grab_cancel`'s rules).
+async fn close_open_pickers(state: &AppState, series_id: i64) {
+    let open = match crate::models::pending_grabs::list_for_series(&state.db, series_id).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(series_id, error = %err, "series delete: could not list open previews");
+            return;
+        }
+    };
+    for row in open {
+        let client = match row.download_client_id {
+            Some(id) => state.client_by_id(id).await,
+            None => state.default_download_client().await,
+        };
+        if let Some(client) = client
+            && let Err(err) =
+                crate::handlers::grab::take_back_preview(&state.db, &*client, &row).await
+        {
+            tracing::warn!(
+                preview_id = %row.preview_id,
+                hash = %row.info_hash,
+                error = %err,
+                "series delete: the open preview's torrent could not be removed"
+            );
+        }
+        let _ = crate::models::pending_grabs::delete(&state.db, &row.preview_id).await;
+    }
+}
+
 /// What step 2 of the cleanup does with the series' `grabbed_torrents`
 /// rows once their downloads are out of the client.
 #[derive(Clone, Copy)]
@@ -216,6 +308,11 @@ async fn cleanup_files(
         jellyfin_status: "skipped",
     };
 
+    // An import under way files into the folder this would take from
+    // under it, and none begins until this is done.
+    let _deleting = crate::services::post_processing::deletes_files_of(series_id)
+        .ok_or_else(|| IMPORT_RUNNING.to_string())?;
+
     // 1. Per-grab download client cleanup. List-grabs failure is the
     //    one preflight DB error that bubbles to the caller; everything
     //    after this point folds errors into the report. Per-row's
@@ -226,6 +323,24 @@ async fn cleanup_files(
     let hashes = grabbed_torrents::get_all_for_series(&state.db, series_id)
         .await
         .map_err(|e| format!("list_grabbed_torrents: {e}"))?;
+
+    // What each grab imported from, and the files now in the series
+    // folder, read before the folder goes: a stamped source path is
+    // unlinked only when `sources_to_unlink` can show it still holds
+    // one of those files.
+    let sources = grabbed_torrents::import_sources_for_series(&state.db, series_id)
+        .await
+        .unwrap_or_default();
+    let library = match media_root {
+        Some(root)
+            if !sources.is_empty()
+                && !root.trim().is_empty()
+                && crate::services::media::usable_folder_name(folder_name) =>
+        {
+            super::episodes::library_files(std::path::Path::new(root).join(folder_name)).await
+        }
+        _ => Vec::new(),
+    };
 
     for &(grab_id, ref hash, dc_id) in &hashes {
         if hash.is_empty() {
@@ -265,20 +380,32 @@ async fn cleanup_files(
         // SAB stamped-source-path cleanup. Same rationale as
         // `delete_episode_file`: the client's delete is unreliable
         // for SAB jobs whose history `storage` field is the parent
-        // complete dir. Stamped paths are precise and mode-agnostic.
-        let stamped = grabbed_torrents::get_imported_source_paths(&state.db, grab_id).await;
-        if !stamped.is_empty() {
-            super::episodes::remove_stamped_source_paths(&stamped).await;
+        // complete dir. Every stamped path of every grab the series
+        // ever had used to be unlinked here, a torrent's and a long
+        // removed grab's included, whatever the path held by then.
+        if let Some(stamped) = sources.iter().find(|s| s.grab_id == grab_id) {
+            let safe = super::episodes::sources_to_unlink(state, stamped, &library).await;
+            if !safe.is_empty() {
+                super::episodes::remove_stamped_source_paths(&safe).await;
+            }
         }
     }
 
     // 2. Drop grabbed_torrents rows so they don't dangle, or, for a
-    //    series that stays, mark the live ones removed.
-    let cleared = match grab_rows {
-        GrabRows::Delete => grabbed_torrents::delete_all_for_series(&state.db, series_id).await,
-        GrabRows::MarkRemoved => {
-            grabbed_torrents::mark_live_removed_for_series(&state.db, series_id).await
-        }
+    //    series that stays, mark the live ones removed. A pack that
+    //    also feeds a sibling series was left in the client above; its
+    //    row goes to the sibling first, or the sibling's share of the
+    //    pack would have nothing left to import it. When that fails
+    //    the rows are left as they are.
+    let cleared = match grabbed_torrents::hand_shared_grabs_to_siblings(&state.db, series_id).await
+    {
+        Ok(_) => match grab_rows {
+            GrabRows::Delete => grabbed_torrents::delete_all_for_series(&state.db, series_id).await,
+            GrabRows::MarkRemoved => {
+                grabbed_torrents::mark_live_removed_for_series(&state.db, series_id).await
+            }
+        },
+        Err(err) => Err(err),
     };
     if let Err(err) = cleared {
         report
@@ -408,4 +535,371 @@ async fn cleanup_files(
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::RemoveSeriesForm;
+    use super::super::crud::remove_series;
+    use crate::models::{grabbed_torrents, pending_grabs};
+    use crate::services::download_client::{
+        AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
+    };
+    use crate::test_support::{
+        build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
+    };
+    use async_trait::async_trait;
+    use axum::extract::State;
+    use axum::response::Json as AxumJson;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    /// A client that knows what it holds: an add puts the hash in, a
+    /// delete takes it out.
+    #[derive(Default)]
+    struct HoldingClient {
+        held: Mutex<HashSet<String>>,
+        deletes: Mutex<Vec<String>>,
+    }
+
+    impl HoldingClient {
+        fn holds(&self, hash: &str) -> bool {
+            self.held.lock().unwrap().contains(hash)
+        }
+        fn deletes(&self) -> Vec<String> {
+            self.deletes.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl DownloadClient for HoldingClient {
+        async fn test(&self) -> Result<String, String> {
+            Ok("mock".into())
+        }
+        async fn add_torrent(&self, _url: &str, hash: &str) -> Result<AddOutcome, String> {
+            self.held.lock().unwrap().insert(hash.to_string());
+            Ok(AddOutcome::Added)
+        }
+        async fn add_torrent_with_file_filter(
+            &self,
+            _url: &str,
+            _hash: &str,
+            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        ) -> Result<SelectiveOutcome, String> {
+            Ok(SelectiveOutcome::FullDownload)
+        }
+        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+            Ok(vec![])
+        }
+        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+            Ok(vec![])
+        }
+        async fn pause(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn resume(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
+            self.held.lock().unwrap().remove(hash);
+            self.deletes.lock().unwrap().push(hash.to_string());
+            Ok(())
+        }
+        async fn set_file_wanted(
+            &self,
+            _hash: &str,
+            _files: &[usize],
+            _wanted: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn sonarr_impl_name(&self) -> &'static str {
+            "QBittorrent"
+        }
+        fn protocol(&self) -> &'static str {
+            "torrent"
+        }
+    }
+
+    fn form(id: i64, delete_files: bool) -> RemoveSeriesForm {
+        RemoveSeriesForm {
+            id,
+            delete_files: Some(delete_files),
+            add_exclusion: None,
+        }
+    }
+
+    fn state_with(db: &sqlx::SqlitePool) -> (crate::AppState, Arc<HoldingClient>) {
+        let client = Arc::new(HoldingClient::default());
+        let as_dyn: Arc<dyn DownloadClient> = client.clone();
+        (build_test_app_state(db.clone(), Some(as_dyn)), client)
+    }
+
+    fn route(
+        grab_id: i64,
+        series_id: i64,
+        files: &[usize],
+        episodes: &[i32],
+    ) -> grabbed_torrents::GrabSeriesRoute {
+        grabbed_torrents::GrabSeriesRoute {
+            grab_id,
+            series_id,
+            file_indices: files.to_vec(),
+            episode_numbers: episodes.to_vec(),
+            matched_subtitle: String::new(),
+            episode_offset: 0,
+        }
+    }
+
+    /// A pack grabbed for series A that auto-expand also routes to
+    /// sibling B. Removing A deleted the one grab row, which was A's,
+    /// and B's route with it: the pack stayed in the client (B uses
+    /// it) with nothing left to import it for B.
+    #[tokio::test]
+    async fn removing_a_packs_parent_series_keeps_the_siblings_share() {
+        for delete_files in [true, false] {
+            let db = in_memory_pool().await;
+            let a = seed_series(&db, 2101, "Pack Parent").await;
+            let b = seed_series(&db, 2102, "Pack Sibling").await;
+            let grab =
+                seed_grabbed_torrent(&db, a, "hash-pack", "[G] Parent + Sibling", &[1, 2, 3]).await;
+            sqlx::query("UPDATE grabbed_torrents SET is_batch = 1 WHERE id = ?")
+                .bind(grab)
+                .execute(&db)
+                .await
+                .unwrap();
+            let own = seed_grabbed_torrent(&db, a, "hash-own", "[G] Parent - 04", &[4]).await;
+            grabbed_torrents::record_grab_series_routes(
+                &db,
+                &[
+                    route(grab, a, &[0, 1, 2], &[1, 2, 3]),
+                    route(grab, b, &[3, 4], &[1, 2]),
+                ],
+            )
+            .await
+            .unwrap();
+            let (state, client) = state_with(&db);
+
+            let _ = remove_series(State(state), AxumJson(form(a, delete_files)))
+                .await
+                .expect("handler ok");
+
+            let row = grabbed_torrents::get_by_id(&db, grab)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!("delete_files={delete_files}: the pack's grab row is gone")
+                });
+            assert_eq!(row.series_id, b, "the sibling owns the grab now");
+            assert_eq!(row.state, "pending");
+            assert_eq!(row.episode_numbers, vec![1, 2], "the sibling's episodes");
+            let routes = grabbed_torrents::get_series_routes(&db, grab)
+                .await
+                .unwrap();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].series_id, b);
+            assert_eq!(routes[0].file_indices, vec![3, 4]);
+            assert!(
+                !client.deletes().contains(&"hash-pack".to_string()),
+                "the pack the sibling uses was deleted from the client"
+            );
+            assert!(
+                grabbed_torrents::get_by_id(&db, own)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "the removed series' own grab stays behind"
+            );
+        }
+    }
+
+    /// Mark failed with its blocklist box unticked leaves the grab
+    /// `removed` and its torrent in the client. Removing the series with
+    /// its files asks for the downloads that can still be there, and
+    /// took `removed` for gone.
+    #[tokio::test]
+    async fn a_download_given_up_with_mark_failed_goes_with_the_series() {
+        let db = in_memory_pool().await;
+        let series = seed_series(&db, 2103, "Given Up").await;
+        let given_up = async |hash: &str, episode: i32| {
+            let title = format!("[G] Given Up - {episode:02}");
+            let id = seed_grabbed_torrent(&db, series, hash, &title, &[episode]).await;
+            grabbed_torrents::mark_failed_if_pending(&db, id, "")
+                .await
+                .unwrap();
+            grabbed_torrents::release_failed_to_removed(&db, id)
+                .await
+                .unwrap();
+        };
+        given_up("hash-given-up", 1).await;
+        // This one was grabbed again and cancelled, which took the
+        // download out: what has the hash by now is not Ryokan's.
+        given_up("hash-cancelled-since", 2).await;
+        let again =
+            seed_grabbed_torrent(&db, series, "hash-cancelled-since", "[G] Again", &[2]).await;
+        grabbed_torrents::mark_removed(&db, again).await.unwrap();
+        let (state, client) = state_with(&db);
+
+        let _ = remove_series(State(state), AxumJson(form(series, true)))
+            .await
+            .expect("handler ok");
+
+        assert_eq!(client.deletes(), vec!["hash-given-up".to_string()]);
+    }
+
+    /// The other half of the hand-over: the files that were the
+    /// removed series' are nobody's now, and the import must not file
+    /// them under the sibling.
+    #[tokio::test]
+    async fn a_handed_over_grab_says_its_unrouted_files_are_nobodys() {
+        let db = in_memory_pool().await;
+        let a = seed_series(&db, 2111, "Pack Parent").await;
+        let b = seed_series(&db, 2112, "Pack Sibling").await;
+        let grab = seed_grabbed_torrent(&db, a, "hash-pack2", "[G] Parent + Sibling", &[1]).await;
+        let plain = seed_grabbed_torrent(&db, b, "hash-plain", "[G] Sibling - 03", &[3]).await;
+        grabbed_torrents::record_grab_series_routes(&db, &[route(grab, b, &[1], &[1])])
+            .await
+            .unwrap();
+        assert!(!grabbed_torrents::imports_routed_files_only(&db, grab).await);
+        let (state, _client) = state_with(&db);
+
+        let _ = remove_series(State(state), AxumJson(form(a, false)))
+            .await
+            .expect("handler ok");
+
+        assert!(grabbed_torrents::imports_routed_files_only(&db, grab).await);
+        assert!(!grabbed_torrents::imports_routed_files_only(&db, plain).await);
+    }
+
+    /// A grab between its row and its client's answer when the series
+    /// is removed with its files. The removal listed the series'
+    /// downloads, deleted its rows, and the release then arrived in
+    /// the client with no row and no series: never imported, never
+    /// cleaned up.
+    #[tokio::test]
+    async fn a_grab_being_sent_while_its_series_is_removed_is_not_left_in_the_client() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 2121, "Removed Mid Grab").await;
+        let (state, client) = state_with(&db);
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+
+        let ahead = grabbed_torrents::AheadGrab::write(
+            &db,
+            grabbed_torrents::GrabAhead {
+                hash,
+                torrent_name: "[G] Removed Mid Grab - 01",
+                series_id,
+                is_batch: false,
+                download_client_id: None,
+                source_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                automatic: false,
+            },
+        )
+        .await;
+        let removal = tokio::spawn(remove_series(
+            State(state.clone()),
+            AxumJson(form(series_id, true)),
+        ));
+        // The removal runs while the client is still answering the add.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        client.add_torrent("magnet:", hash).await.unwrap();
+        let _ = ahead
+            .sent(hash, "[G] Removed Mid Grab - 01", series_id, &[1], false)
+            .await;
+        let _ = removal.await.unwrap().expect("handler ok");
+
+        assert!(
+            crate::models::series::get_by_id(&db, series_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !client.holds(hash),
+            "the release stayed in the client with no grab row and no series"
+        );
+    }
+
+    /// The picker was open for a release of the series (a paused
+    /// preview torrent, a `pending_grabs` row). The removal knew
+    /// neither; Confirm then resumed the torrent, could not record the
+    /// grab, and answered OK.
+    #[tokio::test]
+    async fn removing_a_series_closes_its_open_file_picker() {
+        for delete_files in [true, false] {
+            let db = in_memory_pool().await;
+            let series_id = seed_series(&db, 2131, "Picker Open").await;
+            let other = seed_series(&db, 2132, "Other Show").await;
+            let (state, client) = state_with(&db);
+            let ours = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let present = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let theirs = "cccccccccccccccccccccccccccccccccccccccc";
+            for hash in [ours, present, theirs] {
+                client.add_torrent("magnet:", hash).await.unwrap();
+            }
+            pending_grabs::create(
+                &db,
+                "p-ours",
+                ours,
+                "qbittorrent",
+                None,
+                Some(series_id),
+                "{}",
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+            // Already in the client when the preview opened: not the
+            // preview's to delete.
+            pending_grabs::create(
+                &db,
+                "p-present",
+                present,
+                "qbittorrent",
+                None,
+                Some(series_id),
+                "{}",
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            pending_grabs::create(
+                &db,
+                "p-theirs",
+                theirs,
+                "qbittorrent",
+                None,
+                Some(other),
+                "{}",
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+
+            let _ = remove_series(State(state), AxumJson(form(series_id, delete_files)))
+                .await
+                .expect("handler ok");
+
+            assert!(pending_grabs::get(&db, "p-ours").await.unwrap().is_none());
+            assert!(
+                pending_grabs::get(&db, "p-present")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(pending_grabs::get(&db, "p-theirs").await.unwrap().is_some());
+            assert!(
+                !client.holds(ours),
+                "the preview's torrent was left paused in the client"
+            );
+            assert!(
+                client.holds(present),
+                "a torrent the preview did not add was deleted"
+            );
+            assert!(client.holds(theirs), "another series' preview was deleted");
+        }
+    }
 }

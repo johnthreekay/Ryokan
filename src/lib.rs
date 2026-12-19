@@ -353,6 +353,25 @@ impl AppState {
         Some((client, default_id))
     }
 
+    /// The client a search result is sent to: its indexer's
+    /// ([`Self::client_for_indexer_with_id`]), or, for a result of the
+    /// built-in Nyaa search (no indexer row), the Nyaa card's
+    /// ([`Self::client_for_nyaa_with_id`], `nyaa_pin` being
+    /// `config.nyaa_download_client_id`). The automatic paths passed
+    /// `None` to the indexer resolver for a Nyaa result, which reads no
+    /// pin, so they sent it to the torrent default whatever the card
+    /// said while a grab made by hand went to the card's client.
+    pub async fn client_for_release_with_id(
+        &self,
+        indexer_id: Option<i64>,
+        nyaa_pin: Option<i64>,
+    ) -> Option<(Arc<dyn DownloadClient>, i64)> {
+        match indexer_id {
+            Some(_) => self.client_for_indexer_with_id(indexer_id).await,
+            None => self.client_for_nyaa_with_id(nyaa_pin).await,
+        }
+    }
+
     /// Default client — used by paths that don't have an
     /// indexer / Nyaa pin context (post-processing on a grab
     /// whose indexer was deleted, manual grabs, etc.). Same

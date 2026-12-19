@@ -45,6 +45,34 @@ function seriesIdKindParam() {
     return SD.idKind === 'anilist' ? '&by=anilist' : '';
 }
 
+// The page a request is sent from: `#series-data`, an element a boosted
+// navigation replaces. A move from one series to another cancels no
+// request, and both pages have the same table, so an answer is used
+// only while this is still the element it was when the request went
+// out. An answer for the series that was left used to be drawn on the
+// rows of the one on screen, by episode number, until a reload.
+function seriesPage() {
+    return document.getElementById('series-data');
+}
+
+// What one of the page's JSON endpoints answered: its JSON, or for an
+// error status an Error holding the handler's own sentence. A handler
+// answers an error as plain text ("Download client not configured",
+// "AniList unavailable ..."), which `resp.json()` reads as nothing, so
+// a failed search, add or cancel said "Auto search failed" and no more.
+// A page of markup (a proxy's error page) is not a sentence.
+async function readAnswer(resp, fallback) {
+    const text = await resp.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch (_) {}
+    if (!resp.ok) {
+        const plain = text.trim();
+        const said = (data && data.message) || (plain && plain.charAt(0) !== '<' ? plain.slice(0, 400) : '');
+        throw new Error(said || fallback);
+    }
+    return data || {};
+}
+
 // Title-language switching is handled entirely by CSS via the
 // `html[data-title-language]` attribute set by the inline head script
 // in base.html. No DOM walking here — doing it post-parse caused a
@@ -70,6 +98,18 @@ function formatBytes(bytes) {
     const gb = bytes / (1024 * 1024 * 1024);
     if (gb >= 1) return gb.toFixed(1) + ' GiB';
     const mb = bytes / (1024 * 1024);
-    return Math.round(mb) + ' MiB';
+    if (mb >= 1) return Math.round(mb) + ' MiB';
+    // A small file (a `.strm` stub, a subtitle) read "0 MiB".
+    return Math.max(1, Math.round(bytes / 1024)) + ' KiB';
+}
+
+// A download's speed, with a decimal where a size has none. In whole
+// MiB anything under half a MiB a second read "0 MiB/s", which looks
+// stalled.
+function formatSpeed(bytesPerSecond) {
+    if (!bytesPerSecond || bytesPerSecond <= 0) return '';
+    const mb = bytesPerSecond / (1024 * 1024);
+    if (mb >= 1) return mb.toFixed(1) + ' MiB/s';
+    return Math.max(1, Math.round(bytesPerSecond / 1024)) + ' KiB/s';
 }
 

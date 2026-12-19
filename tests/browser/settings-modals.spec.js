@@ -187,6 +187,11 @@ test('download_client_form_follows_its_kind', async ({ page }) => {
   await expect(secretLabel).toHaveText('Password');
   await expect(secret).toHaveAttribute('type', 'password');
   await expect(username).toBeVisible();
+  // No torrent client reports a download as failed, so the box for it
+  // is SABnzbd's alone. It is ticked all the same, and saved so.
+  const removeFailed = form.locator('input[name="remove_failed"]');
+  await expect(removeFailed).toBeHidden();
+  await expect(removeFailed).toBeChecked();
   await expect(form.locator('[data-dc-label-label]')).toHaveText('Category');
   // A field whose name says it all has no line under it: qBittorrent's
   // URL and password have nothing to add, and an empty hint takes no
@@ -204,12 +209,14 @@ test('download_client_form_follows_its_kind', async ({ page }) => {
   await expect(secretLabel).toHaveText('API key');
   await expect(secret).toHaveAttribute('type', 'text');
   await expect(username).toBeHidden();
+  await expect(removeFailed).toBeVisible();
   await expect(form.locator('[data-dc-url-hint]')).toContainText('SABnzbd');
   await expect(form.locator('[data-dc-password-hint]')).toContainText('Security');
   await expect(form).not.toContainText('undefined');
 
   // Deluge: a password again, still no username, and a Label.
   await kind.selectOption('deluge');
+  await expect(removeFailed).toBeHidden();
   await expect(secretLabel).toHaveText('Password');
   await expect(secret).toHaveAttribute('type', 'password');
   await expect(username).toBeHidden();
@@ -239,7 +246,7 @@ test('provider_dialogs_are_rows', async ({ page }) => {
       const body = document.querySelector('#dc-modal-body .modal-body');
       const box = (el) => el.getBoundingClientRect();
       const fields = [...body.querySelectorAll('.form-group')].filter((g) => box(g).height > 0);
-      const ticks = [...body.querySelectorAll('.setting-row')];
+      const ticks = [...body.querySelectorAll('.setting-row')].filter((row) => box(row).height > 0);
       return {
         fields: fields.map((group) => {
           const label = box(group.querySelector('label'));
@@ -269,7 +276,7 @@ test('provider_dialogs_are_rows', async ({ page }) => {
 
   const wide = await rows();
   expect(wide.fields.length, 'every field of the form').toBeGreaterThanOrEqual(7);
-  expect(wide.ticks.length).toBe(4);
+  expect(wide.ticks.length).toBe(3);
   expect(wide.fields.every((f) => f.beside), 'each name stands beside its field').toBe(true);
   expect(wide.ticks.every((t) => t.beside), 'each tick box is on its name\'s line').toBe(true);
   // One right edge for every control, the dialog's.
@@ -278,6 +285,12 @@ test('provider_dialogs_are_rows', async ({ page }) => {
   );
   // A name is written as it is, not as a caption in capitals.
   expect(wide.capitals).toBe('none');
+
+  // SABnzbd's form has one more, and it lines up with the others.
+  await page.locator('#dc-modal-body select[name="kind"]').selectOption('sabnzbd');
+  const usenet = await rows();
+  expect(usenet.ticks.length).toBe(4);
+  expect(usenet.ticks.every((t) => t.beside && t.right === usenet.edge)).toBe(true);
 
   await page.setViewportSize({ width: 375, height: 800 });
   const narrow = await rows();

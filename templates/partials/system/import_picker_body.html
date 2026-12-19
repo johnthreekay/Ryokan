@@ -25,7 +25,11 @@
         </form>
     </noscript>
     <div id="import-picker-results-{{ g.idx }}" class="import-picker-results">
+        {# A search that failed says so in the row, and has no results
+           to speak of: "No results" here read as the search's answer. #}
+        {% if g.search_error.is_empty() || !g.picker_rows.is_empty() %}
         {% include "partials/system/import_picker_results.html" %}
+        {% endif %}
     </div>
     {% if g.pick.is_some() %}
     <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-picker-none">

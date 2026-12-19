@@ -221,6 +221,31 @@ pub struct Offset {
     /// carry. Its AniList id, when the rule has one, is what the search
     /// path reads franchise aliases for.
     pub source: Ids,
+    /// The last episode of the rule's destination range (`1-14`): how
+    /// many episodes the entry the rule describes has. `None` for an
+    /// open range.
+    pub dst_end: Option<i32>,
+}
+
+impl Offset {
+    /// False when the entry in hand is not the one the rule describes.
+    /// The table follows MAL's entries, and AniList cuts some
+    /// differently: its Suzumiya Haruhi no Yuuutsu (2009) is the whole
+    /// 28-episode broadcast where the rule's destination is the 14 new
+    /// episodes, so offset 14 read that entry's own `- 25` as episode
+    /// 11. Two things have to say so. The entry is longer than the
+    /// rule's destination (`episodes` is its count), and AniList lists
+    /// the rule's source as a relative that does not come before it
+    /// (`source_relation`, the relation type: the 2006 series is an
+    /// ALTERNATIVE). Length alone is not enough: AniList's Stone Ocean
+    /// Part 2 is 26 episodes against a destination of 12, and still
+    /// starts 12 episodes into its prequel. Whatever is unknown counts
+    /// for the rule.
+    pub fn describes(&self, episodes: Option<i32>, source_relation: Option<&str>) -> bool {
+        let longer = matches!((self.dst_end, episodes), (Some(end), Some(count)) if count > end);
+        let not_before = source_relation.is_some_and(|r| r != "PREQUEL");
+        !(longer && not_before)
+    }
 }
 
 /// Reverse index: destination id → offset. Built once from the vendored
@@ -245,6 +270,7 @@ impl Index {
             let offset = Offset {
                 episodes,
                 source: rule.src,
+                dst_end: rule.dst_range.end,
             };
             if let Some(al) = rule.dst.anilist {
                 index
@@ -306,6 +332,69 @@ pub fn offset_for(anilist_id: i64, mal_id: Option<i64>) -> Option<Offset> {
     INDEX.lookup(anilist_id, mal_id)
 }
 
+/// [`offset_for`], less a rule that describes another entry than
+/// AniList's ([`Offset::describes`]), judged by the entry's cached
+/// count and its cached relation to the rule's source. A cache read
+/// only. The writers of `series.cumulative_prior_episodes` ask this
+/// one.
+pub async fn offset_for_entry(
+    db: &SqlitePool,
+    anilist_id: i64,
+    mal_id: Option<i64>,
+) -> Option<Offset> {
+    let rule = offset_for(anilist_id, mal_id)?;
+    let episodes = entry_episodes(db, anilist_id).await;
+    let source_relation = match rule.source.anilist {
+        Some(source) => relation_to(db, anilist_id, source).await,
+        None => None,
+    };
+    rule.describes(episodes, source_relation.as_deref())
+        .then_some(rule)
+}
+
+/// An entry's episode count: its cached detail's, else the library
+/// row's.
+async fn entry_episodes(db: &SqlitePool, anilist_id: i64) -> Option<i32> {
+    let cached: Option<i64> = sqlx::query_scalar(
+        "SELECT json_extract(detail_json, '$.episodes') FROM provider_metadata_cache \
+         WHERE provider_id = ?",
+    )
+    .bind(anilist_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    let stored = match cached {
+        Some(n) => Some(n),
+        None => sqlx::query_scalar("SELECT episodes FROM series WHERE anilist_id = ?")
+            .bind(anilist_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .flatten(),
+    };
+    stored.and_then(crate::services::anilist::plausible_episode_count)
+}
+
+/// How AniList relates `other` to an entry (`PREQUEL`, `ALTERNATIVE`,
+/// ...), from the cached relation rows. A PREQUEL row wins when the
+/// pair has several.
+async fn relation_to(db: &SqlitePool, anilist_id: i64, other: i64) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT relation_type FROM provider_relations_cache \
+         WHERE provider_id = ? AND related_provider_id = ? \
+         ORDER BY relation_type = 'PREQUEL' DESC LIMIT 1",
+    )
+    .bind(anilist_id)
+    .bind(other)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+}
+
 /// The `last_modified` date of the vendored snapshot, for logs.
 pub fn snapshot_date() -> String {
     parse(RULES_TEXT).last_modified
@@ -349,7 +438,8 @@ impl OffsetSource {
 /// metadata refresh and the grab-time hydration) go through, so they can
 /// never disagree. In order:
 ///
-/// 1. A curated anime-relations rule (#206).
+/// 1. A curated anime-relations rule (#206), unless it describes
+///    another entry than AniList's ([`Offset::describes`]).
 /// 2. A split (#303): the series shares its MAL id with entries before
 ///    it on its PREQUEL chain (`local_metadata::split_prior_episodes`),
 ///    and the TVDB mapping places it that many episodes into its season.
@@ -369,7 +459,7 @@ pub async fn cumulative_prior_episodes(
     anilist_id: i64,
     mal_id: Option<i64>,
 ) -> Option<(i32, OffsetSource)> {
-    if let Some(rule) = offset_for(anilist_id, mal_id) {
+    if let Some(rule) = offset_for_entry(db, anilist_id, mal_id).await {
         return Some((rule.episodes, OffsetSource::Rule(rule)));
     }
     if let Some((split, tvdb_season)) = confirmed_split(db, anilist_id, mal_id).await? {
@@ -580,6 +670,85 @@ mod tests {
         assert_eq!(index.lookup(100245, None), None);
         assert_eq!(index.lookup(114194, None).map(|o| o.episodes), Some(12));
         assert_eq!(index.len(), 2);
+    }
+
+    /// What the decision point reads of an entry: its cached count and
+    /// one relation.
+    async fn cache_entry(
+        db: &SqlitePool,
+        id: i64,
+        episodes: Option<i32>,
+        relation: Option<(i64, &str, i32)>,
+    ) {
+        sqlx::query("INSERT INTO provider_metadata_cache (provider_id, detail_json) VALUES (?, ?)")
+            .bind(id)
+            .bind(serde_json::json!({ "episodes": episodes }).to_string())
+            .execute(db)
+            .await
+            .unwrap();
+        if let Some((related, relation_type, related_episodes)) = relation {
+            sqlx::query(
+                "INSERT INTO provider_relations_cache \
+                 (provider_id, related_provider_id, episodes, format, relation_type, media_type) \
+                 VALUES (?, ?, ?, 'TV', ?, 'ANIME')",
+            )
+            .bind(id)
+            .bind(related)
+            .bind(related_episodes)
+            .bind(relation_type)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+    }
+
+    /// Taiga's table follows MAL, where Suzumiya Haruhi no Yuuutsu
+    /// (2009) is the 14 new episodes numbered on from the 2006 series.
+    /// AniList's 4382 is the whole 28-episode broadcast, with the 2006
+    /// series as an alternative version: the rule describes another
+    /// entry, and `- 25` is this one's episode 25.
+    #[tokio::test]
+    async fn a_rule_for_a_shorter_entry_than_anilists_is_not_its_offset() {
+        let db = crate::test_support::in_memory_pool().await;
+        cache_entry(&db, 4382, Some(28), Some((849, "ALTERNATIVE", 14))).await;
+        assert_eq!(
+            cumulative_prior_episodes(&db, 4382, Some(4382)).await,
+            Some((0, OffsetSource::Walk))
+        );
+    }
+
+    /// A longer entry alone does not unseat a rule. AniList's Stone
+    /// Ocean Part 2 runs 26 episodes where the rule's destination is 12
+    /// (MAL splits it once more), and it still starts 12 episodes into
+    /// Stone Ocean, which AniList lists as its prequel.
+    #[tokio::test]
+    async fn a_rule_holds_for_a_longer_entry_that_follows_its_source() {
+        let db = crate::test_support::in_memory_pool().await;
+        cache_entry(&db, 146722, Some(26), Some((131942, "PREQUEL", 12))).await;
+        let (offset, source) = cumulative_prior_episodes(&db, 146722, None)
+            .await
+            .expect("decided");
+        assert_eq!(offset, 12);
+        assert!(matches!(source, OffsetSource::Rule(_)), "{source:?}");
+    }
+
+    /// With the count or the relation unknown there is nothing to hold
+    /// against the rule.
+    #[tokio::test]
+    async fn a_rule_holds_while_the_entry_is_not_cached() {
+        let db = crate::test_support::in_memory_pool().await;
+        let ruled = |decision: Option<(i32, OffsetSource)>| {
+            matches!(decision, Some((14, OffsetSource::Rule(_))))
+        };
+        // Nothing cached.
+        assert!(ruled(
+            cumulative_prior_episodes(&db, 4382, Some(4382)).await
+        ));
+        // The count without the relation.
+        cache_entry(&db, 4382, Some(28), None).await;
+        assert!(ruled(
+            cumulative_prior_episodes(&db, 4382, Some(4382)).await
+        ));
     }
 
     #[test]
@@ -865,6 +1034,7 @@ mod tests {
                 kitsu: None,
                 anilist: None,
             },
+            dst_end: None,
         };
         assert!(source_titles(&db, &no_al).await.is_empty());
     }

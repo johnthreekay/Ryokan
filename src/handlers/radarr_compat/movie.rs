@@ -10,7 +10,7 @@ use axum::{
 use crate::AppState;
 use crate::handlers::arr_shared::LookupQuery;
 use crate::models::log::LogCategory;
-use crate::models::{config, monitoring, series};
+use crate::models::{config, series};
 use crate::services::{anibridge, anilist, logger, monitoring as monitoring_service};
 
 use super::helpers::{
@@ -209,7 +209,7 @@ pub async fn add_movie(
         &detail.title_romaji
     };
 
-    let (id, _created) = series::upsert(
+    let (id, created) = series::upsert(
         &state.db,
         series::SeriesCore {
             anilist_id: detail.id,
@@ -229,12 +229,24 @@ pub async fn add_movie(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let monitor_mode = if body.monitored.unwrap_or(true) {
-        monitoring::MonitorMode::All
-    } else {
-        monitoring::MonitorMode::None
+    // A film that was here before the request keeps the mode its owner
+    // set (`monitoring::apply_request`).
+    let _ = monitoring_service::apply_request(
+        &state.db,
+        id,
+        created,
+        body.monitored.unwrap_or(true),
+        false,
+    )
+    .await;
+    // What an add from the Add New page starts: the metadata fetch, the
+    // air date and the classify scan.
+    let hydrated = match series::get_by_id(&state.db, id).await {
+        Ok(Some(row)) if created => Some(crate::services::library_add::start_hydration_tracked(
+            &state, &row,
+        )),
+        _ => None,
     };
-    let _ = monitoring_service::apply_monitor_mode(&state.db, id, monitor_mode).await;
 
     logger::info(
         &state.db,
@@ -251,12 +263,29 @@ pub async fn add_movie(
         .and_then(|o| o.search_for_movie)
         .unwrap_or(false)
     {
-        super::super::library::search::queue_shim_search(
-            state.clone(),
-            id,
-            std::time::Duration::from_secs(2),
-        )
-        .await;
+        match hydrated {
+            // A new film is searched once its metadata is in.
+            Some(hydrated) => {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let _ = hydrated.await;
+                    super::super::library::search::queue_shim_search(
+                        state,
+                        id,
+                        std::time::Duration::ZERO,
+                    )
+                    .await;
+                });
+            }
+            None => {
+                super::super::library::search::queue_shim_search(
+                    state.clone(),
+                    id,
+                    std::time::Duration::from_secs(2),
+                )
+                .await;
+            }
+        }
     }
 
     let cfg = config::get_config(&state.db)
@@ -291,12 +320,7 @@ pub async fn update_movie(
         .ok_or((StatusCode::NOT_FOUND, "Movie not found".to_string()))?;
 
     if let Some(monitored) = body.monitored {
-        let mode = if monitored {
-            monitoring::MonitorMode::All
-        } else {
-            monitoring::MonitorMode::None
-        };
-        let _ = monitoring_service::apply_monitor_mode(&state.db, s.id, mode).await;
+        let _ = monitoring_service::apply_request(&state.db, s.id, false, monitored, true).await;
     }
 
     logger::info(

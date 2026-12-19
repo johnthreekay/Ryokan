@@ -15,6 +15,7 @@ use crate::services::{
     nyaa::{self, SearchOptions, SearchResult},
     quality,
     release_title::{self, SeriesAnchors},
+    rss,
 };
 
 mod aliases;
@@ -30,12 +31,13 @@ pub(crate) use aliases::is_season_marker_token;
 pub use aliases::{
     MatchOutcome, classify_match, classify_match_detailed, collect_aliases,
     collect_extended_aliases, collect_sibling_aliases, dedupe_strings, distinctive_overlap_ratio,
-    entry_name_segments, franchise_names, is_generic_title_token, matches_target,
-    names_more_than_the_series, normalize_title, sequel_variant_aliases, sole_bracket_group,
-    token_overlap_ratio, token_set, with_alternate_titles,
+    entry_name_segments, franchise_names, is_generic_title_token, matches_target, name_words,
+    names_more_than_the_series, normalize_title, sequel_base, sequel_variant_aliases,
+    series_title_names_more, sole_bracket_group, token_overlap_ratio, token_set,
+    with_alternate_titles,
 };
 pub use pack_detection::{
-    TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack,
+    TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack, detect_siblings_numbered_from,
     expand_parent_with_transitive_relations, is_transitive_walk_source,
 };
 pub use provenance::{
@@ -56,6 +58,7 @@ pub use seadex_lookup::{prewarm_seadex_negative, seadex_warm_cache_from_db};
 pub(crate) use seadex_lookup::{seadex_gates, seadex_hashes_for_rss};
 pub use search_target::{
     SearchTarget, build_missing_targets, build_monitored_targets, build_upgrade_targets,
+    searchable_episodes,
 };
 
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
@@ -101,6 +104,10 @@ pub struct GateDiagnostics {
     pub looked_like: Vec<(String, String)>,
     /// `(release title, the other library series it fits as well)`.
     pub shared: Vec<(String, String)>,
+    /// `(release title, why)`: titles that name no episode, turned away
+    /// from a film or one-episode entry because something else can claim
+    /// them as well (`rss::WholeEntryRefusal::reason`).
+    pub unnumbered: Vec<(String, String)>,
     /// `(release title, why the group filter refused it)`
     /// (`group_filter::Refusal::reason`).
     pub outside_group_filter: Vec<(String, String)>,
@@ -118,7 +125,18 @@ impl GateDiagnostics {
         self.inexact.is_empty()
             && self.looked_like.is_empty()
             && self.shared.is_empty()
+            && self.unnumbered.is_empty()
             && self.outside_group_filter.is_empty()
+    }
+
+    fn note_unnumbered(&mut self, title: &str, reason: String) {
+        if !self
+            .unnumbered
+            .iter()
+            .any(|(t, _)| t.eq_ignore_ascii_case(title))
+        {
+            self.unnumbered.push((title.to_string(), reason));
+        }
     }
 
     fn note_outside_group_filter(&mut self, title: &str, reason: String) {
@@ -205,6 +223,20 @@ impl GateDiagnostics {
                 sample
             ));
         }
+        if !self.unnumbered.is_empty() {
+            let sample = self
+                .unnumbered
+                .iter()
+                .take(2)
+                .map(|(t, why)| format!("\"{t}\" ({why})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} {noun}(s) named no episode and could be a series of the same name, for example {}. Interactive search still lists them.",
+                self.unnumbered.len(),
+                sample
+            ));
+        }
         if !self.outside_group_filter.is_empty() {
             let sample = self
                 .outside_group_filter
@@ -244,6 +276,11 @@ impl GateDiagnostics {
                     .map(|(t, entry)| format!("{t} (also {entry})")),
             )
             .chain(
+                self.unnumbered
+                    .iter()
+                    .map(|(t, why)| format!("{t} ({why})")),
+            )
+            .chain(
                 self.outside_group_filter
                     .iter()
                     .map(|(t, why)| format!("{t} ({why})")),
@@ -256,6 +293,7 @@ impl GateDiagnostics {
         self.inexact.len()
             + self.looked_like.len()
             + self.shared.len()
+            + self.unnumbered.len()
             + self.outside_group_filter.len()
     }
 }
@@ -356,7 +394,7 @@ async fn find_all_for_target_with_probes(
         display_title(detail),
         &preferred_groups,
         &preferred_res,
-        true,
+        config.prefer_subs,
     )
     .await;
     let seadex_hashes = seadex_payload.hashes;
@@ -370,10 +408,12 @@ async fn find_all_for_target_with_probes(
     )
     .await;
     let tracked = std::sync::Arc::new(identify::tracked_entries(db, &franchise).await);
+    let whole_entry = whole_entry_for(db, detail, target, &franchise).await;
     let gate = GatePrecompute::build(&aliases)
         .with_series_format(&detail.format)
         .with_franchise(franchise.clone())
-        .with_tracked(tracked.clone());
+        .with_tracked(tracked.clone())
+        .with_whole_entry(whole_entry.clone());
     let categories = nyaa_search_categories(config, &detail.format);
     let mut seen = HashSet::new();
     let mut candidates: Vec<SearchResult> = Vec::new();
@@ -408,6 +448,7 @@ async fn find_all_for_target_with_probes(
         seadex_hashes: &seadex_hashes,
         restrict_user: &series_ctx.restrict_user,
         prefer_revisions: series_ctx.prefer_revisions,
+        prefer_subs: config.prefer_subs,
         numbering: series_ctx.numbering,
         categories: &categories,
         indexers: indexer_slice,
@@ -452,7 +493,8 @@ async fn find_all_for_target_with_probes(
                 GatePrecompute::build_with_anchors(&all_aliases, &franchise_names(detail))
                     .with_series_format(&detail.format)
                     .with_franchise(franchise.clone())
-                    .with_tracked(tracked.clone());
+                    .with_tracked(tracked.clone())
+                    .with_whole_entry(whole_entry.clone());
             let ext_ctx = InteractiveQueryCtx {
                 phase: MatchPhase::Extended,
                 aliases: &all_aliases,
@@ -546,6 +588,16 @@ async fn find_all_for_target_with_probes(
         .await;
     }
 
+    // One episode of a series was asked for, and a release that names the
+    // show and nothing of what it holds is usually the whole series. It
+    // was listed as a single, above the episode's own releases, and its
+    // Grab downloaded the pack and imported the one episode. It is a
+    // batch here as it is in the batch list: tagged, scored below a
+    // single, and grabbed through the file picker.
+    if matches!(target, SearchTarget::Episode(_)) {
+        mark_unnumbered_packs(&mut candidates, gate.anchors());
+    }
+
     // Interactive search is user-driven — we want to *show* the
     // CF-filtered candidates even when they'd be dropped by an
     // auto-search path, so the minimum_score floor is suppressed here
@@ -614,6 +666,12 @@ async fn find_all_for_target_with_probes(
     scored
 }
 
+fn mark_unnumbered_packs(candidates: &mut [SearchResult], anchors: &release_title::SeriesAnchors) {
+    for c in candidates.iter_mut().filter(|c| !c.is_batch) {
+        c.is_batch = release_title::parse(&c.title).is_unnumbered_pack_for(anchors);
+    }
+}
+
 /// `memo`: the series' [`SearchMemo`] when the caller searches several
 /// targets of one series (the upgrade sweep, the auto-search handler).
 /// `asked`: whether a person waits on the search (one episode's
@@ -663,7 +721,7 @@ pub async fn find_best_for_target_with_diag(
     memo: Option<&SearchMemo>,
     asked: nyaa::Asked,
 ) -> (Option<SearchResult>, GateDiagnostics) {
-    let (scored, fuzzy_only) = collect_scored_for_target(
+    let (scored, fuzzy_only) = find_ranked_for_target_with_diag(
         db,
         detail,
         config,
@@ -677,6 +735,38 @@ pub async fn find_best_for_target_with_diag(
     )
     .await;
     (scored.into_iter().next(), fuzzy_only)
+}
+
+/// Every release `find_best_for_target_with_diag` chose from, best
+/// first. For a caller that may have to pass over the best one: a pack
+/// that would replace an episode it must not
+/// (`upgrade::judge_release_coverage`) gives way to the next release.
+#[allow(clippy::too_many_arguments)]
+pub async fn find_ranked_for_target_with_diag(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+    config: &Config,
+    target: &SearchTarget,
+    allow_batch: bool,
+    batch_episode_match: bool,
+    cfs: &[CompiledCustomFormat],
+    indexers_cache: &crate::IndexerCache,
+    memo: Option<&SearchMemo>,
+    asked: nyaa::Asked,
+) -> (Vec<SearchResult>, GateDiagnostics) {
+    collect_scored_for_target(
+        db,
+        detail,
+        config,
+        target,
+        allow_batch,
+        batch_episode_match,
+        cfs,
+        indexers_cache,
+        memo,
+        asked,
+    )
+    .await
 }
 
 /// One hit of the episode-set interactive search: the release plus the
@@ -955,7 +1045,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
         display_title(detail),
         &preferred_groups,
         &preferred_res,
-        true,
+        config.prefer_subs,
     )
     .await;
     let seadex_hashes = seadex_payload.hashes;
@@ -969,10 +1059,12 @@ pub async fn collect_scored_batches_for_target_with_diag(
     )
     .await;
     let tracked = std::sync::Arc::new(identify::tracked_entries(db, &franchise).await);
+    let whole_entry = whole_entry_for(db, detail, target, &franchise).await;
     let gate = GatePrecompute::build(&aliases)
         .with_series_format(&detail.format)
         .with_franchise(franchise.clone())
-        .with_tracked(tracked.clone());
+        .with_tracked(tracked.clone())
+        .with_whole_entry(whole_entry.clone());
     let mut seen = HashSet::new();
     let mut candidates: Vec<SearchResult> = Vec::new();
 
@@ -1016,6 +1108,8 @@ pub async fn collect_scored_batches_for_target_with_diag(
         seadex_hashes: &seadex_hashes,
         restrict_user: &series_ctx.restrict_user,
         prefer_revisions: series_ctx.prefer_revisions,
+        prefer_subs: config.prefer_subs,
+        episode_count: detail.effective_episode_count(),
         reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
         indexers,
@@ -1301,7 +1395,7 @@ async fn collect_scored_for_target(
         display_title(detail),
         &preferred_groups,
         &preferred_res,
-        true,
+        config.prefer_subs,
     )
     .await;
     let seadex_hashes = seadex_payload.hashes;
@@ -1315,10 +1409,12 @@ async fn collect_scored_for_target(
     )
     .await;
     let tracked = std::sync::Arc::new(identify::tracked_entries(db, &franchise).await);
+    let whole_entry = whole_entry_for(db, detail, target, &franchise).await;
     let gate = GatePrecompute::build(&aliases)
         .with_series_format(&detail.format)
         .with_franchise(franchise.clone())
-        .with_tracked(tracked.clone());
+        .with_tracked(tracked.clone())
+        .with_whole_entry(whole_entry.clone());
     let mut seen = HashSet::new();
     let mut candidates: Vec<SearchResult> = Vec::new();
 
@@ -1338,6 +1434,16 @@ async fn collect_scored_for_target(
     // title-matching gate inside `run_queries`.
     for mut result in seadex_payload.candidates {
         if !allow_batch && result.is_batch {
+            continue;
+        }
+        // Curated for the series, not for this episode.
+        if seadex_pick_is_another_episode(
+            &result.title,
+            gate.anchors(),
+            target,
+            series_ctx.numbering,
+            detail.effective_episode_count(),
+        ) {
             continue;
         }
         let dedupe_key = if !result.info_hash.is_empty() {
@@ -1375,6 +1481,8 @@ async fn collect_scored_for_target(
         seadex_hashes: &seadex_hashes,
         restrict_user: &series_ctx.restrict_user,
         prefer_revisions: series_ctx.prefer_revisions,
+        prefer_subs: config.prefer_subs,
+        episode_count: detail.effective_episode_count(),
         reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
         indexers,
@@ -1419,7 +1527,8 @@ async fn collect_scored_for_target(
                 GatePrecompute::build_with_anchors(&all_aliases, &franchise_names(detail))
                     .with_series_format(&detail.format)
                     .with_franchise(franchise.clone())
-                    .with_tracked(tracked.clone());
+                    .with_tracked(tracked.clone())
+                    .with_whole_entry(whole_entry.clone());
             let ext_ctx = AutoQueryCtx {
                 phase: MatchPhase::Extended,
                 aliases: &all_aliases,
@@ -1645,7 +1754,17 @@ impl AutoQueryCtx<'_> {
     /// report names is noted once; the same release comes back from
     /// every query and category of a sweep.
     fn gate(&self, result: &SearchResult) -> Option<MatchProvenance> {
-        if is_seadex_match(&result.info_hash, self.seadex_hashes) {
+        // A pick that plainly holds other episodes than the target is
+        // read by the ordinary gate below, which turns it away.
+        if is_seadex_match(&result.info_hash, self.seadex_hashes)
+            && !seadex_pick_is_another_episode(
+                &result.title,
+                self.gate.anchors(),
+                self.target,
+                self.numbering,
+                self.episode_count,
+            )
+        {
             tracing::debug!(
                 "seadex: bypassing heuristic filters for SeaDex-best release title={:?} hash={}",
                 result.title,
@@ -1721,10 +1840,50 @@ impl AutoQueryCtx<'_> {
                 .note_inexact(&result.title);
             return None;
         }
+        // A film or one-episode entry, and a title that names no episode:
+        // a series of the same name can claim it as well, or it is the
+        // series with its OVA. An automatic path leaves it; the
+        // interactive batch list keeps it, as the tie it is.
+        let mut identity = identity;
+        if let Some(refusal) = self.gate.whole_entry_refusal(&result.title, self.target) {
+            if self.require_verbatim {
+                tracing::debug!(
+                    "auto-search: {:?} names no episode ({})",
+                    result.title,
+                    refusal.reason()
+                );
+                self.fuzzy_rejected
+                    .lock()
+                    .unwrap()
+                    .note_unnumbered(&result.title, refusal.reason());
+                return None;
+            }
+            note_claim(&mut identity, refusal);
+        }
         let mut provenance = alias_match.into_provenance(self.phase);
         provenance.identity = identity;
         Some(provenance)
     }
+}
+
+/// Mark a release the one-episode rule refuses
+/// (`GatePrecompute::whole_entry_refusal`) on a list a person picks from:
+/// a tie with the entry that can claim it as well, unless `identify`
+/// already named a rival for it.
+fn note_claim(identity: &mut Option<IdentityNote>, refusal: rss::WholeEntryRefusal) {
+    let rss::WholeEntryRefusal::Claimed(tie) = refusal else {
+        return;
+    };
+    if identity
+        .as_ref()
+        .is_some_and(|note| note.verdict == IdentityVerdict::Rival)
+    {
+        return;
+    }
+    *identity = Some(IdentityNote::from_verdict(&identify::Verdict::Ambiguous {
+        entry: tie.entry,
+        title: tie.title,
+    }));
 }
 
 #[derive(Clone, Copy)]
@@ -1771,6 +1930,13 @@ struct AutoQueryCtx<'a> {
     /// under the `do_not_prefer` proper policy. Goes straight into
     /// `SearchOptions.prefer_revisions`.
     prefer_revisions: bool,
+    /// `config.prefer_subs`, for the base score: a dub or dual-audio
+    /// release loses 15 when on and gains 15 when off. Every series
+    /// search passed `true` whatever was saved.
+    prefer_subs: bool,
+    /// The series' own episode count (0 when unknown), for
+    /// [`seadex_pick_is_another_episode`].
+    episode_count: i32,
     /// Drop releases that name a special (`OVA 01`, `- SP1`): true for
     /// the automatic passes over a TV-format target, whose specials
     /// are never the episode being searched for. The interactive
@@ -1858,6 +2024,8 @@ struct InteractiveQueryCtx<'a> {
     restrict_user: &'a str,
     /// See `AutoQueryCtx::prefer_revisions`.
     prefer_revisions: bool,
+    /// See `AutoQueryCtx::prefer_subs`.
+    prefer_subs: bool,
     /// #30 / #303 — see `AutoQueryCtx::numbering`.
     numbering: Numbering,
     /// A person's search (`nyaa::Asked::by_person`), begun when the
@@ -2075,7 +2243,7 @@ async fn run_queries(
                     user: ctx.restrict_user.to_string(),
                     preferred_groups: ctx.preferred_groups.to_vec(),
                     preferred_resolution: ctx.preferred_resolution.to_string(),
-                    prefer_subs: true,
+                    prefer_subs: ctx.prefer_subs,
                     prefer_revisions: ctx.prefer_revisions,
                 })
         })
@@ -2169,9 +2337,15 @@ async fn run_queries(
     // Nyaa's results first, then the indexers'.
     let (responses, indexer_releases): (Vec<_>, Vec<crate::services::indexers::Release>) =
         tokio::join!(nyaa_half, indexer_half);
+    let indexer_opts = indexer_score_options(
+        ctx.preferred_groups,
+        ctx.preferred_resolution,
+        ctx.prefer_subs,
+        ctx.prefer_revisions,
+    );
     let indexer_responses: Vec<crate::services::nyaa::SearchResult> = indexer_releases
         .into_iter()
-        .map(|r| r.into_search_result())
+        .map(|r| scored_indexer_result(r, &indexer_opts, ctx.indexers))
         .collect();
 
     // Releases the gate turned away in this call. They stay out of
@@ -2212,6 +2386,14 @@ async fn run_queries(
             if !ctx.allow_batch && result.is_batch {
                 continue;
             }
+            if ctx.require_verbatim && release_parse::names_a_non_video_file(&result.title) {
+                tracing::debug!(
+                    "auto-search: skipping a release that is no video {:?}",
+                    result.title
+                );
+                rejected_here.insert(dedupe_key);
+                continue;
+            }
             if ctx.reject_specials
                 && release_title::parse(&result.title).is_special_for(ctx.gate.anchors())
             {
@@ -2247,6 +2429,14 @@ async fn run_queries(
             continue;
         }
         if !ctx.allow_batch && result.is_batch {
+            continue;
+        }
+        if ctx.require_verbatim && release_parse::names_a_non_video_file(&result.title) {
+            tracing::debug!(
+                "auto-search: skipping a release that is no video {:?}",
+                result.title
+            );
+            rejected_here.insert(dedupe_key);
             continue;
         }
         if ctx.reject_specials
@@ -2291,7 +2481,7 @@ async fn run_queries_interactive(
                 user: ctx.restrict_user.to_string(),
                 preferred_groups: ctx.preferred_groups.to_vec(),
                 preferred_resolution: ctx.preferred_resolution.to_string(),
-                prefer_subs: true,
+                prefer_subs: ctx.prefer_subs,
                 prefer_revisions: ctx.prefer_revisions,
             })
         })
@@ -2330,9 +2520,101 @@ async fn run_queries_interactive(
     // (same infohash returned by both Nyaa and a torznab Prowlarr
     // mirror) takes the first-seen — Nyaa wins because its results are
     // merged first above, which is fine: per-component scoring is identical.
-    for result in indexer_responses {
+    let indexer_opts = indexer_score_options(
+        ctx.preferred_groups,
+        ctx.preferred_resolution,
+        ctx.prefer_subs,
+        ctx.prefer_revisions,
+    );
+    for mut result in indexer_responses {
+        let usenet = is_usenet_indexer(ctx.indexers, result.indexer_id);
+        let (score, breakdown) =
+            crate::services::scoring::score_indexer_result(&result, &indexer_opts, !usenet);
+        result.score = score;
+        result.score_breakdown = breakdown;
         apply_interactive_filter_and_push(result, &ctx, seen, candidates);
     }
+}
+
+/// The options an indexer's results are scored with: the ones a Nyaa
+/// search's rows are (`run_queries`), minus the search itself.
+fn indexer_score_options(
+    preferred_groups: &[String],
+    preferred_resolution: &str,
+    prefer_subs: bool,
+    prefer_revisions: bool,
+) -> SearchOptions {
+    SearchOptions {
+        preferred_groups: preferred_groups.to_vec(),
+        preferred_resolution: preferred_resolution.to_string(),
+        prefer_subs,
+        prefer_revisions,
+        ..SearchOptions::default()
+    }
+}
+
+/// Whether `indexer_id` is a newznab (Usenet) indexer of `indexers`.
+fn is_usenet_indexer(
+    indexers: &[std::sync::Arc<dyn crate::services::indexers::Indexer>],
+    indexer_id: Option<i64>,
+) -> bool {
+    indexer_id.is_some_and(|id| {
+        indexers
+            .iter()
+            .any(|i| i.id() == id && i.kind() == crate::models::indexers::KIND_NEWZNAB)
+    })
+}
+
+/// A torznab / newznab release as a search result carrying the base
+/// score a Nyaa row gets from its scraper (seeders, preferred group and
+/// resolution, revision, audio: `scoring::score_indexer_result`). The
+/// conversion alone leaves the score at zero with no breakdown, and both
+/// collectors built on that: an indexer's `v1` tied with its `v2`, and a
+/// result of the preferred resolution scored like any other.
+fn scored_indexer_result(
+    release: crate::services::indexers::Release,
+    opts: &SearchOptions,
+    indexers: &[std::sync::Arc<dyn crate::services::indexers::Indexer>],
+) -> SearchResult {
+    let mut result = release.into_search_result();
+    let usenet = is_usenet_indexer(indexers, result.indexer_id);
+    let (score, breakdown) = crate::services::scoring::score_indexer_result(&result, opts, !usenet);
+    result.score = score;
+    result.score_breakdown = breakdown;
+    result
+}
+
+/// Whether a SeaDex pick plainly holds other episodes than the one
+/// searched for. SeaDex vouches for the series, which is why a pick
+/// skips the title gate (its Nyaa title may name the series as no alias
+/// does), but not for the episode: a pick titled `- 01` was grabbed for
+/// episode 2 over the episode 2 on offer, and recorded as it. Only
+/// numbers that are the series' own are judged. A run past its episode
+/// count counts on from an earlier season in a way this cannot place (a
+/// megapack, an absolute-numbered cour), and such a pick stays the
+/// curated release it was, as does one that names no episode.
+fn seadex_pick_is_another_episode(
+    title: &str,
+    anchors: &SeriesAnchors,
+    target: &SearchTarget,
+    numbering: Numbering,
+    episode_count: i32,
+) -> bool {
+    let SearchTarget::Episode(target_ep) = target else {
+        return false;
+    };
+    let release = release_title::parse(title);
+    let parsed = release.for_series(anchors).episodes;
+    if parsed.is_empty() || parsed.iter().any(|n| *n < 1 || *n > episode_count) {
+        return false;
+    }
+    let reading = numbering.for_tag(numbering::season_tag(&release));
+    let holds_target = if parsed.len() > 2 && release.is_batch() {
+        pack_episode_match(&parsed, *target_ep, reading)
+    } else {
+        episode_match(&parsed, *target_ep, reading)
+    };
+    !holds_target
 }
 
 /// Fan out interactive-search queries to configured torznab/newznab
@@ -2452,7 +2734,7 @@ fn apply_interactive_filter_and_push(
     // Relaxed alias matching: lower threshold than auto search. The
     // fuzzy half scores distinctive tokens only (#219) so a "The
     // Animation" release can't ride in on the format words alone.
-    let normalized_title = normalize_title(&result.title);
+    let normalized_title = aliases::gate_title(&result.title);
     let title_tokens = token_set(&normalized_title);
     // Relaxed alias matching: lower threshold than auto search and no
     // surplus budget, so users see a broader set of candidates to pick
@@ -2503,6 +2785,11 @@ fn apply_interactive_filter_and_push(
             return;
         }
         provenance.identity = Some(IdentityNote::from_verdict(&verdict));
+    }
+    // A film's list keeps a title that names no episode and that a series
+    // of the same name can claim as well, scored as the tie it is.
+    if let Some(refusal) = ctx.gate.whole_entry_refusal(&result.title, ctx.target) {
+        note_claim(&mut provenance.identity, refusal);
     }
     result.match_provenance = Some(provenance);
     candidates.push(result);
@@ -2565,7 +2852,7 @@ fn query_target(numbering: Numbering, target: &SearchTarget) -> SearchTarget {
 }
 
 /// [`SeriesSearchCtx::franchise_offset`] for a library row.
-fn franchise_offset(series: &crate::models::series::Series) -> i32 {
+pub(crate) fn franchise_offset(series: &crate::models::series::Series) -> i32 {
     use crate::services::numbering::OffsetSource;
     match OffsetSource::from_str(&series.cumulative_offset_source) {
         OffsetSource::Split => 0,
@@ -2781,6 +3068,28 @@ async fn series_row_for_detail(
     if rows.len() == 1 { rows.pop() } else { None }
 }
 
+/// RSS's rule for a one-episode entry and a title that names no episode
+/// (`rss::WholeEntry`), when `target` is a film or one-episode entry
+/// searched as one release. `None` for an episode target, and for the
+/// `Single` target a batch list or an episode-set sweep runs over a
+/// series with several episodes, whose unnumbered titles are its packs.
+async fn whole_entry_for(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+    target: &SearchTarget,
+    franchise: &std::sync::Arc<identify::Franchise>,
+) -> Option<std::sync::Arc<rss::WholeEntry>> {
+    if !matches!(target, SearchTarget::Single)
+        || !media::EntryShape::of(&detail.format, detail.episodes).is_single()
+    {
+        return None;
+    }
+    let row = series_row_for_detail(db, detail).await;
+    Some(std::sync::Arc::new(
+        rss::WholeEntry::load(db, detail, row, franchise.clone()).await,
+    ))
+}
+
 /// Nyaa categories for one series, or none at all when the built-in
 /// Nyaa search is switched off on its Indexers-tab card. An empty list
 /// builds no Nyaa queries, so every collector then runs on the
@@ -2802,27 +3111,38 @@ async fn resolve_search_overrides_from_row_async(
     config: &Config,
 ) -> SeriesSearchCtx {
     let mut ctx = resolve_search_overrides_from_row(series, config);
-    if ctx.franchise_offset > 0 && series.anilist_id != 0 {
-        // #206 — When the offset came from an anime-relations rule the
-        // rule names the entry whose title absolute-numbered releases
-        // carry, which is not always the PREQUEL-chain root. Its titles
-        // come from the provider cache (the metadata refresh hydrates
-        // them); an uncached source falls back to the walk so this is
-        // never worse than before.
-        let mut aliases = Vec::new();
-        if let Some(rule) =
-            crate::services::anime_relations::offset_for(series.anilist_id, series.mal_id)
-        {
-            aliases = crate::services::anime_relations::source_titles(db, &rule).await;
-        }
-        if aliases.is_empty() {
-            aliases =
-                crate::models::local_metadata::resolve_franchise_aliases(db, series.anilist_id)
-                    .await;
-        }
-        ctx.franchise_aliases = aliases;
-    }
+    ctx.franchise_aliases = franchise_aliases_for_row(db, series).await;
     ctx
+}
+
+/// The names absolute-numbered releases of a library row carry, when it
+/// has a franchise offset ([`franchise_offset`]): the titles of the
+/// entries before it. Empty otherwise. RSS reads the same list
+/// (`rss::series_metas`).
+pub(crate) async fn franchise_aliases_for_row(
+    db: &SqlitePool,
+    series: &crate::models::series::Series,
+) -> Vec<String> {
+    if franchise_offset(series) <= 0 || series.anilist_id == 0 {
+        return Vec::new();
+    }
+    // #206 — When the offset came from an anime-relations rule the
+    // rule names the entry whose title absolute-numbered releases
+    // carry, which is not always the PREQUEL-chain root. Its titles
+    // come from the provider cache (the metadata refresh hydrates
+    // them); an uncached source falls back to the walk so this is
+    // never worse than before.
+    let mut aliases = Vec::new();
+    if let Some(rule) =
+        crate::services::anime_relations::offset_for(series.anilist_id, series.mal_id)
+    {
+        aliases = crate::services::anime_relations::source_titles(db, &rule).await;
+    }
+    if aliases.is_empty() {
+        aliases =
+            crate::models::local_metadata::resolve_franchise_aliases(db, series.anilist_id).await;
+    }
+    aliases
 }
 
 fn resolve_search_overrides_from_row(
@@ -3251,6 +3571,7 @@ mod tests {
             seadex_hashes: &seadex_hashes,
             restrict_user: "",
             prefer_revisions: true,
+            prefer_subs: true,
             numbering: Numbering::relative(),
             categories: &categories,
             indexers: &[],
@@ -3335,6 +3656,7 @@ mod tests {
             seadex_hashes: &seadex_hashes,
             restrict_user: "",
             prefer_revisions: true,
+            prefer_subs: true,
             numbering: Numbering::relative(),
             categories: &categories,
             indexers: &[],
@@ -4640,6 +4962,7 @@ mod tests {
             seadex_hashes: &seadex_hashes,
             restrict_user: "",
             prefer_revisions: true,
+            prefer_subs: true,
             numbering: Numbering::relative(),
             categories: &categories,
             indexers: &[],
@@ -4783,6 +5106,30 @@ mod episode_set_tests {
         // A bare offset still reads both ways (#30).
         let either = select_episode_set_hits(releases(), &wanted, 1, &anchors);
         assert_eq!(either[1].episodes, vec![6, 7]);
+    }
+
+    /// Titles that name the show and nothing of what they hold, from the
+    /// list for Death Note's episode 1: whole-season packs of up to
+    /// 59 GB that were listed as singles above the episode's own
+    /// release.
+    #[test]
+    fn a_release_naming_no_episode_is_a_batch_in_an_episodes_list() {
+        let mut found = vec![
+            hit(
+                "[Arid] Death Note [Dual-Audio][BDRip 1280x720 x264 FLAC]",
+                0,
+                false,
+            ),
+            hit("[224] Death Note [BDRip 1080p x265 FLAC]", 0, false),
+            hit("[Group] Death Note - 01 [1080p]", 0, false),
+            hit("[Group] Death Note 01 [1080p].mkv", 0, false),
+            hit("[Group] Death Note - NCOP1 [1080p]", 0, false),
+            hit("[Group] Death Note Movie [1080p]", 0, false),
+            hit("[Group] Death Note (01-37) [Batch]", 0, true),
+        ];
+        mark_unnumbered_packs(&mut found, &SeriesAnchors::new(&["Death Note"]));
+        let batch: Vec<bool> = found.iter().map(|r| r.is_batch).collect();
+        assert_eq!(batch, [true, true, false, false, false, false, true]);
     }
 
     #[test]
@@ -5015,5 +5362,507 @@ mod group_filter_tests {
         }
         let ctx = resolve_search_overrides(&db, &fallback_detail(9306), &Config::default()).await;
         assert!(ctx.group_filter.allowed().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod one_episode_entry_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::services::anilist::RelatedEntry;
+    use crate::test_support::{in_memory_pool, seed_series};
+
+    /// `(AniList id, title, format, episodes, year)`.
+    type Entry<'a> = (i64, &'a str, &'a str, i32, i32);
+
+    fn related(relation: &str, (id, title, format, episodes, year): Entry<'_>) -> RelatedEntry {
+        RelatedEntry {
+            id,
+            id_mal: None,
+            title_romaji: title.into(),
+            title_english: title.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: format.into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(episodes),
+            relation_type: relation.into(),
+            season_year: Some(year),
+            media_type: "ANIME".into(),
+        }
+    }
+
+    fn detail(
+        (id, title, format, episodes, year): Entry<'_>,
+        relations: Vec<RelatedEntry>,
+    ) -> AnimeDetail {
+        AnimeDetail {
+            is_adult: false,
+            id,
+            id_mal: None,
+            title_romaji: title.into(),
+            title_english: title.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            banner_url: String::new(),
+            format: format.into(),
+            status: "FINISHED".into(),
+            status_display: "Finished".into(),
+            episodes: Some(episodes),
+            duration: None,
+            season: String::new(),
+            season_year: Some(year),
+            end_year: Some(year),
+            description: String::new(),
+            genres: vec![],
+            average_score: None,
+            average_score_display: None,
+            score_is_ten_point: false,
+            score_class: String::new(),
+            next_airing_episode: None,
+            next_airing_at: None,
+            synonyms: vec![],
+            streaming_episodes: vec![],
+            relations,
+        }
+    }
+
+    const LWA_FILM: Entry<'static> = (14349, "Little Witch Academia", "MOVIE", 1, 2013);
+    const LWA_TV: Entry<'static> = (21858, "Little Witch Academia (TV)", "TV", 25, 2017);
+
+    /// The 2013 film, with the 2017 series as AniList relates and titles it.
+    fn lwa_film() -> AnimeDetail {
+        detail(LWA_FILM, vec![related("ALTERNATIVE", LWA_TV)])
+    }
+
+    fn hit(title: &str, info_hash: &str) -> SearchResult {
+        let fields = release_title::release_fields(title);
+        SearchResult {
+            match_provenance: None,
+            title: title.to_string(),
+            link: String::new(),
+            magnet: String::new(),
+            torrent: String::new(),
+            size: String::new(),
+            size_bytes: 0,
+            seeders: 1,
+            leechers: 0,
+            downloads: 0,
+            group: fields.group,
+            resolution: fields.resolution,
+            quality_label: String::new(),
+            source: String::new(),
+            web_kind: String::new(),
+            is_remux: false,
+            is_bdmv: false,
+            is_batch: fields.is_batch,
+            is_trusted: false,
+            score: 0,
+            info_hash: info_hash.to_string(),
+            score_breakdown: Vec::new(),
+            upload_date: String::new(),
+            indexer_id: None,
+            indexer_name: String::new(),
+        }
+    }
+
+    /// One search of `entry` as its collector sets the gate up: the
+    /// franchise its own relations give, and `library` beside it.
+    struct Search {
+        aliases: Vec<String>,
+        gate: GatePrecompute,
+        format: String,
+        seadex: HashSet<String>,
+    }
+
+    impl Search {
+        fn of(entry: &AnimeDetail, target: &SearchTarget, library: &[AnimeDetail]) -> Self {
+            let franchise = Arc::new(identify::Franchise::from_detail(entry, &[]));
+            // `whole_entry_for`'s condition, with no database behind it.
+            let whole_entry = (matches!(target, SearchTarget::Single)
+                && media::EntryShape::of(&entry.format, entry.episodes).is_single())
+            .then(|| {
+                Arc::new(rss::WholeEntry::for_tests(
+                    entry,
+                    Some(franchise.clone()),
+                    library,
+                ))
+            });
+            let (aliases, _, _) = collect_aliases_with_variants(entry);
+            Self {
+                gate: GatePrecompute::build(&aliases)
+                    .with_series_format(&entry.format)
+                    .with_franchise(franchise)
+                    .with_whole_entry(whole_entry),
+                aliases,
+                format: entry.format.clone(),
+                seadex: HashSet::new(),
+            }
+        }
+
+        /// What an automatic path (`automatic`) or the interactive batch
+        /// list makes of a release: its provenance when it is kept, and
+        /// what the report would say.
+        fn gate(
+            &self,
+            target: &SearchTarget,
+            automatic: bool,
+            result: &SearchResult,
+        ) -> (Option<MatchProvenance>, GateDiagnostics) {
+            let diag = std::sync::Mutex::new(GateDiagnostics::default());
+            let ctx = AutoQueryCtx {
+                phase: MatchPhase::Primary,
+                require_verbatim: automatic,
+                fuzzy_rejected: &diag,
+                aliases: &self.aliases,
+                indexer_categories: &[],
+                gate: &self.gate,
+                preferred_groups: &[],
+                preferred_resolution: "",
+                target,
+                allow_batch: true,
+                expected_season: 1,
+                categories: &[],
+                batch_episode_match: false,
+                seadex_hashes: &self.seadex,
+                restrict_user: "",
+                prefer_revisions: true,
+                prefer_subs: true,
+                episode_count: 1,
+                reject_specials: automatic && media::is_tv_format(&self.format),
+                numbering: Numbering::relative(),
+                indexers: &[],
+                memo: None,
+                skip_native_script: false,
+                asked: nyaa::Asked::Automatically,
+                nyaa_rss: true,
+            };
+            let kept = ctx.gate(result);
+            (kept, diag.into_inner().unwrap())
+        }
+
+        fn takes(&self, title: &str) -> bool {
+            self.gate(&SearchTarget::Single, true, &hit(title, ""))
+                .0
+                .is_some()
+        }
+
+        /// One episode's interactive list for the entry.
+        fn listed(&self, target: &SearchTarget, title: &str) -> Option<SearchResult> {
+            let ctx = InteractiveQueryCtx {
+                phase: MatchPhase::Primary,
+                aliases: &self.aliases,
+                indexer_categories: &[],
+                gate: &self.gate,
+                preferred_groups: &[],
+                preferred_resolution: "",
+                target,
+                expected_season: 1,
+                indexers: &[],
+                categories: &[],
+                seadex_hashes: &self.seadex,
+                restrict_user: "",
+                prefer_revisions: true,
+                prefer_subs: true,
+                numbering: Numbering::relative(),
+                asked: nyaa::Asked::by_person(),
+            };
+            let mut candidates = Vec::new();
+            apply_interactive_filter_and_push(
+                hit(title, ""),
+                &ctx,
+                &mut HashSet::new(),
+                &mut candidates,
+            );
+            candidates.pop()
+        }
+    }
+
+    /// A series' disc release names no episode, like a film's one
+    /// release, and the `Single` target asks for no episode: the
+    /// 25-episode series' BD was grabbed for the 2013 film of the same
+    /// name, and for a one-episode OVA or special of a series.
+    #[test]
+    fn an_automatic_search_leaves_a_title_a_series_of_the_same_name_can_claim() {
+        let film = lwa_film();
+        let search = Search::of(&film, &SearchTarget::Single, &[]);
+        for title in [
+            "[Asenshi] Little Witch Academia [BD 810p AAC]",
+            "[Cleo] Little Witch Academia [Dual Audio 10bit BD1080p][HEVC-x265]",
+            // Titled as a pack, it is the series' all the same.
+            "[MiniMTBB] Little Witch Academia S1 (BD 1080p)",
+        ] {
+            let (kept, diag) = search.gate(&SearchTarget::Single, true, &hit(title, ""));
+            assert!(kept.is_none(), "{title}");
+            assert_eq!(
+                diag.unnumbered,
+                vec![(
+                    title.to_string(),
+                    "also Little Witch Academia (TV)".to_string()
+                )],
+                "{title}"
+            );
+        }
+
+        // A one-episode OVA and special beside the series they belong to.
+        for (entry, series, title) in [
+            (
+                (102090, "Yuru Yuri,", "OVA", 1, 2019),
+                (10495, "Yuru Yuri", "TV", 12, 2011),
+                "[Yousei-raws] Yuru Yuri [BDrip 1920x1080 x264 FLAC]",
+            ),
+            (
+                (140700, "Sorairo Utility", "SPECIAL", 1, 2021),
+                (174596, "Sorairo Utility (TV)", "TV", 12, 2025),
+                "[Polarwindz] Sorairo Utility (BD 1080p HEVC Opus)",
+            ),
+        ] {
+            let entry = detail(entry, vec![related("ALTERNATIVE", series)]);
+            let search = Search::of(&entry, &SearchTarget::Single, &[]);
+            assert!(!search.takes(title), "{title}");
+        }
+
+        // A series with its OVA is a pack, whoever it is named like.
+        let ova = detail(
+            (107138, "Watashi ni Tenshi ga Maiorita! OVA", "OVA", 1, 2019),
+            vec![],
+        );
+        let search = Search::of(&ova, &SearchTarget::Single, &[]);
+        let title = "BD Watashi ni Tenshi ga Maiorita! + OVA";
+        let (kept, diag) = search.gate(&SearchTarget::Single, true, &hit(title, ""));
+        assert!(kept.is_none(), "{title}");
+        assert_eq!(
+            diag.unnumbered,
+            vec![(title.to_string(), "a series with its specials".to_string())]
+        );
+        let report = diag.describe("release").expect("a report line");
+        assert_eq!(
+            report,
+            "1 release(s) named no episode and could be a series of the same name, for example \"BD Watashi ni Tenshi ga Maiorita! + OVA\" (a series with its specials). Interactive search still lists them."
+        );
+    }
+
+    /// What says which of the two it is still goes to the film, and a
+    /// film nothing else is named like keeps every release of its name.
+    #[test]
+    fn a_one_episode_entry_keeps_the_releases_only_it_can_claim() {
+        let search = Search::of(&lwa_film(), &SearchTarget::Single, &[]);
+        for title in [
+            "[Group] Little Witch Academia (2013) [BD 1080p]",
+            "[Group] Little Witch Academia Movie [BD 1080p]",
+            "[Group] Little Witch Academia The Movie [BD 1080p]",
+        ] {
+            assert!(search.takes(title), "{title}");
+        }
+
+        // The second film is named by its subtitle, which the series is not.
+        let parade = detail(
+            (
+                19489,
+                "Little Witch Academia: The Enchanted Parade",
+                "MOVIE",
+                1,
+                2015,
+            ),
+            vec![related("PREQUEL", LWA_FILM), related("ALTERNATIVE", LWA_TV)],
+        );
+        let search = Search::of(&parade, &SearchTarget::Single, &[]);
+        let title = "[Commie] Little Witch Academia - The Enchanted Parade [BD 1080p AAC]";
+        assert!(search.takes(title), "{title}");
+
+        // No namesake at all: the unnumbered BD is the film.
+        let suzume = detail((142770, "Suzume no Tojimari", "MOVIE", 1, 2022), vec![]);
+        let search = Search::of(&suzume, &SearchTarget::Single, &[]);
+        let title = "[Group] Suzume no Tojimari (BD 1080p)";
+        assert!(search.takes(title), "{title}");
+
+        // A film whose series is named differently.
+        let dawn = detail(
+            (
+                100643,
+                "Made in Abyss: Dawn of the Deep Soul",
+                "MOVIE",
+                1,
+                2020,
+            ),
+            vec![related("PREQUEL", (97986, "Made in Abyss", "TV", 13, 2017))],
+        );
+        let search = Search::of(&dawn, &SearchTarget::Single, &[]);
+        let title = "[Vodes] Made in Abyss - Dawn of the Deep Soul [BD 1080p HEVC Opus]";
+        assert!(search.takes(title), "{title}");
+
+        // Erai-raws tags a film `[BATCH]`; the series is not named that.
+        let ame = detail(
+            (
+                182158,
+                "Senpai wa Otokonoko: Ame Nochi Hare",
+                "MOVIE",
+                1,
+                2025,
+            ),
+            vec![related(
+                "PREQUEL",
+                (163133, "Senpai wa Otokonoko", "TV", 12, 2024),
+            )],
+        );
+        let search = Search::of(&ame, &SearchTarget::Single, &[]);
+        let title = "[Erai-raws] Senpai wa Otokonoko - Ame Nochi Hare [1080p CR WEB-DL AVC AAC][MultiSub] [BATCH]";
+        assert!(search.takes(title), "{title}");
+    }
+
+    /// The franchise says nothing of a library series it does not hold.
+    /// One that has several episodes and the film's name claims the
+    /// title too, unless the title's year rules it out.
+    #[test]
+    fn a_library_series_outside_the_franchise_claims_the_title_too() {
+        let film = detail((9001, "Blue Summer", "MOVIE", 1, 2012), vec![]);
+        let series = detail((9002, "Blue Summer", "TV", 12, 2020), vec![]);
+        let alone = Search::of(&film, &SearchTarget::Single, &[]);
+        let beside = Search::of(&film, &SearchTarget::Single, &[series]);
+        let title = "[Group] Blue Summer [BD 1080p]";
+        assert!(alone.takes(title), "nothing else is named like it");
+        let (kept, diag) = beside.gate(&SearchTarget::Single, true, &hit(title, ""));
+        assert!(kept.is_none());
+        assert_eq!(
+            diag.unnumbered,
+            vec![(title.to_string(), "also Blue Summer".to_string())]
+        );
+        let title = "[Group] Blue Summer (2012) [BD 1080p]";
+        assert!(beside.takes(title), "{title}");
+    }
+
+    /// The gate's `Single` target is also what a batch list and the
+    /// episode-set sweep run with for a series with several episodes,
+    /// whose unnumbered titles are its own packs.
+    #[tokio::test]
+    async fn the_rule_is_for_a_one_episode_entry_searched_as_one_release() {
+        let db = in_memory_pool().await;
+        let film = lwa_film();
+        let series = detail(LWA_TV, vec![related("ALTERNATIVE", LWA_FILM)]);
+        let franchise = |d: &AnimeDetail| Arc::new(identify::Franchise::from_detail(d, &[]));
+        let single = SearchTarget::Single;
+        assert!(
+            whole_entry_for(&db, &film, &single, &franchise(&film))
+                .await
+                .is_some()
+        );
+        assert!(
+            whole_entry_for(&db, &series, &single, &franchise(&series))
+                .await
+                .is_none(),
+            "a batch list over the series"
+        );
+        let episode = SearchTarget::Episode(1);
+        assert!(
+            whole_entry_for(&db, &film, &episode, &franchise(&film))
+                .await
+                .is_none()
+        );
+
+        // So the series' own search keeps its packs, the film in its
+        // franchise or not.
+        let search = Search::of(&series, &single, &[]);
+        for title in [
+            "[Asenshi] Little Witch Academia [BD 810p AAC]",
+            "[MiniMTBB] Little Witch Academia S1 (BD 1080p)",
+        ] {
+            let (kept, diag) = search.gate(&single, false, &hit(title, ""));
+            assert!(kept.is_some() && diag.unnumbered.is_empty(), "{title}");
+        }
+
+        // A title that names an episode is `identify`'s to judge, by its
+        // number.
+        let search = Search::of(&film, &single, &[]);
+        assert_eq!(
+            search
+                .gate
+                .whole_entry_refusal("[Group] Little Witch Academia - 01 [BD 1080p]", &single),
+            None
+        );
+    }
+
+    /// The library row beside the film is read from the database, with
+    /// the film's own row left out.
+    #[tokio::test]
+    async fn the_library_rows_beside_the_entry_come_from_the_database() {
+        let db = in_memory_pool().await;
+        let film = detail((9011, "Blue Summer", "MOVIE", 1, 2012), vec![]);
+        let film_id = seed_series(&db, 9011, "Blue Summer").await;
+        sqlx::query("UPDATE series SET format = 'MOVIE', episodes = 1 WHERE id = ?")
+            .bind(film_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let franchise = Arc::new(identify::Franchise::from_detail(&film, &[]));
+        let single = SearchTarget::Single;
+        let title = "[Group] Blue Summer [BD 1080p]";
+        let refusal = |whole_entry: Option<Arc<rss::WholeEntry>>| {
+            GatePrecompute::build(&["Blue Summer".to_string()])
+                .with_series_format("MOVIE")
+                .with_whole_entry(whole_entry)
+                .whole_entry_refusal(title, &single)
+        };
+        // Its own row is no namesake.
+        let alone = whole_entry_for(&db, &film, &single, &franchise).await;
+        assert_eq!(refusal(alone), None);
+
+        let series_id = seed_series(&db, 9012, "Blue Summer").await;
+        sqlx::query("UPDATE series SET format = 'TV', episodes = 12 WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let beside = whole_entry_for(&db, &film, &single, &franchise).await;
+        assert_eq!(
+            refusal(beside),
+            Some(rss::WholeEntryRefusal::Claimed(identify::Tie {
+                entry: 9012,
+                title: "Blue Summer".to_string(),
+            }))
+        );
+    }
+
+    /// A list a person picks from keeps the release, scored as the tie
+    /// it is; and SeaDex's pick for the entry is the entry's.
+    #[test]
+    fn a_person_still_sees_the_release_and_a_curated_pick_stays() {
+        let film = lwa_film();
+        let single = SearchTarget::Single;
+        let mut search = Search::of(&film, &single, &[]);
+        let title = "[Asenshi] Little Witch Academia [BD 810p AAC]";
+        let tie = |provenance: &MatchProvenance| {
+            let note = provenance.identity.as_ref().expect("an identity note");
+            (note.verdict, note.entry, note.entry_title.clone())
+        };
+        let wanted = (
+            IdentityVerdict::Ambiguous,
+            Some(21858),
+            "Little Witch Academia (TV)".to_string(),
+        );
+
+        // One episode's list, and the batch list.
+        let listed = search.listed(&single, title).expect("still listed");
+        assert_eq!(tie(listed.match_provenance.as_ref().unwrap()), wanted);
+        let (kept, diag) = search.gate(&single, false, &hit(title, ""));
+        assert_eq!(tie(&kept.expect("still listed")), wanted);
+        assert!(diag.unnumbered.is_empty());
+        // The film's own release carries no such note.
+        let own = search
+            .listed(&single, "[Group] Little Witch Academia (2013) [BD 1080p]")
+            .expect("listed");
+        assert_eq!(
+            own.match_provenance.unwrap().identity.unwrap().verdict,
+            IdentityVerdict::Target
+        );
+
+        let hash = "a".repeat(40);
+        search.seadex.insert(hash.clone());
+        let (kept, _) = search.gate(&single, true, &hit(title, &hash));
+        assert_eq!(
+            kept.expect("the curated pick").kind,
+            MatchKind::SeadexCurated
+        );
     }
 }

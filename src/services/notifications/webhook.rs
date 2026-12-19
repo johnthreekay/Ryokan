@@ -54,14 +54,53 @@ const RESPONSE_BODY_LOG_CAP: usize = 256;
 /// **Cookies disabled** — webhook receivers shouldn't be setting
 /// session cookies on us; cross-pollination with the RSS client's
 /// cookie store would be a weird threat surface for no benefit.
+///
+/// **A redirect is followed only on the same receiver, and no request
+/// carries a `Referer`.** The address is a secret as much as the
+/// headers are (ntfy, Gotify and Home Assistant carry their token in
+/// it, Discord in its path; `handlers::secret_field` keeps both
+/// write-only). reqwest follows ten redirects to any host by default,
+/// drops only `Authorization` and cookies on the way, and names the
+/// first address in `Referer`, so a receiver, or a proxy in front of
+/// it, that answered with a redirect was handed a custom `X-Api-Key`
+/// and the token. A redirect anywhere else is the receiver's answer,
+/// reported with its status like any other that is not a success.
 pub static WEBHOOK_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent("Ryokan/0.1")
         .timeout(WEBHOOK_REQUEST_TIMEOUT)
         .pool_max_idle_per_host(8)
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let same_receiver = attempt
+                .previous()
+                .first()
+                .is_some_and(|first| same_receiver(first, attempt.url()));
+            if same_receiver && attempt.previous().len() < 5 {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .build()
         .expect("building the webhook reqwest client should not fail")
 });
+
+/// Whether `next` is the receiver `first` was sent to: the same host
+/// and port, or the same host moving from plain HTTP to HTTPS on the
+/// default ports (a proxy's upgrade). Another port is another service.
+fn same_receiver(first: &reqwest::Url, next: &reqwest::Url) -> bool {
+    if first.host_str() != next.host_str() {
+        return false;
+    }
+    let same_origin = first.scheme() == next.scheme()
+        && first.port_or_known_default() == next.port_or_known_default();
+    let upgrade = first.scheme() == "http"
+        && next.scheme() == "https"
+        && first.port_or_known_default() == Some(80)
+        && next.port_or_known_default() == Some(443);
+    same_origin || upgrade
+}
 
 /// Persisted shape of the `notification_providers.config_json` blob
 /// for `kind = 'webhook'`. Settings handler validates `url` via
@@ -545,6 +584,21 @@ mod tests {
             got, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
             "HMAC-SHA256 RFC 4231 test case 1 must hold"
         );
+    }
+
+    #[test]
+    fn a_redirect_stays_on_the_receiver_it_was_sent_to() {
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+        let first = url("http://ntfy.lan/topic?token=t");
+        assert!(same_receiver(&first, &url("http://ntfy.lan/topic/")));
+        assert!(same_receiver(&first, &url("https://ntfy.lan/topic")));
+        assert!(!same_receiver(&first, &url("http://other.lan/topic")));
+        assert!(!same_receiver(&first, &url("http://ntfy.lan:8080/topic")));
+        assert!(!same_receiver(&first, &url("https://ntfy.lan:8443/topic")));
+        // Never back down from HTTPS to plain HTTP.
+        let secure = url("https://ntfy.lan/topic");
+        assert!(!same_receiver(&secure, &url("http://ntfy.lan/topic")));
+        assert!(!same_receiver(&secure, &url("http://ntfy.lan:443/topic")));
     }
 
     #[test]

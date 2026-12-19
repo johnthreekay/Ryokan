@@ -124,16 +124,13 @@ pub async fn bulk_monitor(
     let failed_ids: Vec<i64> = failed.iter().map(|f| f.series_id).collect();
     // Log the canonical mode so the trail matches per-row's
     // `set_monitoring` log line — that handler logs
-    // `MonitorMode::from_str(...).as_str()` (lowercase known value).
+    // `MonitorMode::known(...).as_str()` (lowercase known value).
     // Without this both `mode=ALL` and `mode=all` could land in the
     // log depending on which path the user took, which makes the
-    // System → Logs filter brittle. Sentinel passes through verbatim
-    // because `MonitorMode::from_str` would coerce it to `future`.
-    let canonical_mode: &str = if req.mode == super::crud::MONITOR_MODE_SYNC_SENTINEL {
-        super::crud::MONITOR_MODE_SYNC_SENTINEL
-    } else {
-        crate::models::monitoring::MonitorMode::from_str(&req.mode).as_str()
-    };
+    // System → Logs filter brittle. The sentinel, and a mode that was
+    // refused as unknown, pass through verbatim.
+    let canonical_mode: &str = crate::models::monitoring::MonitorMode::known(&req.mode)
+        .map_or(req.mode.as_str(), |mode| mode.as_str());
     logger::info(
         &state.db,
         LogCategory::Library,
@@ -299,6 +296,8 @@ pub async fn bulk_refresh(
             }
             (refreshed, failures)
         });
+        // The ids go to the log only; the toast is for a person.
+        let mut failed_ids: Vec<i64> = Vec::new();
         let (summary, detail, kind) = match loop_task.await {
             Ok((refreshed, failures)) if failures.is_empty() => (
                 format!("{refreshed} series refreshed"),
@@ -306,13 +305,10 @@ pub async fn bulk_refresh(
                 "success",
             ),
             Ok((refreshed, failures)) => {
-                let failed_ids: Vec<i64> = failures.iter().map(|(id, _)| *id).collect();
+                failed_ids = failures.iter().map(|(id, _)| *id).collect();
                 (
                     format!("{refreshed} refreshed, {} failed", failures.len()),
-                    format!(
-                        "First failure: {}. failed_ids={failed_ids:?}",
-                        failures[0].1
-                    ),
+                    format!("First failure: {}", failures[0].1),
                     if refreshed > 0 { "warn" } else { "error" },
                 )
             }
@@ -323,10 +319,15 @@ pub async fn bulk_refresh(
             ),
         };
         let title = format!("Refresh selected: {summary}");
-        if kind == "error" {
-            logger::error(&state.db, LogCategory::Library, &title, &detail).await;
+        let logged = if failed_ids.is_empty() {
+            detail.clone()
         } else {
-            logger::info(&state.db, LogCategory::Library, &title, &detail).await;
+            format!("{detail} failed_ids={failed_ids:?}")
+        };
+        if kind == "error" {
+            logger::error(&state.db, LogCategory::Library, &title, &logged).await;
+        } else {
+            logger::info(&state.db, LogCategory::Library, &title, &logged).await;
         }
         if let Some(h) = &handle {
             let body = (!detail.is_empty()).then_some(detail);
@@ -630,7 +631,7 @@ async fn delete_one_series(
             // than the bare sqlx error and should land in the failure
             // modal regardless.
             let reason = report.partial_failure_reason();
-            if let Err(e) = series::remove(&state.db, series_id).await {
+            if let Err(e) = super::cleanup::remove_series_row(state, series_id, true).await {
                 return Err(DeleteFailure::kept(format!(
                     "{reason}; db remove after partial cleanup: {e}"
                 )));
@@ -644,7 +645,7 @@ async fn delete_one_series(
 
     // DB cascade. `series::remove` is the canonical path; it does
     // the rss_seen NULL-out + every other FK-cascading delete.
-    series::remove(&state.db, series_id)
+    super::cleanup::remove_series_row(state, series_id, delete_files)
         .await
         .map_err(|e| DeleteFailure::kept(format!("db remove: {e}")))
 }

@@ -628,7 +628,7 @@ The host check is on, so your domain has to be in the list of names in step 2. W
 
 Nyaa is built in, so Ryokan can search for anime without a separate indexer.
 
-If you already run Prowlarr or Jackett, go to **Settings → Indexers** in Ryokan. Under **Add Indexer**, click **Generic Torznab** for a torrent indexer or **Generic Newznab** for a Usenet one. Paste the indexer's URL, which ends in `/api`, and its API key, give it a name, and click **Test**, then **Add**. To run one as part of this stack, pick it under **More options** in step 2.
+If you already run Prowlarr or Jackett, go to **Settings → Indexers** in Ryokan. Under **Add indexer**, click **Generic Torznab** for a torrent indexer or **Generic Newznab** for a Usenet one. Paste the indexer's URL, which ends in `/api`, and its API key, give it a name, and click **Test**, then **Add**. To run one as part of this stack, pick it under **More options** in step 2.
 
 </div>
 
@@ -643,7 +643,7 @@ Nyaa is built in, so Ryokan already searches it. Prowlarr adds other trackers an
 1. Go to **Indexers → Add Indexer** and add the ones you use.
 2. Go to **Settings → General** and copy the **API Key**.
 
-**In Ryokan**, go to **Settings → Indexers**. Under **Add Indexer**, click **Generic Torznab** for a torrent indexer or **Generic Newznab** for a Usenet one. Do this once for each indexer in Prowlarr:
+**In Ryokan**, go to **Settings → Indexers**. Under **Add indexer**, click **Generic Torznab** for a torrent indexer or **Generic Newznab** for a Usenet one. Do this once for each indexer in Prowlarr:
 
 | Field | Value |
 |---|---|
@@ -668,7 +668,7 @@ Nyaa is built in, so Ryokan already searches it. Jackett adds other trackers.
 1. Click **Add indexer** and add the ones you use.
 2. Copy the **API Key** from the top right of the page.
 
-**In Ryokan**, go to **Settings → Indexers** and click **Generic Torznab** under **Add Indexer**. Do this once for each indexer in Jackett:
+**In Ryokan**, go to **Settings → Indexers** and click **Generic Torznab** under **Add indexer**. Do this once for each indexer in Jackett:
 
 | Field | Value |
 |---|---|

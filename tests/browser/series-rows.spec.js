@@ -287,9 +287,12 @@ test('row_buttons_act_through_one_listener', async ({ app, page }) => {
   const errors = collectErrors(page);
   const seriesId = await app.seed('episode_series', { anilist_id: 7104, title: 'Listener Rows', episodes: 4 });
   // Episode 2 has a classification for the override dialog to prefill.
+  // Episode 1 has a tag row with none (the button is off for a row with
+  // nothing to tag: no file and no row).
   await app.sql(
     "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state, source, resolution, web_kind) " +
-      "VALUES (?, 2, 'WEBRip 720p', 'failed', 'Web', '720p', 'WEBRip')",
+      "VALUES (?, 2, 'WEBRip 720p', 'failed', 'Web', '720p', 'WEBRip'), (?, 1, 'UNKNOWN', 'failed', '', '', '')",
+    seriesId,
     seriesId,
   );
   await page.goto(`/series/${seriesId}`);
@@ -300,7 +303,8 @@ test('row_buttons_act_through_one_listener', async ({ app, page }) => {
     .evaluateAll((all) => all.filter((b) => b.hasAttribute('onclick')).length);
   expect(handlers, 'no row button carries an onclick').toBe(0);
   await expect(row(page, 2).locator('.btn-episode-override')).toHaveAttribute('data-class', 'Web|720p|false|false|WEBRip');
-  await expect(row(page, 1).locator('.btn-episode-override'), 'no tag, no prefill').not.toHaveAttribute('data-class');
+  await expect(row(page, 1).locator('.btn-episode-override'), 'no classification, no prefill').not.toHaveAttribute('data-class');
+  await expect(row(page, 3).locator('.btn-episode-override'), 'nothing to tag').toBeDisabled();
 
   // A click on a title opens the episode dialog for that row.
   await row(page, 3).locator('.ep-title-btn').click();
@@ -375,6 +379,7 @@ test('forced_refresh_keeps_override_prefill_current', async ({ app, page }) => {
     for (const ep of episodes) {
       if (ep.number !== 2) continue;
       Object.assign(ep, {
+        quality: 'DVD-480p',
         class_source: 'DVD',
         class_resolution: '480p',
         class_is_remux: false,
