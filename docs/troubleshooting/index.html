@@ -899,6 +899,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#episode-shows-as-downloading-with-nothing-in-the-queue" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Episode shows as downloading with nothing in the queue
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#finished-downloads-stay-in-the-client" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1053,6 +1064,45 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Episode or series deleted by accident
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#media-server" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Media server
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Media server">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#a-sequel-shows-the-first-seasons-episodes-in-jellyfin-or-emby" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A sequel shows the first season's episodes in Jellyfin or Emby
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a-sequel-shows-the-first-seasons-episodes-in-plex" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A sequel shows the first season's episodes in Plex
       </span>
     </span>
   </a>
@@ -1212,6 +1262,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#episode-shows-as-downloading-with-nothing-in-the-queue" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Episode shows as downloading with nothing in the queue
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#finished-downloads-stay-in-the-client" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1378,6 +1439,45 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#media-server" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Media server
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Media server">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#a-sequel-shows-the-first-seasons-episodes-in-jellyfin-or-emby" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A sequel shows the first season's episodes in Jellyfin or Emby
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a-sequel-shows-the-first-seasons-episodes-in-plex" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A sequel shows the first season's episodes in Plex
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#startup" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1426,7 +1526,7 @@
 
 
 <h1 id="troubleshooting">Troubleshooting<a class="headerlink" href="#troubleshooting" title="Anchor link">&para;</a></h1>
-<p>This page lists common problems and their fixes, grouped by where they show up: downloads, searching, AniList, the library and startup.</p>
+<p>This page lists common problems and their fixes, grouped by where they show up: downloads, searching, AniList, the library, the media server and startup.</p>
 <h2 id="things-to-check-first">Things to check first<a class="headerlink" href="#things-to-check-first" title="Anchor link">&para;</a></h2>
 <p>Most questions can be answered in one of three places:</p>
 <ul>
@@ -1457,13 +1557,20 @@
 </li>
 </ul>
 <p>After 24 hours, Ryokan marks the download failed and blocklists the release. You can change that limit with <strong>Give up on stuck imports after (hours)</strong> under Settings → General. To try again, fix the cause, remove the release from <strong>Activity → Blocklist</strong>, and search again. The download itself stays in the client, so delete it there if you no longer want it.</p>
+<p>If it's the media root that is missing, like a network share that isn't mounted, Ryokan waits as long as it takes and imports once the folder is back.</p>
+<h3 id="episode-shows-as-downloading-with-nothing-in-the-queue">Episode shows as downloading with nothing in the queue<a class="headerlink" href="#episode-shows-as-downloading-with-nothing-in-the-queue" title="Anchor link">&para;</a></h3>
+<p>The download ended, but the episode still says it's downloading. Ryokan won't search for it again while it does.</p>
+<ul>
+<li><strong>Wait, or press Refresh and scan</strong> on the series page. Ryokan checks for this a few times a day and marks the episode missing again.</li>
+<li><strong>The download's client is turned off</strong> under Settings → Download Clients. Ryokan keeps the episode as downloading until you turn the client back on.</li>
+</ul>
 <h3 id="finished-downloads-stay-in-the-client">Finished downloads stay in the client<a class="headerlink" href="#finished-downloads-stay-in-the-client" title="Anchor link">&para;</a></h3>
 <p>Ryokan removes a download once it has been imported and has finished seeding. If one is still there:</p>
 <ul>
 <li><strong>Remove completed downloads is off</strong> for that client. Edit the client under Settings → Download Clients.</li>
 <li><strong>It's still seeding.</strong> Ryokan only removes a torrent after the client stops it at a ratio or time limit. Set a limit in the client, and make pause or stop the action rather than delete. rTorrent needs a ratio group in <code>.rtorrent.rc</code>.</li>
 <li><strong>You paused it yourself.</strong> Ryokan leaves those alone.</li>
-<li><strong>The import failed or was partial.</strong> Those stay so you can look at them.</li>
+<li><strong>The import failed, or left files behind.</strong> A download stays when some of its files were not placed in your library. That can be an import that failed part way, another season's episodes in a pack, or episodes of a series you removed while the pack was downloading. The download holds the only copy of those files. System → Logs, category <code>Post-Process</code>, names them.</li>
 <li><strong>It only just finished.</strong> Ryokan checks every five minutes.</li>
 </ul>
 <h3 id="ryokan-removed-a-download-it-decided-was-the-wrong-series">Ryokan removed a download it decided was the wrong series<a class="headerlink" href="#ryokan-removed-a-download-it-decided-was-the-wrong-series" title="Anchor link">&para;</a></h3>
@@ -1519,6 +1626,22 @@
 <p>If you have a recycle bin set under Settings → General, click <strong>Library</strong> in the sidebar, then <strong>Recycle Bin</strong> under it. Each deleted episode or series folder has a <strong>Restore</strong> button.</p>
 <p>Restoring a series folder brings back the files but not the library entry. Add the series again and Ryokan finds the files.</p>
 <p>Items are deleted permanently after 14 days by default. If no recycle bin was set when you deleted, the files are gone.</p>
+<h2 id="media-server">Media server<a class="headerlink" href="#media-server" title="Anchor link">&para;</a></h2>
+<h3 id="a-sequel-shows-the-first-seasons-episodes-in-jellyfin-or-emby">A sequel shows the first season's episodes in Jellyfin or Emby<a class="headerlink" href="#a-sequel-shows-the-first-seasons-episodes-in-jellyfin-or-emby" title="Anchor link">&para;</a></h3>
+<p>The server matched the show before Ryokan wrote the files it writes now, and it keeps what it matched. A library scan doesn't fix it, and neither does <strong>Replace all metadata</strong>.</p>
+<ol>
+<li>In Ryokan, open the library, press <strong>Select</strong>, then <strong>Select all</strong>, then <strong>Refresh selected</strong>. This writes the <a href="../configuration/#media-server-files">media server files</a> again for every show.</li>
+<li>Back up your media server. Watched marks were kept when this was tried on Jellyfin, but don't rely on it.</li>
+<li>In Jellyfin or Emby, remove the library and add it again with the same folders.</li>
+</ol>
+<h3 id="a-sequel-shows-the-first-seasons-episodes-in-plex">A sequel shows the first season's episodes in Plex<a class="headerlink" href="#a-sequel-shows-the-first-seasons-episodes-in-plex" title="Anchor link">&para;</a></h3>
+<p>Plex doesn't read NFO files. Set <strong>Type</strong> to Plex on the <strong>Media Server</strong> card under Settings → Connections, keep <strong>Write Plex match files</strong> on, and save.</p>
+<ol>
+<li>In Ryokan, open the library, press <strong>Select</strong>, then <strong>Select all</strong>, then <strong>Refresh selected</strong>.</li>
+<li>Scan the library in Plex. Most shows move to the right season.</li>
+<li>For a show that's still wrong, use <strong>Unmatch</strong> on it in Plex, or remove the library in Plex and add it again.</li>
+</ol>
+<p>A sequel's file that holds two episodes shows up as its first episode only. That's a limit of Plex's match files.</p>
 <h2 id="startup">Startup<a class="headerlink" href="#startup" title="Anchor link">&para;</a></h2>
 <h3 id="ryokan-fails-to-start-with-a-database-error">Ryokan fails to start with a database error<a class="headerlink" href="#ryokan-fails-to-start-with-a-database-error" title="Anchor link">&para;</a></h3>
 <p>An earlier crash may have damaged the database file. To check:</p>
@@ -1529,7 +1652,7 @@
 </ol>
 <p>If it prints anything other than <code>ok</code>, the database is corrupt. Restore a backup, or delete the file and start again from first-run setup.</p>
 <hr />
-<p><em>Page last edited: 2026-12-11.</em></p>
+<p><em>Page last edited: 2026-12-18.</em></p>
 
 
 

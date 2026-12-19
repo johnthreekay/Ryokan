@@ -1288,10 +1288,10 @@
 <p>For qBittorrent, a rule you leave empty uses qBittorrent's global limit. For rTorrent, set up a ratio group in <code>.rtorrent.rc</code> instead.</p>
 <p>When you delete or upgrade an episode in Ryokan, a torrent with seeding rules stays in the client so it can finish seeding.</p>
 <h3 id="removing-downloads">Removing downloads<a class="headerlink" href="#removing-downloads" title="Anchor link">&para;</a></h3>
-<p>Each client has two boxes, both on by default:</p>
+<p>These boxes are on by default:</p>
 <ul>
 <li><strong>Remove completed downloads</strong>: once a download has been imported and the client reports it has finished seeding, Ryokan removes it from the client along with its files. Your library keeps its own copy. Ryokan removes Usenet downloads, and torrents imported in Move mode, straight after import.</li>
-<li><strong>Remove failed downloads</strong>: when the client reports a download as failed, Ryokan removes it before searching for a replacement. Either way, Ryokan blocklists the release.</li>
+<li><strong>Remove failed downloads</strong>: when the client reports a download as failed, Ryokan removes it before searching for a replacement. Either way, Ryokan blocklists the release. Only SABnzbd has this box. A torrent that runs into a problem, such as a full disk, stays in the client. Fix the problem, then resume the torrent there.</li>
 </ul>
 <p>Ryokan never removes downloads that were only partly imported, or torrents you paused yourself.</p>
 <div class="admonition note">
@@ -1328,7 +1328,7 @@
 <div class="language-sh highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>docker<span class="w"> </span>compose<span class="w"> </span>logs<span class="w"> </span>qbittorrent<span class="w"> </span><span class="p">|</span><span class="w"> </span>tail<span class="w"> </span>-50
 </span></code></pre></div>
 <hr />
-<p><em>Page last edited: 2026-12-11.</em></p>
+<p><em>Page last edited: 2026-12-18.</em></p>
 
 
 

@@ -1251,7 +1251,7 @@
 <li><strong>Dismiss</strong>: it was a misgrab. The release stays blocklisted and the row goes away. If the download is still in the client, Ryokan removes it now.</li>
 </ul>
 <p>Ryokan never treats files as misgrabs if they have no title in their name, like <code>01.mkv</code>, or share a word with the series title.</p>
-<p>To keep misgrabs in the download client until you decide, turn off <strong>Remove and blocklist detected misgrabs</strong> under Settings → General. They're then listed here and never imported.</p>
+<p>To keep misgrabs in the download client until you decide, turn off <strong>Remove and blocklist detected misgrabs</strong> under Settings → General. They're then listed here and never imported. If you delete one in the download client, Ryokan blocklists the release, as <strong>Dismiss</strong> does.</p>
 <h2 id="notifications">Notifications<a class="headerlink" href="#notifications" title="Anchor link">&para;</a></h2>
 <p>This section sets where Ryokan sends notifications.</p>
 <ul>
@@ -1260,6 +1260,7 @@
 <li><strong>Custom script</strong>: runs a program on the machine Ryokan runs on, for jobs like re-encoding a file once it's imported. See <a href="#custom-scripts">Custom scripts</a>.</li>
 </ul>
 <p>For each one, choose which events it gets: Grabbed, Imported, Import failed, Misgrab detected, Needs review, Indexer down, Download client unreachable, Account re-link required, and Test. A new one starts with Grabbed, Imported, Import failed, Misgrab detected and Account re-link required ticked. <strong>Send test</strong> sends a test event.</p>
+<p>Download client unreachable is not sent in the first minute and a half after Ryokan starts. A client that starts together with Ryokan needs a moment before it answers. One that is still down after that is reported.</p>
 <details class="note">
 <summary>Verifying webhook signatures</summary>
 <p>Set a secret and Ryokan signs each request so the receiver can check where it came from.</p>

@@ -733,6 +733,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#media-server-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Media server files
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#saved-passwords-and-keys" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1318,6 +1329,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#media-server-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Media server files
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#saved-passwords-and-keys" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1480,7 +1502,7 @@
 </ul>
 <h3 id="post-processing">Post-Processing<a class="headerlink" href="#post-processing" title="Anchor link">&para;</a></h3>
 <ul>
-<li><strong>Enable post-processing</strong>: rename finished downloads, place them in the library, and write NFO files for Jellyfin. It needs a media root and a download client.</li>
+<li><strong>Enable post-processing</strong>: rename finished downloads and place them in the library, with artwork and the <a href="#media-server-files">files your media server reads</a>. It needs a media root and a download client.</li>
 <li><strong>File operation mode</strong>:<ul>
 <li><code>hardlink</code> (default): the torrent keeps seeding and no extra space is used. Across filesystems, Ryokan copies instead.</li>
 <li><code>copy</code></li>
@@ -1498,7 +1520,7 @@
 <p>Otherwise, if a download has only one video, every subtitle goes with it. Ryokan numbers duplicates.</p>
 </li>
 <li>
-<p><strong>Give up on stuck imports after (hours)</strong>: if Ryokan still can't find a video file to import this long after a download finished, it marks the download failed and puts the release on the blocklist under <strong>Activity → Blocklist</strong>. Remove it from there to grab it again. Default 24. <code>0</code> means it never gives up. The usual cause is that Ryokan can't see the download folder.</p>
+<p><strong>Give up on stuck imports after (hours)</strong>: if Ryokan still can't find a video file to import this long after a download finished, it marks the download failed and puts the release on the blocklist under <strong>Activity → Blocklist</strong>. Remove it from there to grab it again. Default 24. <code>0</code> means it never gives up. The usual cause is that Ryokan can't see the download folder. The same limit applies to a grab Ryokan can't match to a download in the client, which can happen when an indexer gives no info hash. Ryokan then stops waiting for it without blocklisting the release, leaves the client alone, and the episode can be searched for again.</p>
 </li>
 </ul>
 <h3 id="file-naming">File naming<a class="headerlink" href="#file-naming" title="Anchor link">&para;</a></h3>
@@ -1607,7 +1629,7 @@
 <p>Ryokan leaves a download alone when the client only flags it with a warning, such as qBittorrent's "missing files". It stays in <strong>Activity → Queue</strong>.</p>
 <p>For the first 15 minutes after a restart, Ryokan doesn't mark anything failed or give up on it.</p>
 <p>Ryokan doesn't retry a failed <em>import</em>. Check the logs for what went wrong.</p>
-<p>Each download client has a <strong>Remove failed downloads</strong> box (on by default) that also removes a failed download from that client.</p>
+<p>A SABnzbd client has a <strong>Remove failed downloads</strong> box (on by default) that also removes a failed download from it.</p>
 <h3 id="rss">RSS<a class="headerlink" href="#rss" title="Anchor link">&para;</a></h3>
 <ul>
 <li><strong>Enable automatic RSS sync</strong>: check RSS feeds on a schedule and grab matching releases. Each indexer also has its own RSS switch under <strong>Settings → Indexers</strong>. While this one is off, Ryokan doesn't check any of them.</li>
@@ -1643,6 +1665,20 @@
 <li><strong>Media Server</strong>: your Jellyfin, Emby or Plex server, which Ryokan asks to refresh its library after each import. Pick the <strong>Type</strong>, then enter its URL and API key. For Jellyfin in the same compose file, the URL is <code>http://jellyfin:8096</code>. Otherwise use the address you open the server with in a browser. Emby keys are under <strong>API Keys</strong> in its server settings. For Plex, paste your X-Plex-Token in the API key field. Ryokan connects to one media server at a time.</li>
 <li><strong>Seerr (Sonarr API Compatibility)</strong> and <strong>Seerr (Radarr API Compatibility)</strong>: let Seerr and similar tools request anime from Ryokan as if it were Sonarr or Radarr. The Sonarr API is at <code>/api/v3/</code>, the Radarr API at <code>/radarr/api/v3/</code>, and each has its own key. Turn on <strong>Enable Scan</strong> in Seerr to see download progress there.</li>
 </ul>
+<h3 id="media-server-files">Media server files<a class="headerlink" href="#media-server-files" title="Anchor link">&para;</a></h3>
+<p>Ryokan keeps every season as its own show, numbered from episode 1. Media servers look shows up on TMDB or TVDB, where a second season is usually season 2 of the first one's show. Left alone, they show a sequel under its first season's episodes or don't recognize it at all. So Ryokan writes small files into the library that tell the server what each folder is.</p>
+<p>The switch for them is on the <strong>Media Server</strong> card, and it's on by default. Turn it off and Ryokan stops writing them. The ones already in the library stay, and artwork is still written.</p>
+<ul>
+<li><strong>Write NFO files</strong>, for Jellyfin and Emby: a <code>tvshow.nfo</code> and a <code>season.nfo</code> in each series folder and an <code>.nfo</code> next to each episode.</li>
+<li><strong>Write Plex match files</strong>, for Plex, which doesn't read NFO files: a <code>.plexmatch</code> in each series folder. It tells Plex which show on TMDB the folder belongs to, and the season and episode of each file there, so a sequel shows up as a later season of its show. For a film, or a series Ryokan can't place on TMDB, the file only gives the year and Plex goes by the folder name.</li>
+</ul>
+<p>Ryokan writes these files after every import. For a show that's already in the library, press <strong>Refresh and scan</strong> on its page, or select shows in the library and press <strong>Refresh selected</strong>.</p>
+<p>A <code>.plexmatch</code> you wrote yourself is left alone.</p>
+<div class="admonition note">
+<p class="admonition-title">Shows numbered differently on TMDB</p>
+<p>A show whose episodes have other numbers on TMDB, which is most sequels, has no episode descriptions in Jellyfin and Emby. Ryokan tells the server not to look them up, because it would fetch the first season's.</p>
+</div>
+<p>If your media server shows a sequel's episodes wrong, see <a href="../troubleshooting/#media-server">Media server</a>.</p>
 <h3 id="saved-passwords-and-keys">Saved passwords and keys<a class="headerlink" href="#saved-passwords-and-keys" title="Anchor link">&para;</a></h3>
 <p>Ryokan never shows a saved password or key again. The field shows <strong>[set; leave blank to keep]</strong>.</p>
 <ul>
@@ -1675,6 +1711,7 @@
 <h3 id="autobrr-webhook">autobrr webhook<a class="headerlink" href="#autobrr-webhook" title="Anchor link">&para;</a></h3>
 <p><a href="https://autobrr.com">autobrr</a> can push new releases from tracker announce channels to Ryokan at <code>/api/webhook/autobrr</code>. The webhook has its own API key, shown under <strong>Settings → Indexers</strong>.</p>
 <p>Name the indexer in Ryokan the same as autobrr's identifier for it, such as <code>animebytes</code>, so a push uses its download client and seed rules. A push from <code>nyaa</code> uses the Nyaa card's client.</p>
+<p>A push is checked like an RSS release. Ryokan takes it only when its title names a series in your library, and the episode is monitored, isn't already downloading, and is missing or better than your file. A release you marked as failed is skipped, whatever hash it comes with.</p>
 <p>A torrent push from an unknown indexer goes to the default torrent client without seed rules. Ryokan skips a push that isn't a torrent.</p>
 <h2 id="quality-releases">Quality &amp; Releases<a class="headerlink" href="#quality-releases" title="Anchor link">&para;</a></h2>
 <p>These settings decide which release Ryokan picks when several match an episode. <a href="../scoring/">How releases are scored</a> explains how they combine.</p>
@@ -1712,12 +1749,12 @@
 <p>These are keys for other tools that connect to Ryokan. A key's scopes set what it can do. Each key's card has <strong>Show</strong> and <strong>Copy</strong> buttons.</p>
 <ul>
 <li><strong>calendar</strong>: read the calendar subscription feed. The <a href="../calendar/">Calendar</a> page builds the subscription URL for you.</li>
-<li><strong>library:read</strong>: check whether a series is in the library from another tool.</li>
+<li><strong>search</strong>: search Nyaa from another tool. It can't download anything.</li>
+<li><strong>library:read</strong>: list the series in your library from another tool, or check whether one is there.</li>
 <li><strong>library:write</strong>: add a series from another tool.</li>
 <li><strong>admin</strong>: everything the other scopes allow.</li>
-<li><strong>search</strong>: not used yet.</li>
 </ul>
-<p>For the requests the two library scopes allow, see <a href="../faq/#can-i-use-the-api-directly">Can I use the API directly?</a></p>
+<p>For the requests the search and library scopes allow, see <a href="../faq/#can-i-use-the-api-directly">Can I use the API directly?</a></p>
 <h2 id="reset-or-wipe">Reset or wipe<a class="headerlink" href="#reset-or-wipe" title="Anchor link">&para;</a></h2>
 <ul>
 <li><strong>Remove one series</strong>: open its series page, click <strong>Delete</strong> in the toolbar, and confirm with <strong>Remove from library</strong>. Its files stay where they are unless you tick <strong>Delete files</strong>. Then its folder goes to the recycle bin if you have one, or is deleted if you don't, and its downloads are removed from the download client. For several at once, click <strong>Select</strong> on the Library page and tick the series (<strong>Select all</strong> appears beside it). <strong>Delete</strong> then asks whether to remove them from Ryokan, delete their files, or both, and can add them to your sync exclusions so a linked account doesn't add them back.</li>
@@ -1729,7 +1766,7 @@
 <li><a href="../system/#debug">Debug</a>: the <strong>Force MAL/Tenrai fallback</strong> and <strong>Force Kitsu fallback</strong> switches, on the System page.</li>
 </ul>
 <hr />
-<p><em>Page last edited: 2026-12-11.</em></p>
+<p><em>Page last edited: 2026-12-18.</em></p>
 
 
 
