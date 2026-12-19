@@ -684,15 +684,41 @@ pub struct TmdbPlace {
 impl TmdbPlace {
     /// The entry's episode `ep` as TMDB's `(season, episode)`, season 0
     /// being the show's specials. `None` when the mappings don't say, or
-    /// name two places for it.
+    /// name two numbers for it in one season.
+    ///
+    /// The mappings name two places for many sequels, and one of them
+    /// is not TMDB's: a run among the specials beside the regular
+    /// season's (Frieren Season 2 is season 1 episodes 29 to 38, and
+    /// also "specials 1 to 10", which on TMDB are another entry's), or a
+    /// later season beside the earlier one TMDB counts on in (My
+    /// Dress-Up Darling Season 2 is season 1 episodes 13 to 24, and also
+    /// a season 2 TMDB does not have). Plex, which asks TMDB, had the
+    /// regular season in three shows of three and the earlier of two
+    /// regular seasons in three of three. So a regular season beats the
+    /// specials, and the earlier season a later one. Two numbers in one
+    /// season stay unplaced (Monogatari Series: Second Season, whose
+    /// recaps the mappings count both as episodes and as specials).
     pub fn episode(&self, ep: i32) -> Option<(i32, i32)> {
-        let mut places = self.runs.iter().filter_map(|(season, run)| {
-            let at = ep.checked_sub(run.anilist_start).filter(|at| *at >= 0)?;
-            let there = run.tmdb_start.checked_add(at)?;
-            (there <= run.tmdb_end).then_some((*season, there))
-        });
-        let first = places.next()?;
-        places.all(|other| other == first).then_some(first)
+        let mut places: Vec<(i32, i32)> = self
+            .runs
+            .iter()
+            .filter_map(|(season, run)| {
+                let at = ep.checked_sub(run.anilist_start).filter(|at| *at >= 0)?;
+                let there = run.tmdb_start.checked_add(at)?;
+                (there <= run.tmdb_end).then_some((*season, there))
+            })
+            .collect();
+        places.sort_unstable();
+        places.dedup();
+        if places.iter().any(|(season, _)| *season > 0) {
+            places.retain(|(season, _)| *season > 0);
+        }
+        let first = *places.first()?;
+        let in_its_season = places
+            .iter()
+            .filter(|(season, _)| *season == first.0)
+            .count();
+        (in_its_season == 1).then_some(first)
     }
 
     /// Whether each of the entry's episodes up to `last` has the same
@@ -3209,9 +3235,17 @@ mod episode_span_tests {
             // An entry TMDB splits over seasons 2 and 3.
             (500, 2, 1, 10, 13, 1),
             (500, 3, 1, 5, 13, 11),
-            // Two places for the same episodes.
+            // Two seasons for the same episodes.
             (500, 4, 1, 3, 14, 1),
             (500, 5, 1, 3, 14, 1),
+            // The specials beside a regular season.
+            (500, 0, 1, 3, 15, 1),
+            (500, 6, 7, 9, 15, 1),
+            // Two numbers in one season, and in the specials alone.
+            (500, 7, 1, 5, 16, 1),
+            (500, 7, 1, 4, 16, 2),
+            (500, 0, 1, 2, 17, 1),
+            (500, 0, 5, 6, 17, 1),
         ])
         .await;
         let place = |id: i64| async move { tmdb_place(id, None).await.unwrap().unwrap() };
@@ -3231,7 +3265,23 @@ mod episode_span_tests {
         assert_eq!(split.episode(11), Some((3, 1)));
         assert_eq!(split.episode(16), None);
 
-        assert_eq!(place(14).await.episode(2), None, "two places is no place");
+        assert_eq!(
+            place(14).await.episode(2),
+            Some((4, 2)),
+            "the earlier of two seasons"
+        );
+        assert_eq!(
+            place(15).await.episode(1),
+            Some((6, 7)),
+            "a regular season, not the specials"
+        );
+        assert_eq!(place(16).await.episode(1), Some((7, 1)));
+        assert_eq!(
+            place(16).await.episode(2),
+            None,
+            "two numbers in a season is no place"
+        );
+        assert_eq!(place(17).await.episode(1), None, "nor two specials");
         assert_eq!(tmdb_place(99, None).await, Some(None));
         assert_eq!(
             tmdb_place(-7, 7).await,

@@ -4247,7 +4247,6 @@ async fn import_torrent(
             &season_poster_dest,
         )
         .await;
-        let has_poster = poster_outcome.series_root;
         let has_folder_poster = poster_outcome.season_folder;
 
         let banner_outcome = copy_series_banner_and_backdrop(
@@ -4258,8 +4257,6 @@ async fn import_torrent(
             &backdrop_dest,
         )
         .await;
-        let has_banner = banner_outcome.series_banner;
-        let has_backdrop = banner_outcome.series_backdrop;
 
         // Which files the media server reads is the Media Server
         // card's choice: Plex's file, written whole from the folder as
@@ -4275,14 +4272,25 @@ async fn import_torrent(
         // above so a missing banner doesn't leave a dangling
         // reference in the NFO.
         let series_nfo = series_root.join("tvshow.nfo");
+        let lookup = nfo::series_lookup(
+            &state.db,
+            &ctx.series,
+            ctx.cached_detail.as_ref(),
+            &cfg.media_root,
+            &ctx.folder_name,
+        )
+        .await;
         let _ = nfo::write_series_nfo(
             &series_nfo,
             &ctx.series,
             ctx.cached_detail.as_ref(),
             &cfg.title_language,
-            has_poster,
-            has_banner,
-            has_backdrop,
+            lookup,
+            nfo::SeriesArt {
+                poster: poster_outcome.series_root,
+                banner: banner_outcome.series_banner,
+                backdrop: banner_outcome.series_backdrop,
+            },
         )
         .await;
 
@@ -4346,7 +4354,7 @@ pub async fn write_series_sidecars(state: &AppState, series_id: i64) -> Result<(
 /// - **A file is written only when what it would say has changed**, so a
 ///   refresh of a whole library does not make the media server read
 ///   every show again.
-/// - **Only over a file Ryokan wrote** ([`nfo_is_ryokans`],
+/// - **Only over a file Ryokan wrote** ([`nfo::is_ryokans`],
 ///   `plexmatch`'s marker): somebody's own `tvshow.nfo` stays.
 /// - **No artwork is copied.** The NFO names the pictures that are in
 ///   the folder, as the import's does.
@@ -4459,28 +4467,35 @@ async fn write_sidecars(state: &AppState, series_id: i64, refresh: bool) -> Resu
         return Ok(());
     }
 
-    // A refresh stages what it would write outside the library.
+    // A refresh stages `season.nfo` outside the library. The writer of
+    // `tvshow.nfo` looks at the file that is there itself.
     let staging = if refresh {
         Some(Staging::new().map_err(|e| format!("staging folder: {e}"))?)
     } else {
         None
     };
-    let series_nfo = Sidecar::at(series_root.join("tvshow.nfo"), staging.as_ref());
+    let lookup = nfo::series_lookup(
+        &state.db,
+        &series_row,
+        cached_detail.as_ref(),
+        cfg.media_root.trim(),
+        &series_row.folder_name,
+    )
+    .await;
     nfo::write_series_nfo(
-        series_nfo.written_at(),
+        &series_root.join("tvshow.nfo"),
         &series_row,
         cached_detail.as_ref(),
         &cfg.title_language,
-        poster_outcome.series_root,
-        banner_outcome.series_banner,
-        banner_outcome.series_backdrop,
+        lookup,
+        nfo::SeriesArt {
+            poster: poster_outcome.series_root,
+            banner: banner_outcome.series_banner,
+            backdrop: banner_outcome.series_backdrop,
+        },
     )
     .await
     .map_err(|e| format!("tvshow.nfo: {e}"))?;
-    series_nfo
-        .settle(|there| nfo_is_ryokans(there, "tvshow", &series_row))
-        .await
-        .map_err(|e| format!("tvshow.nfo: {e}"))?;
     if refresh && !is_dir(&season_dir).await {
         return Ok(());
     }
@@ -4496,7 +4511,7 @@ async fn write_sidecars(state: &AppState, series_id: i64, refresh: bool) -> Resu
     .await
     .map_err(|e| format!("season.nfo: {e}"))?;
     season_nfo
-        .settle(|there| nfo_is_ryokans(there, "season", &series_row))
+        .settle(|there| nfo::is_ryokans(there, "season", &series_row))
         .await
         .map_err(|e| format!("season.nfo: {e}"))?;
     Ok(())
@@ -4590,43 +4605,6 @@ impl Sidecar {
         }
         moved
     }
-}
-
-/// Whether a `tvshow.nfo` or `season.nfo` (`root`: `tvshow`, `season`)
-/// is one Ryokan wrote for this series. Every version of the writer
-/// began the file the same way, down to the spacing, and named the
-/// series' AniList or MAL id as a `<uniqueid>`; an NFO another tool
-/// saved (Jellyfin's own NFO saver, Kodi, tinyMediaManager, Sonarr)
-/// begins differently or names other ids.
-fn nfo_is_ryokans(text: &[u8], root: &str, series: &series::Series) -> bool {
-    let Ok(text) = std::str::from_utf8(text) else {
-        return false;
-    };
-    let opening = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<{root}>\n  <title>"
-    );
-    if !text.starts_with(&opening) {
-        return false;
-    }
-    // A MAL-sourced series' older files name its sentinel
-    // (`-mal_id`) as the AniList id.
-    let ids = [
-        ("anilist", Some(series.anilist_id)),
-        ("myanimelist", series.mal_id),
-        (
-            "myanimelist",
-            (series.anilist_id < 0).then_some(-series.anilist_id),
-        ),
-    ];
-    text.lines().any(|line| {
-        let line = line.trim();
-        ids.iter().any(|(kind, id)| {
-            id.is_some_and(|id| {
-                line.starts_with(&format!("<uniqueid type=\"{kind}\""))
-                    && line.ends_with(&format!(">{id}</uniqueid>"))
-            })
-        })
-    })
 }
 
 /// Run one post-processing cycle. Called by the background task every minute.

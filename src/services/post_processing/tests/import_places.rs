@@ -41,6 +41,41 @@ fn write_in_series(fx: &ImportFixture, rel: &str) -> std::path::PathBuf {
     path
 }
 
+#[tokio::test]
+async fn the_import_and_series_sidecars_check_the_last_regular_episode_for_tmdb() {
+    use crate::services::anibridge;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    let files = ["[G] Show Title - S01E01-E02.mkv"];
+    let fx = seed_import_fixture("nfomix", "[G] Show Title - 01-02", &[1, 2], false, &files).await;
+    write_sources(&fx, &files);
+    write_in_series(&fx, "Specials/Show Title - 90.mkv");
+    write_in_series(&fx, "Show Title - S00E91.mkv");
+    anibridge::seed_tmdb_episode_spans_for_tests(&[(500, 1, 1, 2, 1, 1)]).await;
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let show = || std::fs::read_to_string(series_dir(&fx).join("tvshow.nfo")).unwrap();
+    let matched = show();
+    assert!(matched.contains("<uniqueid type=\"anilist\" default=\"true\">1</uniqueid>"));
+    assert!(matched.contains("<uniqueid type=\"tmdb\">500</uniqueid>"));
+    assert!(!matched.contains("lockdata"));
+
+    let rewrite = || post_processing::write_series_sidecars(&fx.state, fx.series_id);
+    rewrite().await.unwrap();
+    assert_eq!(show(), matched);
+    // Episode 2 is held by the same file. The row alone still says 1.
+    sqlx::query("UPDATE series SET episodes = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    anibridge::seed_tmdb_episode_spans_for_tests(&[(500, 1, 1, 1, 1, 1)]).await;
+    rewrite().await.unwrap();
+    assert!(show().contains("<lockdata>true</lockdata>"));
+    assert!(!show().contains("tmdb"));
+    anibridge::clear_cache_for_tests().await;
+}
+
 // ── The media root ───────────────────────────────────────────────────
 
 /// The library share was not mounted: the mount point was there, the
