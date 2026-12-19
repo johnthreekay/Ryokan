@@ -1,30 +1,29 @@
-/* Shared style for the OAuth broker pages.
+/* Shared style for the OAuth broker pages (AniList and MyAnimeList).
  *
- * Matches Ryokan's main UI: dark theme (the main app is dark-only,
- * the broker pages match), Murecho display font for the brand mark
- * + headings, the same color tokens used by the rest of the app.
- * The broker pages were a minimal stopgap before this; now they
- * look like part of Ryokan instead of a generic OAuth callback.
+ * The app's sign-in page, carried over: its faces, its button and
+ * notice recipes, one 4px corner, and the brand mark over the name.
+ * The colors are the app's Default theme, or its Light theme when the
+ * browser asks for a light page (the broker can't know which theme
+ * a person picked in their own Ryokan).
  *
- * Self-contained: this file plus the woff2 binaries under fonts/
- * are everything the broker needs. No external CDN, no JS framework.
+ * Self-contained: this file plus the woff2 files under fonts/.
  */
 
 @font-face {
-    font-family: 'Murecho';
+    font-family: 'Noto Sans';
     font-style: normal;
-    font-weight: 500;
+    font-weight: 100 900;
     font-display: swap;
-    src: url('fonts/murecho-latin-500.woff2') format('woff2');
-    unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+    src: url('fonts/noto-sans-latin.woff2') format('woff2');
+    unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 @font-face {
-    font-family: 'Murecho';
+    font-family: 'Noto Sans Mono';
     font-style: normal;
-    font-weight: 500;
+    font-weight: 100 900;
     font-display: swap;
-    src: url('fonts/murecho-japanese-500.woff2') format('woff2');
-    unicode-range: U+3000-30FF, U+3131-318E, U+31F0-31FF, U+3200-32FF, U+3400-4DBF, U+4E00-9FAF, U+A960-A97F, U+AC00-D7AF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+    src: url('fonts/noto-sans-mono-latin.woff2') format('woff2');
+    unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 @font-face {
     font-family: 'Murecho';
@@ -43,14 +42,13 @@
     unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
+/* The Default theme's values, copied from the app's base.css. */
 :root {
-    /* Token names + hex values lifted verbatim from main Ryokan
-       base.css so the brokers match in any future palette tweak. */
+    color-scheme: dark;
     --bg: #0f0f13;
     --bg-card: #16161d;
     --bg-elevated: #1e1e28;
     --border: #2a2a3a;
-    --border-accent: #3a3a4f;
     --text: #d4d4e0;
     --text-bright: #e8e8f0;
     --text-dim: #7a7a96;
@@ -58,15 +56,37 @@
     --accent-hover: #d9bfff;
     --green: #7dd393;
     --red: #d37d7d;
-    --mauve-bg: rgba(203, 166, 247, 0.12);
-    --red-bg: rgba(211, 125, 125, 0.12);
 
-    --font-body: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    --font-body: 'Noto Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
     --font-display: 'Murecho', system-ui, sans-serif;
-    --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, 'JetBrains Mono', monospace;
+    --font-mono: 'Noto Sans Mono', 'JetBrains Mono', 'Fira Code', monospace;
 
-    --radius: 6px;
-    --radius-lg: 10px;
+    --radius: 4px;
+
+    --icon-error: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='12' y1='8' x2='12' y2='12'/%3E%3Cline x1='12' y1='16' x2='12.01' y2='16'/%3E%3C/svg%3E");
+}
+
+/* The Light theme's values, from static/css/themes/light.css. */
+@media (prefers-color-scheme: light) {
+    :root {
+        color-scheme: light;
+        --bg: #f4f4f7;
+        --bg-card: #ffffff;
+        --bg-elevated: #ececf1;
+        --border: #dcdce5;
+        --text: #33333f;
+        --text-bright: #15151c;
+        --text-dim: #606076;
+        --accent: #7040d6;
+        --accent-hover: #5e30c2;
+        --green: #1b703d;
+        --red: #b0312b;
+    }
+}
+
+/* The app's tap size: a control a finger presses is 44px. */
+@media (max-width: 640px), (pointer: coarse) {
+    :root { --tap: 44px; }
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -80,6 +100,7 @@ body {
     -webkit-font-smoothing: antialiased;
     min-height: 100vh;
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
     padding: 24px;
@@ -87,99 +108,122 @@ body {
 
 .broker-shell {
     width: 100%;
-    /* 720px lets the long auth-code blocks and the prose paragraphs
-       breathe without forcing the eye across an editorial-too-wide
-       column. Original 560px ran the OAuth values into 18+ wrapped
-       lines; 720px brings that down to ~10 and lets the right-hand
-       margin of the prose match where the buttons sit. */
-    max-width: 720px;
+    max-width: 540px;
+    min-width: 0;
     background: var(--bg-card);
     border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 36px 44px 32px;
+    border-radius: var(--radius);
+    padding: 40px;
 }
 
-/* Two-span brand mark: 旅館 at Murecho 500 + Ryokan at Murecho 600,
-   tracked (0.08em kanji, 0.05em Latin). Matches the topbar and
-   the auth pages on the main app. The element is an <a> linking
-   to the GitHub repo; suppress the default underline so the brand
-   reads as a brand, not a link. Hover gets a faint accent shift. */
+/* The sign-in page's brand (pages/auth.css): the mark over the name,
+   then one dim line saying what this page is. */
 .broker-brand {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 8px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
     font-family: var(--font-display);
-    font-size: 22px;
-    color: var(--text-bright);
-    line-height: 1;
-    margin-bottom: 6px;
-    text-decoration: none;
-    transition: color 0.15s;
-}
-.broker-brand:hover { color: var(--accent); }
-.broker-brand .kanji {
-    font-weight: 500;
-    letter-spacing: 0.08em;
-}
-.broker-brand .latin {
+    font-size: 28px;
     font-weight: 600;
     letter-spacing: 0.05em;
+    color: var(--text-bright);
+    margin-bottom: 4px;
 }
-
-.broker-eyebrow {
+.brand-mark {
+    width: 46px;
+    height: 46px;
+    color: var(--accent);
+}
+.broker-sub {
+    text-align: center;
     color: var(--text-dim);
-    font-size: 12px;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
-    font-family: var(--font-display);
-    font-weight: 600;
-    /* Generous gap to the heading below so the eyebrow reads as a
-       section label with breathing room, not as a kerned subhead
-       crammed against its title. */
-    margin-bottom: 22px;
+    font-size: 14px;
+    margin-bottom: 28px;
 }
 
+/* A card's title: the display face at 16px. */
 .broker-heading {
     font-family: var(--font-display);
     font-weight: 700;
-    font-size: 22px;
-    color: var(--text-bright);
+    font-size: 16px;
+    line-height: 22px;
     letter-spacing: -0.005em;
-    margin-bottom: 22px;
-    line-height: 1.25;
+    color: var(--text-bright);
+    margin-bottom: 12px;
 }
 
-.broker-prose {
-    color: var(--text);
-    font-size: 14.5px;
-    line-height: 1.65;
+section p {
+    font-size: 14px;
+    line-height: 1.6;
+    margin-bottom: 12px;
 }
-.broker-prose p { margin-bottom: 12px; }
-.broker-prose strong { color: var(--text-bright); font-weight: 600; }
+section p:last-child { margin-bottom: 0; }
+section strong { color: var(--text-bright); font-weight: 600; }
+.dim { color: var(--text-dim); }
+.broker-value + p { margin-top: 12px; }
 
-.broker-prose code {
-    font-family: var(--font-mono);
-    font-size: 12.5px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 1px 6px;
-    color: var(--text);
-}
-
-/* Section labels above each value block (Access token, State, etc.). */
+/* A value with its label over it and a copy icon in its corner, the
+   way a log entry has one at its end: shown under the pointer or with
+   the keyboard, and always where there is no pointer to hover with. */
+.broker-field { margin-bottom: 16px; }
 .broker-label {
     display: block;
-    font-family: var(--font-display);
+    font-size: 13px;
     font-weight: 600;
-    font-size: 11px;
-    letter-spacing: 0.18em;
+    letter-spacing: 0.5px;
     text-transform: uppercase;
     color: var(--text-dim);
-    margin: 18px 0 6px;
+    margin-bottom: 6px;
+}
+.broker-copy-box { position: relative; }
+.broker-copy-box .icon-btn {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+}
+.broker-copy-box .broker-value { padding-right: 44px; }
+.broker-value[data-value] { cursor: copy; }
+@media (hover: hover) {
+    .broker-copy-box .icon-btn { opacity: 0; }
+    .broker-copy-box:hover .icon-btn,
+    .broker-copy-box .icon-btn:focus-visible,
+    .broker-copy-box .icon-btn.is-copied { opacity: 1; }
 }
 
-/* Values rendered in a code block; full-width, monospace, scrollable. */
+/* The app's small icon button (forms.css `.icon-btn`). */
+.icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: var(--radius);
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    transition: color 0.15s, background 0.15s, opacity 0.15s;
+}
+.icon-btn:hover {
+    color: var(--text-bright);
+    background: color-mix(in srgb, var(--text-bright) 8%, transparent);
+}
+.icon-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+.icon-btn svg { display: block; }
+/* It stays 28px where it sits and is pressed through a box of the tap
+   size centered on it (forms.css, "pressed through a box"). */
+.icon-btn::after {
+    content: "";
+    position: absolute;
+    inset: calc((100% - max(100%, var(--tap, 0px))) / 2);
+}
+.icon-btn.is-copied { color: var(--green); }
+
 .broker-value {
     display: block;
     background: var(--bg-elevated);
@@ -187,146 +231,93 @@ body {
     border-radius: var(--radius);
     padding: 10px 12px;
     font-family: var(--font-mono);
-    font-size: 12.5px;
-    color: var(--text-bright);
-    word-break: break-all;
-    margin-bottom: 8px;
+    font-size: 13px;
     line-height: 1.5;
+    color: var(--text-bright);
+    overflow-wrap: anywhere;
+}
+/* A token, a code or a state is one opaque string: fill each line
+   instead of breaking at its dashes. */
+.broker-value[data-value] { word-break: break-all; }
+
+/* The app's buttons (forms.css). */
+.btn {
+    appearance: none;
+    display: inline-block;
+    min-width: var(--tap, auto);
+    min-height: var(--tap, auto);
+    padding: 10px 20px;
+    border: 1px solid transparent;
+    border-radius: var(--radius);
+    font-family: var(--font-body);
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 19px;
+    text-align: center;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.btn-block { display: block; width: 100%; margin-top: 20px; }
+.btn-primary { background: var(--accent); color: var(--bg); }
+.btn-primary:hover { background: var(--accent-hover); }
+.btn:disabled { opacity: 0.6; cursor: default; }
+.btn:focus-visible,
+summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
 }
 
-/* Buttons matching Ryokan's btn-primary / btn-secondary aesthetic.
- * Single style for every Copy button on the broker pages: neutral
- * by default, accent border + tinted-accent background + accent
- * text on hover. The earlier two-tier `.is-primary` distinction was
- * dropped because it made the "Copy code" button read as
- * persistently-highlighted next to a "Copy state" that needed to
- * be hovered to come alive. Both copy actions are equally
- * important (state without code is unusable, code without state
- * fails CSRF), so they share one treatment now. */
-.broker-btn {
-    appearance: none;
-    -webkit-appearance: none;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 7px 14px;
-    font-family: inherit;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--text);
-    background: var(--bg-elevated);
+/* The app's notice (forms.css `.alert`): a plain box, and only the
+   icon at its left in the kind's color. */
+.alert {
+    position: relative;
+    margin-bottom: 16px;
+    padding: 12px 16px 12px 44px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    cursor: pointer;
-    transition: border-color 0.15s, color 0.15s, background 0.15s;
-}
-.broker-btn:hover {
-    background: var(--mauve-bg);
-    border-color: var(--accent);
-    color: var(--accent);
-}
-.broker-btn:active {
-    background: rgba(203, 166, 247, 0.18);
-    color: var(--accent-hover);
-}
-/* When a Copy button is followed by prose (the "Copy state" button
-   above the explanatory paragraph), give the text room to breathe
-   instead of butting up against the button bottom. */
-.broker-btn + p,
-.broker-btn + section {
-    margin-top: 22px;
-}
-
-/* The "Sent to Ryokan" success card sits on a tinted accent surface
-   so it reads as the happy-path state without competing with the
-   chrome around it. */
-.broker-success-banner {
-    background: var(--mauve-bg);
-    border: 1px solid var(--accent);
-    border-radius: var(--radius);
-    padding: 14px 16px;
-    margin-bottom: 18px;
-    color: var(--text-bright);
+    background: var(--bg-elevated);
+    color: var(--text);
     font-size: 14px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
 }
-.broker-success-banner strong {
-    color: var(--accent);
-    font-weight: 600;
+.alert::before {
+    content: '';
+    position: absolute;
+    left: 14px;
+    top: 13px;
+    width: 18px;
+    height: 18px;
+    background: var(--red);
+    -webkit-mask: var(--icon-error) center / contain no-repeat;
+    mask: var(--icon-error) center / contain no-repeat;
 }
-.broker-autoclose {
-    color: var(--text-dim);
-    font-size: 12.5px;
-    margin-top: 6px;
-}
-
-.broker-error {
-    background: var(--red-bg);
-    border: 1px solid var(--red);
-    border-radius: var(--radius);
-    padding: 14px 16px;
-    margin-bottom: 18px;
-    color: var(--text-bright);
-    font-size: 14px;
-}
-.broker-error strong { color: var(--red); }
-.broker-error .error-detail {
-    margin-top: 6px;
+.alert code {
     font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: 13px;
     color: var(--text-dim);
-    word-break: break-word;
 }
 
-.broker-fallback-toggle {
-    margin-top: 14px;
-    color: var(--text-dim);
-    font-size: 12.5px;
-}
-.broker-fallback-toggle summary {
+/* The copy-by-hand values, folded away under the question. */
+.broker-fallback { margin-top: 16px; font-size: 14px; }
+.broker-fallback summary {
+    min-height: var(--tap, auto);
+    align-content: center;
+    text-align: center;
     cursor: pointer;
     user-select: none;
-    padding: 4px 0;
     color: var(--text-dim);
 }
-.broker-fallback-toggle summary:hover {
-    color: var(--text);
-}
-.broker-fallback-toggle[open] summary {
-    margin-bottom: 8px;
-}
-.broker-fallback-toggle .fallback-prose {
-    color: var(--text);
-    font-size: 13.5px;
-    margin-bottom: 6px;
-}
+.broker-fallback summary:hover { color: var(--accent); }
+.broker-fallback[open] summary { margin-bottom: 16px; }
 
-footer {
-    margin-top: 28px;
-    padding-top: 18px;
-    border-top: 1px solid var(--border);
-    color: var(--text-dim);
-    font-size: 12px;
-    line-height: 1.6;
+/* A phone: the card's box goes and the page is the card, as on the
+   app's sign-in pages. */
+@media (max-width: 640px) {
+    body { padding: 24px 20px; justify-content: flex-start; }
+    .broker-shell {
+        padding: 0;
+        background: transparent;
+        border: none;
+    }
 }
-footer a {
-    color: var(--text-dim);
-    text-decoration: underline;
-    text-decoration-color: var(--border);
-    text-underline-offset: 2px;
-}
-footer a:hover {
-    color: var(--accent);
-    text-decoration-color: var(--accent);
-}
-
-@media (max-width: 720px) {
-    body { padding: 16px; }
-    .broker-shell { padding: 26px 22px 22px; }
-    .broker-brand { font-size: 19px; }
-    .broker-heading { font-size: 19px; }
-}
-
-/* No light-mode override. Ryokan's main app (login.html, setup.html,
-   forgot_password.html, every page under base.css) is dark-only by
-   design; the broker pages match. The default tokens above hold
-   regardless of `prefers-color-scheme`. */
