@@ -670,6 +670,69 @@ pub fn map_tmdb_episode(spans: &[EpisodeSpan], ep: i32) -> Option<(i64, i32)> {
         .find_map(|s| s.anilist_episode(ep).map(|al_ep| (s.anilist_id, al_ep)))
 }
 
+/// Where TMDB files an AniList entry's episodes ([`tmdb_place`]). Ryokan
+/// files each entry as a show of its own from `S01E01`; a media server
+/// that asks TMDB goes by TMDB's numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmdbPlace {
+    /// The TMDB show's id.
+    pub show: i64,
+    /// The entry's runs of episodes in that show, with their season.
+    runs: Vec<(i32, EpisodeSpan)>,
+}
+
+impl TmdbPlace {
+    /// The entry's episode `ep` as TMDB's `(season, episode)`, season 0
+    /// being the show's specials. `None` when the mappings don't say, or
+    /// name two places for it.
+    pub fn episode(&self, ep: i32) -> Option<(i32, i32)> {
+        let mut places = self.runs.iter().filter_map(|(season, run)| {
+            let at = ep.checked_sub(run.anilist_start).filter(|at| *at >= 0)?;
+            let there = run.tmdb_start.checked_add(at)?;
+            (there <= run.tmdb_end).then_some((*season, there))
+        });
+        let first = places.next()?;
+        places.all(|other| other == first).then_some(first)
+    }
+
+    /// Whether each of the entry's episodes up to `last` has the same
+    /// number in TMDB's season 1, so `S01E05` means one episode to both.
+    pub fn numbers_agree(&self, last: i32) -> bool {
+        last > 0 && (1..=last).all(|ep| self.episode(ep) == Some((1, ep)))
+    }
+}
+
+/// Where TMDB files the episodes of an AniList entry, or of a MAL-only
+/// one (`anilist_id` at or below 0). `Some(None)` when the mappings
+/// place it in no TMDB show, a film's movie id included. `None` when
+/// they are not loaded, so a caller can tell "no" from "can't say yet".
+pub async fn tmdb_place(
+    anilist_id: i64,
+    mal_id: impl Into<Option<i64>>,
+) -> Option<Option<TmdbPlace>> {
+    let mal_id = mal_id.into().filter(|m| *m > 0);
+    let show = resolve_tmdb_id(anilist_id, mal_id).await;
+    let cache = CACHE.read().await;
+    let data = &cache.as_ref()?.data;
+    let entry = if anilist_id > 0 {
+        anilist_id
+    } else {
+        match mal_id.and_then(|m| data.mal_to_anilist.get(&m)) {
+            Some(id) => *id,
+            None => return Some(None),
+        }
+    };
+    let mut runs: Vec<(i32, EpisodeSpan)> = data
+        .tmdb_episode_spans
+        .iter()
+        .filter(|((id, _), _)| *id == show)
+        .flat_map(|((_, season), spans)| spans.iter().map(|span| (*season, span.clone())))
+        .filter(|(_, span)| span.anilist_id == entry)
+        .collect();
+    runs.sort_by_key(|(season, span)| (*season, span.tmdb_start));
+    Some((show > 0 && !runs.is_empty()).then_some(TmdbPlace { show, runs }))
+}
+
 fn lookup_show_seasons(
     map: &HashMap<(i64, i32), Vec<AnimeIds>>,
     show_id: i64,
@@ -3131,6 +3194,53 @@ mod episode_span_tests {
             Some((821, 1))
         );
         assert!(spans(&cache, 40424, 9).is_empty());
+    }
+
+    /// Ryokan numbers an entry from 1; TMDB may have it in a later
+    /// season, further on in one, or split over two.
+    #[tokio::test]
+    async fn an_entry_episode_is_placed_where_tmdb_files_it() {
+        let _cache = TEST_CACHE_LOCK.lock().await;
+        seed_tmdb_episode_spans_for_tests(&[
+            // First season: the same numbers.
+            (500, 1, 1, 12, 11, 1),
+            // A sequel TMDB counts on in season 1.
+            (500, 1, 13, 24, 12, 1),
+            // An entry TMDB splits over seasons 2 and 3.
+            (500, 2, 1, 10, 13, 1),
+            (500, 3, 1, 5, 13, 11),
+            // Two places for the same episodes.
+            (500, 4, 1, 3, 14, 1),
+            (500, 5, 1, 3, 14, 1),
+        ])
+        .await;
+        let place = |id: i64| async move { tmdb_place(id, None).await.unwrap().unwrap() };
+
+        let first = place(11).await;
+        assert_eq!((first.show, first.episode(12)), (500, Some((1, 12))));
+        assert!(first.numbers_agree(12));
+        assert!(!first.numbers_agree(13), "an episode TMDB has elsewhere");
+        assert!(!first.numbers_agree(0), "nothing to go by");
+
+        let sequel = place(12).await;
+        assert_eq!(sequel.episode(1), Some((1, 13)));
+        assert!(!sequel.numbers_agree(12));
+
+        let split = place(13).await;
+        assert_eq!(split.episode(10), Some((2, 10)));
+        assert_eq!(split.episode(11), Some((3, 1)));
+        assert_eq!(split.episode(16), None);
+
+        assert_eq!(place(14).await.episode(2), None, "two places is no place");
+        assert_eq!(tmdb_place(99, None).await, Some(None));
+        assert_eq!(
+            tmdb_place(-7, 7).await,
+            Some(None),
+            "a MAL id nothing names"
+        );
+
+        clear_cache_for_tests().await;
+        assert_eq!(tmdb_place(11, None).await, None, "not loaded");
     }
 
     #[tokio::test]
