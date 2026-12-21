@@ -597,6 +597,65 @@ async fn a_run_now_during_a_pass_says_one_is_running_and_leaves_its_row() {
     );
 }
 
+/// A pass that starts while another holds the lock does nothing: no client
+/// is listed and the download is left alone. Once the lock is free, the
+/// same pass fails and removes it, so the setup is one it would act on.
+#[tokio::test]
+async fn run_once_does_nothing_while_another_pass_holds_the_lock() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let db = in_memory_pool().await;
+    seed_config(&db).await;
+    let series_id = seed_series(&db, 1, "Show").await;
+    let g = grabbed_torrents::record_grab(&db, "busyhash", "rel", series_id, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    insert_dc(
+        &db,
+        DownloadClientForm {
+            name: "default",
+            kind: "qbittorrent",
+            url: "http://q",
+            username: "",
+            password: "",
+            label: "",
+            download_path: "",
+            enabled: true,
+            is_default: true,
+        },
+    )
+    .await
+    .unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    let client = Arc::new(RecordingClient::new(vec![fake_torrent(
+        "busyhash",
+        DownloadItemState::Errored,
+    )]));
+    install_pool(
+        &state,
+        vec![(1, client.clone() as Arc<dyn DownloadClient>, true)],
+    )
+    .await;
+    async fn grab_state(db: &sqlx::SqlitePool, id: i64) -> String {
+        sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    let running = post_processing::POST_PROC_LOCK.lock().await;
+    post_processing::run_once(&state).await;
+    assert_eq!(client.list_call_count(), 0, "no client is listed");
+    assert!(client.deleted().is_empty(), "nothing is removed");
+    assert_eq!(grab_state(&db, g).await, "pending");
+
+    drop(running);
+    post_processing::run_once(&state).await;
+    assert_eq!(grab_state(&db, g).await, "failed");
+    assert_eq!(client.deleted(), vec!["busyhash".to_string()]);
+}
+
 #[tokio::test]
 async fn run_once_isolates_failures_per_client() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

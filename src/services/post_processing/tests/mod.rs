@@ -14,7 +14,6 @@ mod grab_claims_episode;
 mod hashless;
 mod import_guards;
 mod import_places;
-mod lock;
 mod media_server_files;
 mod own_season;
 mod run_once;
