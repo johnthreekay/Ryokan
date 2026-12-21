@@ -117,3 +117,7 @@ Interactive search still lists every group. The ones automatic grabs would skip 
 ### Sequels numbered as one long series
 
 Fansub groups often keep counting across seasons, so "Jujutsu Kaisen - 56" is season 3, episode 9. Ryokan works this out from AniList's sequels, and searches under the earlier seasons' names as well. Where AniList is missing a link, it uses [anime-relations](https://github.com/erengy/anime-relations), a community-maintained list.
+
+---
+
+*Page last edited: 2026-12-18.*

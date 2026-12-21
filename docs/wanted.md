@@ -75,3 +75,7 @@ If a series is missing a lot of episodes, search for a batch instead. The **Epis
 ## Older gaps
 
 Ryokan doesn't search for missing episodes on a schedule. RSS picks up new episodes as they're released, and the upgrade search runs daily. For anything older, search from this page.
+
+---
+
+*Page last edited: 2026-12-18.*

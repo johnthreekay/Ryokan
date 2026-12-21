@@ -700,4 +700,4 @@ To have Ryokan add shows when you mark them as watching on AniList or MAL, see *
 
 ---
 
-*Page last edited: 2026-12-11.*
+*Page last edited: 2026-12-17.*

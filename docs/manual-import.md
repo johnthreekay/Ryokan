@@ -121,3 +121,7 @@ You can scan the same folder again. Episodes that were imported show as **Alread
 - Files without an episode number are never imported. Rename them first.
 - Files aren't renamed to match your naming templates.
 - The quality in the preview is read from the file name. The series page can show a more specific quality after the import.
+
+---
+
+*Page last edited: 2026-12-18.*

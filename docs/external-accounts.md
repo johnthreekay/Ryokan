@@ -67,4 +67,4 @@ You can only link one account at a time. While it's linked, the series page show
 
 ---
 
-*Page last edited: 2026-12-11.*
+*Page last edited: 2026-12-17.*
