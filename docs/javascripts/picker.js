@@ -1,21 +1,16 @@
 // Stack picker. Renders a docker-compose.yml from the form in
 // `docs/quick-start.md` and fits the page's steps to the choices:
-// `data-when` blocks, `data-v` values and the paths in its text. Pure
-// vanilla JS, no framework — lives at the document level so the
-// site's `extra_javascript` config wires it in without a build step.
+// `data-when` blocks, `data-v` values and the paths in its text.
 //
-// Design discipline: every option the form exposes must produce a
-// compose snippet that runs as-is. No "edit before use" knobs except
-// where explicitly called out (reverse-proxy domain, Gluetun VPN
-// credentials). When in doubt, drop the option rather than ship a
-// half-baked combination.
+// Every option must produce a compose file that runs as-is. The only
+// "edit before use" values are the ones called out (reverse-proxy domain,
+// Gluetun VPN credentials). When in doubt, drop the option.
 
 (function () {
   'use strict';
 
-  // Per-client config matrix. The generator templates these into
-  // service blocks. The URL Ryokan
-  // dials is built from the service name, `port` and `url_path`.
+  // Per-client settings for the service blocks. The URL Ryokan dials is
+  // built from the service name, `port` and `url_path`.
   const CLIENTS = {
     qbittorrent: {
       label: 'qBittorrent',
@@ -55,30 +50,21 @@
     },
     rtorrent: {
       label: 'rTorrent (ruTorrent)',
-      // Compose-side service name. Distinct from the kind key
-      // (`rtorrent`) because the rest of the docs (quick-start.md,
-      // download-clients.md) refer to the container as `rutorrent`,
-      // matching the upstream image's natural labeling. Use this
-      // wherever the container name leaks through: the compose
-      // service block, the URL Ryokan dials, and the appdata path.
+      // The docs call the container `rutorrent`, so the service name
+      // differs from the kind. Use it wherever the container name shows:
+      // the service block, the URL Ryokan dials, the appdata path.
       service_name: 'rutorrent',
-      // crazymax/rtorrent-rutorrent is the maintained image;
-      // linuxserver's rutorrent was deprecated and their README
-      // points users at this one.
+      // linuxserver's rutorrent is deprecated in favor of this image.
       image: 'crazymax/rtorrent-rutorrent:latest',
-      // XML-RPC; this is what Ryokan talks to. Reachable via
-      // Docker DNS only (`expose_main_port: false`); we don't
-      // need to host-map it.
+      // XML-RPC, what Ryokan talks to. Docker DNS only, not host-mapped.
       port: 8000,
       expose_main_port: false,
-      // 8082:8080 host:container = ruTorrent web UI.
-      // 50000 = inbound BT peer connections.
+      // ruTorrent web UI, and inbound peer connections.
       extra_ports: ['8082:8080', '50000:50000'],
-      // Behind gluetun the client shares gluetun's network namespace,
-      // where gluetun's control server already listens on 8000 and
-      // qBittorrent's web UI on 8080, and the image also takes each
-      // port plus one for its health checks. The image's XMLRPC_PORT
-      // and RUTORRENT_PORT move both clear of them there.
+      // Behind gluetun the namespace is shared: gluetun's control server
+      // has 8000 and qBittorrent 8080, and this image also takes each
+      // port plus one for health checks. XMLRPC_PORT and RUTORRENT_PORT
+      // move clear of them.
       vpn: {
         port: 8010,
         extra_ports: ['8082:8090', '50000:50000'],
@@ -88,10 +74,10 @@
       // RT_DHT_PORT.
       peer_port: { udp_only: true, env: 'RT_DHT_PORT' },
       category: 'anime',
-      // /RPC2 path is required; rTorrent's XML-RPC endpoint.
+      // rTorrent's XML-RPC endpoint.
       url_path: '/RPC2',
       config_dir: 'rutorrent',
-      // crazy-max image's config volume is /data (linuxserver was /config).
+      // This image's config volume is /data, not /config.
       config_mount_target: '/data',
       env: {},
       protocol: 'torrent',
@@ -99,10 +85,8 @@
     sabnzbd: {
       label: 'SABnzbd',
       image: 'lscr.io/linuxserver/sabnzbd:latest',
-      // SAB listens on 8080 inside the container; we map it to host
-      // 8081 so the conventional 8080 stays free for qBit-on-host.
-      // Ryokan reaches SAB through Docker DNS at the *container*
-      // port (8080), not the host port (8081).
+      // Mapped to host 8081 so 8080 stays free for qBittorrent. Ryokan
+      // uses the container port over Docker DNS.
       port: 8080,
       host_port: 8081,
       extra_ports: [],
@@ -151,12 +135,10 @@
     };
   }
 
-  // One host folder holds the downloads and the library, and every
-  // container mounts it at the same path it has on the host. A
-  // hardlink needs both ends inside one mount, and with identical
-  // paths the clients report locations Ryokan can open as they are
-  // (no per-client path rewrite), and the Media Root the user types
-  // is the host path they already know.
+  // One host folder holds downloads and library, mounted in every
+  // container at its host path: hardlinks need both ends in one mount,
+  // client-reported paths open as-is in Ryokan, and the Media Root is the
+  // host path the user knows.
   function sharedPaths(raw, appdata) {
     const typed = (raw || '').trim();
     // An absolute path is cleaned (`//`, `.`, `..`, a trailing `/`) so
@@ -189,9 +171,8 @@
   const SYSTEM_DIRS = ['/', '/bin', '/boot', '/dev', '/etc', '/lib', '/lib64',
     '/proc', '/root', '/run', '/sbin', '/sys', '/tmp', '/usr', '/var'];
 
-  // Container folders the shared one may not be or sit inside, in the
-  // services that mount it: their own config mounts, and /app, where
-  // the Ryokan image keeps its program.
+  // Folders the shared one may not be or sit inside: the mounting
+  // services' config mounts, and /app (the Ryokan program).
   function reservedTargets(cfg) {
     const out = [
       { path: '/config', why: 'Ryokan and the other apps keep their settings at /config inside their containers' },
@@ -208,14 +189,12 @@
     return out;
   }
 
-  // Why the shared folder can't work as typed, or null. Every container
-  // that mounts it does so at its host path, so it has to be a valid
-  // container path as well (absolute, no `:`); a second mount at a
-  // service's own config path (`/data` beside rTorrent's /data) is
-  // refused by `docker run` as a duplicate mount point and silently
-  // replaces the config mount under Compose (the later line wins); and
-  // a library inside a config folder is re-owned along with it
-  // (Ryokan's entrypoint takes ownership of everything in its data dir).
+  // Why the shared folder can't work as typed, or null. It is mounted at
+  // its host path, so it must be a valid container path (absolute, no
+  // `:`). A mount at a service's config path (`/data` beside rTorrent's)
+  // is a duplicate mount point: `docker run` refuses it, Compose silently
+  // lets the later line win. A library inside a config folder gets
+  // re-owned (Ryokan's entrypoint chowns its data dir).
   function sharedPathProblem(cfg) {
     const shared = cfg.paths.shared;
     const pick = 'Pick a folder such as /srv/media.';
@@ -245,10 +224,9 @@
     return null;
   }
 
-  // Host ports from 6881 up for the torrent clients that take one
-  // (peer_port), in the order they were picked, so two clients never
-  // publish the same port: that made `docker compose up` fail with
-  // "port is already allocated".
+  // Host ports from 6881 up for the torrent clients with a peer_port, in
+  // pick order, so no two publish the same port ("port is already
+  // allocated").
   function peerPorts(cfg) {
     const ports = {};
     let next = 6881;
@@ -283,26 +261,16 @@
     return out;
   }
 
-  // Whether a given download client should sit behind the VPN.
-  // Usenet doesn't care about IP-leak the way BT does (the protocol
-  // talks to commercial Usenet providers over TLS, not peers), so
-  // we leave SAB out of the gluetun network even when VPN is on.
-  // Users who *want* SAB through the VPN can move it manually.
+  // SAB stays off the VPN: Usenet talks TLS to a provider, not to peers,
+  // so there is no IP leak to hide.
   function isBehindVpn(kind, cfg) {
     if (cfg.vpn !== 'gluetun') return false;
     return CLIENTS[kind].protocol === 'torrent';
   }
 
-  // The URL Ryokan should use to reach a given client. Behind gluetun
-  // the client shares gluetun's network namespace — its container
-  // name doesn't resolve on the user-defined media network, only
-  // `gluetun` does — so the host is `gluetun`. Port works out:
-  // containers in a shared namespace see each other's listeners on
-  // localhost, so qBit's 8080 inside that namespace is reachable as
-  // gluetun:8080 from peer containers on `media`. Standalone (no VPN)
-  // clients keep their own container name: service_name (compose-side)
-  // rather than kind (form-side), which differ only for rtorrent
-  // (kind=rtorrent, service=rutorrent).
+  // Behind gluetun the client is in gluetun's network namespace and its
+  // own name doesn't resolve, so the host is `gluetun` (the client's port
+  // is reachable there). Otherwise the host is the service name.
   function urlForClient(kind, cfg) {
     const c = clientSpec(kind, cfg);
     const host = isBehindVpn(kind, cfg) ? 'gluetun' : c.service_name || kind;
@@ -313,17 +281,10 @@
     const c = clientSpec(kind, cfg);
     const behindVpn = isBehindVpn(kind, cfg);
 
-    // When behind gluetun, the download client shares gluetun's
-    // network namespace via `network_mode: "service:gluetun"`. Host
-    // ports get exposed on the gluetun container instead; they
-    // can't coexist with `network_mode: service:`. The download
-    // client's own `networks:` and `ports:` blocks must be omitted.
-    //
-    // `host_port` overrides the host side of the main port mapping
-    // when host and container ports diverge (SAB listens on 8080
-    // inside but is mapped to 8081 outside). `expose_main_port:
-    // false` skips the main mapping entirely (rTorrent's XML-RPC
-    // is reachable via Docker DNS only; no host expose needed).
+    // Behind gluetun (`network_mode: "service:gluetun"`) the client may
+    // have no `networks:` or `ports:`; gluetun publishes its ports.
+    // `host_port` overrides the host side of the main mapping;
+    // `expose_main_port: false` skips it.
     const portsList = behindVpn
       ? null
       : portMappings(kind, cfg).map((p) => `"${p}"`);
@@ -341,9 +302,6 @@
     );
     const envBlock = baseEnv.concat(extraEnv).join('\n');
 
-    // Compose service name and container name. Defaults to the kind
-    // key; overridable via `service_name` (currently rtorrent →
-    // rutorrent so the URL Ryokan dials matches the rest of the docs).
     const svc = c.service_name || kind;
     const lines = [`  ${svc}:`];
     lines.push(`    image: ${c.image}`);
@@ -362,17 +320,11 @@
     lines.push('    volumes:');
     const configTarget = c.config_mount_target || '/config';
     lines.push(`      - ${cfg.paths.appdata}/${c.config_dir}:${configTarget}`);
-    // rTorrent's crazy-max image looks for htpasswd files at /passwd
-    // (rutorrent.htpasswd for the web UI, rpc.htpasswd for XML-RPC).
-    // Mount the folder unconditionally so users can drop files in to
-    // enable auth without having to edit the compose. When the folder
-    // is empty, the image runs without auth.
+    // The image reads htpasswd files from /passwd (rutorrent.htpasswd,
+    // rpc.htpasswd); always mounted so auth can be turned on by dropping
+    // files in. Empty means no auth. Nesting it under the /data mount's
+    // host folder is harmless.
     if (kind === 'rtorrent') {
-      // Note: this nests under the same parent the rTorrent /data
-      // mount uses (${appdata}/rutorrent for /data,
-      // ${appdata}/rutorrent/passwd for /passwd). Container targets
-      // are independent so the host-side overlap is harmless; the
-      // docs/quick-start does the same layering.
       lines.push(`      - ${cfg.paths.appdata}/rutorrent/passwd:/passwd`);
     }
     lines.push(`      - ${cfg.paths.shared}:${cfg.paths.shared}`);
@@ -385,21 +337,17 @@
   function renderRyokan(cfg) {
     const deps = cfg.dlclients.slice();
     if (cfg.vpn === 'gluetun' && deps.some((k) => isBehindVpn(k, cfg))) {
-      // Behind-VPN download clients depend on gluetun; Ryokan
-      // depends on them, so transitively gluetun starts first.
-      // Keeping the explicit list makes startup ordering visible
-      // in `docker compose ps`.
+      // Nothing to add: those clients depend on gluetun, so it starts
+      // first transitively.
     }
-    // Service names, not form values: rTorrent's service is rutorrent,
-    // and naming `rtorrent` here made the whole compose invalid.
+    // Service names, not kinds: `rtorrent` here makes the file invalid.
     const dependsList = deps.length
       ? `    depends_on:\n${deps
           .map((k) => `      - ${CLIENTS[k].service_name || k}`)
           .join('\n')}\n`
       : '';
-    // Opt-in DNS-rebinding defense (docs/docker.md#host-check). A proxy
-    // passes the public domain through as the Host, so it has to be
-    // listed.
+    // Opt-in DNS-rebinding defense (docs/docker.md#host-check). Behind a
+    // proxy the public domain arrives as the Host, so it must be listed.
     let hardening = '';
     if (cfg.host_check) {
       hardening += '\n      RYOKAN_HOST_CHECK: "1"';
@@ -408,8 +356,8 @@
       } else if (cfg.proxy !== 'none') {
         hardening += '\n      # Add the domain your proxy serves Ryokan on:\n      # RYOKAN_ALLOWED_HOSTS: "ryokan.example.com"';
       } else {
-        // The container's hostname is a random ID, not the server's, so
-        // http://nas:8978 is refused until "nas" is listed.
+        // The container's hostname is a random ID, so http://nas:8978 is
+        // refused until "nas" is listed.
         hardening += "\n      # Add your server's name if you open Ryokan by it (IP addresses\n      # and localhost always work):\n      # RYOKAN_ALLOWED_HOSTS: \"nas\"";
       }
     }
@@ -561,15 +509,8 @@ ${deps.map((d) => `      - ${d}`).join('\n')}
   }
 
   function renderGluetun(cfg) {
-    // Forward each behind-VPN download client's host port through
-    // gluetun's network namespace. Without these, the WebUI is
-    // unreachable from the host even though the container is
-    // running fine inside the VPN namespace. Mirrors the
-    // host_port / expose_main_port logic in renderClient so
-    // SAB (host:container divergence) and rTorrent (XML-RPC
-    // not host-exposed) work correctly here too. SAB is usenet
-    // so it never passes the isBehindVpn filter, but the shape
-    // stays consistent.
+    // Publish each behind-VPN client's ports on gluetun, or its web UI is
+    // unreachable from the host.
     const portForwards = cfg.dlclients
       .filter((k) => isBehindVpn(k, cfg))
       .flatMap((k) => portMappings(k, cfg).map((p) => `      - "${p}"`));
@@ -759,13 +700,10 @@ ${portsBlock}    volumes:
     const proxy = renderProxy(cfg);
     if (proxy) services.push(proxy);
 
-    // Enumerate per-service appdata subdirectories so the mkdir
-    // pre-creates each one with the right ownership. Without this,
-    // Docker creates lazy bind-mount targets as root on first up
-    // and a Jellyfin / Seerr / non-linuxserver container can fail
-    // to write to its own config volume. The chown takes these and
-    // nothing else: the config root itself often holds other stacks'
-    // folders, and a recursive chown of it re-owned all of them.
+    // Pre-create each service's appdata folder with the right owner:
+    // Docker creates a missing bind-mount target as root, which some
+    // images can't write to. Chown only these, never the config root,
+    // which often holds other stacks' folders.
     const appdataPaths = serviceDirs(cfg)
       .map((d) => `${cfg.paths.appdata}/${d}`)
       .join(' ');
@@ -879,9 +817,8 @@ services:
     return v;
   }
 
-  // The page's prose is written with the default folders and IDs. In the
-  // article that holds the form those are swapped for what the form holds, so
-  // every command and path on the page is the reader's own.
+  // The page is written with the default folders and IDs; in the form's
+  // article they are swapped for the form's values.
   const LIVE_DEFAULTS = sharedPaths('/srv/media', '/srv/docker');
 
   function livePairs(cfg) {
@@ -1016,9 +953,8 @@ services:
     }
   }
 
-  // The stack code: the form's state, minus whatever is still at its
-  // default, as base64url JSON behind a format version. `#stack=<code>`
-  // on the page's address loads it back into the form.
+  // The stack code: the form's non-default state as base64url JSON behind
+  // a format version. `#stack=<code>` in the address loads it.
   const CODE_VERSION = '1';
 
   function formState(form, changedOnly) {
@@ -1060,10 +996,8 @@ services:
     return `${base}#stack=${stackCode(form)}`;
   }
 
-  // The state a `#stack=` link carries, or null. Anything that does not
-  // decode to an object is ignored, and applyState only ever ticks
-  // inputs and sets field values, so a made-up code can do no more than
-  // fill in the form.
+  // The state a `#stack=` link carries, or null. applyState only ticks
+  // inputs and sets values, so a crafted code can only fill in the form.
   function stateFromHash() {
     const m = /^#stack=(\d+)-([A-Za-z0-9_-]*)$/.exec(window.location.hash || '');
     if (!m || m[1] !== CODE_VERSION) return null;

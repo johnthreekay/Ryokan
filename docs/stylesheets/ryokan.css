@@ -1,21 +1,13 @@
 /* The docs site in the app's look.
  *
- * The docs theme owns the structure. This file gives it the app's two
- * themes (dark is Default, light is Light), its three faces, its one
- * corner, and its recipes for the shell and for what a page is made
- * of: the top bar and the docked sidebar, tables, code, notes, tabs
- * and buttons. The values mirror `static/css/` and are kept in step
- * with it by hand, like the font files beside this one.
+ * The docs theme owns the structure; this gives it the app's two
+ * themes (dark is Default, light is Light), faces, corner and recipes.
+ * The values mirror `static/css/` and are kept in step by hand, like
+ * the font files beside this one.
  */
 
-/* Murecho — Ryokan's display font. Vendored locally under
- * `docs/stylesheets/fonts/` (mirroring `static/fonts/` in the app
- * itself) so the docs site doesn't depend on Google Fonts and the
- * font behavior matches what users see in Ryokan.
- *
- * Latin and Japanese subsets per weight, same shape as
- * `static/css/base.css`. Browsers pick the right subset via
- * unicode-range; only the bytes the page needs get fetched. */
+/* Murecho, the display font: the app's files, copied into
+ * `docs/stylesheets/fonts/`. Same subsets as `static/css/base.css`. */
 
 @font-face {
     font-family: 'Murecho';
@@ -82,14 +74,8 @@
     unicode-range: U+3000-30FF, U+3131-318E, U+31F0-31FF, U+3200-32FF, U+3400-4DBF, U+4E00-9FAF, U+A960-A97F, U+AC00-D7AF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
 }
 
-/* Noto Sans — Ryokan's body font, the same files the app ships under
- * `static/fonts/` (see the comment block in `static/css/base.css` for
- * where each file comes from and how the Japanese subset is built).
- * Latin and Latin Extended are variable files (one per subset, every
- * weight); the italics are static 400; the Japanese file is the cp932
- * subset of Noto Sans JP. unicode-range keeps the 2 MB Japanese file
- * off every page that has no kana or kanji. Noto Sans Mono is the
- * same two variable Latin slices for code. */
+/* Noto Sans (body) and Noto Sans Mono (code): the app's files.
+ * `static/css/base.css` says where each comes from. */
 @font-face {
     font-family: 'Noto Sans';
     font-style: normal;
@@ -148,10 +134,10 @@
 }
 
 /* ── The themes ──────────────────────────────────────────────────────
-   The app's own names and values: the dark scheme is its Default theme
-   (the theme block at the top of `static/css/base.css`), the light one
-   its Light theme (`static/css/themes/light.css`). Keep them in step
-   with those two; nothing below this block names a color. */
+   The dark scheme is the app's Default theme (`static/css/base.css`'s
+   theme block), the light one its Light theme
+   (`static/css/themes/light.css`). Keep them in step; nothing below
+   this block names a color. */
 
 body[data-md-color-scheme="slate"] {
     color-scheme: dark;
@@ -179,9 +165,7 @@ body[data-md-color-scheme="slate"] {
     --shadow-color: #000000;
     --scrim-color: #000000;
 
-    /* The search dialog is a component of the theme's with styles of
-       its own, and takes its colors as bare channels: the scrim, the
-       text, a card and what lies on one, said again in its form. */
+    /* The search dialog takes its colors as bare RGB channels. */
     --color-backdrop: 0 0 0;
     --color-foreground: 212 212 224;
     --color-background: 22 22 29;
@@ -220,8 +204,7 @@ body[data-md-color-scheme="default"] {
     --color-background-subtle: 236 236 241;
 }
 
-/* Type and shape, as the app has them: one corner, three faces, and
-   the shell's two measures. */
+/* Type and shape, as the app has them. */
 body {
     --radius: 4px;
     --font-body: 'Noto Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
@@ -240,9 +223,9 @@ body {
     --brand-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 23 23'%3E%3Cpath d='M0 0h23v23h-3V3H8v20H5V3H3v20H0zM10 5h3v18h-3zM15 5h3v18h-3z'/%3E%3C/svg%3E");
 }
 
-/* What the docs theme reads, said in the names above. The theme sets
-   these per scheme and per `primary` / `accent` choice, so the selector
-   carries both attributes to come after all of them. */
+/* The docs theme's variables, in the names above. It sets them per
+   scheme and per `primary` / `accent`, so the selector carries both
+   attributes to outrank all of them. */
 body[data-md-color-scheme][data-md-color-primary] {
     --md-text-font: "Noto Sans";
     --md-code-font: "Noto Sans Mono";
@@ -413,9 +396,7 @@ body {
 }
 
 /* ── The shell ───────────────────────────────────────────────────────
-   The app's frame: a solid top bar with the brand over the sidebar's
-   width and the search box in the middle, and a sidebar down the left
-   edge with caps headings over its groups. */
+   The app's frame: a solid top bar and a sidebar with caps headings. */
 
 .md-header {
     height: var(--topbar-h);
@@ -434,8 +415,7 @@ body {
     gap: 4px;
 }
 
-/* The brand mark in place of the theme's book: a mask, so it takes the
-   accent of whichever scheme is on. */
+/* The brand mark replaces the theme's book, as a mask in the accent. */
 .md-header__button.md-logo,
 .md-nav__button.md-logo {
     flex: none;
@@ -448,9 +428,8 @@ body {
     mask: var(--brand-mark) center / contain no-repeat;
 }
 
-/* The theme's own icon inside it, a book, is taken out. The selector
-   names the tag as the theme's does: a plain `> *` is outranked by it,
-   and the book then showed as pale strokes across the mark's bars. */
+/* Hide the book. The selector names the tag as the theme's does; a
+   plain `> *` is outranked. */
 .md-header__button.md-logo :is(img, svg),
 .md-nav .md-nav__title[for="__drawer"] .md-logo :is(img, svg) {
     display: none;
@@ -473,8 +452,8 @@ body {
     color: var(--text-bright);
 }
 
-/* The bar names the site, as the app's does, and not the page: the
-   theme slides the page's title in here once its heading scrolls off. */
+/* The bar names the site, not the page: the theme would slide the
+   page's title in once its heading scrolls off. */
 .md-header__topic + .md-header__topic {
     display: none;
 }
@@ -547,20 +526,16 @@ body {
     opacity: 1;
 }
 
-/* The repository's name in full: the theme cuts it to a share of a
-   fixed box, which at this size left "johnthreekay/R…". */
+/* The repository's name in full; the theme truncates it. */
 .md-source__repository {
     max-width: none;
     overflow: visible;
 }
 
-/* Sidebar entries: a dim row that brightens under the pointer and
-   turns the accent, on a faint block of it, for the open page. The
-   block is drawn 10px shorter than the row, as in the app, by
-   `::before`. The theme fills the whole row of a hovered or open
-   entry as well, which showed as a second, taller block behind the
-   first: the last rule of this group takes the row's own fill off in
-   every state, and is written as heavily as the theme's to do it. */
+/* Sidebar entries, as in the app: the hover / open block is a
+   `::before` 10px shorter than the row. The theme also fills the whole
+   row; the last rule of this group removes that in every state, with
+   a selector as heavy as the theme's. */
 .md-nav--primary .md-nav__link {
     position: relative;
     isolation: isolate;
@@ -656,9 +631,8 @@ body {
     border-top: 1px solid var(--border);
 }
 
-/* The theme wraps an entry's words in a span that carries the page
-   text's class; without this they took the page's size and color, and
-   the open section in "On this page" never showed in the accent. */
+/* The theme wraps an entry's words in a span with the page text's
+   class, which would take the page's size and color. */
 .md-nav .md-typeset {
     color: inherit;
     font-size: inherit;
@@ -744,8 +718,8 @@ body {
         bottom: 0;
         left: 0;
         z-index: 3;
-        /* `stretch`: the theme's `flex-start` would size a fixed box to
-           its content and leave the sidebar short of the window's foot. */
+        /* The theme's `flex-start` would leave the sidebar short of the
+           window's foot. */
         align-self: stretch;
         width: var(--sidebar-w);
         height: auto !important;
@@ -883,8 +857,7 @@ body {
     }
 }
 
-/* A code block's file name (```yaml title="docker-compose.yml"): a strip in
-   the code face, joined to the top of the block. */
+/* A code block's file name (`title="..."`), joined to its top. */
 .md-typeset .highlight span.filename {
     padding: 6px 16px;
     border: 1px solid var(--border);
@@ -952,10 +925,9 @@ body {
     box-shadow: none;
 }
 
-/* Notes: the app's notice. A plain box a step lighter than a card, the
-   words in the page's own color, and only the mark at the left in the
-   color of its kind. The theme colors each kind's box and mark with
-   two classes and a tag, hence the doubled `.md-typeset`. */
+/* Notes: the app's notice, only the mark in the kind's color. The
+   theme colors each kind with two classes and a tag, hence the doubled
+   `.md-typeset`. */
 .md-typeset.md-typeset :is(.admonition, details) {
     margin: 20px 0;
     padding: 0 16px;
@@ -1083,12 +1055,10 @@ body {
 }
 
 /* ── Sections ────────────────────────────────────────────────────────
-   A page's parts, told apart the way the app tells its own apart. A
-   second-level heading starts a part of the page and is ruled off from
-   the one before it. A third-level heading and what belongs to it sit
-   on a card, its heading the card's title at the app's 16px: the
-   script `javascripts/sections.js` puts each such group in a
-   `.doc-card`, since Markdown has no element around one. */
+   A second-level heading is ruled off from the part before it. A
+   third-level heading and what follows sit on a card: since Markdown
+   has no element around them, `javascripts/sections.js` wraps each
+   group in a `.doc-card`. */
 
 .md-typeset h2 {
     margin-top: 48px;
@@ -1122,8 +1092,7 @@ body {
     margin-bottom: 18px;
 }
 
-/* On a card, what was itself a card is set into it instead, on the
-   page's own color, as a field is in the app. */
+/* On a card, a card-styled block is set in on the page's color. */
 .md-typeset .doc-card pre > code,
 .md-typeset .doc-card table:not([class]) {
     background: var(--bg);
@@ -1154,10 +1123,8 @@ body {
         margin: 0 9px 0 6px;
     }
 
-    /* The drawer is the app's: flush with the window's left edge and as
-       tall as it, solid, with the sidebar's line down its right side.
-       The theme's is a rounded, see-through panel that floats 8px in
-       from every edge. */
+    /* The app's drawer: flush left, full height, solid, instead of the
+       theme's rounded floating panel. */
     [dir="ltr"] .md-sidebar--primary {
         left: calc(-1 * var(--drawer-w));
     }
@@ -1230,9 +1197,7 @@ body {
         margin-left: 0;
     }
 
-    /* Every group stays open, as in the app's drawer and the docked
-       sidebar. The theme folds all but the open page's away behind
-       their headings. */
+    /* Every group stays open; the theme folds all but the open one. */
     .md-nav--primary .md-nav__item--section > .md-nav__toggle ~ .md-nav {
         grid-template-rows: minmax(0, 1fr);
         visibility: visible;
